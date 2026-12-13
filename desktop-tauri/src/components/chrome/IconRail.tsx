@@ -3,10 +3,10 @@ import { Icon } from "../icons";
 import "./icon-rail.css";
 
 export type IconRailProps = {
-  active?: "chat" | "agent" | "projects" | null;
+  active?: "chat" | "agent" | "projects" | "plugins" | null;
   splitOpen?: boolean;
   onNewChat?(): void;
-  onSelect?(id: "chat" | "agent" | "projects"): void;
+  onSelect?(id: "chat" | "agent" | "projects" | "plugins"): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
   badgeCount?: number;
@@ -67,6 +67,18 @@ export function IconRail({
           onClick={onToggleSplit}
         >
           <Icon name="pages" size={18} />
+        </button>
+
+        <button
+          type="button"
+          className="icon-rail__btn"
+          aria-label="Plugins"
+          title="Plugins"
+          aria-current={active === "plugins" ? "page" : undefined}
+          disabled={!onSelect}
+          onClick={() => onSelect?.("plugins")}
+        >
+          <Icon name="plug" size={18} />
         </button>
 
         <button

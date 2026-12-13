@@ -1,0 +1,373 @@
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import { listMcpServerStatus, mcpServerOauthLogin } from "../../lib/api/plugins";
+import {
+  errorMessage,
+  pluginBlurb,
+  pluginCategory,
+  pluginTitle,
+  safeBrandColor,
+  safeExternalUrl,
+  type PluginEntry,
+} from "../../lib/plugins";
+import type { McpAuthStatus } from "../../lib/protocol/v2/McpAuthStatus";
+import type { McpServerStatus } from "../../lib/protocol/v2/McpServerStatus";
+import { store } from "../../store/appStore";
+import { Icon } from "../icons";
+import { PluginLogo } from "./PluginLogo";
+import { PluginMenu } from "./PluginMenu";
+import type { DetailState, PluginsData } from "./usePlugins";
+
+export interface PluginDetailViewProps {
+  entry: PluginEntry;
+  data: PluginsData;
+  onBack(): void;
+  /** Puts a prompt into the chat composer and returns to the chat. */
+  onTryPrompt(prompt: string): void;
+}
+
+const MCP_POLL_MS = 2000;
+const MCP_POLL_MAX = 45;
+
+function authLabel(status: McpAuthStatus | undefined): string {
+  switch (status) {
+    case "notLoggedIn":
+      return "Sign-in required";
+    case "oAuth":
+      return "Signed in";
+    case "bearerToken":
+      return "Token configured";
+    case "unsupported":
+      return "Ready";
+    default:
+      return "Not started";
+  }
+}
+
+export function PluginDetailView({
+  entry,
+  data,
+  onBack,
+  onTryPrompt,
+}: PluginDetailViewProps): ReactElement {
+  const { summary } = entry;
+  const title = pluginTitle(summary);
+  const ui = summary.interface;
+  const busy = data.busy.has(entry.key);
+  const installed = summary.installed;
+
+  const [detail, setDetail] = useState<DetailState | null>(data.details.get(entry.key) ?? null);
+  const [statuses, setStatuses] = useState<Record<string, McpServerStatus>>({});
+  const [loginPending, setLoginPending] = useState<string | null>(null);
+  const [loginUrl, setLoginUrl] = useState<{ server: string; url: string } | null>(null);
+  const pollRef = useRef(0);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      pollRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setDetail(data.details.get(entry.key) ?? null);
+    void data.ensureDetail(entry).then((next) => {
+      if (!cancelled) setDetail(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.key]);
+
+  const mcpServers = detail && detail !== "failed" ? detail.mcpServers : [];
+  const skills = detail && detail !== "failed" ? detail.skills : [];
+
+  const refreshStatuses = useCallback(async (): Promise<Record<string, McpServerStatus>> => {
+    const res = await listMcpServerStatus({ detail: "toolsAndAuthOnly" });
+    const map: Record<string, McpServerStatus> = {};
+    for (const server of res.data) map[server.name] = server;
+    if (mounted.current) setStatuses(map);
+    return map;
+  }, []);
+
+  useEffect(() => {
+    if (!installed || mcpServers.length === 0) {
+      setStatuses({});
+      return;
+    }
+    void refreshStatuses().catch(() => undefined);
+  }, [installed, mcpServers.length, refreshStatuses]);
+
+  const signIn = async (server: string) => {
+    setLoginPending(server);
+    setLoginUrl(null);
+    try {
+      const res = await mcpServerOauthLogin({ name: server });
+      if (!mounted.current) return;
+      setLoginUrl({ server, url: res.authorizationUrl });
+      // Best effort: the desktop shell has no opener command, so the link is
+      // also rendered for the user to open or copy.
+      try {
+        window.open(res.authorizationUrl, "_blank", "noopener,noreferrer");
+      } catch {
+        // ignore
+      }
+      const poll = ++pollRef.current;
+      for (let attempt = 0; attempt < MCP_POLL_MAX; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, MCP_POLL_MS));
+        if (!mounted.current || poll !== pollRef.current) return;
+        const map = await refreshStatuses().catch(() => null);
+        if (map && map[server] && map[server].authStatus !== "notLoggedIn") {
+          setLoginUrl(null);
+          break;
+        }
+      }
+    } catch (err) {
+      store.pushError(errorMessage(err));
+    } finally {
+      if (mounted.current) setLoginPending(null);
+    }
+  };
+
+  const prompts = (ui?.defaultPrompt ?? []).filter((prompt) => prompt.trim()).slice(0, 3);
+  const brand = safeBrandColor(ui?.brandColor);
+  const heroStyle = (brand ? { "--plugin-brand": brand } : undefined) as CSSProperties | undefined;
+  const long =
+    ui?.longDescription?.trim() ||
+    (detail && detail !== "failed" ? detail.description?.trim() : "") ||
+    "";
+
+  const links: Array<{ label: string; url: string | null }> = [
+    { label: "Website", url: safeExternalUrl(ui?.websiteUrl) },
+    { label: "Privacy Policy", url: safeExternalUrl(ui?.privacyPolicyUrl) },
+    { label: "Terms of Service", url: safeExternalUrl(ui?.termsOfServiceUrl) },
+  ];
+
+  return (
+    <section className="plugin-detail" aria-label={`${title} plugin`}>
+      <nav className="plugin-detail__crumbs" aria-label="Breadcrumb">
+        <button type="button" className="plugin-detail__crumb" onClick={onBack}>
+          Plugins
+        </button>
+        <Icon name="chevron-right" size={13} />
+        <span className="plugin-detail__crumb-current" aria-current="page">
+          {title}
+        </span>
+      </nav>
+
+      <header className="plugin-detail__header">
+        <PluginLogo summary={summary} size={56} />
+        <div className="plugin-detail__heading">
+          <h2 className="plugin-detail__title">{title}</h2>
+          <p className="plugin-detail__byline">
+            {[ui?.developerName ? `By ${ui.developerName}` : null, pluginBlurb(summary) || null]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </div>
+        <div className="plugin-detail__actions">
+          {installed && (
+            <PluginMenu
+              label={`Actions for ${title}`}
+              trigger={<Icon name="more" size={16} />}
+              items={[
+                {
+                  id: "uninstall",
+                  label: "Uninstall",
+                  danger: true,
+                  disabled: busy,
+                  onSelect: () => void data.uninstall(entry),
+                },
+              ]}
+            />
+          )}
+          {installed ? (
+            prompts.length > 0 && (
+              <button
+                type="button"
+                className="plugins-button plugins-button--primary"
+                onClick={() => onTryPrompt(prompts[0] ?? "")}
+              >
+                Try now
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="plugins-button plugins-button--primary"
+              disabled={busy || summary.availability !== "AVAILABLE"}
+              onClick={() => void data.install(entry)}
+            >
+              {busy ? "Installing…" : "Install"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {prompts.length > 0 && (
+        <div className="plugin-detail__hero" style={heroStyle} aria-label="Example prompts">
+          <ul className="plugin-detail__prompts">
+            {prompts.map((prompt) => (
+              <li key={prompt}>
+                <button
+                  type="button"
+                  className="plugin-detail__prompt"
+                  onClick={() => onTryPrompt(prompt)}
+                >
+                  <Icon name="chat" size={15} />
+                  <span>{prompt}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {long && <p className="plugin-detail__long">{long}</p>}
+
+      {detail === null && <p className="plugins-muted">Loading details…</p>}
+
+      {mcpServers.length > 0 && (
+        <section className="plugin-detail__section" aria-labelledby="plugin-mcp-heading">
+          <h3 id="plugin-mcp-heading" className="plugin-detail__section-title">
+            MCP servers
+          </h3>
+          <ul className="plugin-detail__list">
+            {mcpServers.map((server) => {
+              const status = statuses[server];
+              const needsLogin = installed && status?.authStatus === "notLoggedIn";
+              const toolCount = status ? Object.keys(status.tools ?? {}).length : 0;
+              return (
+                <li key={server} className="plugin-detail__item">
+                  <span className="plugin-detail__item-icon" aria-hidden="true">
+                    <Icon name="plug" size={16} />
+                  </span>
+                  <span className="plugin-detail__item-text">
+                    <span className="plugin-detail__item-name">{server}</span>
+                    <span className="plugin-detail__item-desc">
+                      {installed
+                        ? `${authLabel(status?.authStatus)}${toolCount > 0 ? ` · ${toolCount} tools` : ""}`
+                        : "Available after install"}
+                    </span>
+                  </span>
+                  {needsLogin && (
+                    <button
+                      type="button"
+                      className="plugins-button"
+                      disabled={loginPending === server}
+                      aria-label={`Sign in to ${server}`}
+                      onClick={() => void signIn(server)}
+                    >
+                      {loginPending === server ? "Waiting…" : "Sign in"}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {loginUrl && (
+            <p className="plugin-detail__login" role="status">
+              Finish signing in to {loginUrl.server} in your browser:{" "}
+              <a href={loginUrl.url} target="_blank" rel="noopener noreferrer">
+                Open sign-in page
+              </a>
+              <button
+                type="button"
+                className="plugins-link-button"
+                onClick={() => void navigator.clipboard?.writeText(loginUrl.url).catch(() => undefined)}
+              >
+                Copy link
+              </button>
+            </p>
+          )}
+          <p className="plugins-muted plugin-detail__note">
+            MCP tool calls depend on the active model and provider, and may be unreliable with some
+            custom providers.
+          </p>
+        </section>
+      )}
+
+      {skills.length > 0 && (
+        <section className="plugin-detail__section" aria-labelledby="plugin-skills-heading">
+          <h3 id="plugin-skills-heading" className="plugin-detail__section-title">
+            Skills
+          </h3>
+          <ul className="plugin-detail__list">
+            {skills.map((skill) => (
+              <li key={skill.name} className="plugin-detail__item">
+                <span className="plugin-detail__item-icon" aria-hidden="true">
+                  <Icon name="sparkle" size={16} />
+                </span>
+                <span className="plugin-detail__item-text">
+                  <span className="plugin-detail__item-name">
+                    {skill.interface?.displayName || skill.name}
+                  </span>
+                  <span className="plugin-detail__item-desc">
+                    {skill.shortDescription || skill.interface?.shortDescription || skill.description}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="plugin-detail__section" aria-labelledby="plugin-info-heading">
+        <h3 id="plugin-info-heading" className="plugin-detail__section-title">
+          Information
+        </h3>
+        <dl className="plugin-detail__info">
+          {(ui?.capabilities?.length ?? 0) > 0 && (
+            <div className="plugin-detail__info-row">
+              <dt>Capabilities</dt>
+              <dd>{ui?.capabilities.join(", ")}</dd>
+            </div>
+          )}
+          {ui?.developerName && (
+            <div className="plugin-detail__info-row">
+              <dt>Developer</dt>
+              <dd>{ui.developerName}</dd>
+            </div>
+          )}
+          <div className="plugin-detail__info-row">
+            <dt>Category</dt>
+            <dd>{pluginCategory(summary)}</dd>
+          </div>
+          {summary.localVersion && (
+            <div className="plugin-detail__info-row">
+              <dt>Version</dt>
+              <dd>{summary.localVersion}</dd>
+            </div>
+          )}
+          {links.map(
+            (link) =>
+              link.url && (
+                <div className="plugin-detail__info-row" key={link.label}>
+                  <dt>{link.label}</dt>
+                  <dd>
+                    <a
+                      className="plugin-detail__ext"
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`Open ${link.label}`}
+                      title={link.url}
+                    >
+                      <Icon name="external" size={14} />
+                    </a>
+                  </dd>
+                </div>
+              ),
+          )}
+        </dl>
+        <p className="plugins-muted plugin-detail__fine">
+          Plugins are third-party extensions that can add skills and MCP servers. Review what a
+          plugin provides and the developer's policies before installing it.
+        </p>
+      </section>
+    </section>
+  );
+}

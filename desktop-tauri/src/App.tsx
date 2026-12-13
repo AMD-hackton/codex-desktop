@@ -47,6 +47,7 @@ import { ProjectBar } from "./components/composer/ProjectBar";
 import { CreateProjectDialog } from "./components/CreateProjectDialog";
 import { ApprovalStack } from "./components/ApprovalStack";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { PluginsPage } from "./components/plugins/PluginsPage";
 import { ErrorBanner } from "./components/panels/ErrorBanner";
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
@@ -363,6 +364,9 @@ export default function App() {
   // Shell chrome. The reference layout keeps the rail always visible and lets
   // the sidebar, the second pane and the inspector collapse independently.
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  // Which page fills the main column; the chat stays mounted (hidden) so the
+  // composer draft and scroll position survive a visit to Plugins.
+  const [view, setView] = useState<"chat" | "plugins">("chat");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const splitOpenRef = useRef(splitOpen);
@@ -1303,7 +1307,10 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onGoBack={() => void goBack()}
         onGoForward={() => void goForward()}
-        onNewChat={() => void newThread()}
+        onNewChat={() => {
+          setView("chat");
+          void newThread();
+        }}
         onOpenSettings={() => openSettings()}
         onOpenAbout={() => openSettings("about")}
         onRestart={restart}
@@ -1314,10 +1321,20 @@ export default function App() {
 
       <div className="app-body">
         <IconRail
-          active="chat"
+          active={view}
           splitOpen={splitOpen}
-          onNewChat={() => void newThread()}
-          onSelect={() => setSidebarOpen(true)}
+          onNewChat={() => {
+            setView("chat");
+            void newThread();
+          }}
+          onSelect={(id) => {
+            if (id === "plugins") {
+              setView((current) => (current === "plugins" ? "chat" : "plugins"));
+              return;
+            }
+            setView("chat");
+            setSidebarOpen(true);
+          }}
           onToggleSplit={toggleSplit}
           onOpenSettings={() => openSettings()}
         />
@@ -1328,8 +1345,14 @@ export default function App() {
               threads={store.threads}
               activeThreadId={store.threadId}
               loading={store.threadsLoading || switching}
-              onSelect={(id) => void selectThread(id)}
-              onNew={() => void newThread()}
+              onSelect={(id) => {
+                setView("chat");
+                void selectThread(id);
+              }}
+              onNew={() => {
+                setView("chat");
+                void newThread();
+              }}
               onRename={(id, name) => void rename(id, name)}
               onArchive={(id) => void archive(id)}
               onDelete={(id) => void remove(id)}
@@ -1344,7 +1367,36 @@ export default function App() {
           </aside>
         )}
 
-        <main className="app-main">
+        {view === "plugins" && (
+          <main className="app-main app-main--plugins" aria-label="Plugins">
+            {error && (
+              <ErrorBanner
+                message={error}
+                severity={isDead ? "fatal" : "error"}
+                onDismiss={
+                  isDead
+                    ? undefined
+                    : () => {
+                        setBootError(null);
+                        store.clearError();
+                      }
+                }
+                onRestart={isDead ? restart : undefined}
+              />
+            )}
+            <PluginsPage
+              cwd={store.cwd}
+              onExit={() => setView("chat")}
+              onTryPrompt={(prompt) => {
+                store.seedComposer(prompt);
+                setView("chat");
+                focusComposerOrChat();
+              }}
+            />
+          </main>
+        )}
+
+        <main className="app-main" hidden={view !== "chat"}>
           <TopBar
             title={title}
             quietTitle={store.items.length === 0 && title === "New chat"}
@@ -1362,7 +1414,7 @@ export default function App() {
             }}
           />
 
-          {error && (
+          {error && view === "chat" && (
             <div ref={errorBannerRef}>
               <ErrorBanner
                 message={error}

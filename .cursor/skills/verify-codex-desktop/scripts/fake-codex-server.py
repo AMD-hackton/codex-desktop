@@ -16,6 +16,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plugins_fixture import PluginsFixture  # noqa: E402
+
 # Emulates `-c model=...` from the shell's provider overrides (see router_bridge.py).
 DEFAULT_MODEL = os.environ.get("CODEX_FAKE_DEFAULT_MODEL") or "gpt-5.3-codex"
 
@@ -47,6 +50,7 @@ class FakeCodexServer:
 
         self.state = self._load_or_seed_state()
         self._seed_sequences_from_state()
+        self.plugins = PluginsFixture(self.codex_home, self.state, self._save_state)
 
     def _next_num(self, kind: str) -> int:
         with self.state_lock:
@@ -805,6 +809,9 @@ class FakeCodexServer:
                 with self.pending_cond:
                     self.pending_cond.notify_all()
             return {}
+
+        if self.plugins.handles(method):
+            return self.plugins.handle(method, params)
 
         raise MethodNotFoundError(f"unsupported method: {method}")
 

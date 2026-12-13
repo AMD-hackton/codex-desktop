@@ -41,6 +41,13 @@ export function Composer({
   useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const seedNonce = store.composerSeed?.nonce ?? 0;
+  const appliedSeed = useRef(seedNonce);
+  useEffect(() => {
+    if (seedNonce === appliedSeed.current) return;
+    appliedSeed.current = seedNonce;
+    setText(store.composerSeed?.text ?? "");
+  }, [seedNonce]);
   // State updates are async; a ref makes the double-Enter guard airtight.
   const inFlight = useRef(false);
 

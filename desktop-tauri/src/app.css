@@ -192,3 +192,7 @@
     font-size: 24px;
   }
 }
+
+.app-main[hidden] {
+  display: none;
+}

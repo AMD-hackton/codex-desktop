@@ -321,10 +321,10 @@ Props:
 
 ```ts
 export type IconRailProps = {
-  active?: "chat" | "agent" | "projects" | null;
+  active?: "chat" | "agent" | "projects" | "plugins" | null;
   splitOpen?: boolean;
   onNewChat?(): void;
-  onSelect?(id: "chat" | "agent" | "projects"): void;
+  onSelect?(id: "chat" | "agent" | "projects" | "plugins"): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
   badgeCount?: number;   // badge on the Chats item, hidden when 0 (caps at "99+")
@@ -346,6 +346,8 @@ active (`aria-current="page"` or `aria-pressed="true"`) `--bg-selected` + `--tex
     `--bg-rail` ring); invokes `onSelect("chat")` or falls back to `onNewChat?.()`.
   - **Workspace files**: `pages`, `aria-pressed={Boolean(splitOpen)}` when `onToggleSplit`
     is provided, toggles split view (`disabled={!onToggleSplit}`).
+  - **Plugins** (`plug`): `aria-current="page"` while the Plugins page is shown; toggles
+    between the Plugins page and the chat (`onSelect("plugins")`).
   - **Tasks** (`calendar-check`), **History** (`history-cycle`), **More** (`more`): disabled
     placeholders with `(coming soon)` titles.
 - Middle group (`.icon-rail__group--mid`, `margin-top: 14px`):
@@ -1001,6 +1003,60 @@ var(--bg-overlay)`, `border: 1px solid var(--border)`, `radius: 14px`,
 `radius: --radius-sm`, hover `--bg-hover`, selected `--bg-selected`; name mono `12.5px`
 `--text`; category `11px` `--text-muted`; description `12px` `--text-muted`. Empty state
 same `12px`.
+
+### 26. Plugins page (`components/plugins/`)
+
+Full-page view (not a modal) opened from the `Plugins` IconRail button. `App` keeps the chat
+`<main class="app-main">` mounted but `hidden` (so the composer draft survives) and renders a
+second `<main class="app-main app-main--plugins" aria-label="Plugins">` with `PluginsPage`. The
+sidebar `ThreadList` stays visible; picking a thread / `New chat` / `Chats` returns to chat, and
+`Esc` steps detail → list → chat (open menus and dialogs consume their own `Esc`). The store error
+banner is re-rendered at the top of this main so `store.pushError` (install/uninstall/toggle
+failures) stays visible. Styles: `plugins.css`, tokens only; the single dynamic value is
+`--plugin-brand` (validated `#rgb`/`#rrggbb`, inline) feeding `color-mix()` for logos and the hero.
+
+Data (`lib/api/plugins.ts`, `lib/plugins.ts`, `usePlugins.ts`): `plugin/list` (+`cwds`),
+`plugin/read` (per plugin, 6 concurrent, cached until Refresh), `plugin/install|uninstall`,
+`skills/list`/`skills/config/write`, `mcpServerStatus/list`, `mcpServer/oauth/login`,
+`marketplace/add`. Marketplace names are never hard-coded.
+
+- **Header**: `h1` Plugins, `searchbox` `Search plugins` (`Search skills` on the Skills tab; the
+  query clears when switching tabs), icon button `Refresh plugins` (re-runs `plugin/list`, drops
+  the detail cache, forces skills `forceReload`), `Add` menu → `Add marketplace…` dialog
+  (git URL / path → `marketplace/add`; an engine error containing "reserved" is rewritten to a
+  friendly message). Under it: `tablist` (`Plugins` | `Skills`) and a `Filter plugins` menu
+  (All / Installed / Not installed). There is intentionally no `Manage ↗` link (it points at
+  ChatGPT).
+- **ChatGPT-bound content is hidden** (no placeholder): a plugin is hidden when its `plugin/read`
+  has `apps.length > 0` and no `mcpServers` and no `skills`; plugins are only shown after being
+  classified, so a hidden one never flashes. For mixed plugins the `Apps` section is never
+  rendered. `installPolicy: NOT_AVAILABLE` is hidden too.
+- **Sections** (heuristic; the engine has no popularity data): `Popular` = engine
+  `featuredPluginIds` that are visible, else the first 6 plugins in marketplace order; then one
+  section per `interface.category` (alphabetical, `Other` last), skipping plugins already in
+  Popular. While searching/filtering a single flat `Results` section is shown. Search matches
+  name, display name, description, category, developer and keywords.
+- **Row**: two-column grid (one column below 640px container width), `40px` rounded logo, bold
+  name, muted one-line description; the row button is named after the plugin. Trailing control:
+  `Install <name>` (`+`, spinner while installing) or `Actions for <name>` (`⋯`, menu
+  `View details` / `Uninstall`).
+- **Logo**: `interface.logo ?? composerIcon` read lazily (IntersectionObserver) through
+  `fs/readFile` into a `data:` URL, cached per path; otherwise a letter avatar tinted by
+  `brandColor`. No remote URL is ever fetched.
+- **Detail**: breadcrumb `Plugins › <name>`, header (`56px` logo, name, `By <developer> ·
+  <shortDescription>`, `Actions for <name>` menu with Uninstall when installed, primary
+  `Install` or `Try now`), hero card (brand gradient) with up to 3 `defaultPrompt` rows, long
+  description, `MCP servers` (status from `mcpServerStatus/list`: `Sign-in required` + `Sign in to
+  <server>` button → `mcpServer/oauth/login`, link + `Copy link` shown because the shell has no
+  external opener, polled every 2s until signed in; muted note that MCP tool calls may be
+  unreliable with some providers), `Skills`, `Information` (Capabilities, Developer, Category,
+  Version, Website / Privacy Policy / Terms of Service as external-link icons) and fine print.
+  `Try now` and the hero rows call `store.seedComposer(prompt)` and switch to chat; `Try now` is
+  absent when there is no `defaultPrompt`. There is no `Settings` button (nothing to configure).
+- **Skills tab**: grid of rows (name, scope badge User/Project/System/Admin, description,
+  `role="switch"` `Enable <name>` → `skills/config/write`, reload), search filter, empty state.
+- Accessible-name notes: the breadcrumb button and the IconRail button are both named `Plugins`
+  (use `--nth`); labels deliberately avoid the word `More`, so `More --nth 1` is unaffected.
 
 ## 24. Rust menu (`src-tauri/src/menu.rs`)
 

@@ -49,4 +49,5 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Router login gate](./login-gate.md) covers the sign-in gate (`launch --gate`), wrong/right key, router model picker, Settings > Account and Log out.
 - [Workspace panels](./workspace-panels.md) covers toggling the Outputs/Sources right inspector and Split-view file browser, fuzzy-searching files, and opening a file.
 - [Shell layout and menus](./shell-layout-and-menus.md) covers UI-SPEC layout geometry, native menu events, TopBar engine restart, and responsive split-view behavior.
+- [Plugins](./plugins.md) covers the full-page Plugins view: browsing/searching marketplace plugins, detail pages, install/uninstall, MCP sign-in, the Skills tab with toggles, Add marketplace, and proof that ChatGPT-bound connector plugins stay hidden.
 - [Bugfix regressions](./bugfix-regressions.md) covers bundle icons, ProjectBar tooltip, >12 workspace retention and internal popover scroll, TopBar About Codex, ANSI output stripping, delayed fileChange/patchUpdated & RightPanel output open, serverRequest/resolved auto-dismiss, and dynamic UsageLimitCard.

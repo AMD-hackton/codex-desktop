@@ -649,6 +649,14 @@ class AppStore {
     this.bump();
   }
 
+  /** Text a non-chat surface (e.g. Plugins "Try now") wants placed in the composer. */
+  composerSeed: { text: string; nonce: number } | null = null;
+
+  seedComposer(text: string): void {
+    this.composerSeed = { text, nonce: (this.composerSeed?.nonce ?? 0) + 1 };
+    this.bump();
+  }
+
   pushError(message: string): void {
     this.errorText = message;
     this.bump();
