@@ -354,6 +354,12 @@ const paths = {
   cursor: (
     <path d="M5.5 4.8 18.8 10.6a.7.7 0 0 1-.05 1.3l-5.4 1.8-1.8 5.4a.7.7 0 0 1-1.3.05L4.4 5.8a.75.75 0 0 1 1.1-1z" />
   ),
+  eye: (
+    <>
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </>
+  ),
   "window-minimize": <path d="M6 12h12" />,
   "window-maximize": <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
   "window-close": <path d="M6 6l12 12M18 6 6 18" />,

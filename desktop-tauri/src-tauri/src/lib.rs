@@ -5,7 +5,7 @@ mod router;
 mod rpc;
 
 use provider::{ProviderConfig, ProviderStatus};
-use router::{RouterError, RouterModel};
+use router::{RouterError, RouterModel, RouterWebModel};
 use rpc::Hub;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -62,6 +62,22 @@ async fn provider_list_models(
         .or_else(provider::stored_api_key)
         .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
     router::fetch_models(&base, &key).await
+}
+
+/// `GET {base}/models/web` against the router to discover enabled webSearch and webFetch models.
+#[tauri::command]
+async fn provider_list_web_models(
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<Vec<RouterWebModel>, RouterError> {
+    let base = base_url
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(provider::default_base_url);
+    let key = api_key
+        .filter(|value| !value.trim().is_empty())
+        .or_else(provider::stored_api_key)
+        .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
+    router::fetch_web_models(&base, &key).await
 }
 
 /// Validates the key against the router, then stores it (plaintext, mode 0600)
@@ -490,6 +506,7 @@ pub fn run() {
             projects::workspace_projects,
             provider_status,
             provider_list_models,
+            provider_list_web_models,
             provider_login,
             provider_logout,
             provider_select_model

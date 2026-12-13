@@ -118,6 +118,11 @@ pub fn models_url(base_url: &str) -> String {
     format!("{}/models", base_url.trim_end_matches('/'))
 }
 
+/// `{base}/models/web` for an already validated base URL.
+pub fn web_models_url(base_url: &str) -> String {
+    format!("{}/models/web", base_url.trim_end_matches('/'))
+}
+
 /// Quotes a value for a curl config file (`-K`). Inside double quotes curl
 /// understands `\\`, `\"`, `\t`, `\n`, `\r`, `\v`; control characters are
 /// refused outright rather than escaped, so a pasted key with a stray newline
@@ -195,8 +200,164 @@ pub fn positive_context_window(raw: Option<u64>) -> Option<u64> {
     raw.filter(|&n| n > 0 && n <= i64::MAX as u64)
 }
 
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+fn parse_base_authority(base: &str) -> (&str, &str, Option<&str>) {
+    let trimmed = base.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return ("", "", None);
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port_part) = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => (&host_port[..=end], host_port[end + 1..].strip_prefix(':')),
+            None => (host_port, None),
+        }
+    } else if host_port.matches(':').count() == 1 {
+        match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        }
+    } else {
+        (host_port, None)
+    };
+    let port = port_part.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    (authority, host, port)
+}
+
+fn match_http_url_len(rest: &str) -> Option<usize> {
+    let scheme_len = if starts_with_ignore_ascii_case(rest, "https://") {
+        8
+    } else if starts_with_ignore_ascii_case(rest, "http://") {
+        7
+    } else {
+        return None;
+    };
+    let mut end = rest.len();
+    for (idx, ch) in rest[scheme_len..].char_indices() {
+        if ch.is_whitespace() || matches!(ch, '\'' | '"' | '<' | '>') {
+            end = scheme_len + idx;
+            break;
+        }
+    }
+    while end > scheme_len {
+        let last = rest[..end].chars().next_back()?;
+        let trim_paren = last == ')' && !rest[scheme_len..end].contains('(');
+        if trim_paren || matches!(last, '.' | ',' | ';' | ':') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+/// Scrubs sensitive or disclosing values (the API key and router URL/host/port)
+/// from curl's stderr before surfacing a `network` error.
+pub fn sanitize_curl_error(stderr: &str, url: &str, base: &str, api_key: &str) -> String {
+    let first_line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("request failed");
+
+    let mut redacted = first_line.to_string();
+    let trimmed_key = api_key.trim();
+    if !trimmed_key.is_empty() {
+        redacted = redacted.replace(trimmed_key, "[REDACTED]");
+    }
+
+    let url_trimmed = url.trim();
+    let base_trimmed = base.trim();
+    let base_no_slash = base_trimmed.trim_end_matches('/');
+    let (authority, host, port) = parse_base_authority(base_trimmed);
+    let unbracketed_v6 = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .filter(|h| !h.is_empty());
+    let unbracketed_v6_authority = unbracketed_v6.and_then(|h| port.map(|p| format!("{h}:{p}")));
+    let port_phrase = port.map(|p| format!(" port {p}"));
+    let bare_port_phrase = port.map(|p| format!("port {p}"));
+
+    let router_targets: Vec<&str> = [url_trimmed, base_trimmed, base_no_slash, authority, host]
+        .into_iter()
+        .chain(unbracketed_v6)
+        .chain(unbracketed_v6_authority.as_deref())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = String::with_capacity(redacted.len());
+    let mut i = 0;
+    while i < redacted.len() {
+        let rest = &redacted[i..];
+        let mut best_router_len = match_http_url_len(rest).unwrap_or(0);
+        for target in &router_targets {
+            if target.len() > best_router_len && starts_with_ignore_ascii_case(rest, target) {
+                best_router_len = target.len();
+            }
+        }
+        if best_router_len > 0 {
+            out.push_str("the router");
+            i += best_router_len;
+            continue;
+        }
+        if let Some(ref phrase) = port_phrase {
+            if starts_with_ignore_ascii_case(rest, phrase)
+                && !rest
+                    .as_bytes()
+                    .get(phrase.len())
+                    .is_some_and(u8::is_ascii_digit)
+            {
+                if !out.ends_with("the router") {
+                    out.push_str(" the router");
+                }
+                i += phrase.len();
+                continue;
+            }
+        }
+        if let Some(ref phrase) = bare_port_phrase {
+            let at_boundary = i == 0
+                || !redacted[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if at_boundary
+                && starts_with_ignore_ascii_case(rest, phrase)
+                && !rest
+                    .as_bytes()
+                    .get(phrase.len())
+                    .is_some_and(u8::is_ascii_digit)
+            {
+                out.push_str("the router");
+                i += phrase.len();
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[cfg(not(router_standalone))]
-pub use remote::{fetch_models, parse_models, RouterModel};
+pub use remote::{
+    fetch_models, fetch_web_models, parse_models, parse_web_models, RouterModel, RouterWebModel,
+};
 
 #[cfg(not(router_standalone))]
 mod remote {
@@ -223,6 +384,15 @@ mod remote {
         pub id: String,
         pub owned_by: Option<String>,
         pub context_length: Option<u64>,
+    }
+
+    /// One entry of the router's `/models/web` list (`webSearch` or `webFetch`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RouterWebModel {
+        pub id: String,
+        pub kind: String,
+        pub owned_by: Option<String>,
     }
 
     /// Parses `{ "object": "list", "data": [{ "id": ..., "owned_by": ...,
@@ -276,13 +446,55 @@ mod remote {
         Ok(models)
     }
 
-    /// `GET {base_url}/models` through the system `curl`.
-    pub async fn fetch_models(
-        base_url: &str,
-        api_key: &str,
-    ) -> Result<Vec<RouterModel>, RouterError> {
-        let base = validate_base_url(base_url)?;
-        let config = curl_config(&models_url(&base), api_key)?;
+    /// Parses `{ "object": "list", "data": [{ "id": ..., "kind": "webSearch" | "webFetch",
+    /// "owned_by": ... }] }` (a bare array is tolerated too). An empty list is valid.
+    pub fn parse_web_models(body: &str) -> Result<Vec<RouterWebModel>, RouterError> {
+        let value: Value = serde_json::from_str(body)
+            .map_err(|_| RouterError::new("bad_response", "the router did not return JSON"))?;
+        let entries = match &value {
+            Value::Array(items) => items.as_slice(),
+            Value::Object(map) => match map.get("data") {
+                Some(Value::Array(items)) => items.as_slice(),
+                _ => {
+                    return Err(RouterError::new(
+                        "bad_response",
+                        "the router's web model list has no `data` array",
+                    ))
+                }
+            },
+            _ => {
+                return Err(RouterError::new(
+                    "bad_response",
+                    "unexpected web model list shape",
+                ))
+            }
+        };
+        let models: Vec<RouterWebModel> = entries
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id")?.as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let kind = entry.get("kind")?.as_str()?;
+                if !matches!(kind, "webSearch" | "webFetch") {
+                    return None;
+                }
+                Some(RouterWebModel {
+                    id: id.to_string(),
+                    kind: kind.to_string(),
+                    owned_by: entry
+                        .get("owned_by")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+            })
+            .collect();
+        Ok(models)
+    }
+
+    async fn fetch_json_body(url: &str, base: &str, api_key: &str) -> Result<String, RouterError> {
+        let config = curl_config(url, api_key)?;
         let proto = if base.to_ascii_lowercase().starts_with("https://") {
             "=https"
         } else {
@@ -325,14 +537,36 @@ mod remote {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.lines().next().unwrap_or("request failed").trim();
-            return Err(RouterError::new("network", detail.to_string()));
+            return Err(RouterError::new(
+                "network",
+                sanitize_curl_error(&stderr, url, base, api_key),
+            ));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (status, body) = split_status(&stdout)
             .ok_or_else(|| RouterError::new("bad_response", "curl returned no status"))?;
         check_status(status)?;
-        parse_models(body)
+        Ok(body.to_string())
+    }
+
+    /// `GET {base_url}/models` through the system `curl`.
+    pub async fn fetch_models(
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Vec<RouterModel>, RouterError> {
+        let base = validate_base_url(base_url)?;
+        let body = fetch_json_body(&models_url(&base), &base, api_key).await?;
+        parse_models(&body)
+    }
+
+    /// `GET {base_url}/models/web` through the system `curl`.
+    pub async fn fetch_web_models(
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Vec<RouterWebModel>, RouterError> {
+        let base = validate_base_url(base_url)?;
+        let body = fetch_json_body(&web_models_url(&base), &base, api_key).await?;
+        parse_web_models(&body)
     }
 
     #[cfg(test)]
@@ -406,6 +640,59 @@ mod remote {
             assert_eq!(positive_context_window(Some(200_000)), Some(200_000));
             assert_eq!(positive_context_window(Some(max_i64)), Some(max_i64));
             assert_eq!(positive_context_window(Some(u64::MAX)), None);
+        }
+
+        #[test]
+        fn parses_web_model_list_and_filters_kinds() {
+            let body = r#"{"object":"list","data":[
+                {"id":" tavily/search ","kind":"webSearch","owned_by":"tavily"},
+                {"id":"firecrawl/scrape","kind":"webFetch"},
+                {"id":"ignored/chat","kind":"chat","owned_by":"openai"},
+                {"id":"missing-kind","owned_by":"other"},
+                {"id":"   ","kind":"webSearch"},
+                {"nope":1}
+            ]}"#;
+            let models = parse_web_models(body).unwrap();
+            assert_eq!(
+                models,
+                vec![
+                    RouterWebModel {
+                        id: "tavily/search".to_string(),
+                        kind: "webSearch".to_string(),
+                        owned_by: Some("tavily".to_string()),
+                    },
+                    RouterWebModel {
+                        id: "firecrawl/scrape".to_string(),
+                        kind: "webFetch".to_string(),
+                        owned_by: None,
+                    },
+                ]
+            );
+
+            let bare = r#"[{"id":"exa/search","kind":"webSearch","owned_by":"exa"}]"#;
+            assert_eq!(parse_web_models(bare).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn allows_empty_web_model_list() {
+            assert_eq!(
+                parse_web_models(r#"{"object":"list","data":[]}"#).unwrap(),
+                vec![]
+            );
+            assert_eq!(parse_web_models("[]").unwrap(), vec![]);
+        }
+
+        #[test]
+        fn rejects_invalid_web_model_responses() {
+            assert_eq!(parse_web_models("<html>").unwrap_err().code, "bad_response");
+            assert_eq!(parse_web_models("{}").unwrap_err().code, "bad_response");
+            assert_eq!(
+                parse_web_models(r#"{"data":"not-an-array"}"#)
+                    .unwrap_err()
+                    .code,
+                "bad_response"
+            );
+            assert_eq!(parse_web_models("42").unwrap_err().code, "bad_response");
         }
     }
 }
@@ -486,6 +773,14 @@ mod tests {
             models_url("https://r.example/v1/"),
             "https://r.example/v1/models"
         );
+        assert_eq!(
+            web_models_url("https://r.example/v1/"),
+            "https://r.example/v1/models/web"
+        );
+        assert_eq!(
+            web_models_url("https://r.example/v1"),
+            "https://r.example/v1/models/web"
+        );
         assert_eq!(mask_key("sk-abcdefghijklmnop"), "sk-…mnop");
         assert_eq!(mask_key("short"), "••••••••");
         assert!(!mask_key("sk-abcdefghijklmnop").contains("defgh"));
@@ -503,5 +798,180 @@ mod tests {
         );
         assert_eq!(positive_context_window(Some((i64::MAX as u64) + 1)), None);
         assert_eq!(positive_context_window(Some(u64::MAX)), None);
+    }
+
+    #[test]
+    fn sanitizes_curl_errors_for_keys_urls_hosts_and_ports() {
+        let https_base = "https://router.mesosfer.cloud/v1";
+        let https_url = models_url(https_base);
+        let local_base = "http://127.0.0.1:45678/v1";
+        let local_web_url = web_models_url(local_base);
+
+        // Empty / whitespace-only stderr falls back to "request failed",
+        // and leading blank lines / trailing lines are ignored.
+        assert_eq!(
+            sanitize_curl_error("", &https_url, https_base, "sk-secret-key"),
+            "request failed"
+        );
+        assert_eq!(
+            sanitize_curl_error("  \n\t\n ", &https_url, https_base, "sk-secret-key"),
+            "request failed"
+        );
+        assert_eq!(
+            sanitize_curl_error(
+                "\n  \n  curl: (6) Could not resolve host: router.mesosfer.cloud  \nignored second line sk-secret-key",
+                &https_url,
+                https_base,
+                "sk-secret-key",
+            ),
+            "curl: (6) Could not resolve host: the router"
+        );
+
+        // Raw and whitespace-padded API keys are redacted.
+        let raw_key_err = sanitize_curl_error(
+            "curl: (22) Authorization: Bearer sk-secret-key-999 rejected",
+            &https_url,
+            https_base,
+            "sk-secret-key-999",
+        );
+        assert!(!raw_key_err.contains("sk-secret-key-999"), "{raw_key_err}");
+        assert!(raw_key_err.contains("[REDACTED]"), "{raw_key_err}");
+
+        let padded_key_err = sanitize_curl_error(
+            "curl: (22) Authorization: Bearer sk-padded-key-777 rejected",
+            &https_url,
+            https_base,
+            "  sk-padded-key-777  ",
+        );
+        assert!(
+            !padded_key_err.contains("sk-padded-key-777"),
+            "{padded_key_err}"
+        );
+        assert_eq!(
+            padded_key_err,
+            "curl: (22) Authorization: Bearer [REDACTED] rejected"
+        );
+
+        // Full https:// and http://127.0.0.1:45678/v1/models/web URLs and arbitrary
+        // http(s):// tokens become "the router" with no scheme/host/port remaining.
+        let full_https_err = sanitize_curl_error(
+            "curl: (35) SSL error for https://router.mesosfer.cloud/v1/models using key sk-secret-key",
+            &https_url,
+            https_base,
+            "sk-secret-key",
+        );
+        assert_eq!(
+            full_https_err,
+            "curl: (35) SSL error for the router using key [REDACTED]"
+        );
+        assert!(!full_https_err.contains("https://"));
+        assert!(!full_https_err.contains("router.mesosfer.cloud"));
+
+        let full_local_err = sanitize_curl_error(
+            "curl: (22) The requested URL returned error: 502 from http://127.0.0.1:45678/v1/models/web",
+            &local_web_url,
+            local_base,
+            "sk-local",
+        );
+        assert_eq!(
+            full_local_err,
+            "curl: (22) The requested URL returned error: 502 from the router"
+        );
+        assert!(!full_local_err.contains("http://"));
+        assert!(!full_local_err.contains("127.0.0.1"));
+        assert!(!full_local_err.contains("45678"));
+
+        let extra_url_err = sanitize_curl_error(
+            "curl: (47) Redirected to <https://other.internal:8443/login?next=1> from http://127.0.0.1:45678/v1/",
+            &local_web_url,
+            local_base,
+            "sk-local",
+        );
+        assert_eq!(
+            extra_url_err,
+            "curl: (47) Redirected to <the router> from the router"
+        );
+        assert!(!extra_url_err.contains("https://"));
+        assert!(!extra_url_err.contains("http://"));
+        assert!(!extra_url_err.contains("other.internal"));
+        assert!(!extra_url_err.contains("8443"));
+
+        // Bare hostnames and host+port forms scrub hostname, port, and scheme.
+        let dns_err = sanitize_curl_error(
+            "curl: (6) Could not resolve host: router.mesosfer.cloud",
+            &https_url,
+            https_base,
+            "sk-secret-key",
+        );
+        assert_eq!(dns_err, "curl: (6) Could not resolve host: the router");
+        assert!(!dns_err.contains("router.mesosfer.cloud"));
+        assert!(!dns_err.contains("http://"));
+        assert!(!dns_err.contains("https://"));
+
+        let connect_err = sanitize_curl_error(
+            "curl: (7) Failed to connect to 127.0.0.1 port 45678",
+            &local_web_url,
+            local_base,
+            "sk-local",
+        );
+        assert_eq!(connect_err, "curl: (7) Failed to connect to the router");
+        assert!(!connect_err.contains("127.0.0.1"));
+        assert!(!connect_err.contains("45678"));
+        assert!(!connect_err.contains("http://"));
+        assert!(!connect_err.contains("https://"));
+
+        let connect_timed_err = sanitize_curl_error(
+            "curl: (7) Failed to connect to 127.0.0.1 port 45678 after 0 ms: Couldn't connect to server",
+            &local_web_url,
+            local_base,
+            "sk-local",
+        );
+        assert_eq!(
+            connect_timed_err,
+            "curl: (7) Failed to connect to the router after 0 ms: Couldn't connect to server"
+        );
+        assert!(!connect_timed_err.contains("127.0.0.1"));
+        assert!(!connect_timed_err.contains("45678"));
+
+        let authority_err = sanitize_curl_error(
+            "curl: (7) Failed to connect to 127.0.0.1:45678",
+            &local_web_url,
+            local_base,
+            "sk-local",
+        );
+        assert_eq!(authority_err, "curl: (7) Failed to connect to the router");
+        assert!(!authority_err.contains("127.0.0.1"));
+        assert!(!authority_err.contains("45678"));
+
+        // IPv6 host+port (both bracketed and curl's unbracketed format).
+        let v6_base = "http://[::1]:45678/v1";
+        let v6_url = web_models_url(v6_base);
+        let v6_err = sanitize_curl_error(
+            "curl: (7) Failed to connect to ::1 port 45678 after 1 ms: Couldn't connect to server",
+            &v6_url,
+            v6_base,
+            "sk-local",
+        );
+        assert_eq!(
+            v6_err,
+            "curl: (7) Failed to connect to the router after 1 ms: Couldn't connect to server"
+        );
+        assert!(!v6_err.contains("::1"));
+        assert!(!v6_err.contains("45678"));
+
+        // Hostname containing "router" does not double-replace emitted "the router",
+        // and numeric port matching respects digit boundaries.
+        let router_host_base = "https://router:80/v1";
+        let router_host_url = models_url(router_host_base);
+        let no_double = sanitize_curl_error(
+            "curl: (7) Failed on https://router:80/v1/models (port 8080 unrelated) at router",
+            &router_host_url,
+            router_host_base,
+            "sk-local",
+        );
+        assert_eq!(
+            no_double,
+            "curl: (7) Failed on the router (port 8080 unrelated) at the router"
+        );
     }
 }

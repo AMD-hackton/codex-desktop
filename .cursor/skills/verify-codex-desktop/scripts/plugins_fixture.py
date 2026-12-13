@@ -3,7 +3,7 @@
 Serves plugin/list, plugin/installed, plugin/read, plugin/install, plugin/uninstall,
 skills/list, skills/config/write, mcpServerStatus/list, mcpServer/oauth/login,
 marketplace/add, marketplace/remove, marketplace/upgrade, config/mcpServer/reload,
-and fs/{readFile,writeFile,createDirectory,getMetadata,remove} (confined to $CODEX_HOME),
+and fs/{readFile,readDirectory,writeFile,createDirectory,getMetadata,remove} (reads allowed in $CODEX_HOME + allowed_read_roots; writes confined to $CODEX_HOME),
 plus config/value/write and config/read helpers.
 State lives in `state["plugins"]` so install/uninstall/enable/disable/toggle persist
 in state.json.
@@ -237,11 +237,13 @@ class PluginsFixture:
         state: dict[str, Any],
         save: Callable[[], None],
         lock: Any = None,
+        allowed_read_roots: list[Path] | None = None,
     ) -> None:
         self.home = codex_home
         self.state = state
         self.save = save
         self.lock = lock if lock is not None else threading.RLock()
+        self.allowed_read_roots = [Path(p).resolve() for p in (allowed_read_roots or [])]
         with self.lock:
             st = state.setdefault("plugins", {})
             if "installed" not in st:
@@ -384,6 +386,23 @@ class PluginsFixture:
             raise RpcInvalidRequestError(f"invalid path: {raw}") from exc
         if target != home_root and home_root not in target.parents:
             raise RpcInvalidRequestError(f"path outside CODEX_HOME: {raw}")
+        return target
+
+    def _resolve_readable_path(self, raw: Any) -> Path:
+        if not isinstance(raw, str) or not raw.strip():
+            raise RpcInvalidRequestError("path must be a non-empty string")
+        if "\x00" in raw:
+            raise RpcInvalidRequestError(f"invalid path: {raw}")
+        raw_path = Path(raw)
+        if not raw_path.is_absolute():
+            raise RpcInvalidRequestError(f"path must be absolute: {raw}")
+        try:
+            target = raw_path.resolve()
+        except (ValueError, OSError) as exc:
+            raise RpcInvalidRequestError(f"invalid path: {raw}") from exc
+        allowed_roots = [self.home.resolve(), *self.allowed_read_roots]
+        if not any(target == root or root in target.parents for root in allowed_roots):
+            raise RpcInvalidRequestError(f"path outside allowed read roots: {raw}")
         return target
 
     # -- config helpers -----------------------------------------------------
@@ -566,7 +585,7 @@ class PluginsFixture:
             "skills/list", "skills/config/write", "mcpServerStatus/list", "mcpServer/oauth/login",
             "marketplace/add", "marketplace/remove", "marketplace/upgrade",
             "config/mcpServer/reload",
-            "fs/readFile", "fs/writeFile", "fs/createDirectory", "fs/getMetadata", "fs/remove",
+            "fs/readFile", "fs/readDirectory", "fs/writeFile", "fs/createDirectory", "fs/getMetadata", "fs/remove",
         }
 
     def handle(self, method: str, params: dict[str, Any]) -> Any:
@@ -776,10 +795,28 @@ class PluginsFixture:
                 self.save()
                 return {"authorizationUrl": f"http://127.0.0.1:9/fake-oauth/authorize?server={name}"}
             if method == "fs/readFile":
-                target = self._resolve_home_path(params.get("path"))
+                target = self._resolve_readable_path(params.get("path"))
                 if not target.is_file():
                     raise RpcInvalidRequestError(f"cannot read {target}")
                 return {"dataBase64": base64.b64encode(target.read_bytes()).decode("ascii")}
+            if method == "fs/readDirectory":
+                target = self._resolve_readable_path(params.get("path"))
+                if not target.is_dir():
+                    raise RpcInvalidRequestError(f"not a directory: {target}")
+                try:
+                    children = sorted(target.iterdir(), key=lambda p: p.name)
+                except OSError as exc:
+                    raise RpcInvalidRequestError(f"cannot read directory {target}: {exc}") from exc
+                return {
+                    "entries": [
+                        {
+                            "fileName": child.name,
+                            "isDirectory": child.is_dir(),
+                            "isFile": child.is_file(),
+                        }
+                        for child in children
+                    ]
+                }
             if method == "fs/createDirectory":
                 target = self._resolve_home_path(params.get("path"))
                 recursive = params.get("recursive")
@@ -806,7 +843,7 @@ class PluginsFixture:
                 return {}
             if method == "fs/getMetadata":
                 raw = params.get("path")
-                target = self._resolve_home_path(raw)
+                target = self._resolve_readable_path(raw)
                 is_sym = Path(str(raw)).is_symlink()
                 if not target.exists():
                     raise RpcInvalidRequestError(f"not found: {raw}")

@@ -821,6 +821,7 @@ type RightPanelProps = {
   sources: PanelEntry[];
   onClose(): void;
   onOpen?(entry: PanelEntry): void;
+  onPreview?(entry: PanelEntry): void;
 };
 ```
 
@@ -829,11 +830,16 @@ Header row 32px: `Outputs · {n}` 13px 600 + 24px icon button `x`
 (`aria-label="Close panel"`). Output rows: 40px, radius `--radius-sm`, gap 8, icon plate
 26px (`file`, `border: 1px solid var(--border)`, bg `--bg-inset`), title 12.5px truncate,
 detail 11px `--text-muted` truncate. When `onOpen` is provided and an entry has a
-non-empty `path` (such as `Outputs` backed by files on disk), render an interactive
-`<button>` row (`hover` / `:focus-visible` `--bg-hover`, click invokes `onOpen(entry)`);
-when `path` is absent (such as `Sources`) or `onOpen` is omitted, render a non-clickable
-`<div>` row instead. Empty state: `No outputs yet` 12px `--text-muted` padding 4px 8px
-12px. Section `Sources` (13px 600, `margin-top: 18px`, chevron toggle, count 12px
+non-empty `path` (such as `Outputs` backed by files on disk), clicking the primary
+`<button>` row (`hover` / `:focus-visible` `--bg-hover`) invokes `onOpen(entry)` (`open_path`
+directly); when `onPreview` is also provided for a `path` entry, render a sibling trailing
+`28×28` `--radius-xs` button (`aria-label="Preview <title>"`, `title="Preview <title>"`,
+permanently visible with an `eye` `14px` icon in `--text-muted` and hover / `:focus-visible`
+`--bg-hover` + `--text`) inside a `.right-panel-row-group` flex row container (`gap: 4px`,
+never nested inside the row `<button>`) that invokes `onPreview(entry)` to open the file in
+the split-view preview (§29). When `path` is absent (such as `Sources`) or `onOpen` is omitted, render a
+non-clickable `<div>` row instead. Empty state: `No outputs yet` 12px `--text-muted` padding
+4px 8px 12px. Section `Sources` (13px 600, `margin-top: 18px`, chevron toggle, count 12px
 `--text-muted`), rows like outputs with `globe`. Footer `Show all ({n})` / `Show less`
 12px `--accent` text button (hover `--accent-soft` + `--accent-hover`), only when a list
 is longer than 6. Scroll the body.
@@ -852,16 +858,21 @@ onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
   pure-white pill (`background: var(--bg)` `#ffffff`, `border-color: var(--border)`,
   `box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 6%, transparent)`, `color:
   var(--text)`, `font-weight: 500`, no accent underline).
-- Close `x` (`12px` inside `22×22`) appears on hover/focus-within/active (`--bg-selected` on
-  hover). New tab: `28×28` icon button (`radius: --radius-sm`) rendering text `+` (`13px`
-  `--text-muted`, hover `--bg-hover` + `--text`), `aria-label="New tab"`.
+- Close `x` (`12px` inside `22×22`, `aria-label="Close <title>"`) appears on
+  hover/focus-within/active (`--bg-selected` on hover) whenever `onClose` is provided.
+  New tab: `28×28` icon button (`radius: --radius-sm`) rendering text `+` (`13px`
+  `--text-muted`, hover `--bg-hover` + `--text`), `aria-label="New tab"`, appending a
+  `"New tab"` launcher tab (opening a file, browser, or terminal replaces the active
+  launcher tab or appends otherwise; closing the last content tab resets to `"New tab"`,
+  and closing the last `"New tab"` closes the split pane).
 
 `FileBrowser` props: `{ cwd: string; suggested: { id: string; name: string; path: string;
-kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void }`. It performs the
-search itself:
+kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void;
+onOpenTerminal?(): void; onOpenBrowser?(): void }`. It performs fuzzy search
+(`fuzzyFileSearch`) and directory browsing (`fs/readDirectory`) over `cwd`:
 
 ```ts
-import { fuzzyFileSearch, fuzzyPaths } from "../../lib/api/files";
+import { fuzzyFileSearch, fuzzyPaths, readDirectory } from "../../lib/api/files";
 fuzzyFileSearch({ query, roots: [cwd], cancellationToken: token })
 ```
 
@@ -872,13 +883,19 @@ column, `gap: 18px`, `background: var(--bg)` (`#ffffff`), overflow auto. Search 
 `background: var(--bg-inset)` (`#f6f4f1`), `border: 1px solid var(--border)`,
 `radius: --radius-md`, icon `search` `16px` `--text-muted` at left, input transparent
 `14px`, `:focus-within` border `--accent`. Section labels `13px 600` `--text-secondary`
-(`Open`, `Results`, `Suggested`). Open tiles: row `gap: 10px`; tile `108×76`, `border: 1px
-solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`, icon `20px` (`terminal`,
-`chat`, `globe`), label `13px`; each tile `disabled` (`--text-faint`) with `title`
-explaining it is not wired yet. Suggested rows: `38px`, `radius: --radius-sm`, hover
-`--bg-hover`, icon `file`/`image` `15px`, name `13px`, path `11px` `--text-muted` truncate.
-Search results: path relative to `cwd`, icon `file` `15px`, same row style, click →
-`onOpenFile`.
+(`Open`, `Results`, `Workspace files`, `Suggested`). Open tiles: row `gap: 10px`;
+tile `108×76`, `border: 1px solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`,
+icon `20px` (`terminal` **Terminal**, `chat` **Side chat**, `globe` **Page**), label
+`13px`; **Terminal** (`onOpenTerminal`) and **Page** (`onOpenBrowser`) open split-view
+Terminal and Browser preview tabs (§29) when wired, while **Side chat** stays
+`disabled` (`--text-faint`) with a `title` explaining it is not wired yet. Directory rows
+(`fs/readDirectory`, expandable folders with `aria-expanded` and file rows with
+`aria-label={relative}` plus extension badge) allow navigating workspace folders and opening
+files alongside **Suggested** (`38px`, `radius: --radius-sm`, hover `--bg-hover`, icon
+`file`/`image` `15px`, name `13px`, path `11px` `--text-muted` truncate) and **Results**
+(path relative to `cwd`, icon `file` `15px`); clicking a file row invokes `onOpenFile(path)`
+to open the in-app split-view preview (§29), where `Open externally` forwards to
+`open_path`.
 
 ### 18. SettingsDialog
 
@@ -912,7 +929,7 @@ Restyle and organize:
   `settings-tablist`, `settings-tab-group`, `settings-tab-group__label`, `settings-tab`,
   `settings-tab-active`, `settings-panel`, `settings-section`) working.
 - Delete nothing from behaviour: provider rows, read-only model tab, permission list.
-- Tabs (9 total, grouped rail order):
+- Tabs (10 total, grouped rail order):
   - **Account**: **Account** (`panels/AccountPanel.tsx`): `.settings-grid` with API key
     (masked `sk-…abcd`, never the full key; the router base URL is deliberately not shown),
     a muted note that the key is stored in plaintext with owner-only permissions, and a
@@ -921,6 +938,7 @@ Restyle and organize:
     the button is replaced by an explanation.
   - **App**: General, Model, Permissions, Config, Experimental, About.
   - **Integrations**: **Plugins** (`plugins/SettingsPluginsPanel.tsx`; see §26),
+    **Web tools** (`web-tools/SettingsWebToolsPanel.tsx`; see §28),
     **Computer use** (`computer-use/SettingsComputerUsePanel.tsx`; see §27).
 
 ### 18b. LoginGate (`components/LoginGate.tsx`, `login-gate.css`)
@@ -1229,3 +1247,157 @@ the `$CODEX_HOME` root from `initialize`). Styled exclusively with `tokens.css` 
     `$CODEX_HOME/skills/codex-browser-use/SKILL.md` remain on disk, and when neither Chrome nor
     Edge remains installed+enabled, `skills/config/write` sets `codex-browser-use` `enabled:
     false` (so it stays listed in **Settings > Plugins > Skills** switched OFF).
+
+### 28. Settings > Integrations > Web tools & 9Router Web Search / Web Fetch (`components/web-tools/`)
+
+Rendered inside `SettingsDialog` when `Integrations > Web tools` (`SettingsTabs` key
+`"web-tools"`, `globe` icon) is active (`active` prop gates loading; `codexHome` supplies
+the `$CODEX_HOME` root from `initialize`). Styled exclusively with `tokens.css` variables in
+`web-tools.css` scoped under `.web-tools` / `.web-tools-*`. The router base URL and API key
+are **never displayed** in this panel.
+
+- **Auto-install on router-authenticated boot (`lib/webTools.ts`)**:
+  - When a router provider is active (e.g. `provider` present after login gate sign-in),
+    desktop boot automatically ensures three files inside `$CODEX_HOME` via `fs/createDirectory`
+    and `fs/writeFile` (`dataBase64`), leaving non-router / non-gate baseline launches untouched
+    (preserving baseline `Skills 3`):
+    - `$CODEX_HOME/web-tools/bin/web_tools.py` — self-contained Python CLI (`models`, `search`,
+      `fetch`) reading `CODEX_PROVIDER_BASE_URL` and the key from `CODEX_PROVIDER_API_KEY_ENV`
+      (defaulting to `CODEX_PROVIDER_API_KEY`), auto-discovering `webSearch` (`search-combo` /
+      first available) and `webFetch` (`fetch-combo` / first available) models via
+      `GET {base}/models/web`, invoking `POST {base}/search` and `POST {base}/web/fetch`, and
+      never printing or logging the API key.
+    - `$CODEX_HOME/skills/codex-web-search/SKILL.md` — user-scoped skill (`scope: "user"`)
+      instructing the agent to run `web_tools.py search`.
+    - `$CODEX_HOME/skills/codex-web-fetch/SKILL.md` — user-scoped skill (`scope: "user"`)
+      instructing the agent to run `web_tools.py fetch`.
+- **Provider discovery (`provider_list_web_models`)**:
+  - Queries `GET {base}/models/web` through the Rust/bridge command `provider_list_web_models`
+    (key passed to `curl` on stdin via `-K -`, never in argv; accepts an empty `data: []` array
+    without error) and groups returned models by `kind` (`"webSearch"` and `"webFetch"`).
+  - The engine environment exports `CODEX_PROVIDER_BASE_URL` and `CODEX_PROVIDER_API_KEY_ENV`
+    alongside `CODEX_PROVIDER_API_KEY` when a router provider is active, so `web_tools.py`
+    invoked by the agent authenticates against the active router seamlessly.
+- **Panel layout & controls (`SettingsWebToolsPanel.tsx`)**:
+  - Header with title **Web tools**, muted description, and a **Refresh** button that re-queries
+    `provider_list_web_models` and reloads `skills/list`.
+  - Two tool rows — **Web search** (`Enable Web search` `role="switch"`) and **Web fetch**
+    (`Enable Web fetch` `role="switch"`) — each displaying discovered provider chips from
+    `/models/web` (e.g. `search-combo`, `tavily/search` for Web search; `fetch-combo`,
+    `jina-reader/fetch` for Web fetch) or an empty-provider note when none are configured.
+  - Toggling either switch persists via `skills/config/write` on the corresponding installed
+    skill (`codex-web-search` / `codex-web-fetch`) and stays bidirectionally synced with
+    **Settings > Integrations > Plugins > Skills**.
+
+### 29. Split-View Sidebar Previews, Browser Preview & Integrated Terminal
+
+The split-view pane (`<aside className="app-browser" aria-label="Workspace preview">`) hosts
+switchable **New tab** (`FileBrowser` launcher), **File preview** (`DOCX`, `PDF`, `PPTX`,
+`XLSX`/CSV/TSV, `Markdown`, `Code`, `Image`), **Browser preview**, and **Integrated
+Terminal** tabs alongside the conversation column. Styled exclusively with `tokens.css`
+variables (light shell surfaces `--bg`, `--bg-chrome`, `--bg-inset`, `--border`, `--text`,
+`--accent`; zero dark wireframe styling).
+
+- **Installed packages (`desktop-tauri/package.json`)**:
+  - `@xterm/xterm@6.0.0` (paired with `@xterm/addon-fit@0.11.0`) for the interactive PTY
+    terminal emulator.
+  - `pdfjs-dist@6.5.438` for client-side PDF canvas and accessible page text rendering
+    (local bundled worker asset `pdf.worker.min.mjs?url` via `pdfjs-dist/legacy/build/pdf.mjs`,
+    never a remote CDN script).
+  - `fflate@0.8.4` for pure-JS ZIP extraction of OOXML archives (`DOCX`, `PPTX`, `XLSX`).
+  - `highlight.js@11.12.0` for syntax highlighting source code and raw markdown views (mapped
+    to light-mode `tokens.css`-aligned classes; never injects unescaped HTML or scripts).
+- **Split-view tabs & workspace discovery (`TabBar`, `FileBrowser`, `RightPanel`)**:
+  - Toggling `Workspace files` (`IconRail` `pages`) or `Split view` (`TopBar` `split`) opens
+    `.app-browser` (`min-width: 320px`, `260px` at `<=860px`; below `1280px`, opening split
+    view closes `RightPanel`).
+  - `TabBar` switches between `New tab` launcher tabs and opened preview, browser, or terminal
+    tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a file/browser/terminal
+    replaces an active launcher tab or appends otherwise, and every tab exposes
+    `Close <title>` (closing the last content tab resets to `"New tab"`, and closing the
+    last `"New tab"` closes the split pane).
+  - `FileBrowser` combines fuzzy search (`fuzzyFileSearch`), live directory browsing
+    (`Workspace files` via `fs/readDirectory`, expandable folders with `aria-expanded` and
+    file rows with `aria-label={relative}`), **Suggested** recent files, and the **Open**
+    launch tiles (**Terminal** → `Terminal` tab, **Page** → `Browser` tab; **Side chat**
+    stays `disabled`).
+  - Clicking a file row in `FileBrowser` opens an in-app preview tab resolved by file
+    extension; in `RightPanel`, clicking a file row under `Outputs` still invokes `open_path`
+    directly, while its sibling `Preview <title>` button opens the file inside the split-view
+    preview pane.
+- **Common preview chrome & host file access (`fs/readFile`, `fs/getMetadata`)**:
+  - File contents are read from the sidecar engine as base64 bytes via `fs/readFile` (and
+    checked via `fs/getMetadata`) without adding custom Rust file-read IPC commands.
+  - Every `FilePreviewPane` (`aria-label="File preview: <fileName>"`) renders a header bar
+    (`padding: 10px 14px`, `border-bottom: 1px solid var(--border)`, `--bg-chrome`)
+    containing the file title, relative path subtitle, optional **Preview in Browser** button
+    (on `.html`/`.htm` files), **Reload preview**, and **Open externally** (calling
+    `open_path(path, cwd)`, remaining mounted across loading, error, and ready states); tab
+    closure lives in `TabBar` (`Close <title>`). Loading states use `role="status"`
+    (`.preview-state`), read/decode/render error fallbacks render a centered
+    `.preview-state__card` with `role="alert"` (`--bg-elevated`, `1px solid var(--border)`,
+    `--radius-lg`, `--shadow-card`) while the header **Open externally** control remains
+    mounted, and oversized/unsupported-binary `.preview-state__card` fallbacks additionally
+    offer an inline **Open externally** button.
+- **Document & code viewers**:
+  - **Code / Text (`CodePreview`, `aria-label="Code preview"`)**: uses `highlight.js@11.12.0`
+    over `--bg` / `--bg-inset` with line numbers (`--text-faint`, non-selectable), `<language>`
+    badge, `<N> lines` meta, **Wrap lines** (`aria-pressed`), and **Copy code** (`Copy` /
+    `Copied` via `navigator.clipboard.writeText`).
+  - **Markdown (`MarkdownPreview`, `aria-label="Markdown preview"`)** (`.md`, `.markdown`,
+    `.mdx`): reuses the safe React markdown renderer (`src/lib/format/markdown.tsx`, zero
+    `dangerouslySetInnerHTML`) inside a comfortable reading column with **Preview** /
+    **Source** (`aria-pressed`) toggle (`highlight.js` when viewing `Source`) and **Copy
+    markdown** (`Copy` / `Copied`).
+  - **PDF (`PdfPreview`, `aria-label="PDF preview"`)** (`.pdf`): loads `Uint8Array` bytes
+    via `pdfjs-dist@6.5.438`, renders each page onto a `<canvas>` plus `.visually-hidden`
+    `[aria-label="PDF page text"]` paragraphs, and provides **Previous page**,
+    `Page <n> of <total>` status, **Next page**, **Zoom out** (`-`), **Reset zoom**
+    (`<zoomPercent>%`), and **Zoom in** (`+`) controls.
+  - **DOCX (`DocxPreview`, `aria-label="DOCX preview"`)** (`.docx`): unpacks OOXML entries via
+    `fflate@0.8.4` and parses `word/document.xml` (plus `_rels` / `styles.xml` /
+    `numbering.xml`) with `DOMParser` (`application/xml`), rendering headings, paragraphs,
+    inline runs, lists, tables, embedded images, and safe `http(s)`/`mailto:` links onto a
+    white paper frame (`--bg`, `--border`).
+  - **PPTX (`PptxPreview`, `aria-label="PPTX preview"`)** (`.pptx`): unpacks via `fflate@0.8.4`
+    and parses `ppt/presentation.xml`, ordered `ppt/slides/slide*.xml`, and speaker notes
+    (`ppt/notesSlides/notesSlide*.xml`) with `DOMParser`; displays a framed `16:9`
+    `article[aria-label="Slide <n>"]` card with text boxes, lists, tables, optional **Speaker
+    notes**, **Previous slide**, `Slide <n> of <total>`, **Next slide**, slide pills
+    (`aria-label="Slide selector"`), and `ArrowLeft`/`ArrowRight` keyboard navigation.
+  - **XLSX / CSV / TSV (`XlsxPreview`, `aria-label="XLSX preview"`)** (`.xlsx`, `.csv`,
+    `.tsv`): unpacks `.xlsx` via `fflate@0.8.4` and parses `xl/workbook.xml`,
+    `xl/_rels/workbook.xml.rels`, `xl/sharedStrings.xml`, and `xl/worksheets/sheet*.xml` via
+    `DOMParser`; provides sheet tabs (`role="tablist" aria-label="Workbook sheets"`),
+    `Filter rows` searchbox, **Copy CSV**, and a sticky-header cell grid (`<table>`,
+    `--bg-inset` `A..` column / `1..` row headers, `1px solid var(--border)` gridlines, capped
+    at 500 rows × 50 columns).
+  - **Image**: decodes base64 bytes into a Blob URL rendered cleanly in the preview frame.
+- **Browser preview (`BrowserPreviewPane`)**:
+  - `role="region"` (`aria-label="Browser preview"`) with a navigation bar (**Browser back**,
+    **Browser forward**, **Reload page**, `textbox` `"Page URL"`, **Navigate** (`Go`) / submit
+    on Enter, **Open externally**) and quick-URL empty-state pills (`http://localhost:3000`,
+    `http://localhost:5173`, `http://localhost:8080`) above `<iframe title="Browser preview
+    frame">`.
+  - Strictly permits external `http://` and `https://` URLs (plus local HTML preview opened
+    from `FilePreviewPane`'s **Preview in Browser**); schemes such as `javascript:`, `data:`,
+    `file:`, malformed URLs, or same-origin Vite dev URLs are blocked client-side with an
+    inline `role="alert"` message (`"Only external http:// and https:// URLs can be
+    previewed."`) and never assigned to `iframe.src`.
+- **Integrated Terminal (`TerminalPane`, `@xterm/xterm@6.0.0`)**:
+  - `<section aria-label="Terminal">` embedding `@xterm/xterm@6.0.0` +
+    `@xterm/addon-fit@0.11.0` with `screenReaderMode: true`, a warm-light theme
+    (`background: --bg-inset` `#f6f4f1`, foreground `--text`, cursor `--accent`, readable
+    light-mode ANSI palette), helper input `aria-label="Terminal input"`, click-to-focus on
+    the terminal host, status (`role="status"` `Connecting…` / `Running` / `Exited (<code>)`
+    / `Disconnected`), and toolbar controls (**Clear terminal**, **Restart terminal**, **Kill
+    terminal**).
+  - Spawns a PTY shell in the active workspace via `command/exec` (`{ command, cwd, processId,
+    tty: true, disableTimeout: true, disableOutputCap: true, sandboxPolicy: { type:
+    "dangerFullAccess" }, size: { rows, cols } }`), streams base64 chunks from
+    `command/exec/outputDelta` into `Terminal.write`, forwards `Terminal.onData` UTF-8 bytes via
+    `command/exec/write`, syncs container size via `ResizeObserver` + `FitAddon.fit()` →
+    `command/exec/resize`, and invokes `command/exec/terminate` when killed, restarted, or
+    when the terminal tab closes.
+
+

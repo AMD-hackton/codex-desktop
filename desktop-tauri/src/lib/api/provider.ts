@@ -24,6 +24,13 @@ export type RouterModel = {
   contextLength: number | null;
 };
 
+/** Mirrors `router::RouterWebModel`. */
+export type RouterWebModel = {
+  id: string;
+  kind: "webSearch" | "webFetch";
+  ownedBy: string | null;
+};
+
 export type ProviderErrorCode =
   | "invalid_input"
   | "invalid_key"
@@ -75,6 +82,20 @@ export function providerListModels(args?: {
   apiKey?: string;
 }): Promise<RouterModel[]> {
   return call<RouterModel[]>("provider_list_models", {
+    baseUrl: args?.baseUrl ?? null,
+    apiKey: args?.apiKey ?? null,
+  });
+}
+
+/**
+ * `GET {base}/models/web`, performed by Rust (the webview cannot: CORS). With
+ * no arguments it uses the configured base URL and the stored key.
+ */
+export function providerListWebModels(args?: {
+  baseUrl?: string;
+  apiKey?: string;
+}): Promise<RouterWebModel[]> {
+  return call<RouterWebModel[]>("provider_list_web_models", {
     baseUrl: args?.baseUrl ?? null,
     apiKey: args?.apiKey ?? null,
   });

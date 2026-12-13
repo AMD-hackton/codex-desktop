@@ -7,12 +7,20 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import base64
+import binascii
 import copy
+import errno
+import fcntl
 import json
 import math
 import os
+import pty
+import select
 import signal
+import struct
 import subprocess
+import termios
 import threading
 import time
 from collections.abc import Callable
@@ -106,6 +114,10 @@ def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
             pass
 
 
+class _SigtermInterrupt(BaseException):
+    """Internal signal exception raised from blocking stdin read on SIGTERM."""
+
+
 class MethodNotFoundError(Exception):
     """Raised when a JSON-RPC method is not implemented by the fake server."""
 
@@ -120,12 +132,13 @@ class FakeCodexServer:
 
         self.io_lock = threading.Lock()
         self.state_lock = threading.RLock()
-        self.exec_lock = threading.Lock()
-        self.pending_lock = threading.Lock()
+        self.exec_lock = threading.RLock()
+        self.pending_lock = threading.RLock()
         self.pending_cond = threading.Condition(self.pending_lock)
         self.pending_server_requests: dict[str, dict[str, Any]] = {}
         self.active_turns: dict[str, threading.Event] = {}
         self.active_exec_procs: set[subprocess.Popen[Any]] = set()
+        self.exec_sessions: dict[str, dict[str, Any]] = {}
         self.worker_threads: set[threading.Thread] = set()
         self.eof_ev = threading.Event()
         self.req_seq = 0
@@ -135,11 +148,13 @@ class FakeCodexServer:
 
         self.state = self._load_or_seed_state()
         self._seed_sequences_from_state()
+        launch_root = Path(self.launch_cwd).resolve()
         self.plugins = PluginsFixture(
             self.codex_home,
             self.state,
             lambda: self._write_state_unlocked(self.state),
             lock=self.state_lock,
+            allowed_read_roots=[launch_root, launch_root.parent],
         )
 
     def _effective_context_window(self) -> int | None:
@@ -575,69 +590,221 @@ class FakeCodexServer:
                 self.pending_server_requests.pop(req_id, None)
             raise
 
-    def run(self) -> None:
+    def _cleanup_exec_sessions(self, grace_s: float = 0.15) -> None:
+        with self.exec_lock:
+            exec_procs = list(self.active_exec_procs)
+            sessions = list(self.exec_sessions.values())
+
+        procs_by_pid: dict[int, subprocess.Popen[Any]] = {}
+        for proc in exec_procs:
+            if proc is not None:
+                procs_by_pid[proc.pid] = proc
+        for session in sessions:
+            s_proc = session.get("proc")
+            if s_proc is not None:
+                procs_by_pid.setdefault(s_proc.pid, s_proc)
+
+        my_pid = os.getpid()
         try:
-            for raw_line in sys.stdin:
-                line = raw_line.strip()
-                if not line:
-                    continue
+            my_sid = os.getsid(0)
+        except OSError:
+            my_sid = -1
+
+        extra_pgids: set[int] = set()
+        session_sids: set[int] = set()
+
+        for session in sessions:
+            stop_read_ev = session.get("stop_read_ev")
+            if stop_read_ev is not None:
+                stop_read_ev.set()
+            session["terminated"] = True
+            mfd = session.get("master_fd")
+            if mfd is not None and hasattr(os, "tcgetpgrp"):
                 try:
-                    msg = json.loads(line)
-                except Exception as exc:
-                    sys.stderr.write(f"[fake-codex] bad json: {exc}\n")
-                    sys.stderr.flush()
-                    continue
+                    fg = os.tcgetpgrp(mfd)
+                    if fg > 0 and fg != my_pid:
+                        extra_pgids.add(fg)
+                except OSError:
+                    pass
 
-                if not isinstance(msg, dict):
-                    continue
-
-                self._trace("in", msg)
-
-                # Client response to a server-initiated request
-                if "method" not in msg:
-                    if msg.get("id") is not None:
-                        key = str(msg["id"])
-                        with self.pending_cond:
-                            entry = self.pending_server_requests.pop(key, None)
-                            if entry is not None:
-                                box = entry["box"]
-                                if "error" in msg:
-                                    box["error"] = msg["error"]
-                                else:
-                                    box["result"] = msg.get("result")
-                                self.pending_cond.notify_all()
-                    continue
-
-                method = msg.get("method")
-                req_id = msg.get("id")
-                params = msg.get("params")
-                if not isinstance(params, dict):
-                    params = {}
-
-                if req_id is None:
-                    # Notification (e.g., `initialized`)
-                    continue
-
+        for proc in procs_by_pid.values():
+            if proc.poll() is None and hasattr(os, "getsid"):
                 try:
-                    result = self._dispatch(str(method), params, req_id=req_id)
-                    if result is not _DEFERRED_REPLY:
-                        self._reply(req_id, result)
-                except MethodNotFoundError as exc:
-                    self._reply_error(req_id, -32601, f"Method not found: {exc}")
-                except RpcInvalidRequestError as exc:
-                    self._reply_error(req_id, -32600, str(exc), data=exc.data)
-                except KeyError as exc:
-                    self._reply_error(req_id, -32602, f"not found: {exc}")
-                except Exception as exc:
-                    self._reply_error(req_id, -32603, str(exc))
-        finally:
+                    sid = os.getsid(proc.pid)
+                    if sid > 0 and sid != my_sid and sid == proc.pid:
+                        session_sids.add(sid)
+                except OSError:
+                    pass
+
+        any_live = any(proc.poll() is None for proc in procs_by_pid.values()) or bool(extra_pgids)
+
+        for proc in procs_by_pid.values():
+            _terminate_process_group(proc)
+        for pgid in extra_pgids:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        if any_live and grace_s > 0:
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                if all(proc.poll() is not None for proc in procs_by_pid.values()):
+                    break
+                time.sleep(0.01)
+
+        for proc in procs_by_pid.values():
+            _kill_process_group(proc)
+        for pgid in extra_pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        if session_sids and hasattr(os, "getsid"):
+            try:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    pid = int(entry)
+                    if pid <= 1 or pid == my_pid:
+                        continue
+                    try:
+                        if os.getsid(pid) in session_sids:
+                            os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+            except OSError:
+                pass
+
+        for proc in procs_by_pid.values():
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+
+        for session in sessions:
+            stop_read_ev = session.get("stop_read_ev")
+            if stop_read_ev is not None:
+                stop_read_ev.set()
+            for rt in session.get("reader_threads", ()):
+                if rt is not threading.current_thread():
+                    rt.join(timeout=0.2)
+            write_lock = session.get("write_lock")
+            if write_lock is not None:
+                with write_lock:
+                    session["closed"] = True
+                    mfd = session.get("master_fd")
+                    if mfd is not None:
+                        try:
+                            os.close(mfd)
+                        except OSError:
+                            pass
+                        session["master_fd"] = None
+                    spipe = session.get("stdin_pipe")
+                    if spipe is not None:
+                        try:
+                            spipe.close()
+                        except Exception:
+                            pass
+                        session["stdin_pipe"] = None
+
+    def run(self) -> None:
+        on_main_thread = threading.current_thread() is threading.main_thread()
+        prev_sigterm: Any = None
+        reading_stdin = False
+        sigterm_handled = False
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal sigterm_handled
+            if sigterm_handled:
+                return
+            sigterm_handled = True
             self.eof_ev.set()
             with self.pending_cond:
                 self.pending_cond.notify_all()
-            with self.exec_lock:
-                exec_procs = list(self.active_exec_procs)
-            for proc in exec_procs:
-                _terminate_process_group(proc)
+            self._cleanup_exec_sessions(grace_s=0.15)
+            if reading_stdin:
+                raise _SigtermInterrupt()
+
+        if on_main_thread:
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        try:
+            try:
+                while not self.eof_ev.is_set():
+                    reading_stdin = True
+                    try:
+                        if self.eof_ev.is_set():
+                            break
+                        raw_line = sys.stdin.readline()
+                    finally:
+                        reading_stdin = False
+                    if not raw_line:
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception as exc:
+                        sys.stderr.write(f"[fake-codex] bad json: {exc}\n")
+                        sys.stderr.flush()
+                        continue
+
+                    if not isinstance(msg, dict):
+                        continue
+
+                    self._trace("in", msg)
+
+                    # Client response to a server-initiated request
+                    if "method" not in msg:
+                        if msg.get("id") is not None:
+                            key = str(msg["id"])
+                            with self.pending_cond:
+                                entry = self.pending_server_requests.pop(key, None)
+                                if entry is not None:
+                                    box = entry["box"]
+                                    if "error" in msg:
+                                        box["error"] = msg["error"]
+                                    else:
+                                        box["result"] = msg.get("result")
+                                    self.pending_cond.notify_all()
+                        continue
+
+                    method = msg.get("method")
+                    req_id = msg.get("id")
+                    params = msg.get("params")
+                    if not isinstance(params, dict):
+                        params = {}
+
+                    if req_id is None:
+                        # Notification (e.g., `initialized`)
+                        continue
+
+                    try:
+                        result = self._dispatch(str(method), params, req_id=req_id)
+                        if result is not _DEFERRED_REPLY:
+                            self._reply(req_id, result)
+                    except MethodNotFoundError as exc:
+                        self._reply_error(req_id, -32601, f"Method not found: {exc}")
+                    except RpcInvalidRequestError as exc:
+                        self._reply_error(req_id, -32600, str(exc), data=exc.data)
+                    except KeyError as exc:
+                        self._reply_error(req_id, -32602, f"not found: {exc}")
+                    except Exception as exc:
+                        self._reply_error(req_id, -32603, str(exc))
+            except _SigtermInterrupt:
+                pass
+        finally:
+            if on_main_thread:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            self.eof_ev.set()
+            with self.pending_cond:
+                self.pending_cond.notify_all()
+            self._cleanup_exec_sessions(grace_s=0.15)
             with self.state_lock:
                 workers = list(self.worker_threads)
             deadline = time.monotonic() + 2.0
@@ -646,10 +813,12 @@ class FakeCodexServer:
                 if remaining <= 0:
                     break
                 worker.join(timeout=remaining)
+            self._cleanup_exec_sessions(grace_s=0.05)
             with self.exec_lock:
-                exec_procs = list(self.active_exec_procs)
-            for proc in exec_procs:
-                _kill_process_group(proc)
+                self.exec_sessions.clear()
+                self.active_exec_procs.clear()
+            if on_main_thread and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     def _apply_config_edit_unlocked(
         self,
@@ -1140,10 +1309,39 @@ class FakeCodexServer:
         if method == "command/exec":
             return self._handle_command_exec(params, req_id=req_id)
 
+        if method == "command/exec/write":
+            return self._handle_command_exec_write(params)
+
+        if method == "command/exec/resize":
+            return self._handle_command_exec_resize(params)
+
+        if method == "command/exec/terminate":
+            return self._handle_command_exec_terminate(params)
+
         if self.plugins.handles(method):
             return self.plugins.handle(method, params)
 
         raise MethodNotFoundError(f"unsupported method: {method}")
+
+    def _parse_terminal_size(self, raw_size: Any) -> tuple[int, int]:
+        if not isinstance(raw_size, dict):
+            raise RpcInvalidRequestError("size must be an object")
+        rows = raw_size.get("rows")
+        cols = raw_size.get("cols")
+        if (
+            isinstance(rows, bool)
+            or not isinstance(rows, int)
+            or rows < 1
+            or rows > 65535
+            or isinstance(cols, bool)
+            or not isinstance(cols, int)
+            or cols < 1
+            or cols > 65535
+        ):
+            raise RpcInvalidRequestError(
+                "command/exec size rows and cols must be greater than 0"
+            )
+        return (rows, cols)
 
     def _handle_command_exec(self, params: dict[str, Any], req_id: Any) -> Any:
         command = params.get("command")
@@ -1225,6 +1423,45 @@ class FakeCodexServer:
         if sandbox_policy is not None and not isinstance(sandbox_policy, dict):
             raise RpcInvalidRequestError("sandboxPolicy must be an object")
 
+        tty = params.get("tty")
+        if tty is None:
+            tty = False
+        elif not isinstance(tty, bool):
+            raise RpcInvalidRequestError("tty must be a boolean")
+
+        stream_stdin = params.get("streamStdin")
+        if stream_stdin is None:
+            stream_stdin = False
+        elif not isinstance(stream_stdin, bool):
+            raise RpcInvalidRequestError("streamStdin must be a boolean")
+
+        stream_stdout_stderr = params.get("streamStdoutStderr")
+        if stream_stdout_stderr is None:
+            stream_stdout_stderr = False
+        elif not isinstance(stream_stdout_stderr, bool):
+            raise RpcInvalidRequestError("streamStdoutStderr must be a boolean")
+
+        raw_process_id = params.get("processId")
+        process_id: str | None = None
+        if raw_process_id is not None:
+            if not isinstance(raw_process_id, str) or not raw_process_id.strip():
+                raise RpcInvalidRequestError("processId must be a non-empty string")
+            process_id = raw_process_id
+
+        if (tty or stream_stdin or stream_stdout_stderr) and process_id is None:
+            raise RpcInvalidRequestError(
+                "command/exec tty or streaming requires a client-supplied processId"
+            )
+
+        raw_size = params.get("size")
+        term_size: tuple[int, int] | None = None
+        if raw_size is not None:
+            if not tty:
+                raise RpcInvalidRequestError("command/exec size requires tty: true")
+            term_size = self._parse_terminal_size(raw_size)
+        elif tty:
+            term_size = (24, 80)
+
         if disable_timeout:
             timeout_s: float | None = None
         elif timeout_ms is not None:
@@ -1233,6 +1470,51 @@ class FakeCodexServer:
             timeout_s = DEFAULT_COMMAND_EXEC_TIMEOUT_S
 
         cap_bytes: int | None = None if disable_output_cap else output_bytes_cap
+
+        effective_stream_stdin = tty or stream_stdin
+        effective_stream_output = tty or stream_stdout_stderr
+        is_streaming_mode = tty or effective_stream_stdin or effective_stream_output
+
+        session: dict[str, Any] | None = None
+        if process_id is not None:
+            session = {
+                "process_id": process_id,
+                "tty": tty,
+                "stream_stdin": effective_stream_stdin,
+                "stream_output": effective_stream_output,
+                "proc": None,
+                "master_fd": None,
+                "stdin_pipe": None,
+                "write_lock": threading.RLock(),
+                "stop_read_ev": threading.Event(),
+                "reader_threads": [],
+                "closed": False,
+                "stdin_closed": not effective_stream_stdin,
+                "terminated": False,
+            }
+            with self.exec_lock:
+                if process_id in self.exec_sessions:
+                    raise RpcInvalidRequestError(
+                        f'duplicate active command/exec process id: "{process_id}"'
+                    )
+                self.exec_sessions[process_id] = session
+
+        if is_streaming_mode:
+            assert process_id is not None and session is not None
+            return self._start_streaming_command_exec(
+                req_id=req_id,
+                process_id=process_id,
+                session=session,
+                command=list(command),
+                cwd=effective_cwd,
+                env_overrides=env_overrides,
+                timeout_s=timeout_s,
+                cap_bytes=cap_bytes,
+                tty=tty,
+                stream_stdin=effective_stream_stdin,
+                stream_output=effective_stream_output,
+                term_size=term_size,
+            )
 
         worker = threading.Thread(
             target=self._run_command_exec,
@@ -1243,6 +1525,7 @@ class FakeCodexServer:
                 env_overrides,
                 timeout_s,
                 cap_bytes,
+                process_id,
             ),
             daemon=True,
         )
@@ -1251,10 +1534,520 @@ class FakeCodexServer:
         try:
             worker.start()
         except Exception:
+            if process_id is not None:
+                with self.exec_lock:
+                    self.exec_sessions.pop(process_id, None)
             with self.state_lock:
                 self.worker_threads.discard(worker)
             raise
         return _DEFERRED_REPLY
+
+    def _start_streaming_command_exec(
+        self,
+        *,
+        req_id: Any,
+        process_id: str,
+        session: dict[str, Any],
+        command: list[str],
+        cwd: str,
+        env_overrides: dict[str, str | None],
+        timeout_s: float | None,
+        cap_bytes: int | None,
+        tty: bool,
+        stream_stdin: bool,
+        stream_output: bool,
+        term_size: tuple[int, int] | None,
+    ) -> Any:
+        proc_env = os.environ.copy()
+        proc_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for key, val in env_overrides.items():
+            if val is None:
+                proc_env.pop(key, None)
+            else:
+                proc_env[key] = val
+        if tty and "TERM" not in proc_env and "TERM" not in env_overrides:
+            proc_env["TERM"] = "xterm-256color"
+
+        proc: subprocess.Popen[bytes] | None = None
+        master_fd: int | None = None
+        slave_fd: int | None = None
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+
+        try:
+            with self.exec_lock:
+                if self.eof_ev.is_set():
+                    self.exec_sessions.pop(process_id, None)
+                    return {
+                        "exitCode": 143,
+                        "stdout": "",
+                        "stderr": ""
+                        if stream_output
+                        else _truncate_utf8_bytes("Server shutting down", cap_bytes),
+                    }
+
+                if tty:
+                    master_fd, slave_fd = pty.openpty()
+                    rows, cols = term_size or (24, 80)
+                    fcntl.ioctl(
+                        slave_fd,
+                        termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, cols, 0, 0),
+                    )
+
+                    def _pty_preexec() -> None:
+                        os.setsid()
+                        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+                    proc = subprocess.Popen(
+                        command,
+                        cwd=cwd,
+                        env=proc_env,
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        close_fds=True,
+                        preexec_fn=_pty_preexec,
+                    )
+                    session["master_fd"] = master_fd
+                else:
+                    proc = subprocess.Popen(
+                        command,
+                        cwd=cwd,
+                        env=proc_env,
+                        stdin=subprocess.PIPE if stream_stdin else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        close_fds=True,
+                        start_new_session=True,
+                    )
+                    session["stdin_pipe"] = proc.stdin
+
+                session["proc"] = proc
+                self.active_exec_procs.add(proc)
+        except (FileNotFoundError, OSError) as exc:
+            with self.exec_lock:
+                self.exec_sessions.pop(process_id, None)
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            msg = str(exc)
+            if stream_output:
+                self._notify(
+                    "command/exec/outputDelta",
+                    {
+                        "processId": process_id,
+                        "stream": "stdout" if tty else "stderr",
+                        "deltaBase64": base64.b64encode((msg + "\n").encode("utf-8")).decode("ascii"),
+                        "capReached": False,
+                    },
+                )
+                return {"exitCode": 127, "stdout": "", "stderr": ""}
+            return {
+                "exitCode": 127,
+                "stdout": "",
+                "stderr": _truncate_utf8_bytes(msg, cap_bytes),
+            }
+        except Exception:
+            with self.exec_lock:
+                self.exec_sessions.pop(process_id, None)
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+
+        stop_read_ev: threading.Event = session["stop_read_ev"]
+
+        def _read_fd(fd: int, stream_name: str, buf: bytearray | None) -> None:
+            observed = 0
+            cap_hit = False
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            while not stop_read_ev.is_set():
+                try:
+                    events = poller.poll(100)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not events:
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        break
+                    if exc.errno == errno.EINTR:
+                        continue
+                    break
+                if not chunk:
+                    break
+                if stream_output:
+                    if cap_bytes is not None:
+                        if cap_hit:
+                            continue
+                        remaining = max(0, cap_bytes - observed)
+                        chunk_to_emit = chunk[:remaining]
+                        observed += len(chunk_to_emit)
+                        cap_reached = observed >= cap_bytes
+                        if cap_reached:
+                            cap_hit = True
+                    else:
+                        chunk_to_emit = chunk
+                        cap_reached = False
+                    if chunk_to_emit or cap_reached:
+                        self._notify(
+                            "command/exec/outputDelta",
+                            {
+                                "processId": process_id,
+                                "stream": stream_name,
+                                "deltaBase64": base64.b64encode(chunk_to_emit).decode("ascii"),
+                                "capReached": cap_reached,
+                            },
+                        )
+                elif buf is not None:
+                    if cap_bytes is None:
+                        buf.extend(chunk)
+                    elif len(buf) < cap_bytes:
+                        buf.extend(chunk[: cap_bytes - len(buf)])
+
+        reader_threads: list[threading.Thread] = []
+        if tty:
+            assert master_fd is not None
+            rt = threading.Thread(
+                target=_read_fd,
+                args=(master_fd, "stdout", None),
+                daemon=True,
+            )
+            reader_threads.append(rt)
+        else:
+            if proc.stdout is not None:
+                reader_threads.append(
+                    threading.Thread(
+                        target=_read_fd,
+                        args=(proc.stdout.fileno(), "stdout", stdout_buf),
+                        daemon=True,
+                    )
+                )
+            if proc.stderr is not None:
+                reader_threads.append(
+                    threading.Thread(
+                        target=_read_fd,
+                        args=(proc.stderr.fileno(), "stderr", stderr_buf),
+                        daemon=True,
+                    )
+                )
+
+        session["reader_threads"] = reader_threads
+        for rt in reader_threads:
+            rt.start()
+
+        def _wait_and_reply() -> None:
+            assert proc is not None
+            timed_out = False
+            rc: int | None = None
+            try:
+                exec_deadline = None if timeout_s is None else (time.monotonic() + timeout_s)
+                while True:
+                    if self.eof_ev.is_set():
+                        _terminate_process_group(proc)
+                        try:
+                            rc = proc.wait(timeout=0.15)
+                        except subprocess.TimeoutExpired:
+                            _kill_process_group(proc)
+                            try:
+                                rc = proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                rc = -signal.SIGKILL
+                        stop_read_ev.set()
+                        break
+                    if exec_deadline is not None:
+                        remaining = exec_deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            _kill_process_group(proc)
+                            try:
+                                rc = proc.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired:
+                                rc = 124
+                            break
+                        step = min(0.15, max(0.005, remaining))
+                    else:
+                        step = 0.15
+                    try:
+                        rc = proc.wait(timeout=step)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+
+                drain_deadline = time.monotonic() + (0.2 if self.eof_ev.is_set() else 2.0)
+                for rt in reader_threads:
+                    rem = drain_deadline - time.monotonic()
+                    if rem > 0:
+                        rt.join(timeout=rem)
+                if any(rt.is_alive() for rt in reader_threads):
+                    stop_read_ev.set()
+                    for rt in reader_threads:
+                        rt.join(timeout=0.5)
+
+                with session["write_lock"]:
+                    session["closed"] = True
+                    mfd = session.get("master_fd")
+                    if mfd is not None:
+                        try:
+                            os.close(mfd)
+                        except OSError:
+                            pass
+                        session["master_fd"] = None
+                    spipe = session.get("stdin_pipe")
+                    if spipe is not None:
+                        try:
+                            spipe.close()
+                        except Exception:
+                            pass
+                        session["stdin_pipe"] = None
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+
+                with self.exec_lock:
+                    self.active_exec_procs.discard(proc)
+                    self.exec_sessions.pop(process_id, None)
+
+                if timed_out:
+                    exit_code = 124
+                elif rc is None:
+                    exit_code = 1
+                elif rc < 0:
+                    exit_code = 128 + (-rc)
+                else:
+                    exit_code = rc
+
+                result = {
+                    "exitCode": exit_code,
+                    "stdout": ""
+                    if stream_output
+                    else _truncate_utf8_bytes(
+                        stdout_buf.decode("utf-8", errors="replace"), cap_bytes
+                    ),
+                    "stderr": ""
+                    if stream_output
+                    else _truncate_utf8_bytes(
+                        stderr_buf.decode("utf-8", errors="replace"), cap_bytes
+                    ),
+                }
+                self._reply(req_id, result)
+            except Exception as exc:
+                self._reply_error(req_id, -32603, str(exc))
+            finally:
+                stop_read_ev.set()
+                with session["write_lock"]:
+                    session["closed"] = True
+                    mfd = session.get("master_fd")
+                    if mfd is not None:
+                        try:
+                            os.close(mfd)
+                        except OSError:
+                            pass
+                        session["master_fd"] = None
+                    spipe = session.get("stdin_pipe")
+                    if spipe is not None:
+                        try:
+                            spipe.close()
+                        except Exception:
+                            pass
+                        session["stdin_pipe"] = None
+                with self.exec_lock:
+                    self.active_exec_procs.discard(proc)
+                    self.exec_sessions.pop(process_id, None)
+                with self.state_lock:
+                    self.worker_threads.discard(threading.current_thread())
+
+        worker = threading.Thread(target=_wait_and_reply, daemon=True)
+        with self.state_lock:
+            self.worker_threads.add(worker)
+        try:
+            worker.start()
+        except Exception:
+            with self.state_lock:
+                self.worker_threads.discard(worker)
+            stop_read_ev.set()
+            _kill_process_group(proc)
+            with self.exec_lock:
+                self.active_exec_procs.discard(proc)
+                self.exec_sessions.pop(process_id, None)
+            raise
+        return _DEFERRED_REPLY
+
+    def _handle_command_exec_write(self, params: dict[str, Any]) -> dict[str, Any]:
+        process_id = params.get("processId")
+        if not isinstance(process_id, str) or not process_id.strip():
+            raise RpcInvalidRequestError("processId must be a non-empty string")
+
+        delta_b64 = params.get("deltaBase64")
+        close_stdin = params.get("closeStdin")
+        if close_stdin is None:
+            close_stdin = False
+        elif not isinstance(close_stdin, bool):
+            raise RpcInvalidRequestError("closeStdin must be a boolean")
+
+        if delta_b64 is None and not close_stdin:
+            raise RpcInvalidRequestError(
+                "command/exec/write requires deltaBase64 or closeStdin"
+            )
+
+        raw_bytes = b""
+        if delta_b64 is not None:
+            if not isinstance(delta_b64, str):
+                raise RpcInvalidRequestError("deltaBase64 must be a string")
+            try:
+                raw_bytes = base64.b64decode(delta_b64, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise RpcInvalidRequestError(f"invalid deltaBase64: {exc}") from exc
+
+        with self.exec_lock:
+            session = self.exec_sessions.get(process_id)
+        if session is None:
+            raise RpcInvalidRequestError(
+                f'no active command/exec for process id "{process_id}"'
+            )
+        if not session.get("stream_stdin"):
+            raise RpcInvalidRequestError(
+                "stdin streaming is not enabled for this command/exec"
+            )
+
+        with session["write_lock"]:
+            if session.get("closed"):
+                raise RpcInvalidRequestError(
+                    f'command/exec "{process_id}" is no longer running'
+                )
+            if session.get("stdin_closed"):
+                raise RpcInvalidRequestError("stdin is already closed")
+            proc = session.get("proc")
+            if proc is not None and proc.poll() is not None:
+                raise RpcInvalidRequestError(
+                    f'command/exec "{process_id}" is no longer running'
+                )
+            if session.get("tty"):
+                master_fd = session.get("master_fd")
+                if master_fd is None:
+                    raise RpcInvalidRequestError(
+                        f'command/exec "{process_id}" is no longer running'
+                    )
+                if raw_bytes:
+                    view = memoryview(raw_bytes)
+                    written = 0
+                    while written < len(view):
+                        try:
+                            n = os.write(master_fd, view[written:])
+                        except OSError as exc:
+                            if exc.errno == errno.EINTR:
+                                continue
+                            raise RpcInvalidRequestError(
+                                f'command/exec "{process_id}" is no longer running'
+                            ) from exc
+                        if n <= 0:
+                            break
+                        written += n
+                if close_stdin:
+                    session["stdin_closed"] = True
+            else:
+                stdin_pipe = session.get("stdin_pipe")
+                if stdin_pipe is None:
+                    raise RpcInvalidRequestError("stdin is already closed")
+                if raw_bytes:
+                    try:
+                        stdin_pipe.write(raw_bytes)
+                        stdin_pipe.flush()
+                    except (BrokenPipeError, ValueError, OSError) as exc:
+                        raise RpcInvalidRequestError(
+                            f'command/exec "{process_id}" is no longer running'
+                        ) from exc
+                if close_stdin:
+                    try:
+                        stdin_pipe.close()
+                    except OSError:
+                        pass
+                    session["stdin_pipe"] = None
+                    session["stdin_closed"] = True
+        return {}
+
+    def _handle_command_exec_resize(self, params: dict[str, Any]) -> dict[str, Any]:
+        process_id = params.get("processId")
+        if not isinstance(process_id, str) or not process_id.strip():
+            raise RpcInvalidRequestError("processId must be a non-empty string")
+        rows, cols = self._parse_terminal_size(params.get("size"))
+
+        with self.exec_lock:
+            session = self.exec_sessions.get(process_id)
+        if session is None:
+            raise RpcInvalidRequestError(
+                f'no active command/exec for process id "{process_id}"'
+            )
+        if not session.get("tty"):
+            raise RpcInvalidRequestError("process is not attached to a PTY")
+
+        with session["write_lock"]:
+            master_fd = session.get("master_fd")
+            proc = session.get("proc")
+            if session.get("closed") or master_fd is None:
+                raise RpcInvalidRequestError(
+                    f'command/exec "{process_id}" is no longer running'
+                )
+            if proc is not None and proc.poll() is not None:
+                raise RpcInvalidRequestError(
+                    f'command/exec "{process_id}" is no longer running'
+                )
+            try:
+                fcntl.ioctl(
+                    master_fd,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0),
+                )
+            except OSError as exc:
+                raise RpcInvalidRequestError(f"failed to resize PTY: {exc}") from exc
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        return {}
+
+    def _handle_command_exec_terminate(self, params: dict[str, Any]) -> dict[str, Any]:
+        process_id = params.get("processId")
+        if not isinstance(process_id, str) or not process_id.strip():
+            raise RpcInvalidRequestError("processId must be a non-empty string")
+
+        with self.exec_lock:
+            session = self.exec_sessions.get(process_id)
+            if session is None:
+                raise RpcInvalidRequestError(
+                    f'no active command/exec for process id "{process_id}"'
+                )
+            session["terminated"] = True
+            proc = session.get("proc")
+
+        if proc is not None:
+            _terminate_process_group(proc)
+            deadline = time.monotonic() + 0.05
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if proc.poll() is None:
+                _kill_process_group(proc)
+        return {}
 
     def _run_command_exec(
         self,
@@ -1264,6 +2057,7 @@ class FakeCodexServer:
         env_overrides: dict[str, str | None],
         timeout_s: float | None,
         cap_bytes: int | None,
+        process_id: str | None = None,
     ) -> None:
         proc: subprocess.Popen[str] | None = None
         try:
@@ -1294,6 +2088,8 @@ class FakeCodexServer:
                             start_new_session=True,
                         )
                         self.active_exec_procs.add(proc)
+                        if process_id is not None and process_id in self.exec_sessions:
+                            self.exec_sessions[process_id]["proc"] = proc
                 if shutting_down:
                     result = {
                         "exitCode": 143,
@@ -1344,13 +2140,21 @@ class FakeCodexServer:
                     "stderr": _truncate_utf8_bytes(str(exc), cap_bytes),
                 }
 
+            with self.exec_lock:
+                if proc is not None:
+                    self.active_exec_procs.discard(proc)
+                if process_id is not None:
+                    self.exec_sessions.pop(process_id, None)
             self._reply(req_id, result)
         except Exception as exc:
             self._reply_error(req_id, -32603, str(exc))
         finally:
-            if proc is not None:
-                with self.exec_lock:
+            with self.exec_lock:
+                if proc is not None:
                     self.active_exec_procs.discard(proc)
+                if process_id is not None:
+                    self.exec_sessions.pop(process_id, None)
+            if proc is not None:
                 for pipe in (proc.stdout, proc.stderr):
                     if pipe is not None:
                         try:

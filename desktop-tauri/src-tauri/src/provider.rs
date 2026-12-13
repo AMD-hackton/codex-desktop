@@ -218,8 +218,12 @@ impl ProviderConfig {
             // Globals must precede the subcommand for `codex`'s clap parser.
             command.arg("-c").arg(pair);
         }
-        if let (Some(env_key), Some(api_key)) = (self.key_env(), self.api_key.as_ref()) {
-            command.env(env_key, api_key);
+        command.env("CODEX_PROVIDER_BASE_URL", &self.base_url);
+        if let Some(env_key) = self.key_env() {
+            command.env("CODEX_PROVIDER_API_KEY_ENV", &env_key);
+            if let Some(api_key) = self.api_key.as_ref() {
+                command.env(env_key, api_key);
+            }
         }
     }
 }
@@ -1255,5 +1259,78 @@ mod tests {
         assert!(!file_path.with_extension("json.tmp").exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_exports_provider_base_url_and_key_env_contract() {
+        let with_stored_key = ProviderConfig {
+            id: "router".to_string(),
+            name: "Mesosfer Router".to_string(),
+            base_url: "https://router.example/v1".to_string(),
+            model: Some("auto".to_string()),
+            context_length: None,
+            context_from_env: false,
+            env_key: None,
+            api_key: Some("sk-secret-key".to_string()),
+        };
+        let mut cmd = Command::new("codex");
+        with_stored_key.apply(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
+            Some("https://router.example/v1")
+        );
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_API_KEY_ENV").map(String::as_str),
+            Some("CODEX_PROVIDER_API_KEY")
+        );
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_API_KEY").map(String::as_str),
+            Some("sk-secret-key")
+        );
+
+        let with_named_env = ProviderConfig {
+            env_key: Some("MY_ROUTER_TOKEN".to_string()),
+            api_key: None,
+            ..with_stored_key.clone()
+        };
+        let mut cmd = Command::new("codex");
+        with_named_env.apply(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
+            Some("https://router.example/v1")
+        );
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_API_KEY_ENV").map(String::as_str),
+            Some("MY_ROUTER_TOKEN")
+        );
+        assert!(!envs.contains_key("MY_ROUTER_TOKEN"));
+
+        let without_key = ProviderConfig {
+            env_key: None,
+            api_key: None,
+            ..with_stored_key
+        };
+        let mut cmd = Command::new("codex");
+        without_key.apply(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
+            Some("https://router.example/v1")
+        );
+        assert!(!envs.contains_key("CODEX_PROVIDER_API_KEY_ENV"));
     }
 }

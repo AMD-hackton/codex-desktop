@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ReactElement } from "react";
+import type { CSSProperties, ReactElement } from "react";
 
-import { fuzzyFileSearch, fuzzyPaths } from "../../lib/api/files";
+import { fuzzyFileSearch, fuzzyPaths, readDirectory } from "../../lib/api/files";
+import type { FsReadDirectoryEntry } from "../../lib/protocol/v2/FsReadDirectoryEntry";
+import { classifyPreviewFile } from "../../lib/preview/fileTypes";
 import { Icon, type IconName } from "../icons";
 import "./file-browser.css";
 
@@ -18,42 +20,64 @@ export type FileBrowserProps = {
   cwd: string;
   suggested: FileBrowserSuggestion[];
   onOpenFile?(path: string): void;
+  onOpenTerminal?(): void;
+  onOpenBrowser?(): void;
 };
 
 const SEARCH_DEBOUNCE_MS = 180;
 const MIN_QUERY_LENGTH = 2;
 const MAX_RESULTS = 40;
+const MAX_TREE_DEPTH = 32;
+const ROOT_HIDDEN_DIRS = new Set([".git", "node_modules", "target", "dist", "__pycache__"]);
 
 type SearchStatus = "idle" | "searching" | "ready" | "error";
-
-const OPEN_TILES: ReadonlyArray<{
-  id: string;
-  icon: IconName;
-  label: string;
-  title: string;
-}> = [
-  {
-    id: "terminal",
-    icon: "terminal",
-    label: "Terminal",
-    title: "The terminal is not wired to this tab yet.",
-  },
-  {
-    id: "side-chat",
-    icon: "chat",
-    label: "Side chat",
-    title: "Side chat is not wired to this tab yet.",
-  },
-  {
-    id: "page",
-    icon: "globe",
-    label: "Page",
-    title: "Opening a page is not wired to this tab yet.",
-  },
-];
+type DirStatus = "loading" | "ready" | "error";
 
 function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
+}
+
+function normalizeRootPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= 1) return trimmed;
+  if (/^[A-Za-z]:[\\/]$/.test(trimmed)) return trimmed;
+  return trimmed.replace(/[\\/]+$/, "") || trimmed;
+}
+
+function joinChildPath(dir: string, name: string): string {
+  const separator = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  if (dir.endsWith("/") || dir.endsWith("\\")) {
+    return `${dir}${name}`;
+  }
+  return `${dir}${separator}${name}`;
+}
+
+function sortDirectoryEntries(
+  entries: FsReadDirectoryEntry[],
+  isRoot: boolean,
+): FsReadDirectoryEntry[] {
+  const filtered = entries.filter((entry) => {
+    if (!entry || typeof entry.fileName !== "string" || entry.fileName.length === 0) {
+      return false;
+    }
+    if (!entry.isDirectory && !entry.isFile) {
+      return false;
+    }
+    if (isRoot && entry.isDirectory && ROOT_HIDDEN_DIRS.has(entry.fileName)) {
+      return false;
+    }
+    return true;
+  });
+
+  return [...filtered].sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) {
+      return a.isDirectory ? -1 : 1;
+    }
+    return (
+      a.fileName.localeCompare(b.fileName, undefined, { sensitivity: "base" }) ||
+      a.fileName.localeCompare(b.fileName)
+    );
+  });
 }
 
 /**
@@ -144,22 +168,28 @@ function FileRow({ icon, name, detail, onOpen }: FileRowProps): ReactElement {
 
 /**
  * The surface a "new tab" opens: a file search over the workspace root, the
- * three not-yet-wired Open actions, and the recent-file list. Search is
- * debounced and stale responses are dropped via a monotonically increasing
- * sequence token.
+ * Open launcher tiles, recent files, and a lazy workspace directory explorer.
+ * Search is debounced and stale responses are dropped via a monotonically
+ * increasing sequence token.
  */
 export function FileBrowser({
   cwd,
   suggested,
   onOpenFile,
+  onOpenTerminal,
+  onOpenBrowser,
 }: FileBrowserProps): ReactElement {
   const instanceId = useId();
   const sequenceRef = useRef(0);
+  const treeSeqRef = useRef(0);
   const aliveRef = useRef(true);
 
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<SearchStatus>("idle");
   const [results, setResults] = useState<string[]>([]);
+  const [dirEntries, setDirEntries] = useState<Record<string, FsReadDirectoryEntry[]>>({});
+  const [dirStatus, setDirStatus] = useState<Record<string, DirStatus>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     aliveRef.current = true;
@@ -167,6 +197,7 @@ export function FileBrowser({
       aliveRef.current = false;
       // Invalidate anything still in flight for this instance.
       sequenceRef.current += 1;
+      treeSeqRef.current += 1;
     };
   }, []);
 
@@ -209,6 +240,190 @@ export function FileBrowser({
     };
   }, [query, cwd, instanceId]);
 
+  const normalizedRoot = typeof cwd === "string" ? normalizeRootPath(cwd) : "";
+
+  useEffect(() => {
+    const seq = treeSeqRef.current + 1;
+    treeSeqRef.current = seq;
+
+    setExpandedDirs({});
+    setDirEntries({});
+    if (normalizedRoot.length === 0) {
+      setDirStatus({});
+      return;
+    }
+
+    setDirStatus({ [normalizedRoot]: "loading" });
+
+    readDirectory({ path: normalizedRoot })
+      .then((response) => {
+        if (!aliveRef.current || treeSeqRef.current !== seq) return;
+        const entries = sortDirectoryEntries(response?.entries ?? [], true);
+        setDirEntries({ [normalizedRoot]: entries });
+        setDirStatus({ [normalizedRoot]: "ready" });
+      })
+      .catch(() => {
+        if (!aliveRef.current || treeSeqRef.current !== seq) return;
+        setDirEntries({});
+        setDirStatus({ [normalizedRoot]: "error" });
+      });
+  }, [normalizedRoot]);
+
+  const toggleDirectory = (dirPath: string) => {
+    const currentlyExpanded = Boolean(expandedDirs[dirPath]);
+    if (currentlyExpanded) {
+      setExpandedDirs((prev) => ({ ...prev, [dirPath]: false }));
+      return;
+    }
+
+    setExpandedDirs((prev) => ({ ...prev, [dirPath]: true }));
+
+    const currentStatus = dirStatus[dirPath];
+    if (currentStatus === "loading" || currentStatus === "ready") {
+      return;
+    }
+
+    const seq = treeSeqRef.current;
+    setDirStatus((prev) => ({ ...prev, [dirPath]: "loading" }));
+
+    readDirectory({ path: dirPath })
+      .then((response) => {
+        if (!aliveRef.current || treeSeqRef.current !== seq) return;
+        const entries = sortDirectoryEntries(response?.entries ?? [], false);
+        setDirEntries((prev) => ({ ...prev, [dirPath]: entries }));
+        setDirStatus((prev) => ({ ...prev, [dirPath]: "ready" }));
+      })
+      .catch(() => {
+        if (!aliveRef.current || treeSeqRef.current !== seq) return;
+        setDirStatus((prev) => ({ ...prev, [dirPath]: "error" }));
+      });
+  };
+
+  const renderTreeNodes = (dirPath: string, depth: number): ReactElement | null => {
+    if (depth > MAX_TREE_DEPTH) return null;
+    const statusForDir = dirStatus[dirPath];
+    const depthStyle = { "--file-tree-depth": depth } as CSSProperties;
+
+    if (statusForDir === "loading" || !statusForDir) {
+      return (
+        <p
+          className="file-browser__message file-browser__tree-status"
+          role="status"
+          style={depthStyle}
+        >
+          Loading…
+        </p>
+      );
+    }
+
+    if (statusForDir === "error") {
+      return (
+        <p
+          className="file-browser__message file-browser__tree-status"
+          role="status"
+          data-tone="error"
+          style={depthStyle}
+        >
+          Failed to load folder
+        </p>
+      );
+    }
+
+    const entries = dirEntries[dirPath] ?? [];
+    if (entries.length === 0) {
+      return (
+        <p className="file-browser__message file-browser__tree-status" style={depthStyle}>
+          {depth === 0 ? "No files in this workspace" : "Empty folder"}
+        </p>
+      );
+    }
+
+    return (
+      <ul
+        className={
+          depth === 0
+            ? "file-browser__rows file-browser__tree"
+            : "file-browser__rows file-browser__tree-children"
+        }
+        role="list"
+      >
+        {entries.map((entry) => {
+          const entryFullPath = joinChildPath(dirPath, entry.fileName);
+          const relative = relativeToCwd(entryFullPath, normalizedRoot) || entry.fileName;
+
+          if (entry.isDirectory) {
+            const expanded = Boolean(expandedDirs[entryFullPath]);
+            return (
+              <li key={entryFullPath} className="file-browser__row-item">
+                <button
+                  type="button"
+                  className="file-browser__row file-browser__dir-row"
+                  aria-expanded={expanded}
+                  title={relative}
+                  style={depthStyle}
+                  onClick={() => toggleDirectory(entryFullPath)}
+                >
+                  <span className="file-browser__dir-chevron" aria-hidden="true">
+                    <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
+                  </span>
+                  <span className="file-browser__row-icon" aria-hidden="true">
+                    <Icon name="folder" size={15} />
+                  </span>
+                  <span className="file-browser__row-text">
+                    <span className="file-browser__row-name">{entry.fileName}</span>
+                  </span>
+                </button>
+                {expanded ? renderTreeNodes(entryFullPath, depth + 1) : null}
+              </li>
+            );
+          }
+
+          const badge = classifyPreviewFile(entryFullPath).badge;
+          const rowContent = (
+            <>
+              <span className="file-browser__row-icon" aria-hidden="true">
+                <Icon name="file" size={15} />
+              </span>
+              <span className="file-browser__row-text">
+                <span className="file-browser__row-name">{entry.fileName}</span>
+              </span>
+              {badge ? (
+                <span className="file-browser__badge" aria-hidden="true">
+                  {badge}
+                </span>
+              ) : null}
+            </>
+          );
+
+          return (
+            <li key={entryFullPath} className="file-browser__row-item">
+              {onOpenFile ? (
+                <button
+                  type="button"
+                  className="file-browser__row file-browser__tree-file"
+                  title={relative}
+                  aria-label={relative}
+                  style={depthStyle}
+                  onClick={() => onOpenFile(entryFullPath)}
+                >
+                  {rowContent}
+                </button>
+              ) : (
+                <div
+                  className="file-browser__row file-browser__tree-file"
+                  title={relative}
+                  style={depthStyle}
+                >
+                  {rowContent}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
   const suggestions = Array.isArray(suggested) ? suggested : [];
   const trimmedQuery = query.trim();
   const root = typeof cwd === "string" ? cwd.trim() : "";
@@ -235,18 +450,43 @@ export function FileBrowser({
       <div className="file-browser__section">
         <h3 className="file-browser__label">Open</h3>
         <div className="file-browser__tiles">
-          {OPEN_TILES.map((tile) => (
-            <button
-              key={tile.id}
-              type="button"
-              className="file-browser__tile"
-              title={tile.title}
-              disabled
-            >
-              <Icon name={tile.icon} size={20} />
-              <span className="file-browser__tile-label">{tile.label}</span>
-            </button>
-          ))}
+          <button
+            type="button"
+            className="file-browser__tile"
+            title={
+              onOpenTerminal
+                ? "Open integrated terminal in this workspace"
+                : "The terminal is not wired to this tab yet."
+            }
+            disabled={!onOpenTerminal}
+            onClick={onOpenTerminal}
+          >
+            <Icon name="terminal" size={20} />
+            <span className="file-browser__tile-label">Terminal</span>
+          </button>
+          <button
+            type="button"
+            className="file-browser__tile"
+            title="Side chat is not wired to this tab yet."
+            disabled
+          >
+            <Icon name="chat" size={20} />
+            <span className="file-browser__tile-label">Side chat</span>
+          </button>
+          <button
+            type="button"
+            className="file-browser__tile"
+            title={
+              onOpenBrowser
+                ? "Open web or local dev preview"
+                : "Opening a page is not wired to this tab yet."
+            }
+            disabled={!onOpenBrowser}
+            onClick={onOpenBrowser}
+          >
+            <Icon name="globe" size={20} />
+            <span className="file-browser__tile-label">Page</span>
+          </button>
         </div>
       </div>
 
@@ -319,6 +559,13 @@ export function FileBrowser({
           </ul>
         )}
       </div>
+
+      {normalizedRoot.length > 0 ? (
+        <div className="file-browser__section">
+          <h3 className="file-browser__label">Workspace files</h3>
+          {renderTreeNodes(normalizedRoot, 0)}
+        </div>
+      ) : null}
     </section>
   );
 }

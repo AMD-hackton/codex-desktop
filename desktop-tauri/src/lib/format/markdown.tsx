@@ -10,16 +10,23 @@
 
 import type { ReactNode } from "react";
 
-type HeadingLevel = 1 | 2 | 3;
+export type RenderMarkdownOptions = {
+  renderCodeBlock?: (code: string, language: string, key: string) => ReactNode;
+};
+
+type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+type TableAlign = "left" | "center" | "right" | undefined;
 
 /** One list entry; `depth` is the nesting level read from its indentation. */
-type ListItem = { text: string; depth: number };
+type ListItem = { text: string; depth: number; checked?: boolean };
 
 type Block =
   | { kind: "paragraph"; text: string }
   | { kind: "heading"; level: HeadingLevel; text: string }
-  | { kind: "code"; text: string }
+  | { kind: "code"; text: string; language: string }
   | { kind: "rule" }
+  | { kind: "blockquote"; blocks: Block[] }
+  | { kind: "table"; headers: string[]; align: TableAlign[]; rows: string[][] }
   | { kind: "list"; ordered: boolean; items: ListItem[]; start?: number };
 
 type InlineToken =
@@ -29,11 +36,16 @@ type InlineToken =
   | { type: "code"; value: string }
   | { type: "link"; label: string; url: string };
 
-const FENCE = /^\s*```/;
-const HEADING = /^(#{1,3})[ \t]+(.*)$/;
+const FENCE_OPEN = /^\s*```([A-Za-z0-9_+-]*)/;
+const FENCE_CLOSE = /^\s*```\s*$/;
+const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 const RULE = /^\s*-{3,}\s*$/;
+const BLOCKQUOTE = /^\s*>[ \t]?(.*)$/;
 const BULLET = /^(\s*)[-*][ \t]+(.*)$/;
 const ORDERED = /^(\s*)(\d{1,3})[.)][ \t]+(.*)$/;
+const TASK_PREFIX = /^\[([ xX])\](?:[ \t]+(.*))?$/;
+const TABLE_ALIGN_CELL = /^:?-{1,}:?$/;
+const MAX_QUOTE_DEPTH = 8;
 
 /** Only these schemes may become a link; everything else stays as text. */
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
@@ -51,6 +63,7 @@ const ESCAPABLE = new Set([
   "-",
   "!",
   ".",
+  "|",
 ]);
 
 function isWhitespace(char: string): boolean {
@@ -68,6 +81,93 @@ function isWordChar(char: string): boolean {
 function indentDepth(spaces: string): number {
   const width = spaces.replace(/\t/g, "  ").length;
   return Math.min(3, Math.floor(width / 2));
+}
+
+function hasUnescapedPipe(line: string): boolean {
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === "\\") {
+      i += 1;
+      continue;
+    }
+    if (line[i] === "|") return true;
+  }
+  return false;
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) {
+    trimmed = trimmed.slice(1);
+  }
+  if (trimmed.endsWith("|")) {
+    let slashCount = 0;
+    for (let i = trimmed.length - 2; i >= 0 && trimmed[i] === "\\"; i -= 1) {
+      slashCount += 1;
+    }
+    if (slashCount % 2 === 0) {
+      trimmed = trimmed.slice(0, -1);
+    }
+  }
+
+  const cells: string[] = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignment(line: string, expectedCols: number): TableAlign[] | null {
+  if (!hasUnescapedPipe(line)) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0 || cells.length !== expectedCols) return null;
+
+  const alignments: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!TABLE_ALIGN_CELL.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) alignments.push("center");
+    else if (left) alignments.push("left");
+    else if (right) alignments.push("right");
+    else alignments.push(undefined);
+  }
+  return alignments;
+}
+
+function tryParseTableStart(
+  lines: string[],
+  index: number,
+): { headers: string[]; align: TableAlign[] } | null {
+  if (index + 1 >= lines.length) return null;
+  const headerLine = lines[index];
+  const sepLine = lines[index + 1];
+  if (!hasUnescapedPipe(headerLine) || !hasUnescapedPipe(sepLine)) return null;
+  if (
+    FENCE_OPEN.test(headerLine) ||
+    HEADING.test(headerLine) ||
+    RULE.test(headerLine) ||
+    BLOCKQUOTE.test(headerLine)
+  ) {
+    return null;
+  }
+  const headers = splitTableRow(headerLine);
+  if (headers.length === 0) return null;
+  const align = parseTableAlignment(sepLine, headers.length);
+  if (!align) return null;
+  return { headers, align };
 }
 
 /**
@@ -257,8 +357,21 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return renderInlineTokens(tokenizeInline(text), keyPrefix);
 }
 
+function parseBulletItem(rawText: string, spaces: string): ListItem {
+  const depth = indentDepth(spaces);
+  const taskMatch = TASK_PREFIX.exec(rawText);
+  if (taskMatch) {
+    return {
+      text: taskMatch[2] ?? "",
+      depth,
+      checked: taskMatch[1].toLowerCase() === "x",
+    };
+  }
+  return { text: rawText, depth };
+}
+
 /** Groups lines into block-level constructs. Never throws on partial input. */
-function parseBlocks(source: string): Block[] {
+function parseBlocks(source: string, depth = 0): Block[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
   let index = 0;
@@ -273,22 +386,23 @@ function parseBlocks(source: string): Block[] {
 
     // ``` fenced code — an unclosed fence consumes the rest of the message,
     // which is exactly what a streaming code block looks like.
-    if (FENCE.test(line)) {
+    const fenceOpen = FENCE_OPEN.exec(line);
+    if (fenceOpen) {
+      const language = fenceOpen[1] ?? "";
       index += 1;
       const codeLines: string[] = [];
-      while (index < lines.length && !FENCE.test(lines[index])) {
+      while (index < lines.length && !FENCE_CLOSE.test(lines[index])) {
         codeLines.push(lines[index]);
         index += 1;
       }
       if (index < lines.length) index += 1;
-      blocks.push({ kind: "code", text: codeLines.join("\n") });
+      blocks.push({ kind: "code", text: codeLines.join("\n"), language });
       continue;
     }
 
     const heading = HEADING.exec(line);
     if (heading) {
-      const level: HeadingLevel =
-        heading[1].length === 1 ? 1 : heading[1].length === 2 ? 2 : 3;
+      const level = heading[1].length as HeadingLevel;
       blocks.push({ kind: "heading", level, text: heading[2].trim() });
       index += 1;
       continue;
@@ -297,6 +411,50 @@ function parseBlocks(source: string): Block[] {
     if (RULE.test(line)) {
       blocks.push({ kind: "rule" });
       index += 1;
+      continue;
+    }
+
+    if (depth < MAX_QUOTE_DEPTH && BLOCKQUOTE.test(line)) {
+      const quoteLines: string[] = [];
+      while (index < lines.length) {
+        const quoteMatch = BLOCKQUOTE.exec(lines[index]);
+        if (!quoteMatch) break;
+        quoteLines.push(quoteMatch[1]);
+        index += 1;
+      }
+      const innerBlocks = parseBlocks(quoteLines.join("\n"), depth + 1);
+      blocks.push({ kind: "blockquote", blocks: innerBlocks });
+      continue;
+    }
+
+    const tableStart = tryParseTableStart(lines, index);
+    if (tableStart) {
+      const { headers, align } = tableStart;
+      index += 2;
+      const rows: string[][] = [];
+      while (index < lines.length) {
+        const rowLine = lines[index];
+        if (
+          rowLine.trim() === "" ||
+          FENCE_OPEN.test(rowLine) ||
+          HEADING.test(rowLine) ||
+          RULE.test(rowLine) ||
+          BLOCKQUOTE.test(rowLine) ||
+          BULLET.test(rowLine) ||
+          ORDERED.test(rowLine) ||
+          !hasUnescapedPipe(rowLine)
+        ) {
+          break;
+        }
+        const cells = splitTableRow(rowLine);
+        const normalized: string[] = [];
+        for (let col = 0; col < headers.length; col += 1) {
+          normalized.push(cells[col] ?? "");
+        }
+        rows.push(normalized);
+        index += 1;
+      }
+      blocks.push({ kind: "table", headers, align, rows });
       continue;
     }
 
@@ -318,7 +476,7 @@ function parseBlocks(source: string): Block[] {
         if (itemBullet) {
           if (orderedList) break;
           if (current !== null) items.push(current);
-          current = { text: itemBullet[2], depth: indentDepth(itemBullet[1]) };
+          current = parseBulletItem(itemBullet[2], itemBullet[1]);
           index += 1;
           continue;
         }
@@ -336,11 +494,16 @@ function parseBlocks(source: string): Block[] {
           current !== null &&
           itemLine.trim() !== "" &&
           /^\s+/.test(itemLine) &&
-          !FENCE.test(itemLine) &&
+          !FENCE_OPEN.test(itemLine) &&
           !HEADING.test(itemLine) &&
-          !RULE.test(itemLine)
+          !RULE.test(itemLine) &&
+          !BLOCKQUOTE.test(itemLine) &&
+          !tryParseTableStart(lines, index)
         ) {
-          current = { ...current, text: `${current.text} ${itemLine.trim()}` };
+          current = {
+            ...current,
+            text: current.text ? `${current.text} ${itemLine.trim()}` : itemLine.trim(),
+          };
           index += 1;
           continue;
         }
@@ -359,9 +522,11 @@ function parseBlocks(source: string): Block[] {
     while (index < lines.length) {
       const paragraphLine = lines[index];
       if (paragraphLine.trim() === "") break;
-      if (FENCE.test(paragraphLine)) break;
+      if (FENCE_OPEN.test(paragraphLine)) break;
       if (HEADING.test(paragraphLine)) break;
       if (RULE.test(paragraphLine)) break;
+      if (depth < MAX_QUOTE_DEPTH && BLOCKQUOTE.test(paragraphLine)) break;
+      if (tryParseTableStart(lines, index)) break;
       if (BULLET.test(paragraphLine)) break;
       if (ORDERED.test(paragraphLine)) break;
       paragraphLines.push(paragraphLine.trim());
@@ -375,19 +540,13 @@ function parseBlocks(source: string): Block[] {
   return blocks;
 }
 
-/**
- * Renders a safe Markdown subset to React nodes.
- *
- * Supported: blank-line paragraphs, `**bold**`, `*italic*`/`_italic_`,
- * `` `inline code` ``, `[label](url)` links (http(s)/mailto only), `-`/`*`
- * bullets, `1.` lists, `#`–`###` headings, `---` rules and ``` fenced code.
- * Unclosed markers render literally. The input is treated as untrusted data:
- * no raw HTML is ever produced.
- */
-export function renderMarkdown(text: string): ReactNode {
-  const source = typeof text === "string" ? text : "";
-  return parseBlocks(source).map((block, blockIndex) => {
-    const key = `md-${blockIndex}`;
+function renderBlocks(
+  blocks: Block[],
+  options: RenderMarkdownOptions | undefined,
+  keyPrefix: string,
+): ReactNode[] {
+  return blocks.map((block, blockIndex) => {
+    const key = `${keyPrefix}-${blockIndex}`;
     switch (block.kind) {
       case "paragraph":
         return <p key={key}>{renderInline(block.text, key)}</p>;
@@ -400,9 +559,18 @@ export function renderMarkdown(text: string): ReactNode {
             return <h2 key={key}>{content}</h2>;
           case 3:
             return <h3 key={key}>{content}</h3>;
+          case 4:
+            return <h4 key={key}>{content}</h4>;
+          case 5:
+            return <h5 key={key}>{content}</h5>;
+          case 6:
+            return <h6 key={key}>{content}</h6>;
         }
       }
       case "code":
+        if (options?.renderCodeBlock) {
+          return options.renderCodeBlock(block.text, block.language, key);
+        }
         return (
           <pre key={key}>
             <code>{block.text}</code>
@@ -410,6 +578,53 @@ export function renderMarkdown(text: string): ReactNode {
         );
       case "rule":
         return <hr key={key} />;
+      case "blockquote":
+        return (
+          <blockquote key={key}>
+            {renderBlocks(block.blocks, options, key)}
+          </blockquote>
+        );
+      case "table":
+        return (
+          <table key={key}>
+            <thead>
+              <tr>
+                {block.headers.map((header, colIndex) => {
+                  const cellKey = `${key}-h-${colIndex}`;
+                  const align = block.align[colIndex];
+                  return (
+                    <th
+                      key={cellKey}
+                      style={align ? { textAlign: align } : undefined}
+                    >
+                      {renderInline(header, cellKey)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            {block.rows.length > 0 ? (
+              <tbody>
+                {block.rows.map((row, rowIndex) => (
+                  <tr key={`${key}-r-${rowIndex}`}>
+                    {row.map((cell, colIndex) => {
+                      const cellKey = `${key}-r-${rowIndex}-${colIndex}`;
+                      const align = block.align[colIndex];
+                      return (
+                        <td
+                          key={cellKey}
+                          style={align ? { textAlign: align } : undefined}
+                        >
+                          {renderInline(cell, cellKey)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            ) : null}
+          </table>
+        );
       case "list": {
         const items = block.items.map((item, itemIndex) => {
           const itemKey = `${key}-${itemIndex}`;
@@ -418,7 +633,13 @@ export function renderMarkdown(text: string): ReactNode {
               key={itemKey}
               data-depth={item.depth > 0 ? item.depth : undefined}
             >
-              {renderInline(item.text, itemKey)}
+              {item.checked !== undefined ? (
+                <>
+                  <input type="checkbox" checked={item.checked} readOnly disabled />
+                  {item.text ? " " : null}
+                </>
+              ) : null}
+              {item.text ? renderInline(item.text, itemKey) : null}
             </li>
           );
         });
@@ -434,4 +655,22 @@ export function renderMarkdown(text: string): ReactNode {
       }
     }
   });
+}
+
+/**
+ * Renders a safe Markdown subset to React nodes.
+ *
+ * Supported: blank-line paragraphs, `**bold**`, `*italic*`/`_italic_`,
+ * `` `inline code` ``, `[label](url)` links (http(s)/mailto only), `-`/`*`
+ * bullets, `- [ ]`/`- [x]` task items, `1.` lists, `#`–`######` headings,
+ * `>` blockquotes, GFM pipe tables, `---` rules and ``` fenced code.
+ * Unclosed markers render literally. The input is treated as untrusted data:
+ * no raw HTML is ever produced.
+ */
+export function renderMarkdown(
+  text: string,
+  options?: RenderMarkdownOptions,
+): ReactNode {
+  const source = typeof text === "string" ? text : "";
+  return renderBlocks(parseBlocks(source), options, "md");
 }

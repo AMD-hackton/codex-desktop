@@ -12,6 +12,7 @@ export interface SettingsTabsProps {
   experimental: ReactNode;
   about: ReactNode;
   plugins: ReactNode;
+  webTools: ReactNode;
   computerUse: ReactNode;
   /** Controlled active tab; when omitted, internal state follows defaultTab/tabRequestKey. */
   activeTab?: SettingsTabKey;
@@ -31,6 +32,7 @@ export type SettingsTabKey =
   | "experimental"
   | "about"
   | "plugins"
+  | "web-tools"
   | "computer-use";
 
 interface TabEntry {
@@ -64,6 +66,7 @@ const TAB_GROUPS: ReadonlyArray<TabGroup> = [
     title: "Integrations",
     tabs: [
       { key: "plugins", label: "Plugins", icon: "plug" },
+      { key: "web-tools", label: "Web tools", icon: "globe" },
       { key: "computer-use", label: "Computer use", icon: "cursor" },
     ],
   },
@@ -84,6 +87,7 @@ export function SettingsTabs({
   experimental,
   about,
   plugins,
+  webTools,
   computerUse,
   activeTab,
   defaultTab = "general",
@@ -121,6 +125,7 @@ export function SettingsTabs({
     experimental,
     about,
     plugins,
+    "web-tools": webTools,
     "computer-use": computerUse,
   };
 

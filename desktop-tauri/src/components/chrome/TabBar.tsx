@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 
 import { Icon } from "../icons";
@@ -15,6 +15,11 @@ export type TabBarProps = {
   onSelect(id: string): void;
   onClose?(id: string): void;
   onNewTab(): void;
+};
+
+type ClosedFocusTarget = {
+  closedTabId: string;
+  fallbackTabId: string | null;
 };
 
 function tabTitle(tab: TabBarTab): string {
@@ -35,7 +40,10 @@ export function TabBar({
   onNewTab,
 }: TabBarProps): ReactElement {
   const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const tabItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const newTabRef = useRef<HTMLButtonElement | null>(null);
+  const lastClosedFocusTargetRef = useRef<ClosedFocusTarget | null>(null);
 
   // Keep the selected tab in view when tabs are opened, closed or switched.
   // Only the strip's horizontal scroll is touched, never the page itself.
@@ -52,6 +60,67 @@ export function TabBar({
       scroller.scrollLeft += nodeRect.right - scrollerRect.right;
     }
   }, [activeTabId, tabs.length]);
+
+  // Restore focus to the next active tab button when closing a tab while focus
+  // lived inside that tab (e.g. activating its Close button via keyboard).
+  useLayoutEffect(() => {
+    const pending = lastClosedFocusTargetRef.current;
+    if (!pending) return;
+
+    if (tabs.some((tab) => tab.id === pending.closedTabId)) {
+      const activeEl = document.activeElement;
+      const stillInsideClosedTab = Boolean(
+        activeEl && tabItemRefs.current.get(pending.closedTabId)?.contains(activeEl),
+      );
+      if (!stillInsideClosedTab) {
+        lastClosedFocusTargetRef.current = null;
+      }
+      return;
+    }
+
+    lastClosedFocusTargetRef.current = null;
+
+    const activeEl = document.activeElement;
+    const shouldRestoreFocus =
+      activeEl === null ||
+      activeEl === document.body ||
+      activeEl === document.documentElement ||
+      Boolean(scrollerRef.current?.contains(activeEl));
+    if (!shouldRestoreFocus) return;
+
+    const target =
+      tabRefs.current.get(activeTabId) ??
+      (pending.fallbackTabId ? tabRefs.current.get(pending.fallbackTabId) : undefined) ??
+      (tabs[0] ? tabRefs.current.get(tabs[0].id) : undefined) ??
+      newTabRef.current;
+    target?.focus({ preventScroll: true });
+  }, [tabs, activeTabId]);
+
+  const handleClose = (tabId: string) => {
+    if (!onClose) return;
+
+    const tabItem = tabItemRefs.current.get(tabId);
+    const activeEl = document.activeElement;
+    const focusInsideClosedTab = Boolean(activeEl && tabItem?.contains(activeEl));
+
+    if (focusInsideClosedTab) {
+      const closedIndex = tabs.findIndex((tab) => tab.id === tabId);
+      const remaining = tabs.filter((tab) => tab.id !== tabId);
+      const fallbackTab =
+        closedIndex >= 0 && remaining.length > 0
+          ? (remaining[Math.min(closedIndex, remaining.length - 1)] ?? remaining[0])
+          : (remaining[0] ?? null);
+
+      lastClosedFocusTargetRef.current = {
+        closedTabId: tabId,
+        fallbackTabId: fallbackTab ? fallbackTab.id : null,
+      };
+    } else {
+      lastClosedFocusTargetRef.current = null;
+    }
+
+    onClose(tabId);
+  };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const list = Array.isArray(tabs) ? tabs : [];
@@ -87,6 +156,7 @@ export function TabBar({
     if (!next) return;
 
     event.preventDefault();
+    lastClosedFocusTargetRef.current = null;
     onSelect(next.id);
     tabRefs.current.get(next.id)?.focus();
   };
@@ -111,6 +181,20 @@ export function TabBar({
               className="tab-bar__tab"
               role="presentation"
               data-active={active ? "true" : undefined}
+              ref={(node) => {
+                if (node) tabItemRefs.current.set(tab.id, node);
+                else tabItemRefs.current.delete(tab.id);
+              }}
+              onBlur={(event) => {
+                const related = event.relatedTarget;
+                if (
+                  lastClosedFocusTargetRef.current?.closedTabId === tab.id &&
+                  event.currentTarget.isConnected &&
+                  (!(related instanceof Node) || !event.currentTarget.contains(related))
+                ) {
+                  lastClosedFocusTargetRef.current = null;
+                }
+              }}
             >
               <button
                 type="button"
@@ -119,7 +203,10 @@ export function TabBar({
                 tabIndex={active ? 0 : -1}
                 className="tab-bar__select"
                 title={title}
-                onClick={() => onSelect(tab.id)}
+                onClick={() => {
+                  lastClosedFocusTargetRef.current = null;
+                  onSelect(tab.id);
+                }}
                 ref={(node) => {
                   if (node) tabRefs.current.set(tab.id, node);
                   else tabRefs.current.delete(tab.id);
@@ -134,7 +221,7 @@ export function TabBar({
                   className="tab-bar__close"
                   aria-label={`Close ${title}`}
                   title={`Close ${title}`}
-                  onClick={() => onClose(tab.id)}
+                  onClick={() => handleClose(tab.id)}
                 >
                   <Icon name="x" size={12} />
                 </button>
@@ -145,11 +232,15 @@ export function TabBar({
       </div>
 
       <button
+        ref={newTabRef}
         type="button"
         className="tab-bar__new"
         aria-label="New tab"
         title="New tab"
-        onClick={onNewTab}
+        onClick={() => {
+          lastClosedFocusTargetRef.current = null;
+          onNewTab();
+        }}
       >
         <span aria-hidden="true">+</span>
       </button>

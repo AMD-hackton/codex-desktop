@@ -18,6 +18,7 @@ export type RightPanelProps = {
   sources: PanelEntry[];
   onClose(): void;
   onOpen?(entry: PanelEntry): void;
+  onPreview?(entry: PanelEntry): void;
 };
 
 /** Rows shown before a list offers "View all". */
@@ -57,9 +58,10 @@ type PanelRowProps = {
   entry: PanelEntry;
   fallbackIcon: "file" | "globe";
   onOpen?: (entry: PanelEntry) => void;
+  onPreview?: (entry: PanelEntry) => void;
 };
 
-function PanelRow({ entry, fallbackIcon, onOpen }: PanelRowProps): ReactElement {
+function PanelRow({ entry, fallbackIcon, onOpen, onPreview }: PanelRowProps): ReactElement {
   const title = titleOf(entry);
   const detail = detailOf(entry);
   const tooltip =
@@ -88,14 +90,27 @@ function PanelRow({ entry, fallbackIcon, onOpen }: PanelRowProps): ReactElement 
   }
 
   return (
-    <button
-      type="button"
-      className="right-panel-row right-panel-row-button"
-      title={tooltip}
-      onClick={() => onOpen(entry)}
-    >
-      {body}
-    </button>
+    <div className="right-panel-row-group">
+      <button
+        type="button"
+        className="right-panel-row right-panel-row-button"
+        title={tooltip}
+        onClick={() => onOpen(entry)}
+      >
+        {body}
+      </button>
+      {onPreview ? (
+        <button
+          type="button"
+          className="right-panel-row-preview"
+          aria-label={`Preview ${title}`}
+          title={`Preview ${title}`}
+          onClick={() => onPreview(entry)}
+        >
+          <Icon name="eye" size={14} />
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -105,9 +120,17 @@ type PanelListProps = {
   expanded: boolean;
   fallbackIcon: "file" | "globe";
   onOpen?: (entry: PanelEntry) => void;
+  onPreview?: (entry: PanelEntry) => void;
 };
 
-function PanelList({ id, entries, expanded, fallbackIcon, onOpen }: PanelListProps): ReactElement {
+function PanelList({
+  id,
+  entries,
+  expanded,
+  fallbackIcon,
+  onOpen,
+  onPreview,
+}: PanelListProps): ReactElement {
   const visible = expanded ? entries : entries.slice(0, PREVIEW_LIMIT);
 
   return (
@@ -118,6 +141,7 @@ function PanelList({ id, entries, expanded, fallbackIcon, onOpen }: PanelListPro
           entry={entry}
           fallbackIcon={fallbackIcon}
           onOpen={onOpen}
+          onPreview={onPreview}
         />
       ))}
     </div>
@@ -129,6 +153,7 @@ export function RightPanel({
   sources,
   onClose,
   onOpen,
+  onPreview,
 }: RightPanelProps): ReactElement {
   const outputList = safeList(outputs);
   const sourceList = safeList(sources);
@@ -168,6 +193,7 @@ export function RightPanel({
               expanded={outputsExpanded}
               fallbackIcon="file"
               onOpen={onOpen}
+              onPreview={onPreview}
             />
             {outputList.length > PREVIEW_LIMIT ? (
               <button
@@ -217,6 +243,7 @@ export function RightPanel({
                     expanded={sourcesExpanded}
                     fallbackIcon="globe"
                     onOpen={onOpen}
+                    onPreview={onPreview}
                   />
                   {sourceList.length > PREVIEW_LIMIT ? (
                     <button

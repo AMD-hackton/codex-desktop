@@ -6,6 +6,7 @@
   flex-direction: column;
   flex: 1 1 auto;
   gap: 18px;
+  min-width: 0;
   min-height: 0;
   padding: 20px 22px;
   overflow-y: auto;
@@ -70,6 +71,7 @@
   flex-direction: column;
   flex: 0 0 auto;
   gap: 10px;
+  min-width: 0;
 }
 
 .file-browser__label {
@@ -121,6 +123,11 @@
   color: var(--text-secondary);
 }
 
+.file-browser__tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .file-browser__tile:disabled {
   color: var(--text-faint);
   cursor: default;
@@ -141,6 +148,7 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
+  min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -196,6 +204,7 @@ button.file-browser__row:focus-visible {
 
 .file-browser__row-text {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 1px;
   min-width: 0;
@@ -221,6 +230,62 @@ button.file-browser__row:focus-visible {
   white-space: nowrap;
 }
 
+.file-browser__tree,
+.file-browser__tree-children {
+  --file-tree-depth: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-browser__dir-row,
+.file-browser__tree-file {
+  height: 32px;
+  gap: 7px;
+  padding-right: 8px;
+  padding-left: calc(8px + var(--file-tree-depth, 0) * 14px);
+}
+
+.file-browser__dir-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 12px;
+  color: var(--text-muted);
+}
+
+.file-browser__dir-chevron svg {
+  display: block;
+}
+
+.file-browser__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.file-browser__tree-status {
+  padding-left: calc(28px + var(--file-tree-depth, 0) * 14px);
+}
+
 .file-browser__message {
   margin: 0;
   padding: 2px 8px;
@@ -231,6 +296,20 @@ button.file-browser__row:focus-visible {
 
 .file-browser__message[data-tone="error"] {
   color: var(--danger);
+}
+
+.app-browser__pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.app-browser__pane[hidden] {
+  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

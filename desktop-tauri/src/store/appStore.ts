@@ -1,5 +1,7 @@
 import type { RouterModel } from "../lib/api/provider";
+import { emitTerminalDisconnected, emitTerminalOutputDelta } from "../lib/api/terminal";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
+import type { CommandExecOutputDeltaNotification } from "../lib/protocol/v2/CommandExecOutputDeltaNotification";
 import type { Model } from "../lib/protocol/v2/Model";
 import type { PermissionProfileSummary } from "../lib/protocol/v2/PermissionProfileSummary";
 import type { Thread } from "../lib/protocol/v2/Thread";
@@ -694,7 +696,7 @@ class AppStore {
   }
 
   handleMessage = (msg: JsonRpcMessage): void => {
-    if (msg.method === "__engine/exited") {
+    if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
       this.connection = "dead";
       this.errorText = "Engine process exited.";
       this.turnStatus = "idle";
@@ -706,6 +708,7 @@ class AppStore {
       this.serverRequests = [];
       this.fileChangesByItem.clear();
       this.bump();
+      emitTerminalDisconnected();
       return;
     }
 
@@ -808,6 +811,16 @@ class AppStore {
             this.bump();
           }
         }
+      }
+      return;
+    }
+
+    if (method === "command/exec/outputDelta") {
+      if (
+        typeof params.processId === "string" &&
+        typeof params.deltaBase64 === "string"
+      ) {
+        emitTerminalOutputDelta(params as CommandExecOutputDeltaNotification);
       }
       return;
     }

@@ -3,8 +3,8 @@
 `control-desktop` re-implements the Rust commands in Python so the React app can be
 driven in headless Chrome. This module mirrors, line for line in behaviour:
 
-* `provider_status`, `provider_list_models`, `provider_login`, `provider_logout`,
-  `provider_select_model`
+* `provider_status`, `provider_list_models`, `provider_list_web_models`,
+  `provider_login`, `provider_logout`, `provider_select_model`
 * the base-URL policy (https only; http only for loopback hosts)
 * the curl invocation: the key reaches `curl` through a config file on **stdin**
   (`-K -`), never through argv
@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 import json
 import os
+import re
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +34,12 @@ FAKE_VALID_KEY = "sk-fake-router-valid-0123456789"
 FAKE_MODELS = [
     {"id": "auto", "object": "model", "owned_by": "combo", "context_length": 200000},
     {"id": "fake-large", "object": "model", "owned_by": "fake", "context_length": 1000000},
+]
+FAKE_WEB_MODELS = [
+    {"id": "search-combo", "object": "model", "kind": "webSearch", "owned_by": "combo"},
+    {"id": "tavily/search", "object": "model", "kind": "webSearch", "owned_by": "tavily"},
+    {"id": "fetch-combo", "object": "model", "kind": "webFetch", "owned_by": "combo"},
+    {"id": "jina-reader/fetch", "object": "model", "kind": "webFetch", "owned_by": "jina-reader"},
 ]
 
 
@@ -101,6 +108,96 @@ def curl_quote(value: str) -> str:
     return "".join(out)
 
 
+def _extract_url_parts(raw_url: str) -> tuple[str | None, str | None, str | None]:
+    trimmed = raw_url.strip()
+    lower = trimmed.lower()
+    if lower.startswith("https://"):
+        default_port = "443"
+        rest = trimmed[8:]
+    elif lower.startswith("http://"):
+        default_port = "80"
+        rest = trimmed[7:]
+    else:
+        return None, None, None
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority:
+        authority = authority.split("@", 1)[1]
+    if not authority:
+        return None, None, None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end >= 0:
+            host = authority[: end + 1]
+            after = authority[end + 1 :]
+            port = after[1:] if after.startswith(":") and len(after) > 1 else None
+        else:
+            host = authority
+            port = None
+    elif ":" in authority:
+        host, port_part = authority.split(":", 1)
+        port = port_part or None
+    else:
+        host = authority
+        port = None
+    return authority or None, host or None, port or default_port
+
+
+def sanitize_curl_error(stderr: str, url: str, base: str, key: str) -> str:
+    first_line = next((line.strip() for line in stderr.splitlines() if line.strip()), "")
+    if not first_line:
+        return "request failed"
+    detail = first_line
+    trimmed_key = key.strip()
+    if trimmed_key:
+        detail = detail.replace(trimmed_key, "[REDACTED]")
+        if key != trimmed_key:
+            detail = detail.replace(key, "[REDACTED]")
+    for exact_url in sorted({u for u in (url, base, base.rstrip("/")) if u}, key=len, reverse=True):
+        detail = re.sub(
+            rf"{re.escape(exact_url)}(?:[/?#][^\s'\"<>()]*)?",
+            "the router",
+            detail,
+            flags=re.IGNORECASE,
+        )
+    detail = re.sub(r"https?://\S+", "the router", detail, flags=re.IGNORECASE)
+    authorities: list[str] = []
+    host_ports: list[tuple[str, str | None]] = []
+    ports: list[str] = []
+    for raw in (base, url):
+        authority, host, port = _extract_url_parts(raw)
+        if authority and authority not in authorities:
+            authorities.append(authority)
+        if host:
+            if (host, port) not in host_ports:
+                host_ports.append((host, port))
+            if host.startswith("[") and host.endswith("]") and len(host) > 2:
+                bare_host = host[1:-1]
+                if (bare_host, port) not in host_ports:
+                    host_ports.append((bare_host, port))
+        if port and port not in ports:
+            ports.append(port)
+    for authority in sorted(authorities, key=len, reverse=True):
+        detail = re.sub(re.escape(authority), "the router", detail, flags=re.IGNORECASE)
+    for host, port in sorted(host_ports, key=lambda item: len(item[0]), reverse=True):
+        if port:
+            detail = re.sub(
+                rf"{re.escape(host)}(?::\d+|\s+port\s+{re.escape(port)}(?!\d))?",
+                "the router",
+                detail,
+                flags=re.IGNORECASE,
+            )
+        else:
+            detail = re.sub(
+                rf"{re.escape(host)}(?::\d+)?",
+                "the router",
+                detail,
+                flags=re.IGNORECASE,
+            )
+    for port in sorted(ports, key=len, reverse=True):
+        detail = re.sub(rf"\bport\s+{re.escape(port)}(?!\d)", "the router", detail, flags=re.IGNORECASE)
+    return detail
+
+
 _MAX_I64 = 2**63 - 1
 _CONTEXT_LENGTH_KEYS = (
     "context_length",
@@ -134,8 +231,9 @@ def fetch_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
     key = api_key.strip()
     if not key:
         raise BridgeError("invalid_input", "API key is empty")
+    url = base + "/models"
     config = (
-        f"url = {curl_quote(base + '/models')}\n"
+        f"url = {curl_quote(url)}\n"
         f"header = {curl_quote('Authorization: Bearer ' + key)}\n"
         'header = "Accept: application/json"\n'
     )
@@ -146,8 +244,7 @@ def fetch_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeError("network", f"cannot run curl: {type(exc).__name__}") from None
     if proc.returncode != 0:
-        detail = (proc.stderr.splitlines() or ["request failed"])[0].strip()
-        raise BridgeError("network", detail)
+        raise BridgeError("network", sanitize_curl_error(proc.stderr, url, base, key))
     cut = proc.stdout.rfind("\n")
     try:
         status = int(proc.stdout[cut + 1 :].strip())
@@ -183,6 +280,63 @@ def fetch_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
         )
     if not models:
         raise BridgeError("bad_response", "the router lists no models for this key")
+    return models
+
+
+def fetch_web_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
+    """`GET {base}/models/web` through the system curl, key on stdin only."""
+    base = validate_base_url(base_url)
+    key = api_key.strip()
+    if not key:
+        raise BridgeError("invalid_input", "API key is empty")
+    url = base + "/models/web"
+    config = (
+        f"url = {curl_quote(url)}\n"
+        f"header = {curl_quote('Authorization: Bearer ' + key)}\n"
+        'header = "Accept: application/json"\n'
+    )
+    proto = "=https" if base.lower().startswith("https://") else "=http"
+    argv = ["curl", "-q", "-sS", "-m", "15", "--proto", proto, "-K", "-", "-w", "\n%{http_code}"]
+    try:
+        proc = subprocess.run(argv, input=config, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BridgeError("network", f"cannot run curl: {type(exc).__name__}") from None
+    if proc.returncode != 0:
+        raise BridgeError("network", sanitize_curl_error(proc.stderr, url, base, key))
+    cut = proc.stdout.rfind("\n")
+    try:
+        status = int(proc.stdout[cut + 1 :].strip())
+    except ValueError:
+        raise BridgeError("bad_response", "curl returned no status") from None
+    body = proc.stdout[:cut]
+    if status in (401, 403):
+        raise BridgeError("invalid_key", f"the router rejected the API key (HTTP {status})")
+    if not 200 <= status < 300:
+        raise BridgeError("bad_response", f"the router answered HTTP {status}")
+    try:
+        value = json.loads(body)
+    except ValueError:
+        raise BridgeError("bad_response", "the router did not return JSON") from None
+    entries = value if isinstance(value, list) else value.get("data") if isinstance(value, dict) else None
+    if not isinstance(entries, list):
+        raise BridgeError("bad_response", "the router's web model list has no `data` array")
+    models = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        kind = entry.get("kind")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        if not isinstance(kind, str) or kind not in ("webSearch", "webFetch"):
+            continue
+        models.append(
+            {
+                "id": raw_id.strip(),
+                "kind": kind,
+                "ownedBy": entry.get("owned_by") if isinstance(entry.get("owned_by"), str) else None,
+            }
+        )
     return models
 
 
@@ -268,10 +422,15 @@ class ProviderBridge:
 
     def engine_env(self) -> dict[str, str]:
         key = self.stored_key()
-        if not key:
+        if not self.gate or not key:
             return {}
         data = self._read()
-        env = {"CODEX_PROVIDER_API_KEY": key}
+        base = str(data.get("baseUrl") or self.base_url).strip() or self.base_url
+        env = {
+            "CODEX_PROVIDER_API_KEY": key,
+            "CODEX_PROVIDER_BASE_URL": base,
+            "CODEX_PROVIDER_API_KEY_ENV": "CODEX_PROVIDER_API_KEY",
+        }
         model = data.get("model")
         if isinstance(model, str) and model:
             env["CODEX_FAKE_DEFAULT_MODEL"] = model  # stands in for `-c model=...`
@@ -293,6 +452,12 @@ class ProviderBridge:
                 if not key:
                     raise BridgeError("invalid_input", "no API key is stored")
                 return fetch_models(base, key)
+            if cmd == "provider_list_web_models":
+                base = str(args.get("baseUrl") or "").strip() or self.status()["baseUrl"]
+                key = str(args.get("apiKey") or "").strip() or self.stored_key()
+                if not key:
+                    raise BridgeError("invalid_input", "no API key is stored")
+                return fetch_web_models(base, key)
             if cmd == "provider_login":
                 base = validate_base_url(self.status()["baseUrl"])
                 key = str(args.get("apiKey") or "").strip()
@@ -371,15 +536,103 @@ def start_fake_router(port: int, log_path: Path) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_json_body(self) -> dict[str, Any] | None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return None
+            if length < 0 or length > 1_048_576:
+                return None
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
         def do_GET(self) -> None:
             auth_ok = self.headers.get("Authorization") == f"Bearer {FAKE_VALID_KEY}"
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"path": self.path, "auth_ok": auth_ok}) + "\n")
-            if self.path.rstrip("/").endswith("/models"):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path.endswith("/models/web"):
+                if not auth_ok:
+                    self._json(401, {"error": {"message": "invalid api key"}})
+                else:
+                    self._json(200, {"object": "list", "data": FAKE_WEB_MODELS})
+            elif path.endswith("/models"):
                 if not auth_ok:
                     self._json(401, {"error": {"message": "invalid api key"}})
                 else:
                     self._json(200, {"object": "list", "data": FAKE_MODELS})
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def do_POST(self) -> None:
+            auth_ok = self.headers.get("Authorization") == f"Bearer {FAKE_VALID_KEY}"
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"method": "POST", "path": self.path, "auth_ok": auth_ok}) + "\n")
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path.endswith("/search"):
+                if not auth_ok:
+                    self._json(401, {"error": {"message": "invalid api key"}})
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    self._json(400, {"error": {"message": "invalid JSON body"}})
+                    return
+                model = str(body.get("model") or body.get("provider") or "search-combo")
+                query = str(body.get("query") or "")
+                self._json(
+                    200,
+                    {
+                        "provider": model,
+                        "query": query,
+                        "results": [
+                            {
+                                "title": f"Result for {query}",
+                                "url": "https://example.com/result-1",
+                                "display_url": "example.com/result-1",
+                                "snippet": f"Verified snippet for {query}",
+                                "position": 1,
+                                "score": 0.95,
+                            }
+                        ],
+                        "answer": None,
+                        "usage": {"queries_used": 1, "search_cost_usd": 0.0},
+                        "errors": [],
+                    },
+                )
+            elif path.endswith("/web/fetch"):
+                if not auth_ok:
+                    self._json(401, {"error": {"message": "invalid api key"}})
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    self._json(400, {"error": {"message": "invalid JSON body"}})
+                    return
+                model = str(body.get("model") or body.get("provider") or "fetch-combo")
+                url = str(body.get("url") or "")
+                fmt = str(body.get("format") or "markdown")
+                text = f"# Example Domain\n\nFetched content from {url}"
+                max_chars = body.get("max_characters")
+                if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0:
+                    text = text[:max_chars]
+                self._json(
+                    200,
+                    {
+                        "provider": model,
+                        "url": url,
+                        "title": "Example Domain",
+                        "content": {
+                            "format": fmt,
+                            "text": text,
+                            "length": len(text),
+                        },
+                        "links": ["https://example.com/more"],
+                        "usage": {"fetch_cost_usd": 0},
+                    },
+                )
             else:
                 self._json(404, {"error": {"message": "not found"}})
 

@@ -14,6 +14,7 @@ import { PermissionPicker } from "./panels/PermissionPicker";
 import { SettingsTabs } from "./panels/SettingsTabs";
 import type { SettingsTabKey } from "./panels/SettingsTabs";
 import { SettingsPluginsPanel } from "./plugins/SettingsPluginsPanel";
+import { SettingsWebToolsPanel } from "./web-tools/SettingsWebToolsPanel";
 import { SettingsComputerUsePanel } from "./computer-use/SettingsComputerUsePanel";
 import "./settings.css";
 
@@ -359,6 +360,16 @@ export function SettingsDialog({
                 connected={connected}
                 onBrowseDirectory={() => onBrowsePlugins?.()}
                 onTryPrompt={(prompt) => onTryPluginPrompt?.(prompt)}
+              />
+            }
+            webTools={
+              <SettingsWebToolsPanel
+                open={open}
+                active={activeTab === "web-tools"}
+                connected={connected}
+                codexHome={engine?.codexHome ?? null}
+                hasProvider={Boolean(provider)}
+                providerName={provider?.name || provider?.id || null}
               />
             }
             computerUse={

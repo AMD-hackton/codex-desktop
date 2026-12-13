@@ -8,6 +8,7 @@ import {
 } from "react";
 import { connect, resetConnection } from "./lib/rpc";
 import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
+import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig } from "./lib/api/config";
 import { formatTokens, validContextWindow } from "./lib/format/tokens";
 import {
@@ -61,8 +62,23 @@ import { TabBar } from "./components/chrome/TabBar";
 import { FileBrowser } from "./components/panels/FileBrowser";
 import { RightPanel } from "./components/panels/RightPanel";
 import { UsageLimitCard } from "./components/panels/UsageLimitCard";
+import { FilePreviewPane } from "./components/preview/FilePreviewPane";
+import { BrowserPreviewPane } from "./components/preview/BrowserPreviewPane";
+import { TerminalPane } from "./components/preview/TerminalPane";
 import type { PanelEntry } from "./components/panels/RightPanel";
 import type { SettingsTabKey } from "./components/panels/SettingsTabs";
+
+type SplitTab =
+  | { id: string; kind: "launcher"; title: string }
+  | { id: string; kind: "file"; title: string; path: string }
+  | {
+      id: string;
+      kind: "browser";
+      title: string;
+      initialUrl?: string;
+      htmlPath?: string | null;
+    }
+  | { id: string; kind: "terminal"; title: string; cwd: string };
 
 // Guards the one-time boot against React StrictMode double-invoking effects in
 // dev. Restart increments `bootGeneration` and re-runs `runBoot` directly.
@@ -346,8 +362,16 @@ async function boot(
 ): Promise<string | null> {
   const { cwd, init, provider } = await connect(store.handleMessage);
   if (generation !== bootGeneration) return null;
-  store.setEngine(engineInfo(init));
+  const engine = engineInfo(init);
+  store.setEngine(engine);
   store.setProvider(provider ?? null);
+  const codexHome = engine?.codexHome?.trim() ?? "";
+  if (provider && codexHome) {
+    await ensureWebToolsInstalled(codexHome).catch((err) => {
+      console.warn("web-tools install failed:", err);
+    });
+    if (generation !== bootGeneration) return null;
+  }
   if (provider && !provider.contextFromEnv) {
     if (provider.model) {
       await syncProviderContextWindow(provider.model, [], generation);
@@ -458,6 +482,179 @@ export default function App() {
   useLayoutEffect(() => {
     splitOpenRef.current = splitOpen;
   }, [splitOpen]);
+
+  const splitTabSeqRef = useRef(0);
+  const nextSplitTabId = (prefix: string) => {
+    splitTabSeqRef.current += 1;
+    return `${prefix}-${splitTabSeqRef.current}`;
+  };
+
+  const [splitTabs, setSplitTabs] = useState<SplitTab[]>([]);
+  const splitTabsRef = useRef(splitTabs);
+  useLayoutEffect(() => {
+    splitTabsRef.current = splitTabs;
+  }, [splitTabs]);
+
+  const [activeSplitTabId, setActiveSplitTabId] = useState("");
+  const activeSplitTabIdRef = useRef(activeSplitTabId);
+  useLayoutEffect(() => {
+    activeSplitTabIdRef.current = activeSplitTabId;
+  }, [activeSplitTabId]);
+
+  const commitSplitState = (nextTabs: SplitTab[], nextActiveId: string) => {
+    splitTabsRef.current = nextTabs;
+    activeSplitTabIdRef.current = nextActiveId;
+    setSplitTabs(nextTabs);
+    setActiveSplitTabId(nextActiveId);
+  };
+
+  const ensureSplitOpen = () => {
+    if (!splitOpenRef.current) {
+      splitOpenRef.current = true;
+      setSplitOpen(true);
+      // Below ~1280px the chat column cannot hold split panes and the
+      // 300px inspector at once, so the inspector steps aside.
+      if (window.innerWidth < 1280) setRightPanelOpen(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!splitOpen || splitTabs.length > 0) return;
+    const id = nextSplitTabId("launcher");
+    commitSplitState([{ id, kind: "launcher", title: "New tab" }], id);
+  }, [splitOpen, splitTabs.length]);
+
+  const selectSplitTab = (id: string) => {
+    activeSplitTabIdRef.current = id;
+    setActiveSplitTabId(id);
+  };
+
+  const openLauncherTab = () => {
+    const id = nextSplitTabId("launcher");
+    commitSplitState([...splitTabsRef.current, { id, kind: "launcher", title: "New tab" }], id);
+    ensureSplitOpen();
+  };
+
+  const openFilePreviewTab = (rawPath: string) => {
+    const path = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!path) return;
+    const currentTabs = splitTabsRef.current;
+    const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
+    const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
+    const existing = currentTabs.find((tab) => tab.kind === "file" && tab.path === path);
+
+    if (existing) {
+      if (activeTab?.kind === "launcher" && activeTab.id !== existing.id) {
+        const nextTabs = currentTabs.filter((tab) => tab.id !== activeTab.id);
+        commitSplitState(nextTabs, existing.id);
+      } else {
+        selectSplitTab(existing.id);
+      }
+      ensureSplitOpen();
+      return;
+    }
+
+    const newTab: SplitTab = {
+      id: nextSplitTabId("file"),
+      kind: "file",
+      title: basename(path) || path,
+      path,
+    };
+    if (activeTab?.kind === "launcher") {
+      const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
+      commitSplitState(nextTabs, newTab.id);
+    } else {
+      commitSplitState([...currentTabs, newTab], newTab.id);
+    }
+    ensureSplitOpen();
+  };
+
+  const openBrowserPreviewTab = (opts?: {
+    title?: string;
+    initialUrl?: string;
+    htmlPath?: string | null;
+  }) => {
+    const currentTabs = splitTabsRef.current;
+    const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
+    const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
+    const title =
+      opts?.title?.trim() || (opts?.htmlPath ? basename(opts.htmlPath) : "Browser");
+    const newTab: SplitTab = {
+      id: nextSplitTabId("browser"),
+      kind: "browser",
+      title,
+      initialUrl: opts?.initialUrl,
+      htmlPath: opts?.htmlPath ?? null,
+    };
+    if (activeTab?.kind === "launcher") {
+      const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
+      commitSplitState(nextTabs, newTab.id);
+    } else {
+      commitSplitState([...currentTabs, newTab], newTab.id);
+    }
+    ensureSplitOpen();
+  };
+
+  const openTerminalTab = () => {
+    const currentTabs = splitTabsRef.current;
+    const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
+    const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
+    const newTab: SplitTab = {
+      id: nextSplitTabId("terminal"),
+      kind: "terminal",
+      title: "Terminal",
+      cwd: store.cwd || activeWorkspaceRef.current || "",
+    };
+    if (activeTab?.kind === "launcher") {
+      const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
+      commitSplitState(nextTabs, newTab.id);
+    } else {
+      commitSplitState([...currentTabs, newTab], newTab.id);
+    }
+    ensureSplitOpen();
+  };
+
+  const updateSplitTabTitle = (id: string, nextTitle: string) => {
+    const trimmed = typeof nextTitle === "string" ? nextTitle.trim() : "";
+    if (!trimmed) return;
+    const currentTabs = splitTabsRef.current;
+    const index = currentTabs.findIndex((tab) => tab.id === id);
+    if (index < 0 || currentTabs[index].title === trimmed) return;
+    const nextTabs = currentTabs.map((tab, i) =>
+      i === index ? { ...tab, title: trimmed } : tab,
+    );
+    splitTabsRef.current = nextTabs;
+    setSplitTabs(nextTabs);
+  };
+
+  const closeSplitTab = (id: string) => {
+    const currentTabs = splitTabsRef.current;
+    const closedIndex = currentTabs.findIndex((tab) => tab.id === id);
+    if (closedIndex < 0) return;
+
+    const closedTab = currentTabs[closedIndex];
+    const remaining = currentTabs.filter((tab) => tab.id !== id);
+    if (remaining.length > 0) {
+      let nextActiveId = activeSplitTabIdRef.current;
+      if (nextActiveId === id || !remaining.some((tab) => tab.id === nextActiveId)) {
+        const neighbor =
+          remaining[Math.min(closedIndex, remaining.length - 1)] ?? remaining[0];
+        nextActiveId = neighbor.id;
+      }
+      commitSplitState(remaining, nextActiveId);
+      return;
+    }
+
+    if (closedTab.kind !== "launcher") {
+      const launcherId = nextSplitTabId("launcher");
+      commitSplitState([{ id: launcherId, kind: "launcher", title: "New tab" }], launcherId);
+      return;
+    }
+
+    commitSplitState([], "");
+    splitOpenRef.current = false;
+    setSplitOpen(false);
+  };
 
   const toggleSplit = () => {
     const next = !splitOpenRef.current;
@@ -698,6 +895,7 @@ export default function App() {
   }, [revision]);
 
   const restart = () => {
+    commitSplitState([], "");
     switchSeqRef.current += 1;
     startChatSeqRef.current = 0;
     pendingThreadIdRef.current = null;
@@ -1552,10 +1750,11 @@ export default function App() {
             <div className="app-center">
               {splitOpen && (
                 <TabBar
-                  tabs={[{ id: store.threadId ?? "new", title }]}
-                  activeTabId={store.threadId ?? "new"}
-                  onSelect={() => undefined}
-                  onNewTab={() => void newThread()}
+                  tabs={splitTabs.map((tab) => ({ id: tab.id, title: tab.title }))}
+                  activeTabId={activeSplitTabId}
+                  onSelect={selectSplitTab}
+                  onClose={closeSplitTab}
+                  onNewTab={openLauncherTab}
                 />
               )}
 
@@ -1603,19 +1802,68 @@ export default function App() {
                 </section>
 
                 {splitOpen && (
-                  <aside className="app-browser" aria-label="New tab">
-                    <FileBrowser
-                      cwd={store.cwd}
-                      suggested={outputs.map((entry) => ({
-                        id: entry.id,
-                        name: entry.title,
-                        path: entry.path ?? "",
-                        kind: "file",
-                      }))}
-                      onOpenFile={(path) => {
-                        void openPath(path, store.cwd).catch((err) => store.pushError(errorMessage(err)));
-                      }}
-                    />
+                  <aside className="app-browser" aria-label="Workspace preview">
+                    {splitTabs.map((tab) => (
+                      <div
+                        key={tab.id}
+                        className="app-browser__pane"
+                        hidden={tab.id !== activeSplitTabId}
+                      >
+                        {tab.kind === "launcher" ? (
+                          <FileBrowser
+                            cwd={store.connection === "starting" ? "" : store.cwd}
+                            suggested={outputs.map((entry) => ({
+                              id: entry.id,
+                              name: entry.title,
+                              path: entry.path ?? "",
+                              kind: entry.kind === "image" ? "image" : "file",
+                            }))}
+                            onOpenFile={(path) => openFilePreviewTab(path)}
+                            onOpenTerminal={openTerminalTab}
+                            onOpenBrowser={() => openBrowserPreviewTab()}
+                          />
+                        ) : tab.kind === "file" ? (
+                          <FilePreviewPane
+                            path={tab.path}
+                            cwd={store.cwd}
+                            onOpenExternal={(path) => {
+                              void openPath(path, store.cwd).catch((err) =>
+                                store.pushError(errorMessage(err)),
+                              );
+                            }}
+                            onOpenInBrowser={({ title: htmlTitle, htmlPath }) =>
+                              openBrowserPreviewTab({ title: htmlTitle, htmlPath })
+                            }
+                          />
+                        ) : tab.kind === "browser" ? (
+                          <BrowserPreviewPane
+                            initialUrl={tab.initialUrl}
+                            htmlPath={tab.htmlPath}
+                            cwd={store.cwd}
+                            onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
+                            onOpenExternal={(target) => {
+                              const trimmed = typeof target === "string" ? target.trim() : "";
+                              if (!trimmed) return;
+                              if (/^https?:/i.test(trimmed)) {
+                                void navigator.clipboard?.writeText(trimmed).catch(() => undefined);
+                                return;
+                              }
+                              void openPath(trimmed, store.cwd).catch((err) =>
+                                store.pushError(errorMessage(err)),
+                              );
+                            }}
+                          />
+                        ) : (
+                          <TerminalPane
+                            sessionKey={tab.id}
+                            active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                            connected={connected}
+                            cwd={tab.cwd || store.cwd}
+                            platformOs={store.engine?.platformOs ?? null}
+                          />
+                        )}
+                      </div>
+                    ))}
                   </aside>
                 )}
               </div>
@@ -1631,6 +1879,9 @@ export default function App() {
                   void openPath(entry.path, store.cwd).catch((err) =>
                     store.pushError(errorMessage(err)),
                   );
+                }}
+                onPreview={(entry) => {
+                  if (entry.path) openFilePreviewTab(entry.path);
                 }}
               />
             )}

@@ -6,6 +6,8 @@ import type { FsCreateDirectoryParams } from "../protocol/v2/FsCreateDirectoryPa
 import type { FsCreateDirectoryResponse } from "../protocol/v2/FsCreateDirectoryResponse";
 import type { FsGetMetadataParams } from "../protocol/v2/FsGetMetadataParams";
 import type { FsGetMetadataResponse } from "../protocol/v2/FsGetMetadataResponse";
+import type { FsReadDirectoryParams } from "../protocol/v2/FsReadDirectoryParams";
+import type { FsReadDirectoryResponse } from "../protocol/v2/FsReadDirectoryResponse";
 import type { FsReadFileParams } from "../protocol/v2/FsReadFileParams";
 import type { FsReadFileResponse } from "../protocol/v2/FsReadFileResponse";
 import type { FsRemoveParams } from "../protocol/v2/FsRemoveParams";
@@ -32,6 +34,20 @@ export function utf8ToBase64(text: string): string {
 }
 
 /**
+ * Decode a base64 string into bytes without call-stack spread overflow.
+ */
+export function base64ToBytes(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, "");
+  if (cleaned.length === 0) return new Uint8Array(0);
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
  * Read a file from the host filesystem.
  *
  * `params.path` is an `AbsolutePathBuf`, i.e. a plain string that is
@@ -40,6 +56,13 @@ export function utf8ToBase64(text: string): string {
  */
 export function readFile(params: FsReadFileParams): Promise<FsReadFileResponse> {
   return rpcRequest<FsReadFileResponse>("fs/readFile", params);
+}
+
+/**
+ * List direct child entries for an absolute directory path on the host filesystem.
+ */
+export function readDirectory(params: FsReadDirectoryParams): Promise<FsReadDirectoryResponse> {
+  return rpcRequest<FsReadDirectoryResponse>("fs/readDirectory", params);
 }
 
 /**

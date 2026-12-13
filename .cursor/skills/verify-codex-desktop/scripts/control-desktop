@@ -708,6 +708,7 @@ class DaemonRuntime:
         if cmd in (
             "provider_status",
             "provider_list_models",
+            "provider_list_web_models",
             "provider_login",
             "provider_logout",
             "provider_select_model",
@@ -890,7 +891,57 @@ class DaemonRuntime:
                 loc.press(str(params["key"]), timeout=action_timeout)
             else:
                 page.keyboard.press(str(params["key"]))
+            self._pump_ipc(page)
             return {"ok": True}
+
+        if action == "type":
+            value = str(params.get("value", ""))
+            delay = max(0, int(params.get("delay", 15)))
+            if params.get("role") or params.get("text") is not None:
+                loc = self._locator_for(page, params)
+                action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=True)
+                loc.focus(timeout=action_timeout)
+                self._pump_ipc(page)
+                type_timeout = max(action_timeout, len(value) * delay + 5000)
+                loc.press_sequentially(value, delay=delay, timeout=type_timeout)
+            else:
+                self._pump_ipc(page)
+                page.keyboard.type(value, delay=delay)
+            self._pump_ipc(page)
+            return {"ok": True}
+
+        if action == "frame_text":
+            title = str(params.get("title") or "Browser preview frame")
+            wait_text = params.get("wait_text")
+            selector = f"iframe[title={title!r}]:visible"
+            deadline = time.monotonic() + (max(0, timeout) / 1000.0)
+            last_text = ""
+            while True:
+                self._pump_ipc(page)
+                iframe_loc = page.locator(selector)
+                text = ""
+                if iframe_loc.count() > 0:
+                    try:
+                        frame = iframe_loc.first.content_frame
+                        body = frame.locator("body")
+                        if body.count() > 0:
+                            text = body.inner_text(timeout=200) or ""
+                    except Exception:
+                        text = ""
+                last_text = text
+                if text.strip() and (wait_text is None or str(wait_text) in text):
+                    return {"ok": True, "text": text}
+                now = time.monotonic()
+                if now >= deadline:
+                    if wait_text is not None:
+                        raise TimeoutError(
+                            f"timed out after {timeout}ms waiting for frame {title!r} text containing {wait_text!r} (last={last_text!r})"
+                        )
+                    raise TimeoutError(
+                        f"timed out after {timeout}ms waiting for non-empty frame {title!r} text"
+                    )
+                remaining_ms = max(1, math.ceil((deadline - now) * 1000.0))
+                page.wait_for_timeout(min(25, remaining_ms))
 
         if action == "wait":
             if params.get("role") and params.get("text") is not None:
@@ -1099,15 +1150,27 @@ class DaemonRuntime:
                 ev = threading.Event()
                 box: dict[str, Any] = {}
                 runtime.cmd_queue.put((action, params, ev, box))
-                timeout_ms = params.get("timeout")
+                raw_timeout = params.get("timeout")
+                timeout_ms = 10000.0
                 wait_secs = 45.0
-                if timeout_ms is not None and not isinstance(timeout_ms, bool):
+                if raw_timeout is not None and not isinstance(raw_timeout, bool):
                     try:
-                        parsed_ms = float(timeout_ms)
+                        parsed_ms = float(raw_timeout)
                         if math.isfinite(parsed_ms) and parsed_ms > 0:
+                            timeout_ms = parsed_ms
                             wait_secs = max(45.0, (parsed_ms / 1000.0) + 10.0)
                     except (TypeError, ValueError):
                         pass
+                if action == "type":
+                    raw_delay = params.get("delay")
+                    delay_ms = 15
+                    if raw_delay is not None and not isinstance(raw_delay, bool):
+                        try:
+                            delay_ms = int(raw_delay)
+                        except (TypeError, ValueError):
+                            delay_ms = 15
+                    type_ms = len(str(params.get("value") or "")) * max(0, delay_ms)
+                    wait_secs = max(45.0, (timeout_ms + type_ms) / 1000.0 + 15.0)
                 if not ev.wait(wait_secs):
                     self._send_json(504, {"ok": False, "error": f"timeout waiting for {action}"})
                     return
@@ -1398,7 +1461,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_browser(args: argparse.Namespace) -> int:
     action = args.browser_action
     payload: dict[str, Any] = {}
-    if action in ("click", "fill", "press", "wait", "text", "attr", "count"):
+    if action in ("click", "fill", "press", "wait", "text", "attr", "count", "type"):
         if getattr(args, "role", None):
             payload["role"] = args.role
         if getattr(args, "name", None) is not None:
@@ -1414,6 +1477,11 @@ def cmd_browser(args: argparse.Namespace) -> int:
             payload["value"] = Path(args.value_file).read_text(encoding="utf-8").strip()
         else:
             payload["value"] = args.value
+    elif action == "type":
+        if getattr(args, "text", None) is not None:
+            payload["text"] = args.text
+        payload["value"] = args.value
+        payload["delay"] = args.delay
     elif action == "press":
         payload["key"] = args.key
     elif action == "wait":
@@ -1428,6 +1496,13 @@ def cmd_browser(args: argparse.Namespace) -> int:
     elif action == "queue-folder":
         action = "queue_folder"
         payload["path"] = args.path
+    elif action == "frame-text":
+        action = "frame_text"
+        payload["title"] = args.title
+        if getattr(args, "wait_text", None) is not None:
+            payload["wait_text"] = args.wait_text
+        if getattr(args, "timeout", None) is not None:
+            payload["timeout"] = args.timeout
     elif action == "layout":
         if getattr(args, "path", None):
             payload["path"] = str(Path(args.path).resolve())
@@ -1440,7 +1515,17 @@ def cmd_browser(args: argparse.Namespace) -> int:
     elif action == "attr":
         payload["attr"] = args.attr
 
-    http_timeout = max(45.0, (float(payload.get("timeout", 10000)) / 1000.0) + 10.0)
+    extra_type_s = (
+        (
+            float(payload.get("timeout", 10000))
+            + len(str(payload.get("value", ""))) * max(0, int(payload.get("delay", 15)))
+        )
+        / 1000.0
+        + 20.0
+        if action == "type"
+        else 0.0
+    )
+    http_timeout = max(45.0, (float(payload.get("timeout", 10000)) / 1000.0) + 10.0, extra_type_s)
     try:
         status, data = control_call(args.run_id, f"/{action}", payload, timeout=http_timeout)
     except (FileNotFoundError, ValueError) as exc:
@@ -1676,6 +1761,18 @@ def build_parser() -> argparse.ArgumentParser:
     b_count.add_argument("--role", required=True)
     b_count.add_argument("--name")
     b_count.add_argument("--exact", action="store_true")
+
+    b_type = bsub.add_parser("type")
+    add_locator_args(b_type, required_role=False)
+    b_type.add_argument("--text")
+    b_type.add_argument("--value", required=True)
+    b_type.add_argument("--delay", type=int, default=15)
+
+    b_frame_text = bsub.add_parser("frame-text")
+    b_frame_text.add_argument("--run-id", required=True)
+    b_frame_text.add_argument("--title", default="Browser preview frame")
+    b_frame_text.add_argument("--wait-text")
+    b_frame_text.add_argument("--timeout", type=int, default=10000)
 
     return parser
 
