@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { compactThread } from "../lib/api/threads";
-import { contextLeftPercent } from "../lib/format/tokens";
+import { validContextWindow } from "../lib/format/tokens";
 import { interruptTurn, startTurn, textInput } from "../lib/api/turns";
 import { store } from "../store/appStore";
 import { ComposerInput } from "./composer/ComposerInput";
+import { ContextWindowMeter } from "./composer/ContextWindowMeter";
 import { SlashCommandPalette } from "./composer/SlashCommandPalette";
 import type { SlashCommand } from "./composer/SlashCommandPalette";
 
@@ -64,7 +65,18 @@ export function Composer({
   const compactTurnSeen = useRef(false);
   const compactionsAtStart = useRef(0);
   const compactionCount = store.items.filter((item) => item.type === "contextCompaction").length;
-  const contextLeft = contextLeftPercent(store.usage);
+  const activeModelId = store.provider ? (store.model ?? store.provider.model ?? null) : null;
+  const matchedRouterModel =
+    store.provider && store.routerModels.length > 0 && activeModelId
+      ? store.routerModels.find((m) => m.id === activeModelId)
+      : undefined;
+  const providerWindow = store.provider
+    ? store.provider.contextFromEnv
+      ? validContextWindow(store.provider.contextLength)
+      : store.routerModels.length > 0
+        ? validContextWindow(matchedRouterModel?.contextLength)
+        : validContextWindow(store.provider.contextLength)
+    : null;
 
   const compact = async () => {
     const threadId = store.threadId;
@@ -170,19 +182,25 @@ export function Composer({
         permissionSlot={permissionSlot}
         modelSlot={modelSlot}
         statusSlot={
-          compacting ? (
-            <span className="composer-context composer-context--compacting" role="status">
-              Compacting context…
-            </span>
-          ) : contextLeft !== null ? (
-            <span
-              className="composer-context"
-              role="status"
-              aria-label={`${contextLeft}% of the context window left`}
-            >
-              {contextLeft}% context left
-            </span>
-          ) : null
+          <ContextWindowMeter
+            threadId={store.threadId}
+            usage={store.usage}
+            providerWindow={providerWindow}
+            providerName={store.provider?.name || store.provider?.id || null}
+            modelName={store.model ?? store.provider?.model ?? null}
+            compacting={compacting}
+            canCompact={Boolean(
+              store.threadId && store.usage && !disabled && !busy && !running && !compacting,
+            )}
+            compactDisabledReason={
+              running
+                ? "Finish the current turn before compacting."
+                : !store.usage
+                  ? "Context usage appears after the first turn."
+                  : undefined
+            }
+            onCompact={() => void compact()}
+          />
         }
       />
     </div>

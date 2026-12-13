@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { batchWriteConfig } from "../../lib/api/config";
 import {
   describeProviderError,
   providerLogout,
@@ -39,6 +40,13 @@ export function AccountPanel({ open }: { open: boolean }) {
     setBusy(true);
     setError(null);
     try {
+      await batchWriteConfig({
+        reloadUserConfig: false,
+        edits: [
+          { keyPath: "model_context_window", value: null, mergeStrategy: "replace" },
+          { keyPath: "model_auto_compact_token_limit", value: null, mergeStrategy: "replace" },
+        ],
+      }).catch(() => {});
       await providerLogout();
       window.location.reload();
     } catch (err) {

@@ -203,7 +203,7 @@
   }
 }
 
-@container app-chat (max-width: 280px) {
+@container app-chat (max-width: 340px) {
   .permission-picker__popover {
     bottom: calc(100% + 8px);
   }

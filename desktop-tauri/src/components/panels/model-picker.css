@@ -192,7 +192,7 @@
   }
 }
 
-@container app-chat (max-width: 280px) {
+@container app-chat (max-width: 340px) {
   .model-picker__panel {
     bottom: calc(100% + 8px);
     max-height: min(420px, calc(100vh - 280px));

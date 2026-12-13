@@ -10,6 +10,8 @@ export type ProviderStatus = {
   /** Masked key such as `sk-…abcd`; the full key never leaves Rust. */
   keyMasked: string | null;
   model: string | null;
+  contextLength: number | null;
+  contextFromEnv?: boolean;
   name: string | null;
   /** Where the plaintext key is stored, when it is stored by this app. */
   keyFile: string | null;
@@ -83,6 +85,16 @@ export function providerLogin(
   apiKey: string,
 ): Promise<{ status: ProviderStatus; models: RouterModel[] }> {
   return call("provider_login", { apiKey });
+}
+
+export function providerSelectModel(
+  model: string,
+  contextLength?: number | null,
+): Promise<ProviderStatus> {
+  return call<ProviderStatus>("provider_select_model", {
+    model,
+    contextLength: contextLength ?? null,
+  });
 }
 
 export function providerLogout(): Promise<ProviderStatus> {

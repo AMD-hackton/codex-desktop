@@ -32,6 +32,25 @@ from plugins_fixture import (  # noqa: E402
 DEFAULT_MODEL = os.environ.get("CODEX_FAKE_DEFAULT_MODEL") or "gpt-5.3-codex"
 _DEFERRED_REPLY = object()
 DEFAULT_COMMAND_EXEC_TIMEOUT_S = 60.0
+_MAX_I64 = 2**63 - 1
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            val = int(stripped, 10)
+        except ValueError:
+            return None
+    else:
+        return None
+    return val if 0 < val <= _MAX_I64 else None
 
 
 def _decode_output(data: bytes | str | None) -> str:
@@ -122,6 +141,21 @@ class FakeCodexServer:
             lambda: self._write_state_unlocked(self.state),
             lock=self.state_lock,
         )
+
+    def _effective_context_window(self) -> int | None:
+        with self.state_lock:
+            overrides = self.state.get("config_overrides")
+            if isinstance(overrides, dict) and "model_context_window" in overrides:
+                raw_override = overrides["model_context_window"]
+                if raw_override is None:
+                    return None
+                override_val = _parse_positive_int(raw_override)
+                if override_val is not None:
+                    return override_val
+        env_val = _parse_positive_int(os.environ.get("CODEX_FAKE_CONTEXT_WINDOW"))
+        if env_val is not None:
+            return env_val
+        return 200000
 
     def _next_num(self, kind: str) -> int:
         with self.state_lock:
@@ -617,6 +651,83 @@ class FakeCodexServer:
             for proc in exec_procs:
                 _kill_process_group(proc)
 
+    def _apply_config_edit_unlocked(
+        self,
+        key_path: str,
+        value: Any,
+        merge_strategy: str = "upsert",
+    ) -> None:
+        if not isinstance(merge_strategy, str) or merge_strategy not in ("upsert", "replace"):
+            raise _config_validation_error(f"invalid mergeStrategy: {merge_strategy}")
+        segs = _parse_key_path(key_path)
+        if self.plugins.apply_config_write(key_path, value, merge_strategy=merge_strategy):
+            return
+        if segs[0] == "desktop":
+            if len(segs) == 1:
+                if value is None:
+                    self.state.pop("desktop_config", None)
+                elif isinstance(value, dict):
+                    existing = self.state.get("desktop_config")
+                    if merge_strategy == "upsert" and isinstance(existing, dict):
+                        self.state["desktop_config"] = _deep_merge_dicts(existing, value)
+                    else:
+                        self.state["desktop_config"] = copy.deepcopy(value)
+                else:
+                    raise _config_validation_error("desktop must be an object")
+            else:
+                subpath = segs[1:]
+                if value is None:
+                    desktop_cfg = self.state.get("desktop_config")
+                    if isinstance(desktop_cfg, dict):
+                        cur: Any = desktop_cfg
+                        for seg in subpath[:-1]:
+                            nxt = cur.get(seg)
+                            if not isinstance(nxt, dict):
+                                cur = None
+                                break
+                            cur = nxt
+                        if isinstance(cur, dict) and subpath[-1] in cur:
+                            cur.pop(subpath[-1], None)
+                            if not desktop_cfg:
+                                self.state.pop("desktop_config", None)
+                else:
+                    desktop_cfg = self.state.setdefault("desktop_config", {})
+                    if not isinstance(desktop_cfg, dict):
+                        desktop_cfg = {}
+                        self.state["desktop_config"] = desktop_cfg
+                    cur = desktop_cfg
+                    for seg in subpath[:-1]:
+                        if not isinstance(cur.get(seg), dict):
+                            cur[seg] = {}
+                        cur = cur[seg]
+                    leaf = subpath[-1]
+                    if (
+                        merge_strategy == "upsert"
+                        and isinstance(cur.get(leaf), dict)
+                        and isinstance(value, dict)
+                    ):
+                        cur[leaf] = _deep_merge_dicts(cur[leaf], value)
+                    else:
+                        cur[leaf] = copy.deepcopy(value)
+        else:
+            overrides = self.state.get("config_overrides")
+            if not isinstance(overrides, dict):
+                overrides = {}
+                self.state["config_overrides"] = overrides
+            canon_key = (
+                segs[0]
+                if len(segs) == 1
+                and segs[0] in ("model_context_window", "model_auto_compact_token_limit")
+                else key_path
+            )
+            if value is None:
+                if canon_key in ("model_context_window", "model_auto_compact_token_limit"):
+                    overrides[canon_key] = None
+                else:
+                    overrides.pop(key_path, None)
+            else:
+                overrides[canon_key] = copy.deepcopy(value)
+
     def _dispatch(
         self,
         method: str,
@@ -874,6 +985,19 @@ class FakeCodexServer:
                 "browser_use": None,
                 "mcp_servers": mcp_servers,
             }
+            if not isinstance(overrides, dict) or "model_context_window" not in overrides:
+                env_ctx = _parse_positive_int(os.environ.get("CODEX_FAKE_CONTEXT_WINDOW"))
+                if env_ctx is not None:
+                    config_obj["model_context_window"] = env_ctx
+            if (
+                not isinstance(overrides, dict)
+                or "model_auto_compact_token_limit" not in overrides
+            ):
+                env_compact = _parse_positive_int(
+                    os.environ.get("CODEX_FAKE_AUTO_COMPACT_TOKEN_LIMIT")
+                )
+                if env_compact is not None:
+                    config_obj["model_auto_compact_token_limit"] = env_compact
             if isinstance(overrides, dict):
                 config_obj.update(overrides)
             return {
@@ -893,73 +1017,57 @@ class FakeCodexServer:
             value = params.get("value")
             raw_strategy = params.get("mergeStrategy")
             merge_strategy = "upsert" if raw_strategy is None else raw_strategy
-            if merge_strategy not in ("upsert", "replace"):
-                raise RpcInvalidRequestError(
-                    f"invalid mergeStrategy: {merge_strategy}",
-                    data={"config_write_error_code": "configValidationError"},
-                )
-            handled = self.plugins.apply_config_write(
-                key_path, value, merge_strategy=merge_strategy
-            )
-            if not handled:
-                segs = _parse_key_path(key_path)
-                with self.state_lock:
-                    if segs[0] == "desktop":
-                        if len(segs) == 1:
-                            if value is None:
-                                self.state.pop("desktop_config", None)
-                            elif isinstance(value, dict):
-                                existing = self.state.get("desktop_config")
-                                if merge_strategy == "upsert" and isinstance(existing, dict):
-                                    self.state["desktop_config"] = _deep_merge_dicts(
-                                        existing, value
-                                    )
-                                else:
-                                    self.state["desktop_config"] = copy.deepcopy(value)
-                            else:
-                                raise _config_validation_error("desktop must be an object")
-                        else:
-                            subpath = segs[1:]
-                            if value is None:
-                                desktop_cfg = self.state.get("desktop_config")
-                                if isinstance(desktop_cfg, dict):
-                                    cur: Any = desktop_cfg
-                                    for seg in subpath[:-1]:
-                                        nxt = cur.get(seg)
-                                        if not isinstance(nxt, dict):
-                                            cur = None
-                                            break
-                                        cur = nxt
-                                    if isinstance(cur, dict) and subpath[-1] in cur:
-                                        cur.pop(subpath[-1], None)
-                                        if not desktop_cfg:
-                                            self.state.pop("desktop_config", None)
-                            else:
-                                desktop_cfg = self.state.setdefault("desktop_config", {})
-                                if not isinstance(desktop_cfg, dict):
-                                    desktop_cfg = {}
-                                    self.state["desktop_config"] = desktop_cfg
-                                cur = desktop_cfg
-                                for seg in subpath[:-1]:
-                                    if not isinstance(cur.get(seg), dict):
-                                        cur[seg] = {}
-                                    cur = cur[seg]
-                                leaf = subpath[-1]
-                                if (
-                                    merge_strategy == "upsert"
-                                    and isinstance(cur.get(leaf), dict)
-                                    and isinstance(value, dict)
-                                ):
-                                    cur[leaf] = _deep_merge_dicts(cur[leaf], value)
-                                else:
-                                    cur[leaf] = copy.deepcopy(value)
-                    else:
-                        overrides = self.state.setdefault("config_overrides", {})
-                        if value is None:
-                            overrides.pop(key_path, None)
-                        else:
-                            overrides[key_path] = value
+            with self.state_lock:
+                snapshot = copy.deepcopy(self.state)
+                orig_save = self.plugins.save
+                self.plugins.save = lambda: None
+                try:
+                    self._apply_config_edit_unlocked(key_path, value, merge_strategy)
                     self._write_state_unlocked(self.state)
+                except Exception:
+                    self.state.clear()
+                    self.state.update(snapshot)
+                    raise
+                finally:
+                    self.plugins.save = orig_save
+            return {
+                "status": "ok",
+                "version": "1",
+                "filePath": str(self.codex_home / "config.toml"),
+                "overriddenMetadata": None,
+            }
+
+        if method == "config/batchWrite":
+            edits = params.get("edits")
+            if not isinstance(edits, list):
+                raise _config_validation_error("edits must be an array")
+            with self.state_lock:
+                snapshot = copy.deepcopy(self.state)
+                orig_save = self.plugins.save
+                self.plugins.save = lambda: None
+                try:
+                    for edit in edits:
+                        if not isinstance(edit, dict):
+                            raise _config_validation_error("each edit must be an object")
+                        if "keyPath" not in edit:
+                            raise _config_validation_error("edit is missing keyPath")
+                        if "value" not in edit:
+                            raise _config_validation_error("edit is missing value")
+                        raw_key_path = edit.get("keyPath")
+                        if not isinstance(raw_key_path, str):
+                            raise _config_validation_error("keyPath must be a string")
+                        raw_strategy = edit.get("mergeStrategy")
+                        merge_strategy = "upsert" if raw_strategy is None else raw_strategy
+                        self._apply_config_edit_unlocked(
+                            raw_key_path, edit["value"], merge_strategy
+                        )
+                    self._write_state_unlocked(self.state)
+                except Exception:
+                    self.state.clear()
+                    self.state.update(snapshot)
+                    raise
+                finally:
+                    self.plugins.save = orig_save
             return {
                 "status": "ok",
                 "version": "1",
@@ -1894,7 +2002,7 @@ class FakeCodexServer:
                             "outputTokens": 30,
                             "reasoningOutputTokens": 10,
                         },
-                        "modelContextWindow": 200000,
+                        "modelContextWindow": self._effective_context_window(),
                     },
                 },
             )
@@ -1934,7 +2042,11 @@ class FakeCodexServer:
             {
                 "threadId": thread_id,
                 "turnId": turn_id,
-                "tokenUsage": {"total": usage, "last": usage, "modelContextWindow": 200000},
+                "tokenUsage": {
+                    "total": usage,
+                    "last": usage,
+                    "modelContextWindow": self._effective_context_window(),
+                },
             },
         )
         done = dict(base, items=[item], status="completed", completedAt=int(time.time()), durationMs=1)

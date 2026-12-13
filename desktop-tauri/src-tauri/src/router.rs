@@ -189,6 +189,12 @@ pub fn mask_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// Accepts only positive context window sizes that fit in `i64` (matching the
+/// engine's `model_context_window: Option<i64>` setting).
+pub fn positive_context_window(raw: Option<u64>) -> Option<u64> {
+    raw.filter(|&n| n > 0 && n <= i64::MAX as u64)
+}
+
 #[cfg(not(router_standalone))]
 pub use remote::{fetch_models, parse_models, RouterModel};
 
@@ -201,6 +207,14 @@ mod remote {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
+
+    const CONTEXT_LENGTH_KEYS: &[&str] = &[
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+        "input_token_limit",
+    ];
 
     /// One entry of the router's OpenAI-style `/models` list.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -247,7 +261,9 @@ mod remote {
                         .get("owned_by")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    context_length: entry.get("context_length").and_then(Value::as_u64),
+                    context_length: CONTEXT_LENGTH_KEYS.iter().find_map(|key| {
+                        positive_context_window(entry.get(*key).and_then(Value::as_u64))
+                    }),
                 })
             })
             .collect();
@@ -345,6 +361,52 @@ mod remote {
                 "bad_response"
             );
         }
+
+        #[test]
+        fn parses_context_length_aliases_and_rejects_invalid_values() {
+            let max_i64 = i64::MAX as u64;
+            let over_i64 = max_i64 + 1;
+            let body = format!(
+                r#"{{"data":[
+                    {{"id":"primary","context_length":200000,"context_window":100000}},
+                    {{"id":"alias-window","context_window":128000,"max_context_length":64000}},
+                    {{"id":"alias-max-ctx","max_context_length":64000,"max_model_len":32000}},
+                    {{"id":"alias-max-len","max_model_len":32000,"input_token_limit":16000}},
+                    {{"id":"alias-input","input_token_limit":16000}},
+                    {{"id":"fallback-after-zero","context_length":0,"context_window":8192}},
+                    {{"id":"fallback-after-overflow","context_length":{u64_max},"max_model_len":4096}},
+                    {{"id":"max-i64","context_length":{max_i64}}},
+                    {{"id":"zero","context_length":0}},
+                    {{"id":"negative","context_length":-1024}},
+                    {{"id":"over-i64","context_length":{over_i64}}},
+                    {{"id":"u64-max","context_length":{u64_max}}},
+                    {{"id":"string","context_length":"200000"}}
+                ]}}"#,
+                u64_max = u64::MAX
+            );
+            let models = parse_models(&body).unwrap();
+            let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap().context_length;
+
+            assert_eq!(by_id("primary"), Some(200_000));
+            assert_eq!(by_id("alias-window"), Some(128_000));
+            assert_eq!(by_id("alias-max-ctx"), Some(64_000));
+            assert_eq!(by_id("alias-max-len"), Some(32_000));
+            assert_eq!(by_id("alias-input"), Some(16_000));
+            assert_eq!(by_id("fallback-after-zero"), Some(8_192));
+            assert_eq!(by_id("fallback-after-overflow"), Some(4_096));
+            assert_eq!(by_id("max-i64"), Some(max_i64));
+            assert_eq!(by_id("zero"), None);
+            assert_eq!(by_id("negative"), None);
+            assert_eq!(by_id("over-i64"), None);
+            assert_eq!(by_id("u64-max"), None);
+            assert_eq!(by_id("string"), None);
+
+            assert_eq!(positive_context_window(None), None);
+            assert_eq!(positive_context_window(Some(0)), None);
+            assert_eq!(positive_context_window(Some(200_000)), Some(200_000));
+            assert_eq!(positive_context_window(Some(max_i64)), Some(max_i64));
+            assert_eq!(positive_context_window(Some(u64::MAX)), None);
+        }
     }
 }
 
@@ -427,5 +489,19 @@ mod tests {
         assert_eq!(mask_key("sk-abcdefghijklmnop"), "sk-…mnop");
         assert_eq!(mask_key("short"), "••••••••");
         assert!(!mask_key("sk-abcdefghijklmnop").contains("defgh"));
+    }
+
+    #[test]
+    fn normalizes_positive_context_window() {
+        assert_eq!(positive_context_window(None), None);
+        assert_eq!(positive_context_window(Some(0)), None);
+        assert_eq!(positive_context_window(Some(1)), Some(1));
+        assert_eq!(positive_context_window(Some(200_000)), Some(200_000));
+        assert_eq!(
+            positive_context_window(Some(i64::MAX as u64)),
+            Some(i64::MAX as u64)
+        );
+        assert_eq!(positive_context_window(Some((i64::MAX as u64) + 1)), None);
+        assert_eq!(positive_context_window(Some(u64::MAX)), None);
     }
 }

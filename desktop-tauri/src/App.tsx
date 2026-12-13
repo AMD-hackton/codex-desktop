@@ -7,7 +7,9 @@ import {
   useSyncExternalStore,
 } from "react";
 import { connect, resetConnection } from "./lib/rpc";
-import { providerListModels } from "./lib/api/provider";
+import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
+import { batchWriteConfig } from "./lib/api/config";
+import { formatTokens, validContextWindow } from "./lib/format/tokens";
 import {
   archiveThread,
   deleteThread,
@@ -68,6 +70,9 @@ let bootStarted = false;
 let bootGeneration = 0;
 let threadsSeq = 0;
 let modelsSeq = 0;
+let contextWindowSyncSeq = 0;
+let modelSelectSeq = 0;
+let activeContextSyncPromise: Promise<void> | null = null;
 let threadsRefreshInFlight = false;
 
 function errorMessage(err: unknown): string {
@@ -243,6 +248,61 @@ async function refreshModels(generation: number = bootGeneration): Promise<void>
   }
 }
 
+async function syncProviderContextWindow(
+  modelId: string | null | undefined,
+  models: RouterModel[],
+  generation: number = bootGeneration,
+): Promise<void> {
+  if (generation !== bootGeneration) return;
+  const provider = store.provider;
+  if (!provider || !modelId) return;
+
+  if (provider.contextFromEnv) {
+    store.setProvider({ ...provider, model: modelId });
+    return;
+  }
+
+  const entry = models.length > 0 ? (models.find((m) => m.id === modelId) ?? null) : null;
+  const ctx =
+    models.length > 0
+      ? entry
+        ? validContextWindow(entry.contextLength)
+        : null
+      : validContextWindow(provider.contextLength);
+  const autoLimit = ctx !== null && ctx >= 2 ? Math.floor((ctx * 9) / 10) : null;
+
+  const syncSeq = ++contextWindowSyncSeq;
+  store.setProvider({ ...provider, model: modelId, contextLength: ctx });
+
+  const prev = activeContextSyncPromise;
+  let p!: Promise<void>;
+  p = (async () => {
+    try {
+      await prev;
+      if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
+      await providerSelectModel(modelId, ctx).catch((err) => {
+        console.warn("provider_select_model failed:", err);
+      });
+      if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
+      await batchWriteConfig({
+        reloadUserConfig: true,
+        edits: [
+          { keyPath: "model_context_window", value: ctx, mergeStrategy: "replace" },
+          { keyPath: "model_auto_compact_token_limit", value: autoLimit, mergeStrategy: "replace" },
+        ],
+      });
+    } catch (err) {
+      console.warn("config/batchWrite context window failed:", err);
+    } finally {
+      if (activeContextSyncPromise === p) {
+        activeContextSyncPromise = null;
+      }
+    }
+  })();
+  activeContextSyncPromise = p;
+  return p;
+}
+
 /** Router-backed providers: ask Rust (curl) for the router's own model list. */
 async function refreshRouterModels(generation: number = bootGeneration): Promise<void> {
   if (generation !== bootGeneration) return;
@@ -251,6 +311,7 @@ async function refreshRouterModels(generation: number = bootGeneration): Promise
     const models = await providerListModels();
     if (generation !== bootGeneration || seq !== modelsSeq) return;
     store.setRouterModels(models);
+    await syncProviderContextWindow(store.provider?.model ?? store.model, models, generation);
   } catch (err) {
     if (generation !== bootGeneration || seq !== modelsSeq) return;
     console.warn("provider_list_models failed:", err);
@@ -287,12 +348,32 @@ async function boot(
   if (generation !== bootGeneration) return null;
   store.setEngine(engineInfo(init));
   store.setProvider(provider ?? null);
+  if (provider && !provider.contextFromEnv) {
+    if (provider.model) {
+      await syncProviderContextWindow(provider.model, [], generation);
+    } else {
+      await batchWriteConfig({
+        reloadUserConfig: true,
+        edits: [
+          { keyPath: "model_context_window", value: null, mergeStrategy: "replace" },
+          { keyPath: "model_auto_compact_token_limit", value: null, mergeStrategy: "replace" },
+        ],
+      }).catch((err) => {
+        console.warn("batchWriteConfig failed:", err);
+      });
+    }
+    if (generation !== bootGeneration) return null;
+  }
   // `ephemeral` stays false: the desktop client must persist and resume
   // threads, not create a throwaway one per launch.
   let used = workspace;
   let result;
   try {
-    result = await startThread({ cwd: workspace ?? cwd, ephemeral: false });
+    result = await startThread({
+      cwd: workspace ?? cwd,
+      ephemeral: false,
+      model: provider?.model ?? undefined,
+    });
   } catch (err) {
     if (generation !== bootGeneration) return null;
     if (!workspace) throw err;
@@ -300,7 +381,11 @@ async function boot(
     // stale choice must not turn into a boot failure. Fall back to the folder
     // the engine was started in and forget it.
     used = null;
-    result = await startThread({ cwd, ephemeral: false });
+    result = await startThread({
+      cwd,
+      ephemeral: false,
+      model: provider?.model ?? undefined,
+    });
     if (generation !== bootGeneration) return null;
     if (shouldClearSavedWorkspace()) {
       saveActiveWorkspace(null);
@@ -554,6 +639,9 @@ export default function App() {
     const generation = ++bootGeneration;
     threadsSeq += 1;
     modelsSeq += 1;
+    contextWindowSyncSeq += 1;
+    modelSelectSeq += 1;
+    activeContextSyncPromise = null;
     threadsRefreshInFlight = false;
     const switchSeqAtStart = switchSeqRef.current;
     const workspaceSeqAtStart = workspaceSeqRef.current;
@@ -661,7 +749,15 @@ export default function App() {
     pendingThreadIdRef.current = null;
     setSwitching(true);
     try {
-      const result = await startThread({ cwd: folder || undefined, ephemeral: false });
+      while (activeContextSyncPromise) {
+        await activeContextSyncPromise;
+        if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
+      }
+      const result = await startThread({
+        cwd: folder || undefined,
+        ephemeral: false,
+        model: store.provider?.model ?? undefined,
+      });
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       if (startChatSeqRef.current === seq) startChatSeqRef.current = 0;
       const preservedError = options.preserveError ? store.errorText : "";
@@ -948,13 +1044,23 @@ export default function App() {
     // lists are selectable, because the picker is built from that list.
     if (!threadId || store.connection !== "ready") return;
     if (store.provider && !store.routerModels.some((entry) => entry.id === id)) return;
+    const selectSeq = ++modelSelectSeq;
     try {
       await updateThreadSettings({ threadId, model: id });
-      if (gen === bootGeneration && store.threadId === threadId) {
+      if (
+        gen === bootGeneration &&
+        selectSeq === modelSelectSeq &&
+        store.threadId === threadId
+      ) {
         store.setThreadMeta({ model: id });
+        if (store.provider) {
+          await syncProviderContextWindow(id, store.routerModels, gen);
+        }
       }
     } catch (err) {
-      if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (gen === bootGeneration && selectSeq === modelSelectSeq) {
+        store.pushError(errorMessage(err));
+      }
     }
   };
 
@@ -1183,18 +1289,21 @@ export default function App() {
   // The locked option must be the same id the trigger receives, otherwise the
   // picker shows "Select model" with nothing checked under a pinned provider.
   const pinnedModelId = store.model ?? provider?.model ?? "default";
-  const routerOptions = store.routerModels.map((entry) => ({
-    id: entry.id,
-    label: entry.id,
-    provider: provider?.name || provider?.id,
-    description:
-      [
-        entry.ownedBy ? `by ${entry.ownedBy}` : null,
-        entry.contextLength ? `${Math.round(entry.contextLength / 1000)}k context` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ") || undefined,
-  }));
+  const routerOptions = store.routerModels.map((entry) => {
+    const ctx = validContextWindow(entry.contextLength);
+    return {
+      id: entry.id,
+      label: entry.id,
+      provider: provider?.name || provider?.id,
+      description:
+        [
+          entry.ownedBy ? `by ${entry.ownedBy}` : null,
+          ctx ? `${formatTokens(ctx)} context` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ") || undefined,
+    };
+  });
   const modelOptions = provider
     ? routerOptions.length > 0
       ? routerOptions

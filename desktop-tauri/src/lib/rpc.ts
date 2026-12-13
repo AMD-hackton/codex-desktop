@@ -20,6 +20,8 @@ export type EngineProvider = {
   name?: string;
   /** Model the shell pinned through `-c model=...`, when it did. */
   model?: string | null;
+  contextLength?: number | null;
+  contextFromEnv?: boolean;
 };
 
 export type EngineBoot = {

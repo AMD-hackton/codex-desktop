@@ -539,7 +539,15 @@ class AppStore {
 
   setProvider(provider: EngineProvider | null): void {
     const next = provider && typeof provider.id === "string" ? provider : null;
-    if (this.provider?.id === next?.id) return;
+    if (
+      this.provider?.id === next?.id &&
+      this.provider?.name === next?.name &&
+      this.provider?.model === next?.model &&
+      this.provider?.contextLength === next?.contextLength &&
+      this.provider?.contextFromEnv === next?.contextFromEnv
+    ) {
+      return;
+    }
     this.provider = next;
     this.bump();
   }
@@ -646,6 +654,11 @@ class AppStore {
     this.rateLimitResetAt = null;
     this.serverRequests = [];
     this.fileChangesByItem.clear();
+    this.routerModels = [];
+    this.models = [];
+    this.provider = null;
+    this.model = null;
+    this.setUsageInternal(null);
     this.bump();
   }
 

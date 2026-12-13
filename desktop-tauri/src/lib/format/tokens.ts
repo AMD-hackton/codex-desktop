@@ -40,6 +40,47 @@ export function formatTokens(n: number): string {
   return String(value);
 }
 
+export const MAX_SAFE_I64_TOKENS = Number.MAX_SAFE_INTEGER;
+
+export function validContextWindow(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const clamped = Math.min(MAX_SAFE_I64_TOKENS, Math.round(value));
+  return clamped > 0 ? clamped : null;
+}
+
+export interface ResolvedContextWindow {
+  tokens: number;
+  source: "provider" | "engine";
+  autoCompactLimit: number | null;
+}
+
+export function resolveContextWindow(args: {
+  providerWindow?: number | null;
+  usage?: ThreadTokenUsage | null;
+}): ResolvedContextWindow | null {
+  const providerTokens = validContextWindow(args.providerWindow);
+  if (providerTokens !== null) {
+    return {
+      tokens: providerTokens,
+      source: "provider",
+      autoCompactLimit: providerTokens >= 2 ? Math.floor((providerTokens * 9) / 10) : null,
+    };
+  }
+  const engineTokens = validContextWindow(args.usage?.modelContextWindow);
+  if (engineTokens !== null) {
+    return {
+      tokens: engineTokens,
+      source: "engine",
+      autoCompactLimit: engineTokens >= 2 ? Math.floor((engineTokens * 9) / 10) : null,
+    };
+  }
+  return null;
+}
+
+export function activeContextTokens(usage: ThreadTokenUsage | null | undefined): number {
+  return tokenCount(usage?.last?.totalTokens) || tokenCount(usage?.total?.totalTokens);
+}
+
 /**
  * Short usage status, e.g. "12.3k / 128k (10%)".
  *
@@ -48,14 +89,18 @@ export function formatTokens(n: number): string {
  * and would eventually exceed any context window. Falls back to the bare total
  * when no context window is reported, and returns "" when there is no usage.
  */
-export function formatUsage(usage: ThreadTokenUsage | null | undefined): string {
+export function formatUsage(
+  usage: ThreadTokenUsage | null | undefined,
+  contextWindowOverride?: number | null,
+): string {
   if (!usage) return "";
 
   const totalTokens = tokenCount(usage.total?.totalTokens);
-  const contextTokens = tokenCount(usage.last?.totalTokens) || totalTokens;
+  const contextTokens = activeContextTokens(usage);
 
-  const window = usage.modelContextWindow;
-  if (typeof window === "number" && Number.isFinite(window) && window > 0) {
+  const window =
+    validContextWindow(contextWindowOverride) ?? validContextWindow(usage.modelContextWindow);
+  if (window !== null) {
     const ratio = contextTokens / window;
     const percent =
       ratio > 0 && ratio < 0.005 ? "<1%" : `${Math.min(100, Math.round(ratio * 100))}%`;
@@ -71,13 +116,17 @@ function tokenCount(value: number | null | undefined): number {
 
 /**
  * Whole-number percentage of the context window still free, from
- * `last.totalTokens` (the latest active context size). Returns null unless the
- * engine reported a positive `modelContextWindow`.
+ * `last.totalTokens` (the latest active context size). Returns null unless a
+ * positive context window override or `modelContextWindow` is available.
  */
-export function contextLeftPercent(usage: ThreadTokenUsage | null | undefined): number | null {
+export function contextLeftPercent(
+  usage: ThreadTokenUsage | null | undefined,
+  contextWindowOverride?: number | null,
+): number | null {
   if (!usage) return null;
-  const window = usage.modelContextWindow;
-  if (typeof window !== "number" || !Number.isFinite(window) || window <= 0) return null;
-  const used = tokenCount(usage.last?.totalTokens) || tokenCount(usage.total?.totalTokens);
+  const window =
+    validContextWindow(contextWindowOverride) ?? validContextWindow(usage.modelContextWindow);
+  if (window === null) return null;
+  const used = activeContextTokens(usage);
   return Math.max(0, Math.min(100, Math.round((1 - used / window) * 100)));
 }

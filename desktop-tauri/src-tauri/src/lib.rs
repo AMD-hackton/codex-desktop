@@ -31,6 +31,8 @@ async fn app_start(
             "id": config.id,
             "name": config.name,
             "model": config.model,
+            "contextLength": config.context_length,
+            "contextFromEnv": config.context_from_env,
         })
     });
 
@@ -70,14 +72,37 @@ async fn provider_login(api_key: String) -> Result<Value, RouterError> {
     let base = provider::default_base_url();
     let key = api_key.trim().to_string();
     let models = router::fetch_models(&base, &key).await?;
-    let default_model = models
+    let (default_model, default_context_length) = models
         .first()
-        .map(|model| model.id.clone())
+        .map(|first| (first.id.clone(), first.context_length))
         .ok_or_else(|| RouterError::new("bad_response", "the router lists no models"))?;
     let base = router::validate_base_url(&base)?;
-    provider::save_login(&base, &key, &default_model)
+    provider::save_login(&base, &key, &default_model, default_context_length)
         .map_err(|message| RouterError::new("storage", message))?;
     Ok(json!({ "status": provider::status(), "models": models }))
+}
+
+/// Persists the selected model and its context length so subsequent engine
+/// boots apply matching `model`, `model_context_window`, and
+/// `model_auto_compact_token_limit` overrides.
+#[tauri::command]
+fn provider_select_model(
+    model: String,
+    context_length: Option<u64>,
+) -> Result<ProviderStatus, RouterError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::new("invalid_input", "model cannot be empty"));
+    }
+    if model.contains('\0') {
+        return Err(RouterError::new(
+            "invalid_input",
+            "model contains a NUL byte",
+        ));
+    }
+    provider::save_selected_model(trimmed, context_length)
+        .map_err(|message| RouterError::new("storage", message))?;
+    Ok(provider::status())
 }
 
 /// Forgets the stored key and stops the engine. A key supplied through the
@@ -466,7 +491,8 @@ pub fn run() {
             provider_status,
             provider_list_models,
             provider_login,
-            provider_logout
+            provider_logout,
+            provider_select_model
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -712,5 +738,13 @@ mod tests {
 
         assert!(shell_friendly_path(std::path::Path::new(r"\\?\C:\ws\evil.exe.")).is_err());
         assert!(shell_friendly_path(std::path::Path::new(r"\\?\C:\ws\evil.exe ")).is_err());
+    }
+
+    #[test]
+    fn provider_select_model_rejects_invalid_model_names() {
+        for bad in ["", "   ", "\t\n", "gpt\0-5", " bad\0 "] {
+            let err = provider_select_model(bad.to_string(), Some(128_000)).unwrap_err();
+            assert_eq!(err.code, "invalid_input", "for {bad:?}: {err}");
+        }
     }
 }

@@ -629,11 +629,23 @@ export interface ComposerInputProps {
   thread, or already compacting; while a turn is running it calls `store.pushError(...)` instead
   of the engine. Failures also go through `store.pushError`. The existing `CompactionDivider`
   renders the resulting `contextCompaction` item.
-- A status line `.composer-context` (`role="status"`, `12px`, `--text-muted`, passed as `statusSlot` so it sits
-  in the toolbar before the model picker) shows `Compacting context…` until the compaction item/turn
-  arrives (30s cap), otherwise `NN% context left` (`contextLeftPercent` in `src/lib/format/tokens.ts`,
-  from `usage.last.totalTokens` vs `modelContextWindow`; `aria-label="NN% of the context window
-  left"`). Hidden when `modelContextWindow` is null.
+- A `ContextWindowMeter` pill (`.composer-context`, `12px`, `--text-muted`, passed as
+  `statusSlot` so it sits in the toolbar before the model picker) shows `Compacting context…`
+  (`role="status"`) until the compaction item/turn arrives (30s cap). Otherwise it resolves the
+  active context window from `routerModels` / `provider.contextLength` (`source: "provider"`),
+  falling back to `store.usage?.modelContextWindow` (`source: "engine"`, staying hidden when no
+  positive window is known): before the first `tokenUsage` arrives on a fresh chat it shows
+  `<formatted> context` (e.g. `200k context` or `1M context` via `formatTokens`), and once usage
+  arrives it keeps a visually hidden `role="status"` announcement (`NN% of the context window left`)
+  and shows `NN% context left` (`contextLeftPercent` in `src/lib/format/tokens.ts`, from
+  `usage.last.totalTokens` vs the effective context window). Clicking the pill toggles an
+  interactive `Context window` popover (`role="dialog"`, `aria-label="Context window details"`)
+  anchored upward above the toolbar with a `progressbar` (`aria-label="Context window usage"`),
+  breakdown rows (`Input`, `Output`, `Thread total` when usage exists, plus `Auto-compact` ~90% and
+  `Model`), and a **Compact context** action button (invoking the same compaction path as `/compact`;
+  `aria-disabled="true"` until usage exists or while a turn is running; the popover and button
+  unmount while compacting). `Escape` closes the popover and returns focus to the pill, whereas
+  outside click or focus loss closes it without forcing focus.
 
 Root `.composer`: `position: relative; z-index: 2` (sits above the recessed `.project-bar`
 tray), `width: min(var(--content-max), 100%)`, `margin: 0 auto`, `padding: 14px 14px 10px
@@ -935,8 +947,22 @@ component state on success. Enter submits; focus rings are `2px solid var(--acce
 the card padding shrinks; `prefers-reduced-motion` disables the entrance animation. Light theme
 only (the token set has no dark variant yet).
 
-With a provider, the composer `ModelPicker` is built from `provider_list_models` (label = model id,
-description `by <owner> · <n>k context`) and is enabled when the router lists two or more models.
+With a provider, router `/models` discovery extracts `contextLength` (first positive signed 64-bit
+integer `1..=i64::MAX` across `context_length`, `context_window`, `max_context_length`,
+`max_model_len`, and `input_token_limit`), and the composer `ModelPicker` is built from
+`provider_list_models` (label = model id, description `by <owner> · <formatted> context`) and is
+enabled when the router lists two or more models. `provider_login` persists `contextLength`
+alongside `model` in `desktop-provider.json` (`provider_logout` clears `apiKey`, `model`, and
+`contextLength`), so fresh chats immediately show the `ContextWindowMeter` pill (e.g. `200k
+context`) from `provider.contextLength` / `routerModels`. CLI `-c model_context_window` /
+`model_auto_compact_token_limit` `SessionFlags` apply only when pinned by
+`CODEX_DESKTOP_CONTEXT_WINDOW` (`contextFromEnv: true`), whereas normal unpinned router logins sync
+dynamically at boot / router model fetch and when selecting a model in `ModelPicker` via
+`provider_select_model` (persisting only for unpinned file-backed logins) plus `config/batchWrite`
+(`reloadUserConfig: true`, updating `model_context_window` and `model_auto_compact_token_limit`
+or clearing both overrides when `contextLength` is absent) alongside `thread/settings/update`,
+recalculating the context meter; `AccountPanel` **Log out** clears those overrides via
+`config/batchWrite` (`reloadUserConfig: false`) before `provider_logout`.
 
 ### 19. ApprovalStack
 

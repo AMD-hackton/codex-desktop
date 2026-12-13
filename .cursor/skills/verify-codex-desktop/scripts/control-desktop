@@ -705,7 +705,13 @@ class DaemonRuntime:
             self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": folder})
             return
 
-        if cmd in ("provider_status", "provider_list_models", "provider_login", "provider_logout"):
+        if cmd in (
+            "provider_status",
+            "provider_list_models",
+            "provider_login",
+            "provider_logout",
+            "provider_select_model",
+        ):
             # Network + curl can take seconds; keep the IPC pump responsive.
             threading.Thread(target=self._provider_invoke, args=(call_id, cmd, args), daemon=True).start()
             return

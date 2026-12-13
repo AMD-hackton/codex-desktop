@@ -3,7 +3,8 @@
 `control-desktop` re-implements the Rust commands in Python so the React app can be
 driven in headless Chrome. This module mirrors, line for line in behaviour:
 
-* `provider_status`, `provider_list_models`, `provider_login`, `provider_logout`
+* `provider_status`, `provider_list_models`, `provider_login`, `provider_logout`,
+  `provider_select_model`
 * the base-URL policy (https only; http only for loopback hosts)
 * the curl invocation: the key reaches `curl` through a config file on **stdin**
   (`-K -`), never through argv
@@ -100,6 +101,33 @@ def curl_quote(value: str) -> str:
     return "".join(out)
 
 
+_MAX_I64 = 2**63 - 1
+_CONTEXT_LENGTH_KEYS = (
+    "context_length",
+    "context_window",
+    "max_context_length",
+    "max_model_len",
+    "input_token_limit",
+)
+
+
+def _positive_context_window(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw <= _MAX_I64:
+        return raw
+    return None
+
+
+def _env_context_window() -> int | None:
+    raw = os.environ.get("CODEX_DESKTOP_CONTEXT_WINDOW", "").strip()
+    if not raw or "_" in raw or not raw.isascii():
+        return None
+    try:
+        raw_int = int(raw, 10)
+    except ValueError:
+        return None
+    return _positive_context_window(raw_int)
+
+
 def fetch_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
     """`GET {base}/models` through the system curl, key on stdin only."""
     base = validate_base_url(base_url)
@@ -141,12 +169,16 @@ def fetch_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
             continue
-        ctx = entry.get("context_length")
+        ctx = None
+        for key_name in _CONTEXT_LENGTH_KEYS:
+            ctx = _positive_context_window(entry.get(key_name))
+            if ctx is not None:
+                break
         models.append(
             {
                 "id": entry["id"].strip(),
                 "ownedBy": entry.get("owned_by") if isinstance(entry.get("owned_by"), str) else None,
-                "contextLength": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx >= 0 else None,
+                "contextLength": ctx,
             }
         )
     if not models:
@@ -190,40 +222,65 @@ class ProviderBridge:
                 "source": "environment",
                 "keyMasked": None,
                 "model": None,
+                "contextLength": None,
+                "contextFromEnv": False,
                 "name": None,
                 "keyFile": None,
             }
+        env_ctx = _env_context_window()
         data = self._read()
-        key = data.get("apiKey") if isinstance(data.get("apiKey"), str) else None
+        raw_key = data.get("apiKey")
+        key = raw_key.strip() if isinstance(raw_key, str) and bool(raw_key.strip()) else None
+        ctx = (
+            env_ctx if env_ctx is not None else _positive_context_window(data.get("contextLength"))
+        ) if key else None
         return {
             "baseUrl": data.get("baseUrl") or self.base_url,
             "loggedIn": bool(key),
             "source": "file" if key else "none",
             "keyMasked": mask_key(key) if key else None,
             "model": data.get("model") if key else None,
+            "contextLength": ctx,
+            "contextFromEnv": bool(key) and env_ctx is not None,
             "name": data.get("name"),
             "keyFile": str(self.path) if key else None,
         }
 
     def stored_key(self) -> str | None:
         key = self._read().get("apiKey") if self.gate else None
-        return key if isinstance(key, str) and key else None
+        return key.strip() if isinstance(key, str) and bool(key.strip()) else None
 
     def provider_summary(self) -> dict[str, Any] | None:
         """What `app_start` reports as `provider` (None for legacy/no provider)."""
-        if not self.gate or not self.stored_key():
+        key = self.stored_key()
+        if not self.gate or not key:
             return None
         data = self._read()
-        return {"id": data.get("provider") or "router", "name": data.get("name"), "model": data.get("model")}
+        env_ctx = _env_context_window()
+        file_ctx = _positive_context_window(data.get("contextLength"))
+        return {
+            "id": data.get("provider") or "router",
+            "name": data.get("name"),
+            "model": data.get("model"),
+            "contextLength": env_ctx if env_ctx is not None else file_ctx,
+            "contextFromEnv": bool(key) and env_ctx is not None,
+        }
 
     def engine_env(self) -> dict[str, str]:
         key = self.stored_key()
         if not key:
             return {}
+        data = self._read()
         env = {"CODEX_PROVIDER_API_KEY": key}
-        model = self._read().get("model")
+        model = data.get("model")
         if isinstance(model, str) and model:
             env["CODEX_FAKE_DEFAULT_MODEL"] = model  # stands in for `-c model=...`
+        env_ctx = _env_context_window()
+        if env_ctx is not None:
+            env["CODEX_FAKE_CONTEXT_WINDOW"] = str(env_ctx)
+            auto_limit = (env_ctx * 9) // 10
+            if auto_limit > 0:
+                env["CODEX_FAKE_AUTO_COMPACT_TOKEN_LIMIT"] = str(auto_limit)
         return env
 
     def handle(self, cmd: str, args: dict[str, Any]) -> Any:
@@ -242,6 +299,11 @@ class ProviderBridge:
                 models = fetch_models(base, key)
                 data = self._read()
                 data.update({"baseUrl": base, "apiKey": key, "model": models[0]["id"]})
+                ctx = _positive_context_window(models[0].get("contextLength"))
+                if ctx is not None:
+                    data["contextLength"] = ctx
+                else:
+                    data.pop("contextLength", None)
                 data.pop("envKey", None)
                 data.setdefault("provider", "router")
                 data.setdefault("name", "Mesosfer Router")
@@ -256,7 +318,39 @@ class ProviderBridge:
                 data = self._read()
                 data.pop("apiKey", None)
                 data.pop("model", None)
+                data.pop("contextLength", None)
                 if self.path.exists():
+                    self._write(data)
+                return self.status()
+            if cmd == "provider_select_model":
+                model = str(args.get("model") or "").strip()
+                if not model:
+                    raise BridgeError("invalid_input", "model is required")
+                if "\x00" in model:
+                    raise BridgeError("invalid_input", "model contains an invalid character")
+                ctx = _positive_context_window(args.get("contextLength"))
+                env_pinned = any(
+                    os.environ.get(k, "").strip()
+                    for k in (
+                        "CODEX_DESKTOP_BASE_URL",
+                        "CODEX_DESKTOP_API_KEY",
+                        "CODEX_DESKTOP_API_KEY_ENV",
+                        "CODEX_DESKTOP_MODEL",
+                        "CODEX_DESKTOP_CONTEXT_WINDOW",
+                    )
+                )
+                if (
+                    self.gate
+                    and self.stored_key()
+                    and not env_pinned
+                    and self.path.exists()
+                ):
+                    data = self._read()
+                    data["model"] = model
+                    if ctx is not None:
+                        data["contextLength"] = ctx
+                    else:
+                        data.pop("contextLength", None)
                     self._write(data)
                 return self.status()
         raise BridgeError("invalid_input", f"unknown provider command {cmd}")
