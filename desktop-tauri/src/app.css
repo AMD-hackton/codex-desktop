@@ -1,0 +1,151 @@
+/* ---------------------------------------------------------------------------
+   Shell layout only. Component styling lives next to each component; this file
+   owns the three-column frame (rail / sidebar / main) and the conversation
+   column that every transcript block shares.
+--------------------------------------------------------------------------- */
+
+.app-shell {
+  display: flex;
+  flex-direction: row;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.app-sidebar {
+  flex: 0 0 var(--sidebar-w);
+  width: var(--sidebar-w);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+}
+
+/* Column that owns the tab strip and the split panes; the inspector sits
+   beside it so the tab bar never spans the right panel. */
+.app-center {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-panes {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+}
+
+.app-chat {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.app-browser {
+  flex: 1 1 0;
+  min-width: 320px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.app-usage {
+  display: flex;
+  justify-content: center;
+  padding: 4px 24px 10px;
+}
+
+.app-composer-slot {
+  display: flex;
+  justify-content: center;
+  padding: 6px 24px 18px;
+  background: linear-gradient(to bottom, transparent 0%, var(--bg) 55%);
+}
+
+/* The scroll container is the pane; the column inside is what centres. */
+.transcript-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.transcript {
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 22px 24px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.transcript-entry {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.transcript-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 16vh 0 32px;
+  color: var(--text-muted);
+}
+
+.transcript-empty p {
+  margin: 0;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 1080px) {
+  /* The sidebar keeps its spec width; only the transcript gutters shrink. */
+  .transcript {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+}
+
+@media (max-width: 860px) {
+  .app-browser {
+    min-width: 260px;
+  }
+
+  .transcript {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .app-composer-slot,
+  .app-usage {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}

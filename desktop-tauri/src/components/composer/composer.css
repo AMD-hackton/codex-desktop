@@ -1,0 +1,177 @@
+/* ---------------------------------------------------------------------------
+   Composer — one floating rounded box: textarea on top, 32px toolbar below.
+
+   Scoped under `.composer`; every colour comes from tokens.css. The only
+   literal values are the ones the spec names explicitly (16px radius, the
+   disabled send fill, the translucent disabled arrow).
+--------------------------------------------------------------------------- */
+
+.composer-stack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  width: min(var(--content-max), 100%);
+  margin: 0 auto;
+  padding: 10px 12px 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  transition: border-color 120ms ease;
+}
+
+/* Focus brightens the whole frame rather than drawing a ring inside it. */
+.composer:focus-within {
+  border-color: var(--border-input);
+}
+
+.composer-textarea {
+  width: 100%;
+  min-height: 26px;
+  max-height: 200px;
+  padding: 2px 2px 8px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.5;
+  resize: none;
+  overflow-y: hidden;
+}
+
+.composer-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-textarea:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-width: 0;
+  margin-top: 4px;
+}
+
+/* In a narrow split pane the toolbar must shrink: the model label ellipsizes
+   before the fixed-size mic/send buttons are pushed outside the box. */
+.composer-toolbar > .model-picker {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Shared 28px round icon button: attach + mic. */
+.composer-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.composer-icon:hover:not(:disabled),
+.composer-icon:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.composer-icon:disabled {
+  color: var(--text-faint);
+}
+
+.composer-attach:disabled {
+  /* The reference's `+` reads as plain text, not a disabled control; the
+     title still says attachments are not wired. */
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+/* Fallback trigger shown when no PermissionPicker is supplied. */
+.composer-permission {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.composer-permission:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.composer-spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composer-mic {
+  color: var(--text-muted);
+}
+
+.composer-send {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--send);
+  color: #fff;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.composer-send svg {
+  display: block;
+}
+
+.composer-send:hover:not(:disabled) {
+  background: var(--send-hover);
+}
+
+.composer-send:disabled {
+  background: #4a3327;
+  color: rgba(255, 255, 255, 0.65);
+  cursor: default;
+}
+
+/* Stop keeps the same circle but on a neutral surface. */
+.composer-send-stop,
+.composer-send-stop:disabled {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.composer-send-stop:hover:not(:disabled) {
+  background: var(--bg-selected);
+}

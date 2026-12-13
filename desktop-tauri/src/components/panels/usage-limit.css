@@ -1,0 +1,123 @@
+/* "Out of usage" card that sits above the composer. Tokens only. */
+
+.usage-limit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(var(--content-max), 100%);
+  margin: 0 auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.usage-limit__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.usage-limit__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.usage-limit__icon svg {
+  display: block;
+}
+
+.usage-limit__title {
+  min-width: 0;
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.usage-limit__body {
+  max-width: 60ch;
+  margin: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.usage-limit__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.usage-limit__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.usage-limit__button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.usage-limit__button--ghost {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.usage-limit__button--ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.usage-limit__button--ghost:disabled {
+  border-color: var(--border);
+  color: var(--text-faint);
+}
+
+.usage-limit__button--primary {
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.usage-limit__button--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.usage-limit__button--primary:focus-visible {
+  outline-color: var(--accent-hover);
+}
+
+.usage-limit__button--primary:disabled {
+  background: var(--bg-hover);
+  color: var(--text-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usage-limit__button {
+    transition: none;
+  }
+}

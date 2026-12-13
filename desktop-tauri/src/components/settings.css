@@ -1,0 +1,378 @@
+/* Settings sheet — a native modal <dialog> restyled as a two-column surface.
+   Header owns the title + close; the body is a 168px tab rail plus a scrolling
+   content pane. SettingsTabs.tsx renders the rail and one panel per tab, so the
+   split is expressed with grid placement rather than extra wrappers. Every
+   colour comes from tokens.css. */
+
+/* --- Sheet --------------------------------------------------------------- */
+
+.settings-dialog {
+  width: min(720px, calc(100vw - 40px));
+  max-height: min(80vh, 720px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+/* The element keeps the UA's dialog display rules: visible only while open. */
+.settings-dialog:not([open]) {
+  display: none;
+}
+
+.settings-dialog[open] {
+  display: block;
+}
+
+.settings-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.settings-dialog .settings-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+/* --- Header -------------------------------------------------------------- */
+
+.settings-dialog .settings-header {
+  flex: 0 0 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-dialog .settings-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.settings-dialog .settings-close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.settings-dialog .settings-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.settings-dialog .settings-close:active {
+  background: var(--bg-active);
+}
+
+/* --- Two-column body ---------------------------------------------------- */
+
+.settings-dialog .settings-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+/* SettingsTabs emits the tablist and every panel as siblings; grid places the
+   rail in column one and the (only visible) panel in column two. */
+.settings-dialog .settings-tabs {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 168px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.settings-dialog .settings-tablist {
+  display: flex;
+  grid-column: 1;
+  grid-row: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: 8px;
+  background: transparent;
+  overflow-y: auto;
+}
+
+.settings-dialog .settings-tab {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.settings-dialog .settings-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.settings-dialog .settings-tab-active,
+.settings-dialog .settings-tab-active:hover {
+  background: var(--bg-selected);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.settings-dialog .settings-panel {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* `hidden` must beat the panel's own display rule. */
+.settings-dialog .settings-panel[hidden] {
+  display: none;
+}
+
+.settings-dialog .settings-panel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* --- Content typography ------------------------------------------------- */
+
+.settings-dialog .settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Prose stays readable; tables and grids use the full pane width. */
+.settings-dialog .settings-section > .muted {
+  max-width: 62ch;
+}
+
+.settings-dialog .settings-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.settings-dialog .muted {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.settings-dialog code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* --- Key/value grids ---------------------------------------------------- */
+
+.settings-dialog .settings-grid {
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.settings-dialog .settings-grid dt {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.settings-dialog .settings-grid dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* --- Permission profiles ------------------------------------------------ */
+
+.settings-dialog .profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-dialog .profile-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.settings-dialog .profile-item code {
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-dialog .profile-item .muted {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* --- Config table ------------------------------------------------------- */
+
+.settings-dialog .config-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  table-layout: fixed;
+}
+
+.settings-dialog .config-table thead th {
+  padding: 0 10px 6px;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.settings-dialog .config-table tbody th,
+.settings-dialog .config-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.settings-dialog .config-table tbody th {
+  width: 42%;
+  color: var(--text-secondary);
+}
+
+.settings-dialog .config-table tbody td {
+  color: var(--text);
+}
+
+.settings-dialog .config-table tbody tr:last-child th,
+.settings-dialog .config-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* --- Forms -------------------------------------------------------------- */
+
+/* The panel scrolls, so the pickers rendered inside Settings open downwards.
+   Upward popovers would be clipped by the scrolling ancestor. */
+.settings-dialog .model-picker__panel,
+.settings-dialog .permission-picker__popover {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+
+.settings-dialog .settings-panel input:not([type="checkbox"]):not([type="radio"]),
+.settings-dialog .settings-panel select {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+
+.settings-dialog .settings-panel input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.settings-dialog .settings-panel select:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+
+.settings-dialog .settings-panel ::placeholder {
+  color: var(--text-muted);
+}
+
+/* --- Errors ------------------------------------------------------------- */
+
+.settings-dialog .settings-error {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* --- Narrow windows ----------------------------------------------------- */
+
+@media (max-width: 620px) {
+  .settings-dialog .settings-tabs {
+    grid-template-columns: 128px minmax(0, 1fr);
+  }
+
+  .settings-dialog .settings-panel {
+    padding: 16px;
+  }
+}

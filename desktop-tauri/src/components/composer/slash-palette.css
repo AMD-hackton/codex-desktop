@@ -1,0 +1,89 @@
+/* ---------------------------------------------------------------------------
+   Slash command palette.
+
+   Flow-laid popover that sits directly above the composer input: same width as
+   the composer column, overlay surface, one hairline border and a soft drop
+   shadow. Rows are a three-column grid so the description always starts at the
+   same x, whether or not a command carries a category.
+--------------------------------------------------------------------------- */
+
+.slash-palette {
+  width: min(var(--content-max), 100%);
+  margin: 0 auto 6px;
+  padding: 4px;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-menu);
+  position: relative;
+  z-index: 20;
+  font-family: var(--font-ui);
+  color: var(--text);
+}
+
+.slash-palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 312px;
+  overflow-y: auto;
+}
+
+.slash-palette-item {
+  display: grid;
+  grid-template-columns: 140px 88px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  user-select: none;
+}
+
+.slash-palette-item:hover,
+.slash-palette-item.is-active {
+  background: var(--bg-selected);
+}
+
+.slash-palette-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.slash-palette-category {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.slash-palette-description {
+  grid-column: 3;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.slash-palette-empty {
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  cursor: default;
+  user-select: none;
+}

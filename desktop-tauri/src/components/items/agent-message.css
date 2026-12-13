@@ -1,0 +1,180 @@
+/* Agent message: 15px prose, a safe markdown subset, and a streaming caret. */
+.agent-message {
+  max-width: 100%;
+  padding: 2px 0;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  line-height: 1.68;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------------------- markdown */
+
+.agent-message .md > :first-child {
+  margin-top: 0;
+}
+
+.agent-message .md > :last-child {
+  margin-bottom: 0;
+}
+
+.agent-message .md p {
+  margin: 0 0 12px;
+}
+
+.agent-message .md h1,
+.agent-message .md h2,
+.agent-message .md h3 {
+  margin: 18px 0 10px;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.agent-message .md h1 {
+  font-size: 15.5px;
+}
+
+.agent-message .md h2,
+.agent-message .md h3 {
+  font-size: 15px;
+}
+
+.agent-message .md strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.agent-message .md em {
+  font-style: italic;
+}
+
+.agent-message .md a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.agent-message .md a:hover {
+  color: var(--accent-hover);
+}
+
+.agent-message .md code {
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.agent-message .md pre {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-inset);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+}
+
+.agent-message .md pre code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.agent-message .md ul,
+.agent-message .md ol {
+  margin: 0 0 12px;
+  padding-left: 22px;
+}
+
+.agent-message .md li {
+  margin: 0 0 4px;
+}
+
+/* Nested entries keep their own marker but step in. */
+.agent-message .md li[data-depth="1"] {
+  margin-left: 18px;
+}
+
+.agent-message .md li[data-depth="2"] {
+  margin-left: 36px;
+}
+
+.agent-message .md li[data-depth="3"] {
+  margin-left: 54px;
+}
+
+.agent-message .md li:last-child {
+  margin-bottom: 0;
+}
+
+.agent-message .md li::marker {
+  color: var(--text-muted);
+}
+
+.agent-message .md hr {
+  height: 0;
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------------------ citations */
+
+.agent-message__citation {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* ------------------------------------------------------- streaming caret */
+
+/* The caret attaches to the last rendered block so it sits inline with the
+   text that just arrived. `content` is ignored on the real <span>; it only
+   feeds the pseudo-elements below. */
+.agent-message__cursor,
+.agent-message--streaming .md > p:last-child::after,
+.agent-message--streaming .md > h1:last-child::after,
+.agent-message--streaming .md > h2:last-child::after,
+.agent-message--streaming .md > h3:last-child::after,
+.agent-message--streaming .md > ul:last-child > li:last-child::after,
+.agent-message--streaming .md > ol:last-child > li:last-child::after,
+.agent-message--streaming .md > pre:last-child::after,
+.agent-message--streaming .md > hr:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 16px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--text-muted);
+  animation: cursor-blink 1s step-end infinite;
+}
+
+@keyframes cursor-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-message__cursor,
+  .agent-message--streaming .md > p:last-child::after,
+  .agent-message--streaming .md > h1:last-child::after,
+  .agent-message--streaming .md > h2:last-child::after,
+  .agent-message--streaming .md > h3:last-child::after,
+  .agent-message--streaming .md > ul:last-child > li:last-child::after,
+  .agent-message--streaming .md > ol:last-child > li:last-child::after,
+  .agent-message--streaming .md > pre:last-child::after,
+  .agent-message--streaming .md > hr:last-child::after {
+    animation: none;
+  }
+}

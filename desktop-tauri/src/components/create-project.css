@@ -1,0 +1,286 @@
+/* Create project — a native modal <dialog> with a name field, the folders the
+   project spans, and the add-folder row from the reference. Scoped under
+   `.create-project`; colours come from tokens.css. */
+
+.create-project {
+  width: min(440px, calc(100vw - 40px));
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+.create-project:not([open]) {
+  display: none;
+}
+
+.create-project[open] {
+  display: block;
+}
+
+.create-project::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.create-project__shell {
+  display: flex;
+  flex-direction: column;
+}
+
+.create-project__header {
+  display: flex;
+  align-items: center;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.create-project__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.create-project__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+/* Name field: folder glyph inside a bordered input-like row. */
+.create-project__field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-inset);
+}
+
+.create-project__field:focus-within {
+  border-color: var(--border-input);
+}
+
+.create-project__field-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.create-project__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.create-project__input::placeholder {
+  color: var(--text-muted);
+}
+
+.create-project__section {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.create-project__folders {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.create-project__folder {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.create-project__folder-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.create-project__folder-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.create-project__folder-name,
+.create-project__folder-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.create-project__folder-name {
+  font-size: 13px;
+}
+
+.create-project__folder-path {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.create-project__folder-remove {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.create-project__folder-remove:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* Add-folder row: dashed chooser plus the primary "Add" button. */
+.create-project__add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.create-project__add {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.create-project__add:hover:not(:disabled) {
+  border-color: var(--border-input);
+  color: var(--text);
+}
+
+.create-project__add:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.create-project__add > svg {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.create-project__add-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.create-project__add-chevron {
+  flex: 0 0 auto;
+  opacity: 0.7;
+}
+
+.create-project__add-button {
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-selected);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.create-project__add-button:hover:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.create-project__add-button:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.create-project__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.create-project__cancel,
+.create-project__submit {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.create-project__cancel {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.create-project__cancel:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.create-project__submit {
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+}
+
+.create-project__submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.create-project__submit:disabled {
+  background: var(--bg-selected);
+  color: var(--text-faint);
+  cursor: default;
+}

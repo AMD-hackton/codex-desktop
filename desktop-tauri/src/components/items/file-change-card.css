@@ -1,0 +1,30 @@
+/* ---------------------------------------------------------------------------
+   File change card — path lines and per-file diffs inside the tool-row panel.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .file-change__diff {
+  margin-top: 6px;
+}
+
+.tool-row__detail .file-change__diff > summary {
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.tool-row__detail .file-change__pre {
+  margin-top: 4px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.tool-row__detail .file-change__path[data-kind="add"] {
+  color: var(--success);
+}
+
+.tool-row__detail .file-change__path[data-kind="delete"] {
+  color: var(--danger);
+}
+
+.tool-row__detail .file-change__path[data-kind="update"] {
+  color: var(--text-secondary);
+}

@@ -1,0 +1,54 @@
+/* ---------------------------------------------------------------------------
+   Collab agent card — per-agent status rows inside the shared tool-row panel.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .collab-agent__list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.tool-row__detail .collab-agent__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-row__detail .collab-agent__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-row__detail .collab-agent__status {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.tool-row__detail .collab-agent__status[data-status="completed"] {
+  color: var(--success);
+}
+
+.tool-row__detail .collab-agent__status[data-status="errored"],
+.tool-row__detail .collab-agent__status[data-status="notFound"] {
+  color: var(--danger);
+}
+
+.tool-row__detail .collab-agent__status[data-status="interrupted"],
+.tool-row__detail .collab-agent__status[data-status="shutdown"] {
+  color: var(--text-faint);
+}
+
+.tool-row__detail .collab-agent__message {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}

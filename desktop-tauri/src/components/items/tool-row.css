@@ -1,0 +1,160 @@
+/* Compact tool call row used across the transcript. Reads only from tokens. */
+
+.tool-row {
+  width: 100%;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+}
+
+.tool-row__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1;
+  text-align: left;
+}
+
+button.tool-row__head {
+  cursor: pointer;
+}
+
+button.tool-row__head:hover {
+  background: var(--bg-hover);
+}
+
+.tool-row__head--static {
+  cursor: default;
+}
+
+/* Sub-agent activity line: a touch smaller than a tool call. */
+.tool-row--small .tool-row__head {
+  font-size: 12.5px;
+}
+
+.tool-row__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.tool-row__icon svg {
+  display: block;
+}
+
+.tool-row__verb {
+  flex: none;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.tool-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-row__label--mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.tool-row__meta {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.tool-row__chevron {
+  flex: none;
+  color: var(--text-faint);
+  transition: transform 140ms ease;
+}
+
+.tool-row__chevron--open {
+  transform: rotate(90deg);
+}
+
+/* §7: a running row shimmers its text, not just its icon. */
+.tool-row--running .tool-row__icon,
+.tool-row--running .tool-row__verb,
+.tool-row--running .tool-row__label {
+  color: var(--text-muted);
+  animation: tool-row-pulse 1.4s ease-in-out infinite;
+}
+
+.tool-row--running .tool-row__meta {
+  color: var(--text-muted);
+}
+
+.tool-row--error .tool-row__icon,
+.tool-row--error .tool-row__meta {
+  color: var(--danger);
+}
+
+.tool-row__detail {
+  margin: 4px 0 6px 23px;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.tool-row__detail > :first-child {
+  margin-top: 0;
+}
+
+.tool-row__detail > :last-child {
+  margin-bottom: 0;
+}
+
+.tool-row__detail pre {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@keyframes tool-row-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-row--running .tool-row__icon {
+    animation: none;
+  }
+
+  .tool-row__chevron {
+    transition: none;
+  }
+}

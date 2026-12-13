@@ -1,0 +1,155 @@
+/* Document tab strip: 44px, rail-coloured, tabs that scroll horizontally with
+   no visible scrollbar. Every selector is scoped under .tab-bar. */
+
+.tab-bar {
+  display: flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  gap: 2px;
+  height: var(--tabbar-h);
+  padding: 0 8px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.tab-bar__tabs {
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.tab-bar__tabs::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.tab-bar__tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 240px;
+  min-width: 120px;
+  max-width: 240px;
+  height: 100%;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.tab-bar__tab:hover:not([data-active="true"]) {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.tab-bar__tab[data-active="true"] {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.tab-bar__select {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 4px 0 12px;
+  border: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1;
+  text-align: left;
+}
+
+.tab-bar__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-bar__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  margin-right: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease,
+    opacity 0.12s ease;
+}
+
+.tab-bar__close svg {
+  display: block;
+}
+
+.tab-bar__tab:hover .tab-bar__close,
+.tab-bar__tab:focus-within .tab-bar__close,
+.tab-bar__tab[data-active="true"] .tab-bar__close {
+  opacity: 1;
+  visibility: visible;
+}
+
+.tab-bar__close:hover {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+
+.tab-bar__tab[data-active="true"] .tab-bar__close:hover {
+  color: var(--text);
+}
+
+.tab-bar__new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.tab-bar__new:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.tab-bar__new:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}

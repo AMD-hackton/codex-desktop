@@ -1,0 +1,28 @@
+/* ---------------------------------------------------------------------------
+   MCP tool card — labelled JSON blocks inside the shared tool-row panel.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .mcp-tool__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tool-row__detail .mcp-tool__block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tool-row__detail .mcp-tool__label {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.tool-row__detail .mcp-tool__label--error {
+  color: var(--danger);
+}

@@ -1,0 +1,11 @@
+/* ---------------------------------------------------------------------------
+   Function-call output block — truncation note inside the tool-row panel.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .tool-output__note {
+  margin-top: 6px;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}

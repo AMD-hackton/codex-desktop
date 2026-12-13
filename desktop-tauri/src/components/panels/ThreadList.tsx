@@ -1,0 +1,960 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import { Icon } from "../icons";
+import type { Thread } from "../../lib/protocol/v2/Thread";
+import type { ProjectRef } from "../../lib/projects";
+import {
+  loadCollapsedProjects,
+  loadSortOldestFirst,
+  sameWorkspace,
+  saveCollapsedProjects,
+  saveSortOldestFirst,
+  workspaceKey,
+  workspaceName,
+} from "../../lib/workspaces";
+import { WorkspaceMenu, type WorkspaceMenuAnchor } from "./WorkspaceMenu";
+import "./thread-list.css";
+
+export interface ThreadListProps {
+  threads: Thread[];
+  activeThreadId: string | null;
+  loading?: boolean;
+  onSelect(id: string): void;
+  onNew(): void;
+  onRename?(id: string, name: string): void;
+  onArchive?(id: string): void;
+  onDelete?(id: string): void;
+  /** Workspace folders shown in the sidebar; threads are grouped by their cwd. */
+  workspaces?: string[];
+  /**
+   * Project identity per workspace key: user-created projects first, then the
+   * repository root resolved by Rust.
+   */
+  projectInfo?: Record<string, ProjectRef>;
+  /** Workspace new chats start in; highlighted in the list. */
+  activeWorkspace?: string | null;
+  /** Selects the workspace new chats go to. */
+  onActivateWorkspace?(path: string): void;
+  /** Starts a chat inside one workspace. */
+  onNewChatIn?(path: string): void;
+  /** Opens the native folder picker; wired by App. */
+  onBrowseWorkspace?(): void;
+  /** Opens the "Create project" dialog from the header's `+`. */
+  onNewProject?(): void;
+}
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+const MENU_WIDTH = 160;
+const MENU_ITEM_HEIGHT = 30;
+const MENU_ITEM_GAP = 1;
+const MENU_PADDING = 8;
+
+function relativeTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
+  const elapsed = Math.max(0, Date.now() - seconds * 1000);
+  if (elapsed < MINUTE) return "just now";
+  if (elapsed < HOUR) return `${Math.floor(elapsed / MINUTE)}m ago`;
+  if (elapsed < DAY) return `${Math.floor(elapsed / HOUR)}h ago`;
+  if (elapsed < 7 * DAY) return `${Math.floor(elapsed / DAY)}d ago`;
+
+  const date = new Date(seconds * 1000);
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const month = date.toLocaleString(undefined, { month: "short" });
+  return sameYear
+    ? `${month} ${date.getDate()}`
+    : `${month} ${date.getDate()}, ${date.getFullYear()}`;
+}
+
+function shortCwd(path: string): string {
+  const separator = path.includes("\\") ? "\\" : "/";
+  const segments = path.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) return path;
+  if (segments.length <= 3) {
+    const keepRoot = segments.length === 1 && /[\\/]$/.test(path);
+    return segments.join(separator) + (keepRoot ? separator : "");
+  }
+  const lead = path.startsWith("/") ? "…/" : "…\\";
+  return `${lead}${segments.slice(-3).join(separator)}`;
+}
+
+function firstLine(text: string | null | undefined): string {
+  const value = typeof text === "string" ? text : "";
+  const line = value.trim().split(/\r?\n/, 1)[0] ?? "";
+  return line.length > 140 ? `${line.slice(0, 140)}…` : line;
+}
+
+function titleOf(thread: Thread): string {
+  const name = thread.name?.trim();
+  if (name) return name;
+  return firstLine(thread.preview) || "Untitled thread";
+}
+
+function lastActivityOf(thread: Thread): number {
+  const candidates = [thread.recencyAt, thread.updatedAt, thread.createdAt];
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  }
+  return 0;
+}
+
+/** Secondary row metadata: kept from the previous list, shown as a tooltip. */
+function metaOf(thread: Thread): string {
+  const cwd = typeof thread.cwd === "string" && thread.cwd ? shortCwd(thread.cwd) : "";
+  const time = relativeTime(lastActivityOf(thread));
+  return [cwd, time].filter(Boolean).join(" · ");
+}
+
+type RowMenu = {
+  threadId: string;
+  top: number;
+  left: number;
+};
+
+/** One workspace row: a folder plus the chats that ran in it. */
+type WorkspaceGroup = {
+  path: string;
+  label: string;
+  threads: Thread[];
+};
+
+/**
+ * One project section: a repository and every workspace folder inside it. A
+ * folder outside any repository is its own project, so nothing is dropped.
+ */
+type ProjectGroup = {
+  /** Comparison key: the project root, or "" for threads without a cwd. */
+  key: string;
+  path: string;
+  label: string;
+  workspaces: WorkspaceGroup[];
+};
+
+export function ThreadList({
+  threads,
+  activeThreadId,
+  loading = false,
+  onSelect,
+  onNew,
+  onRename,
+  onArchive,
+  onDelete,
+  workspaces = [],
+  projectInfo = {},
+  activeWorkspace = null,
+  onActivateWorkspace,
+  onNewChatIn,
+  onBrowseWorkspace,
+  onNewProject,
+}: ThreadListProps) {
+  const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [menu, setMenu] = useState<RowMenu | null>(null);
+  const [focusRowId, setFocusRowId] = useState<string | null>(null);
+  const [wsAnchor, setWsAnchor] = useState<WorkspaceMenuAnchor | null>(null);
+  const [sortOpen, setSortOpen] = useState(false);
+  // Chat order: newest first by default, oldest first when the user asked.
+  const [oldestFirst, setOldestFirst] = useState(loadSortOldestFirst);
+  // Folded projects; the keys are normalised so a project stays folded after a
+  // restart and regardless of the path spelling the engine reports.
+  const [collapsed, setCollapsed] = useState<Set<string>>(
+    () => new Set(loadCollapsedProjects()),
+  );
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const sortRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const newChatRef = useRef<HTMLButtonElement | null>(null);
+  // Both the header label and the "Projects" row open the same menu, so the
+  // element to hand focus back to is whichever one was clicked last.
+  const wsReturnRef = useRef<HTMLElement | null>(null);
+
+  const needle = query.trim().toLowerCase();
+  // The engine has no project entity: a thread only records its `cwd`. The
+  // sidebar groups that folder under a project: a user-created project when one
+  // claims the folder, otherwise the nearest repository root (Rust
+  // `workspace_projects`). Either way `repo/app` and `repo/server` can share one
+  // project row while each folder keeps its own workspace row, and
+  // known-but-empty folders still get a row — that is how a freshly opened
+  // folder appears before its first chat.
+  const projects = useMemo(() => {
+    const projectByKey = new Map<string, ProjectGroup>();
+    const workspaceByKey = new Map<string, WorkspaceGroup>();
+
+    const projectFor = (ref: ProjectRef): ProjectGroup => {
+      const key = ref.key || "";
+      let project = projectByKey.get(key);
+      if (!project) {
+        project = {
+          key,
+          path: ref.path,
+          label: ref.label || "No workspace",
+          workspaces: [],
+        };
+        projectByKey.set(key, project);
+      }
+      return project;
+    };
+
+    // Same fallback as App: a folder with no resolved root is its own project.
+    const refFor = (path: string): ProjectRef => {
+      const key = path ? workspaceKey(path) : "";
+      return (
+        (key && projectInfo[key]) || {
+          key,
+          label: path ? workspaceName(path) || path : "No workspace",
+          path,
+        }
+      );
+    };
+
+    const workspaceFor = (path: string): WorkspaceGroup => {
+      const key = path ? workspaceKey(path) : "";
+      let workspace = workspaceByKey.get(key);
+      if (!workspace) {
+        workspace = {
+          path,
+          label: path ? workspaceName(path) || path : "No workspace",
+          threads: [],
+        };
+        workspaceByKey.set(key, workspace);
+        projectFor(refFor(path)).workspaces.push(workspace);
+      }
+      return workspace;
+    };
+
+    for (const path of workspaces) {
+      if (typeof path === "string" && path.trim()) workspaceFor(path);
+    }
+    for (const thread of threads) {
+      const path = typeof thread.cwd === "string" ? thread.cwd : "";
+      workspaceFor(path).threads.push(thread);
+    }
+
+    const newestOf = (workspace: WorkspaceGroup) =>
+      workspace.threads.reduce((max, thread) => Math.max(max, lastActivityOf(thread)), 0);
+    const newest = (project: ProjectGroup) =>
+      project.workspaces.reduce((max, workspace) => Math.max(max, newestOf(workspace)), 0);
+    const activeProjectKey = activeWorkspace
+      ? refFor(activeWorkspace).key
+      : "";
+
+    const list = [...projectByKey.values()];
+    const dir = oldestFirst ? -1 : 1;
+    for (const project of list) {
+      for (const workspace of project.workspaces) {
+        workspace.threads.sort((a, b) => dir * (lastActivityOf(b) - lastActivityOf(a)));
+      }
+      // Inside a project the active workspace stays first (it is where New chat
+      // lands and may have no chats yet), then the most recently used ones.
+      project.workspaces.sort((a, b) => {
+        const activeA = sameWorkspace(a.path, activeWorkspace) ? 1 : 0;
+        const activeB = sameWorkspace(b.path, activeWorkspace) ? 1 : 0;
+        if (activeA !== activeB) return activeB - activeA;
+        const delta = dir * (newestOf(b) - newestOf(a));
+        return delta !== 0 ? delta : a.label.localeCompare(b.label);
+      });
+    }
+    list.sort((a, b) => {
+      const activeA = activeProjectKey && a.key === activeProjectKey ? 1 : 0;
+      const activeB = activeProjectKey && b.key === activeProjectKey ? 1 : 0;
+      if (activeA !== activeB) return activeB - activeA;
+      const delta = dir * (newest(b) - newest(a));
+      return delta !== 0 ? delta : a.label.localeCompare(b.label);
+    });
+    return list;
+  }, [threads, workspaces, projectInfo, activeWorkspace, oldestFirst]);
+
+  // A search matches a project (all of its workspaces are kept), a workspace
+  // (all of its chats are kept) or a chat. Empty branches are not results.
+  const projectsShown = useMemo(() => {
+    if (!needle) return projects;
+    const matches = (text: string) => text.toLowerCase().includes(needle);
+    return projects
+      .map((project) => {
+        if (matches(project.label) || matches(project.path)) return project;
+        const workspaces = project.workspaces
+          .map((workspace) => {
+            if (matches(workspace.label) || matches(workspace.path)) return workspace;
+            return {
+              ...workspace,
+              threads: workspace.threads.filter((thread) =>
+                `${thread.name ?? ""}\n${thread.preview ?? ""}`.toLowerCase().includes(needle),
+              ),
+            };
+          })
+          .filter((workspace) => workspace.threads.length > 0);
+        return { ...project, workspaces };
+      })
+      .filter((project) => project.workspaces.length > 0);
+  }, [projects, needle]);
+
+  const visible = useMemo(
+    () =>
+      projectsShown.flatMap((project) =>
+        project.workspaces.flatMap((workspace) => workspace.threads),
+      ),
+    [projectsShown],
+  );
+
+  const toggleProject = (key: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      saveCollapsedProjects([...next]);
+      return next;
+    });
+  };
+
+  const canRename = Boolean(onRename);
+  const canArchive = Boolean(onArchive);
+  const canDelete = Boolean(onDelete);
+  const hasRowMenu = canRename || canArchive || canDelete;
+
+  const menuThread = menu
+    ? (threads.find((thread) => thread.id === menu.threadId) ?? null)
+    : null;
+
+  useEffect(() => {
+    if (!menu) return;
+    if (!threads.some((thread) => thread.id === menu.threadId)) setMenu(null);
+  }, [menu, threads]);
+
+  useEffect(() => {
+    if (!menu) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [menu]);
+
+  useEffect(() => {
+    if (!menu) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (menuRef.current?.contains(target)) return;
+      if (triggerRef.current?.contains(target)) return;
+      setMenu(null);
+      // The browser focuses the clicked control after pointerdown; only step in
+      // when the click landed on something that cannot hold focus, so a
+      // keyboard user is not dropped on <body>.
+      const element = target instanceof Element ? target : null;
+      if (!element?.closest("button, a[href], input, select, textarea, [tabindex]")) {
+        triggerRef.current?.focus();
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setMenu(null);
+      triggerRef.current?.focus();
+    };
+    const handleViewportChange = () => setMenu(null);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleEscape, true);
+    window.addEventListener("resize", handleViewportChange);
+    window.addEventListener("scroll", handleViewportChange, true);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleEscape, true);
+      window.removeEventListener("resize", handleViewportChange);
+      window.removeEventListener("scroll", handleViewportChange, true);
+    };
+  }, [menu]);
+
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen]);
+
+  // The sort menu hangs off the header, so a pointer anywhere else closes it.
+  useEffect(() => {
+    if (!sortOpen) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (sortRef.current?.contains(target)) return;
+      setSortOpen(false);
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setSortOpen(false);
+    };
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleEscape, true);
+    };
+  }, [sortOpen]);
+
+  const chooseSort = (oldest: boolean) => {
+    setSortOpen(false);
+    setOldestFirst(oldest);
+    saveSortOldestFirst(oldest);
+  };
+
+  useEffect(() => {
+    if (!focusRowId) return;
+    rowRefs.current.get(focusRowId)?.focus();
+    setFocusRowId(null);
+  }, [focusRowId]);
+
+  const startRename = (thread: Thread) => {
+    setMenu(null);
+    setRenamingId(thread.id);
+    setDraftName(thread.name?.trim() || firstLine(thread.preview));
+  };
+
+  const cancelRename = () => {
+    setRenamingId(null);
+    setDraftName("");
+  };
+
+  const commitRename = (id: string, currentName?: string | null) => {
+    const name = draftName.trim();
+    if (!name) return; // keep the editor open rather than silently dropping input
+    if (name !== (currentName ?? "").trim()) onRename?.(id, name);
+    cancelRename();
+    setFocusRowId(id);
+  };
+
+  const closeMenu = (restoreFocus: boolean) => {
+    setMenu(null);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+
+  const openRowMenu = (thread: Thread, trigger: HTMLButtonElement) => {
+    const actionCount = (canRename ? 1 : 0) + (canArchive ? 1 : 0) + (canDelete ? 1 : 0);
+    if (actionCount === 0) return;
+    setWsAnchor(null);
+    triggerRef.current = trigger;
+    const rect = trigger.getBoundingClientRect();
+    const height =
+      actionCount * MENU_ITEM_HEIGHT + (actionCount - 1) * MENU_ITEM_GAP + MENU_PADDING;
+    const below = rect.bottom + 4;
+    const top =
+      below + height > window.innerHeight - 8
+        ? Math.max(8, rect.top - height - 4)
+        : below;
+    const left = Math.max(8, Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - 8));
+    setMenu({ threadId: thread.id, top, left });
+  };
+
+  const runMenuAction = (action: () => void) => {
+    setMenu(null);
+    action();
+  };
+
+  /**
+   * Archive/delete remove the row under the menu, so focus has to be handed to
+   * a surviving neighbour (or the "New chat" row) after the action commits.
+   */
+  const runRowRemoval = (id: string, action: () => void) => {
+    const index = visible.findIndex((thread) => thread.id === id);
+    const neighbour =
+      index >= 0 ? (visible[index + 1] ?? visible[index - 1] ?? null) : null;
+    if (neighbour) setFocusRowId(neighbour.id);
+    else newChatRef.current?.focus();
+    runMenuAction(action);
+  };
+
+  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+    );
+    if (items.length === 0) return;
+    const current = items.findIndex((item) => item === document.activeElement);
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (current < 0) {
+        items[event.key === "ArrowUp" ? items.length - 1 : 0]?.focus();
+        return;
+      }
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + delta + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      // Move focus back to the trigger before the row unmounts, then let the
+      // browser continue the Tab move from there.
+      closeMenu(true);
+    }
+  };
+
+  const toggleSearch = () => {
+    if (searchOpen) {
+      setSearchOpen(false);
+      setQuery("");
+      headerRef.current?.focus();
+      return;
+    }
+    setSearchOpen(true);
+  };
+
+  const canOpenWorkspaceMenu = Boolean(onActivateWorkspace);
+
+  const toggleWorkspaceMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!canOpenWorkspaceMenu) return;
+    if (wsAnchor) {
+      setWsAnchor(null);
+      return;
+    }
+    const trigger = event.currentTarget;
+    const rect = trigger.getBoundingClientRect();
+    wsReturnRef.current = trigger;
+    setMenu(null); // one popover at a time
+    setWsAnchor({
+      top: rect.bottom + 4,
+      // Flipping above needs the trigger's top edge, not its bottom.
+      bottom: rect.top - 4,
+      left: rect.left,
+      width: rect.width,
+    });
+  };
+
+  const closeWorkspaceMenu = (restoreFocus: boolean) => {
+    setWsAnchor(null);
+    if (restoreFocus) wsReturnRef.current?.focus();
+  };
+
+  const pickWorkspace = (path: string) => {
+    setWsAnchor(null);
+    onActivateWorkspace?.(path);
+  };
+
+  const browseWorkspace = () => {
+    setWsAnchor(null);
+    onBrowseWorkspace?.();
+  };
+
+  return (
+    <div className="thread-list">
+      <div className="thread-list-header">
+        <button
+          type="button"
+          className="thread-list-workspace"
+          onClick={toggleWorkspaceMenu}
+          aria-haspopup="menu"
+          aria-expanded={wsAnchor !== null}
+          aria-controls={wsAnchor ? "thread-list-workspace-menu" : undefined}
+          aria-label={activeWorkspace ? `Workspace: ${activeWorkspace}` : "Workspace"}
+          title={
+            canOpenWorkspaceMenu
+              ? activeWorkspace || "Choose the project new chats start in"
+              : "Workspace"
+          }
+          disabled={!canOpenWorkspaceMenu}
+        >
+          <span className="thread-list-workspace-name">Projects</span>
+          <Icon name="chevron-down" size={14} />
+        </button>
+        <div className="thread-list-header-actions">
+          <button
+            type="button"
+            className="thread-list-icon-button"
+            ref={headerRef}
+            onClick={() => setSortOpen((open) => !open)}
+            aria-haspopup="menu"
+            aria-expanded={sortOpen}
+            aria-label="Sort chats"
+            title="Sort chats"
+          >
+            <Icon name="sliders" size={16} />
+          </button>
+          <button
+            type="button"
+            className="thread-list-icon-button"
+            onClick={onNewProject}
+            disabled={!onNewProject}
+            aria-label="New project"
+            title="New project"
+          >
+            <Icon name="plus" size={16} />
+          </button>
+        </div>
+
+        {sortOpen && (
+          <div ref={sortRef} className="thread-list-sort" role="menu" aria-label="Sort chats">
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-list-menu-item"
+              onClick={() => {
+                setSortOpen(false);
+                toggleSearch();
+              }}
+            >
+              Search chats…
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!oldestFirst}
+              className="thread-list-menu-item"
+              onClick={() => chooseSort(false)}
+            >
+              Newest first
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={oldestFirst}
+              className="thread-list-menu-item"
+              onClick={() => chooseSort(true)}
+            >
+              Oldest first
+            </button>
+          </div>
+        )}
+      </div>
+
+      {searchOpen && (
+        <div className="thread-list-search">
+          <Icon name="search" size={14} />
+          <input
+            type="text"
+            ref={searchInputRef}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search threads…"
+            aria-label="Search threads by name or preview"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.preventDefault();
+              setQuery("");
+              setSearchOpen(false);
+              headerRef.current?.focus();
+            }}
+          />
+          {query.length > 0 && (
+            <button
+              type="button"
+              className="thread-list-search-clear"
+              onClick={() => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              }}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              <Icon name="x" size={12} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="thread-list-nav">
+        <button
+          type="button"
+          className="thread-list-nav-row"
+          ref={newChatRef}
+          onClick={() => {
+            cancelRename();
+            setMenu(null);
+            onNew();
+          }}
+        >
+          <Icon name="new-chat" size={16} />
+          <span className="thread-list-nav-label">New chat</span>
+        </button>
+      </div>
+
+      <div className="thread-list-scroll">
+        {loading && (
+          <div className="thread-list-empty" role="status">
+            Loading threads…
+          </div>
+        )}
+
+        {!loading && needle && projectsShown.length === 0 && (
+          <div className="thread-list-empty" role="status">
+            No chats match “{query.trim()}”.
+          </div>
+        )}
+
+        {!loading && !needle && projectsShown.length === 0 && (
+          <div className="thread-list-empty" role="status">
+            No chats yet. Start a new one.
+          </div>
+        )}
+
+        {projectsShown.length > 0 && (
+          <ul className="thread-list-groups" aria-label="Chats by project">
+            {projectsShown.map((project) => {
+              // Searching expands whatever the user folded, so a matching chat
+              // can never hide behind a collapsed project.
+              const projectCollapsed = !needle && collapsed.has(project.key);
+              // One folder per project is the common case, and a workspace row
+              // for the only destination just adds a layer. Such chats hang
+              // straight under the project row, whose `+` starts a chat there.
+              const soleWorkspace =
+                project.workspaces.length === 1 ? project.workspaces[0] : undefined;
+              const projectTitle =
+                (soleWorkspace?.path || project.path) || "Threads without a workspace";
+
+              return (
+                <li key={project.key || "no-project"} className="thread-list-project">
+                  <div className="thread-list-project-row">
+                    <button
+                      type="button"
+                      className="thread-list-project-button"
+                      onClick={() => toggleProject(project.key)}
+                      aria-expanded={!projectCollapsed}
+                      title={projectTitle}
+                    >
+                      <Icon
+                        name={projectCollapsed ? "chevron-right" : "chevron-down"}
+                        size={13}
+                      />
+                      <span className="thread-list-project-name">{project.label}</span>
+                    </button>
+                    {soleWorkspace?.path && onNewChatIn && (
+                      <button
+                        type="button"
+                        className="thread-list-workspace-new"
+                        onClick={() => onNewChatIn(soleWorkspace.path)}
+                        aria-label={`New chat in ${soleWorkspace.label}`}
+                        title={`New chat in ${soleWorkspace.label}`}
+                      >
+                        <Icon name="new-chat" size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  {!projectCollapsed && (
+                    <ul className="thread-list-workspaces">
+                      {project.workspaces.map((workspace) => {
+                        const workspaceActive = sameWorkspace(
+                          workspace.path,
+                          activeWorkspace,
+                        );
+                        const workspaceTitle =
+                          workspace.path || "Threads without a workspace";
+
+                        return (
+                          <li
+                            key={workspace.path || "no-workspace"}
+                            className="thread-list-workspace-group"
+                          >
+                            {!soleWorkspace && (
+                              <div
+                                className={[
+                                  "thread-list-workspace-row",
+                                  workspaceActive ? "is-active" : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" ")}
+                              >
+                                {workspace.path && onActivateWorkspace ? (
+                                  <button
+                                    type="button"
+                                    className="thread-list-workspace-button"
+                                    onClick={() => onActivateWorkspace(workspace.path)}
+                                    aria-current={workspaceActive ? "true" : undefined}
+                                    title={`New chats start in ${workspaceTitle}`}
+                                  >
+                                    <Icon name="folder" size={15} />
+                                    <span className="thread-list-workspace-label">
+                                      {workspace.label}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="thread-list-workspace-button"
+                                    title={workspaceTitle}
+                                  >
+                                    <Icon name="folder" size={15} />
+                                    <span className="thread-list-workspace-label">
+                                      {workspace.label}
+                                    </span>
+                                  </span>
+                                )}
+
+                                {workspace.path && onNewChatIn && (
+                                  <button
+                                    type="button"
+                                    className="thread-list-workspace-new"
+                                    onClick={() => onNewChatIn(workspace.path)}
+                                    aria-label={`New chat in ${workspace.label}`}
+                                    title={`New chat in ${workspace.label}`}
+                                  >
+                                    <Icon name="new-chat" size={14} />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {workspace.threads.length > 0 && (
+                              <ul className="thread-list-items">
+                                {workspace.threads.map((thread) => {
+                                  const title = titleOf(thread);
+                                  const active = thread.id === activeThreadId;
+                                  const renaming = thread.id === renamingId;
+                                  const meta = metaOf(thread);
+                                  const menuOpen = menu?.threadId === thread.id;
+
+                                  return (
+                                    <li
+                                      key={thread.id}
+                                      className={[
+                                        "thread-list-row",
+                                        active ? "is-active" : "",
+                                        menuOpen ? "is-menu-open" : "",
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" ")}
+                                    >
+                                      {renaming ? (
+                                        <form
+                                          className="thread-list-rename"
+                                          onSubmit={(event) => {
+                                            event.preventDefault();
+                                            commitRename(thread.id, thread.name);
+                                          }}
+                                        >
+                                          <input
+                                            className="thread-list-rename-input"
+                                            autoFocus
+                                            value={draftName}
+                                            onChange={(event) => setDraftName(event.target.value)}
+                                            onKeyDown={(event) => {
+                                              if (event.key !== "Escape") return;
+                                              event.preventDefault();
+                                              cancelRename();
+                                              setFocusRowId(thread.id);
+                                            }}
+                                            onBlur={cancelRename}
+                                            aria-label={`Rename thread ${title}`}
+                                          />
+                                        </form>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            className="thread-list-select"
+                                            ref={(node) => {
+                                              if (node) rowRefs.current.set(thread.id, node);
+                                              else rowRefs.current.delete(thread.id);
+                                            }}
+                                            onClick={() => {
+                                              setMenu(null);
+                                              onSelect(thread.id);
+                                            }}
+                                            aria-current={active ? "true" : undefined}
+                                            title={meta ? `${title}\n${meta}` : title}
+                                          >
+                                            <span className="thread-list-row-title">{title}</span>
+                                          </button>
+
+                                          {hasRowMenu && (
+                                            <button
+                                              type="button"
+                                              className="thread-list-row-menu-button"
+                                              onClick={(event) => {
+                                                if (menuOpen) {
+                                                  closeMenu(true);
+                                                  return;
+                                                }
+                                                openRowMenu(thread, event.currentTarget);
+                                              }}
+                                              aria-haspopup="menu"
+                                              aria-expanded={menuOpen}
+                                              aria-label={`Thread options for ${title}`}
+                                              title="Thread options"
+                                            >
+                                              <Icon name="more" size={16} />
+                                            </button>
+                                          )}
+                                        </>
+                                      )}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {menuThread && menu && (
+        <div
+          ref={menuRef}
+          className="thread-list-menu"
+          role="menu"
+          aria-label={`Actions for ${titleOf(menuThread)}`}
+          style={{ top: menu.top, left: menu.left }}
+          onKeyDown={handleMenuKeyDown}
+        >
+          {onRename && (
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-list-menu-item"
+              onClick={() => runMenuAction(() => startRename(menuThread))}
+            >
+              Rename
+            </button>
+          )}
+          {onArchive && (
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-list-menu-item"
+              onClick={() => runRowRemoval(menuThread.id, () => onArchive(menuThread.id))}
+            >
+              Archive
+            </button>
+          )}
+          {onDelete && (
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-list-menu-item is-danger"
+              onClick={() => runRowRemoval(menuThread.id, () => onDelete(menuThread.id))}
+            >
+              Delete
+            </button>
+          )}
+        </div>
+      )}
+
+      {wsAnchor && (
+        <WorkspaceMenu
+          anchor={wsAnchor}
+          trigger={wsReturnRef.current}
+          workspaces={workspaces}
+          activePath={activeWorkspace}
+          onPick={pickWorkspace}
+          onBrowse={browseWorkspace}
+          onDismiss={closeWorkspaceMenu}
+        />
+      )}
+    </div>
+  );
+}

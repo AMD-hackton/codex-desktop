@@ -1,0 +1,30 @@
+/* ---------------------------------------------------------------------------
+   Web search card — result rows rendered inside the shared tool-row panel.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .web-search__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--font-ui);
+}
+
+.tool-row__detail .web-search__result {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tool-row__detail .web-search__title {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.tool-row__detail .web-search__url {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}

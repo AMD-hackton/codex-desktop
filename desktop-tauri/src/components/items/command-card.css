@@ -1,0 +1,22 @@
+/* ---------------------------------------------------------------------------
+   Command card — the three extra blocks a `Ran <command>` panel needs on top
+   of the shared .tool-row__detail panel.
+   Scoped under .tool-row__detail so nothing leaks.
+--------------------------------------------------------------------------- */
+
+.tool-row__detail .command-card__cwd {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-row__detail .command-card__output {
+  margin-top: 8px;
+}
+
+.tool-row__detail .command-card__note {
+  margin-top: 6px;
+  color: var(--text-muted);
+}

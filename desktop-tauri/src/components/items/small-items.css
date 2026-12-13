@@ -1,0 +1,130 @@
+/* ---------------------------------------------------------------------------
+   Small transcript items. Each one is a single line of text in the stream —
+   no card chrome, no borders except the rules the spec asks for.
+--------------------------------------------------------------------------- */
+
+.sleep-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 20px;
+  padding: 0 6px;
+  color: var(--text-faint);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.sleep-row > svg {
+  flex: none;
+  display: block;
+}
+
+.sleep-row__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hook-prompt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  padding: 0 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.hook-prompt > svg {
+  flex: none;
+  display: block;
+  color: var(--text-muted);
+}
+
+.hook-prompt__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.review-banner > svg {
+  flex: none;
+  display: block;
+  color: var(--text-muted);
+}
+
+.review-banner__label {
+  flex: none;
+  white-space: nowrap;
+}
+
+.review-banner__review {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compaction-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0;
+  color: var(--text-faint);
+  font-size: 11.5px;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.compaction-divider__rule {
+  flex: 1 1 0;
+  min-width: 12px;
+  height: 1px;
+  background: var(--border);
+}
+
+.compaction-divider__label {
+  flex: none;
+  white-space: nowrap;
+}
+
+.unknown-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 20px;
+  padding: 0 6px;
+  color: var(--text-faint);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.unknown-item > svg {
+  flex: none;
+  display: block;
+}
+
+.unknown-item__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

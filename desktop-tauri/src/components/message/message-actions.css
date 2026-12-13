@@ -1,0 +1,59 @@
+/* Quiet icon actions under a finished agent answer. Tokens only. */
+.message-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 6px;
+}
+
+.message-actions__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.message-actions__button svg {
+  display: block;
+}
+
+.message-actions__button:hover:not([aria-disabled="true"]) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.message-actions__button:active:not([aria-disabled="true"]) {
+  background: var(--bg-active);
+}
+
+.message-actions__button[aria-disabled="true"] {
+  cursor: default;
+}
+
+.message-actions__button[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+
+.message-actions__button[aria-pressed="true"]:hover {
+  background: var(--bg-selected);
+}
+
+.message-actions__button--copied {
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-actions__button {
+    transition: none;
+  }
+}
