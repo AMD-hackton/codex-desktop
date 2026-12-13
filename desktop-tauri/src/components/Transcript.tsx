@@ -100,7 +100,11 @@ function lastAgentMessageIds(items: UiItem[]): Set<string> {
   return new Set([...lastByTurn.values()].map((item) => item.id));
 }
 
-export function Transcript() {
+export function Transcript({
+  workspaceName = null,
+}: {
+  workspaceName?: string | null;
+} = {}) {
   // The revision changes on every streamed chunk, so the layout effect below
   // follows text appended to an existing item, not just new items.
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -125,6 +129,8 @@ export function Transcript() {
   }, [revision]);
 
   const running = store.turnStatus === "inProgress";
+  const isEmpty = store.items.length === 0 && store.connection === "ready";
+  const projectLabel = workspaceName?.trim() || null;
 
   // The "Worked for …" header counts up while a turn is in flight, but streamed
   // deltas can pause for seconds; a 1s tick keeps the label honest without
@@ -145,11 +151,22 @@ export function Transcript() {
         stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
       }}
     >
-      <div className="transcript">
-        {store.items.length === 0 && store.connection === "ready" && (
+      <div className={isEmpty ? "transcript transcript--empty" : "transcript"}>
+        {isEmpty && (
           <div className="transcript-empty">
-            <CodexMark size={34} />
-            <p>What should we build?</p>
+            <div className="transcript-empty__mark" aria-hidden="true">
+              <CodexMark size={48} />
+            </div>
+            <h2 className="transcript-empty__heading">
+              {projectLabel ? (
+                <>
+                  What should we work on in{" "}
+                  <span className="transcript-empty__project">{projectLabel}</span>?
+                </>
+              ) : (
+                "What should we work on?"
+              )}
+            </h2>
           </div>
         )}
 

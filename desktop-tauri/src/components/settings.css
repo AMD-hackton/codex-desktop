@@ -11,8 +11,8 @@
   max-height: min(80vh, 720px);
   margin: auto;
   padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  border-radius: 16px;
   background: var(--bg-elevated);
   color: var(--text);
   box-shadow: var(--shadow-dialog);
@@ -26,17 +26,20 @@
 }
 
 .settings-dialog[open] {
-  display: block;
+  display: flex;
+  flex-direction: column;
 }
 
 .settings-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--bg-backdrop);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
 }
 
 .settings-dialog .settings-shell {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  height: 100%;
   min-height: 0;
 }
 
@@ -92,7 +95,7 @@
 
 .settings-dialog .settings-body {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
 }
 
@@ -100,7 +103,7 @@
    rail in column one and the (only visible) panel in column two. */
 .settings-dialog .settings-tabs {
   display: grid;
-  flex: 1;
+  flex: 1 1 auto;
   grid-template-columns: 168px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-width: 0;
@@ -115,7 +118,8 @@
   gap: 2px;
   min-height: 0;
   padding: 8px;
-  background: transparent;
+  background: var(--bg-chrome);
+  border-right: 1px solid var(--border);
   overflow-y: auto;
 }
 
@@ -157,7 +161,7 @@
   grid-column: 2;
   grid-row: 1;
   min-width: 0;
-  min-height: 0;
+  min-height: min(360px, calc(80vh - 50px));
   padding: 18px 20px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -321,11 +325,24 @@
 /* --- Forms -------------------------------------------------------------- */
 
 /* The panel scrolls, so the pickers rendered inside Settings open downwards.
-   Upward popovers would be clipped by the scrolling ancestor. */
+   Upward popovers would be clipped by the scrolling ancestor, and left-anchored
+   sizing keeps them inside the panel on narrow windows. */
 .settings-dialog .model-picker__panel,
 .settings-dialog .permission-picker__popover {
   top: calc(100% + 8px);
+  right: auto;
   bottom: auto;
+  left: 0;
+  width: min(280px, 100%);
+  max-width: min(280px, calc(100vw - 64px));
+}
+
+.settings-dialog .model-picker__panel {
+  max-height: min(240px, 45vh);
+}
+
+.settings-dialog .permission-picker__list {
+  max-height: min(240px, 45vh);
 }
 
 .settings-dialog .settings-panel input:not([type="checkbox"]):not([type="radio"]),
@@ -375,4 +392,36 @@
   .settings-dialog .settings-panel {
     padding: 16px;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-dialog .settings-close,
+  .settings-dialog .settings-tab {
+    transition: none;
+  }
+}
+
+/* --- Account tab ----------------------------------------------------------- */
+
+.settings-dialog .settings-danger-button {
+  align-self: flex-start;
+  margin-top: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--danger);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.settings-dialog .settings-danger-button:hover:not(:disabled) {
+  background: var(--banner-error-bg);
+  border-color: var(--banner-error-border);
+}
+
+.settings-dialog .settings-danger-button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }

@@ -1,4 +1,6 @@
-import { useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { compactThread } from "../lib/api/threads";
+import { contextLeftPercent } from "../lib/format/tokens";
 import { interruptTurn, startTurn, textInput } from "../lib/api/turns";
 import { store } from "../store/appStore";
 import { ComposerInput } from "./composer/ComposerInput";
@@ -10,6 +12,7 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "new", description: "Start a new chat", category: "Session" },
   { name: "model", description: "Pick the model and reasoning effort", category: "Settings" },
   { name: "approvals", description: "Change what the agent may run", category: "Settings" },
+  { name: "compact", description: "Summarize the conversation to free up context", category: "Session" },
   { name: "status", description: "Show workspace, engine and usage", category: "Settings" },
 ];
 
@@ -45,7 +48,56 @@ export function Composer({
   const running = store.turnStatus === "inProgress";
 
   // The palette owns the composer only while the draft is a bare command line.
-  const paletteOpen = /^\/[^\s]*$/.test(text);
+  const paletteOpen = !disabled && !busy && !sending && /^\/[^\s]*$/.test(text);
+
+  const [compacting, setCompacting] = useState(false);
+  const compactInFlight = useRef(false);
+  // `thread/compact/start` returns at once; the compaction itself then runs as
+  // a turn, so keep the transient state until that turn ends (or a timeout).
+  const compactTurnSeen = useRef(false);
+  const compactionsAtStart = useRef(0);
+  const compactionCount = store.items.filter((item) => item.type === "contextCompaction").length;
+  const contextLeft = contextLeftPercent(store.usage);
+
+  const compact = async () => {
+    const threadId = store.threadId;
+    if (!threadId || disabled || busy || compacting || compactInFlight.current) return;
+    if (running) {
+      store.pushError("Can't compact while a turn is running. Wait for it to finish or stop it first.");
+      return;
+    }
+    compactInFlight.current = true;
+    compactTurnSeen.current = false;
+    compactionsAtStart.current = compactionCount;
+    setCompacting(true);
+    try {
+      await compactThread({ threadId });
+    } catch (err) {
+      setCompacting(false);
+      store.pushError(err instanceof Error ? err.message : String(err));
+    } finally {
+      compactInFlight.current = false;
+    }
+  };
+
+  const compactingThread = useRef<string | null>(null);
+  if (compacting && compactingThread.current === null) compactingThread.current = store.threadId;
+  if (!compacting) compactingThread.current = null;
+
+  useEffect(() => {
+    if (!compacting) return;
+    if (compactionCount > compactionsAtStart.current) setCompacting(false);
+    else if (running) compactTurnSeen.current = true;
+    else if (compactTurnSeen.current || store.threadId !== compactingThread.current) {
+      setCompacting(false);
+    }
+  });
+
+  useEffect(() => {
+    if (!compacting) return;
+    const timer = window.setTimeout(() => setCompacting(false), 30000);
+    return () => window.clearTimeout(timer);
+  }, [compacting]);
 
   const send = async () => {
     const value = text.trim();
@@ -80,17 +132,18 @@ export function Composer({
 
   return (
     <div className="composer-stack">
-      {contextSlot}
       <SlashCommandPalette
         open={paletteOpen}
         query={text}
         commands={SLASH_COMMANDS}
         onPick={(command) => {
           setText("");
-          runSlashCommand(command.name);
+          if (command.name === "compact") void compact();
+          else runSlashCommand(command.name);
         }}
         onClose={() => setText("")}
       />
+      {contextSlot}
       <ComposerInput
         value={text}
         onChange={setText}
@@ -109,6 +162,21 @@ export function Composer({
         placeholder={disabled ? "Waiting for engine…" : "Do anything"}
         permissionSlot={permissionSlot}
         modelSlot={modelSlot}
+        statusSlot={
+          compacting ? (
+            <span className="composer-context composer-context--compacting" role="status">
+              Compacting context…
+            </span>
+          ) : contextLeft !== null ? (
+            <span
+              className="composer-context"
+              role="status"
+              aria-label={`${contextLeft}% of the context window left`}
+            >
+              {contextLeft}% context left
+            </span>
+          ) : null
+        }
       />
     </div>
   );

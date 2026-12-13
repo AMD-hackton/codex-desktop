@@ -125,6 +125,35 @@ engine starts, so restart the app (or hit Restart) after editing the file.
 Resumed threads keep the model they were created under; when a provider is pinned the client
 rewrites those threads to the provider model via `thread/settings/update`.
 
+## Sign-in gate (router login)
+
+On launch the webview asks Rust for `provider_status`. Until a key is stored (or supplied via
+`CODEX_DESKTOP_API_KEY`) it shows a full-screen **Welcome to Codex** gate; the engine is not started before
+that. The router base URL is fixed (`https://router.mesosfer.cloud/v1`, override with
+`CODEX_DESKTOP_BASE_URL`) and is not shown in the UI.
+
+| Tauri command | Behaviour |
+|---|---|
+| `provider_status` | `{ baseUrl, loggedIn, source: none\|file\|environment, keyMasked, model, name, keyFile }` |
+| `provider_list_models(baseUrl?, apiKey?)` | `GET {base}/models` via the system `curl` (no new crate); defaults to the stored key. Errors are `{ code, message }` with `code` ∈ `invalid_input`, `invalid_key` (401/403), `network`, `bad_response` |
+| `provider_login(apiKey)` | validates the key with the call above, stores it, defaults the model to the first one listed (e.g. `auto`) |
+| `provider_logout` | removes `apiKey`/`model` from the file, stops the engine; the webview reloads into the gate |
+
+Why `curl`: the router answers CORS preflights with 401, so the webview cannot fetch `/models`, and
+the engine's `model/list` cannot decode the OpenAI-style list. The key never appears in argv: the
+URL and `Authorization` header are fed to `curl -K -` on stdin (`~/.curlrc` is ignored with `-q`).
+Only `https://` base URLs are accepted (plain `http://` only for `localhost`/`127.0.0.1`/`[::1]`).
+
+**Where the key lives:** `<CODEX_HOME>/desktop-provider.json` (`apiKey`), **in plaintext**, written
+atomically with mode `0600` on unix (on Windows the profile's ACL applies). It is not encrypted and
+not in the OS keychain; the gate and Settings > Account say so. A key from the environment is never
+written to disk and cannot be cleared by *Log out*. Once signed in, the model picker lists what the
+router reports and the thread uses the first model by default.
+
+Rust is **not compiled in the verification VM** (no WebKitGTK). `src-tauri/src/router.rs` has a
+dependency-free half that is unit-tested with
+`rustc --edition 2021 --test --cfg router_standalone src-tauri/src/router.rs`.
+
 ## Layout
 
 ```
@@ -142,7 +171,8 @@ desktop-tauri/
     ├── src/rpc.rs           NDJSON transport, request table, reader task
     ├── src/menu.rs          native File / Edit / View / Help menu
     ├── lib.rs               `app_start`, `rpc_*`, `open_path`, `pick_folder`
-    └── src/provider.rs      optional custom-provider `-c` overrides
+    ├── src/provider.rs      custom-provider `-c` overrides + stored login
+    └── src/router.rs        router `/models` discovery over curl
 ```
 
 `UI-SPEC.md` is the per-component design contract; every component owns one CSS file scoped under

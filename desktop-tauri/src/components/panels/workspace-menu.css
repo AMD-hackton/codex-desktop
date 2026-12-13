@@ -11,16 +11,22 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
+  max-width: calc(100vw - 16px);
   max-height: min(420px, calc(100vh - 16px));
-  padding: 4px;
+  padding: 6px;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 14px;
   background: var(--bg-overlay);
   box-shadow: var(--shadow-menu);
   color: var(--text);
   font-family: var(--font-ui);
+}
+
+.workspace-menu:focus {
+  outline: none;
 }
 
 .workspace-menu__item {
@@ -40,16 +46,25 @@
   flex: 0 0 auto;
 }
 
-.workspace-menu__item:hover,
-.workspace-menu__item:focus-visible {
+.workspace-menu__item:hover {
   background: var(--bg-hover);
   color: var(--text);
-  outline: none;
 }
 
 .workspace-menu__item[aria-checked="true"] {
   background: var(--bg-selected);
   color: var(--text);
+}
+
+.workspace-menu__item:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.workspace-menu__item[aria-checked="true"]:focus-visible {
+  background: var(--bg-active);
 }
 
 .workspace-menu__item > svg {
@@ -80,6 +95,10 @@
   white-space: nowrap;
 }
 
+.workspace-menu__item[aria-checked="true"]:focus-visible .workspace-menu__detail {
+  color: var(--text-secondary);
+}
+
 .workspace-menu__item > .workspace-menu__check {
   margin-left: auto;
   color: var(--accent);
@@ -98,4 +117,5 @@
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.45;
+  flex: 0 0 auto;
 }

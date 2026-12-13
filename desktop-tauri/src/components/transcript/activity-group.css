@@ -38,7 +38,7 @@
 .activity-group-header:hover,
 .activity-group-header:focus-visible {
   background: var(--bg-hover);
-  color: var(--text-secondary);
+  color: var(--text);
 }
 
 .activity-group-header:active {
@@ -54,7 +54,14 @@
 .activity-group-chevron {
   flex: none;
   color: var(--text-faint);
-  transition: transform 120ms ease;
+  transition: transform 120ms ease, color 120ms ease;
+}
+
+.activity-group-header:hover .activity-group-chevron,
+.activity-group-header:focus-visible .activity-group-chevron,
+.activity-group-header:active .activity-group-chevron,
+.activity-group-header[aria-expanded="true"] .activity-group-chevron {
+  color: var(--text-muted);
 }
 
 .activity-group-header[aria-expanded="true"] .activity-group-chevron {

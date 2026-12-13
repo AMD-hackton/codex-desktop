@@ -43,14 +43,29 @@
   flex: 0 0 auto;
   min-height: 26px;
   padding: 0 11px;
-  border: 1px solid currentColor;
+  border: 1px solid color-mix(in srgb, currentColor 38%, transparent);
   border-radius: var(--radius-pill);
   background: transparent;
   color: inherit;
   font-size: 12px;
+  font-weight: 500;
   line-height: 1;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 
 .error-banner-button:hover {
-  background: color-mix(in srgb, currentColor 14%, transparent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.error-banner-button:active {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .error-banner-button {
+    transition: none;
+  }
 }

@@ -1,9 +1,9 @@
 /* ---------------------------------------------------------------------------
-   Composer — one floating rounded box: textarea on top, 32px toolbar below.
+   Composer — floating pure-white rounded card: textarea on top, 34px toolbar
+   below.
 
-   Scoped under `.composer`; every colour comes from tokens.css. The only
-   literal values are the ones the spec names explicitly (16px radius, the
-   disabled send fill, the translucent disabled arrow).
+   Scoped under `.composer` and `.composer-stack`; every colour comes from
+   tokens.css.
 --------------------------------------------------------------------------- */
 
 .composer-stack {
@@ -14,15 +14,18 @@
 }
 
 .composer {
+  position: relative;
+  z-index: 3;
   display: flex;
   flex-direction: column;
   width: min(var(--content-max), 100%);
+  min-width: 0;
   margin: 0 auto;
-  padding: 10px 12px 8px;
+  padding: 14px 14px 10px 16px;
   background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-radius: 16px;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--shadow-composer);
   transition: border-color 120ms ease;
 }
 
@@ -33,22 +36,27 @@
 
 .composer-textarea {
   width: 100%;
-  min-height: 26px;
+  min-height: 40px;
   max-height: 200px;
-  padding: 2px 2px 8px;
+  padding: 0 2px 10px;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--text);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 14.5px;
   line-height: 1.5;
   resize: none;
   overflow-y: hidden;
 }
 
+/* The outer `.composer:focus-within` rule provides the focus indicator. */
+.composer-textarea:focus-visible {
+  outline: none;
+}
+
 .composer-textarea::placeholder {
-  color: var(--text-muted);
+  color: var(--text-faint);
 }
 
 .composer-textarea:disabled {
@@ -60,9 +68,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
+  height: 34px;
   min-width: 0;
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 /* In a narrow split pane the toolbar must shrink: the model label ellipsizes
@@ -98,19 +106,23 @@
 }
 
 .composer-attach:disabled {
-  /* The reference's `+` reads as plain text, not a disabled control; the
-     title still says attachments are not wired. */
+  /* The reference's `+` reads cleanly at rest while remaining disabled until
+     attachments are wired. */
   color: var(--text-secondary);
+  opacity: 0.85;
   cursor: default;
 }
 
 /* Fallback trigger shown when no PermissionPicker is supplied. */
 .composer-permission {
   display: inline-flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   align-items: center;
   gap: 6px;
   height: 26px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 0 8px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -119,6 +131,7 @@
   font-family: inherit;
   font-size: 13px;
   line-height: 1;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -133,7 +146,13 @@
 }
 
 .composer-mic {
-  color: var(--text-muted);
+  color: var(--text-secondary);
+}
+
+.composer-mic:disabled {
+  color: var(--text-secondary);
+  opacity: 0.85;
+  cursor: default;
 }
 
 .composer-send {
@@ -141,13 +160,13 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
   background: var(--send);
-  color: #fff;
+  color: var(--text-inverse);
   transition: background-color 120ms ease, color 120ms ease;
 }
 
@@ -160,18 +179,57 @@
 }
 
 .composer-send:disabled {
-  background: #4a3327;
-  color: rgba(255, 255, 255, 0.65);
+  background: var(--send-disabled);
+  color: var(--text-inverse);
+  opacity: 1;
   cursor: default;
 }
 
 /* Stop keeps the same circle but on a neutral surface. */
 .composer-send-stop,
 .composer-send-stop:disabled {
-  background: var(--bg-hover);
+  background: var(--bg-selected);
   color: var(--text);
 }
 
 .composer-send-stop:hover:not(:disabled) {
-  background: var(--bg-selected);
+  background: var(--bg-active);
+}
+
+@container app-chat (max-width: 280px) {
+  .composer-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 34px;
+    gap: 4px 6px;
+  }
+
+  .composer-spacer {
+    display: none;
+  }
+
+  .composer-mic {
+    margin-left: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer,
+  .composer-send {
+    transition: none;
+  }
+}
+
+/* Context-left / compacting status, rendered in the composer toolbar. */
+.composer-context {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.composer-context--compacting {
+  color: var(--text-secondary);
 }

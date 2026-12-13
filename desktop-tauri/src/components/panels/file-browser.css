@@ -21,7 +21,7 @@
   height: 38px;
   padding: 0 10px;
   background: var(--bg-inset);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
   color: var(--text-muted);
   transition: border-color 0.12s ease;
@@ -29,6 +29,8 @@
 
 .file-browser__search:focus-within {
   border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .file-browser__search-icon {
@@ -52,6 +54,10 @@
   font-family: var(--font-ui);
   font-size: 14px;
   line-height: 1;
+  outline: none;
+}
+
+.file-browser__input:focus-visible {
   outline: none;
 }
 
@@ -172,6 +178,8 @@ button.file-browser__row:hover {
 
 button.file-browser__row:focus-visible {
   background: var(--bg-hover);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .file-browser__row-icon {
@@ -223,4 +231,10 @@ button.file-browser__row:focus-visible {
 
 .file-browser__message[data-tone="error"] {
   color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .file-browser__search {
+    transition: none;
+  }
 }

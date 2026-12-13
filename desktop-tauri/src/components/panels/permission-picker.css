@@ -6,7 +6,9 @@
 .permission-picker {
   position: relative;
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -16,13 +18,14 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 220px;
+  max-width: min(220px, 100%);
   min-width: 0;
+  overflow: hidden;
   padding: 2px 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-muted);
   font-family: inherit;
   font-size: 13px;
   font-weight: 400;
@@ -42,7 +45,7 @@
 }
 
 .permission-picker__trigger:disabled {
-  opacity: 0.5;
+  opacity: 0.65;
   cursor: default;
 }
 
@@ -84,10 +87,11 @@
   left: 0;
   z-index: 30;
   width: 280px;
+  max-width: min(280px, calc(100vw - 48px));
   padding: 6px;
   background: var(--bg-overlay);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
   box-shadow: var(--shadow-menu);
 }
 
@@ -113,12 +117,18 @@
   outline: none;
 }
 
+.permission-picker__option[data-selected="true"] {
+  background: var(--bg-selected);
+}
+
 .permission-picker__option[data-active="true"] {
   background: var(--bg-hover);
 }
 
-.permission-picker__option[data-selected="true"] {
-  background: var(--bg-selected);
+.permission-picker__option[data-selected="true"][data-active="true"] {
+  background: var(--bg-active);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .permission-picker__option-text {
@@ -155,6 +165,11 @@
   line-height: 1.35;
 }
 
+.permission-picker__option[data-selected="true"][data-active="true"]
+  .permission-picker__option-description {
+  color: var(--text-secondary);
+}
+
 .permission-picker__check {
   display: inline-flex;
   align-items: center;
@@ -173,4 +188,34 @@
   color: var(--text-muted);
   font-size: 11.5px;
   line-height: 1.4;
+}
+
+@container app-chat (max-width: 400px) {
+  .permission-picker {
+    position: static;
+  }
+
+  .permission-picker__popover {
+    left: 0;
+    bottom: 52px;
+    width: min(280px, 100%);
+    max-width: min(280px, 100%);
+  }
+}
+
+@container app-chat (max-width: 280px) {
+  .permission-picker__popover {
+    bottom: calc(100% + 8px);
+  }
+
+  .permission-picker__list {
+    max-height: min(280px, calc(100vh - 294px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .permission-picker__trigger,
+  .permission-picker__chevron {
+    transition: none;
+  }
 }

@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import type { ReactElement } from "react";
+import { stripAnsi } from "../../lib/format/ansi";
 import type { FunctionCallOutputBody } from "../../lib/protocol/FunctionCallOutputBody";
 import type { ThreadItem as GeneratedThreadItem } from "../../lib/protocol/v2/ThreadItem";
 import { ToolRow } from "./ToolRow";
@@ -46,7 +47,7 @@ function placeholderForType(type: string | undefined): string {
 }
 
 function normalizeOutput(output: FunctionCallOutputBody | undefined | null): string {
-  if (typeof output === "string") return output;
+  if (typeof output === "string") return stripAnsi(output);
   if (!Array.isArray(output)) {
     return output === undefined || output === null ? "" : "[unsupported output]";
   }
@@ -54,7 +55,7 @@ function normalizeOutput(output: FunctionCallOutputBody | undefined | null): str
     .map((part) => {
       if (typeof part !== "object" || part === null) return "";
       const record = part as { text?: unknown; type?: unknown };
-      if (typeof record.text === "string") return record.text;
+      if (typeof record.text === "string") return stripAnsi(record.text);
       return placeholderForType(typeof record.type === "string" ? record.type : undefined);
     })
     .filter((part) => part.length > 0)

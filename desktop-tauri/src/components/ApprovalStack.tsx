@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
 import { rejectUnsupported, respondCommand, respondFileChange } from "../lib/api/approvals";
+import { clampText } from "../lib/format/safeText";
 import { store } from "../store/appStore";
 import type { PendingServerRequest } from "../store/appStore";
 import { Icon } from "./icons";
@@ -8,6 +9,7 @@ import "./approval.css";
 
 const COMMAND_APPROVAL = "item/commandExecution/requestApproval";
 const FILE_APPROVAL = "item/fileChange/requestApproval";
+const FOCUSABLE_SELECTOR = "button:not([disabled]), summary, a[href]";
 
 type Decision = "accept" | "acceptForSession" | "decline";
 
@@ -19,6 +21,19 @@ type FileChangeView = {
 /** Ids arrive as either numbers or strings; keep the tag so they never collide. */
 function requestKey(id: number | string): string {
   return `${typeof id}:${id}`;
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.hasOwn(record, key)) return record;
+  const { [key]: _omitted, ...rest } = record;
+  return rest;
+}
+
+function firstLine(text: string, maxChars = 100): string {
+  const line = text.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!line) return "";
+  const { text: sliced, truncated } = clampText(line, maxChars);
+  return truncated ? `${sliced}…` : sliced;
 }
 
 function paramString(params: unknown, field: string): string {
@@ -66,14 +81,11 @@ function isDecisionMethod(method: string): boolean {
  * live on the thread item. Read them defensively and never assume the item
  * has arrived yet.
  */
-function fileChangesFor(params: unknown): FileChangeView[] {
+function fileChangesFor(params: unknown, threadId: string | null): FileChangeView[] {
   const itemId = paramString(params, "itemId");
   if (!itemId) return [];
-  const item = store.items.find((candidate) => candidate.id === itemId);
-  const raw: unknown = item?.raw;
-  if (typeof raw !== "object" || raw === null) return [];
-  const changes = (raw as { changes?: unknown }).changes;
-  if (!Array.isArray(changes)) return [];
+  const changes = store.getFileChanges(itemId, threadId);
+  if (!Array.isArray(changes) || changes.length === 0) return [];
 
   const views: FileChangeView[] = [];
   for (const change of changes) {
@@ -87,7 +99,9 @@ function fileChangesFor(params: unknown): FileChangeView[] {
         : null;
     const symbol = kind?.type === "add" ? "+" : kind?.type === "delete" ? "-" : "~";
     const move =
-      kind?.type === "update" && typeof kind.move_path === "string"
+      kind?.type === "update" &&
+      typeof kind.move_path === "string" &&
+      kind.move_path.length > 0
         ? ` \u2192 ${kind.move_path}`
         : "";
     const diff = typeof record.diff === "string" ? record.diff : "";
@@ -101,7 +115,8 @@ function fileChangeText(changes: ReadonlyArray<FileChangeView>): string {
     .map((change) => (change.diff ? `${change.path}\n${change.diff}` : change.path))
     .join("\n\n");
   // A pathological patch must not freeze the modal.
-  return text.length > 200_000 ? `${text.slice(0, 200_000)}\n… truncated` : text;
+  const { text: clamped, truncated } = clampText(text, 200_000);
+  return truncated ? `${clamped}\n… truncated` : clamped;
 }
 
 export function ApprovalStack() {
@@ -115,29 +130,64 @@ export function ApprovalStack() {
   // Escape must work even when a click on the backdrop left focus on <body>,
   // so the handler lives on the document and reads the latest closure.
   const escapeRef = useRef<() => void>(() => {});
+  // Restore the element the user was on before the first approval appeared.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const headKeyRef = useRef("");
 
   const requests = store.serverRequests;
+  const open = requests.length > 0;
   const head = requests[0];
   const headKey = head ? requestKey(head.id) : "";
+  headKeyRef.current = headKey;
+
+  useEffect(() => {
+    if (!open) return;
+    returnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (target && target.isConnected) target.focus();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!headKey) return;
-    firstActionRef.current?.focus();
+    const firstBtn = firstActionRef.current;
+    if (firstBtn && !firstBtn.disabled) {
+      firstBtn.focus();
+    } else {
+      const list = listRef.current;
+      const firstFocusable = list?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (firstFocusable) firstFocusable.focus();
+      else list?.focus();
+    }
   }, [headKey]);
 
-  // Restore the element the user was on before the first approval appeared.
-  const returnFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    returnFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    return () => returnFocusRef.current?.focus?.();
-  }, []);
+    const active = new Set(requests.map((request) => requestKey(request.id)));
+    const prune = <T,>(current: Record<string, T>): Record<string, T> => {
+      const keys = Object.keys(current);
+      if (keys.every((key) => active.has(key))) return current;
+      const next: Record<string, T> = {};
+      for (const key of keys) {
+        if (active.has(key)) next[key] = current[key];
+      }
+      return next;
+    };
+    setFailures(prune);
+    setDeciding(prune);
+  }, [requests]);
 
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (store.serverRequests.length === 0) return;
       if (event.key === "Escape") {
+        if (event.repeat || !listRef.current) return;
+        const liveHead = store.serverRequests[0];
+        if (!liveHead || requestKey(liveHead.id) !== headKeyRef.current) return;
         event.preventDefault();
+        event.stopPropagation();
         escapeRef.current();
         return;
       }
@@ -148,34 +198,51 @@ export function ApprovalStack() {
         const active = document.activeElement;
         if (list && !(active instanceof Node && list.contains(active))) {
           event.preventDefault();
-          firstActionRef.current?.focus();
+          event.stopPropagation();
+          const firstBtn = firstActionRef.current;
+          if (firstBtn && !firstBtn.disabled) {
+            firstBtn.focus();
+          } else {
+            const firstFocusable = list.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+            if (firstFocusable) firstFocusable.focus();
+            else list.focus();
+          }
         }
       }
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
+  escapeRef.current = () => {};
   if (!head) return null;
 
   const fail = (key: string, err: unknown) => {
+    if (!store.serverRequests.some((entry) => requestKey(entry.id) === key)) return;
     setFailures((current) => ({
       ...current,
       [key]: err instanceof Error ? err.message : String(err),
     }));
   };
 
+  const clearFailure = (key: string) => {
+    setFailures((current) => omitKey(current, key));
+  };
+
   const decide = async (request: PendingServerRequest, decision: Decision) => {
     const key = requestKey(request.id);
+    if (!store.serverRequests.some((entry) => requestKey(entry.id) === key)) return;
     if (inFlightRef.current.has(key)) return;
     inFlightRef.current.add(key);
     setDeciding((current) => ({ ...current, [key]: true }));
+    clearFailure(key);
     try {
       if (request.method === COMMAND_APPROVAL) {
         await respondCommand(request.id, decision);
       } else {
         await respondFileChange(request.id, decision);
       }
+      clearFailure(key);
       // Only drop the dialog once the engine actually received the answer.
       store.resolveServerRequest(request.id);
     } catch (err) {
@@ -183,23 +250,26 @@ export function ApprovalStack() {
       fail(key, err);
     } finally {
       inFlightRef.current.delete(key);
-      setDeciding((current) => ({ ...current, [key]: false }));
+      setDeciding((current) => omitKey(current, key));
     }
   };
 
   const reject = async (request: PendingServerRequest) => {
     const key = requestKey(request.id);
+    if (!store.serverRequests.some((entry) => requestKey(entry.id) === key)) return;
     if (inFlightRef.current.has(key)) return;
     inFlightRef.current.add(key);
     setDeciding((current) => ({ ...current, [key]: true }));
+    clearFailure(key);
     try {
       await rejectUnsupported(request.id, request.method);
+      clearFailure(key);
       store.resolveServerRequest(request.id);
     } catch (err) {
       fail(key, err);
     } finally {
       inFlightRef.current.delete(key);
-      setDeciding((current) => ({ ...current, [key]: false }));
+      setDeciding((current) => omitKey(current, key));
     }
   };
 
@@ -211,55 +281,123 @@ export function ApprovalStack() {
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Tab") return;
+    event.preventDefault();
     // The approval is modal: keep Tab inside it so focus cannot reach the
     // composer behind the backdrop. `summary` and links are focusable too.
     const focusables = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>(
-        "button:not([disabled]), summary, a[href]",
-      ),
+      event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
     );
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
+    if (focusables.length === 0) {
+      listRef.current?.focus();
+      return;
     }
+    const active = document.activeElement;
+    const index = active instanceof HTMLElement ? focusables.indexOf(active) : -1;
+    if (index === -1) {
+      (event.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
+      return;
+    }
+    const nextIndex = event.shiftKey
+      ? (index - 1 + focusables.length) % focusables.length
+      : (index + 1) % focusables.length;
+    focusables[nextIndex].focus();
   };
 
-  const headTitleId = "approval-title-0";
-  const headDescriptionId = "approval-desc-0";
+  const cards = requests.map((request, index) => {
+    const key = requestKey(request.id);
+    const busy = deciding[key] === true;
+    const isCommand = request.method === COMMAND_APPROVAL;
+    const isFile = request.method === FILE_APPROVAL;
+    const isDecision = isCommand || isFile;
+    const reason = paramString(request.params, "reason");
+    const cwd = isCommand ? paramString(request.params, "cwd") : "";
+    const grantRoot = isFile ? paramString(request.params, "grantRoot") : "";
+    const command = isCommand ? commandText(request.params) : "";
+    const changes = isFile ? fileChangesFor(request.params, request.threadId) : [];
+    const changeText = changes.length > 0 ? fileChangeText(changes) : "";
+    // Never let the user approve a file patch they cannot see.
+    const blind = isFile && changes.length === 0;
+    const isOtherThread = Boolean(request.threadId && request.threadId !== store.threadId);
+    const otherThread = isOtherThread
+      ? (store.threads.find((t) => t.id === request.threadId) ?? null)
+      : null;
+    const rawOtherThreadLabel = isOtherThread
+      ? (otherThread?.name?.trim() || otherThread?.preview?.trim() || request.threadId || "")
+      : "";
+    const otherThreadLabel = rawOtherThreadLabel ? firstLine(rawOtherThreadLabel, 100) : "";
+
+    const titleId = `approval-title-${index}`;
+    const descId = `approval-desc-${index}`;
+    const otherThreadId = otherThreadLabel ? `approval-thread-${index}` : "";
+    const blindId = blind ? `approval-blind-${index}` : "";
+    const metaId = cwd || grantRoot || !isDecision ? `approval-meta-${index}` : "";
+    const describedBy = [descId, otherThreadId, blindId, metaId].filter(Boolean).join(" ");
+
+    return {
+      request,
+      index,
+      key,
+      busy,
+      isCommand,
+      isFile,
+      isDecision,
+      reason,
+      cwd,
+      grantRoot,
+      command,
+      changeText,
+      blind,
+      isOtherThread,
+      rawOtherThreadLabel,
+      otherThreadLabel,
+      titleId,
+      descId,
+      otherThreadId,
+      blindId,
+      metaId,
+      describedBy,
+    };
+  });
+
+  const headCard = cards[0];
 
   return (
     <div className="approval-stack">
       <div
         className="approval-stack-list"
         ref={listRef}
+        tabIndex={-1}
         role="alertdialog"
         aria-modal="true"
-        aria-labelledby={headTitleId}
-        aria-describedby={headDescriptionId}
+        aria-labelledby={headCard.titleId}
+        aria-describedby={headCard.describedBy}
         onKeyDown={handleKeyDown}
       >
-        {requests.map((request, index) => {
-          const key = requestKey(request.id);
-          const busy = deciding[key] === true;
-          const isCommand = request.method === COMMAND_APPROVAL;
-          const isFile = request.method === FILE_APPROVAL;
-          const isDecision = isCommand || isFile;
-          const reason = paramString(request.params, "reason");
-          const cwd = isCommand ? paramString(request.params, "cwd") : "";
-          const grantRoot = isFile ? paramString(request.params, "grantRoot") : "";
-          const command = isCommand ? commandText(request.params) : "";
-          const changes = isFile ? fileChangesFor(request.params) : [];
-          const changeText = changes.length > 0 ? fileChangeText(changes) : "";
-          // Never let the user approve a file patch they cannot see.
-          const blind = isFile && changes.length === 0;
-          const titleId = `approval-title-${index}`;
-          const descriptionId = `approval-desc-${index}`;
+        {cards.map((card) => {
+          const {
+            request,
+            index,
+            key,
+            busy,
+            isCommand,
+            isFile,
+            isDecision,
+            reason,
+            cwd,
+            grantRoot,
+            command,
+            changeText,
+            blind,
+            isOtherThread,
+            rawOtherThreadLabel,
+            otherThreadLabel,
+            titleId,
+            descId,
+            otherThreadId,
+            blindId,
+            metaId,
+            describedBy,
+          } = card;
 
           return (
             <section
@@ -267,21 +405,30 @@ export function ApprovalStack() {
               className="approval-card"
               role="group"
               aria-labelledby={titleId}
-              aria-describedby={descriptionId}
+              aria-describedby={describedBy}
               aria-busy={busy}
             >
               <header className="approval-card-header">
                 <span className="approval-card-icon">
                   <Icon name="alert" size={16} />
                 </span>
-                <h3 className="approval-card-title" id={titleId}>
+                <h2 className="approval-card-title" id={titleId}>
                   {titleFor(request.method)}
-                </h3>
+                </h2>
               </header>
 
-              <p className="approval-card-desc" id={descriptionId}>
+              <p className="approval-card-desc" id={descId}>
                 {descriptionFor(request.method, reason)}
               </p>
+
+              {otherThreadLabel && (
+                <p className="approval-card-meta" id={otherThreadId}>
+                  <span>from another chat</span>
+                  <code className="approval-card-thread-label" title={rawOtherThreadLabel}>
+                    {otherThreadLabel}
+                  </code>
+                </p>
+              )}
 
               {isCommand && (
                 <pre className="approval-card-code">
@@ -293,9 +440,11 @@ export function ApprovalStack() {
                 <pre className="approval-card-code approval-card-diff">{changeText}</pre>
               )}
 
-              {isFile && changes.length === 0 && (
-                <p className="approval-card-meta">
-                  Changes are still loading; accepting will grant the whole patch.
+              {blind && (
+                <p className="approval-card-meta" id={blindId}>
+                  {isOtherThread
+                    ? "Diff details from another chat have not arrived yet; approval stays disabled until the patch is visible."
+                    : "Diff details have not arrived yet; approval stays disabled until the patch is visible."}
                 </p>
               )}
 
@@ -306,7 +455,7 @@ export function ApprovalStack() {
               )}
 
               {(cwd || grantRoot) && (
-                <p className="approval-card-meta">
+                <p className="approval-card-meta" id={metaId}>
                   {cwd && (
                     <>
                       <span>cwd</span>
@@ -323,7 +472,7 @@ export function ApprovalStack() {
               )}
 
               {!isDecision && (
-                <p className="approval-card-meta">
+                <p className="approval-card-meta" id={metaId}>
                   <code>{request.method}</code>
                 </p>
               )}

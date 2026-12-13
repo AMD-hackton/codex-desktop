@@ -14,26 +14,25 @@ const COLLAPSED_KEY = "codex.desktop.collapsed-projects";
 const SORT_KEY = "codex.desktop.sort-oldest-first";
 /** Earlier builds stored the same choice as a Recents filter. */
 const LEGACY_FILTER_KEY = "codex.desktop.workspace-filter";
-const MAX_WORKSPACES = 12;
 
 /**
  * Comparison key. Windows paths are case-insensitive and accept both
  * separators, so `C:\Repo` and `c:/repo/` must collapse into one workspace.
  */
 export function workspaceKey(path: string): string {
-  return path
-    .trim()
-    .replace(/[\\/]+/g, "/")
-    .replace(/\/+$/, "")
-    .toLowerCase();
+  const collapsed = path.trim().replace(/[\\/]+/g, "/").toLowerCase();
+  if (!collapsed) return "";
+  return collapsed === "/" ? "/" : collapsed.replace(/\/+$/, "");
 }
 
 export function sameWorkspace(
   a: string | null | undefined,
   b: string | null | undefined,
 ): boolean {
-  if (!a || !b) return false;
-  return workspaceKey(a) === workspaceKey(b);
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const keyA = workspaceKey(a);
+  const keyB = workspaceKey(b);
+  return keyA.length > 0 && keyA === keyB;
 }
 
 /** Last path segment; a drive root keeps its `C:` form. */
@@ -57,7 +56,15 @@ export function workspaceDetail(path: string | null | undefined): string {
 /** De-duplicates by `workspaceKey`, keeping the first spelling and order. */
 export function mergeWorkspaces(
   paths: ReadonlyArray<string | null | undefined>,
+  limit = Number.POSITIVE_INFINITY,
 ): string[] {
+  const cap =
+    limit === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Number.isFinite(limit)
+        ? Math.floor(limit)
+        : 0;
+  if (cap <= 0) return [];
   const seen = new Set<string>();
   const merged: string[] = [];
   for (const entry of paths) {
@@ -67,7 +74,7 @@ export function mergeWorkspaces(
     if (!key || seen.has(key)) continue;
     seen.add(key);
     merged.push(path);
-    if (merged.length >= MAX_WORKSPACES) break;
+    if (merged.length >= cap) break;
   }
   return merged;
 }

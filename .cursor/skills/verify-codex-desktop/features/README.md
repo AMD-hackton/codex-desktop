@@ -1,0 +1,52 @@
+# Codex Desktop verification map
+
+This directory is the maintained source for verifying the user-facing behavior of Codex Desktop (`desktop-tauri/`). Read the index before driving the app, then follow the matching feature file as the recipe.
+
+## Baseline preconditions
+
+- Build or verify frontend dependencies are installed (`cd desktop-tauri && pnpm install --frozen-lockfile`).
+- Launch Codex Desktop via `.cursor/skills/verify-codex-desktop/scripts/control-desktop launch --run-id $RUN_ID`.
+- Use an isolated `/tmp/codex-desktop-verify-$RUN_ID` runtime directory (with seeded git workspace and two seeded threads: `Audit workspace` and `Fix streaming bug`).
+- Run `.cursor/skills/verify-codex-desktop/scripts/control-desktop doctor --run-id $RUN_ID` and require exit code `0`, `connected: true`, `composer_enabled: true`, and `git_rev`.
+- Never drive an instance that was not started by this verification run.
+
+## Driving conventions
+
+- Start every recipe from a fresh baseline launch unless its preconditions say otherwise.
+- Prefer ARIA roles and accessible names over CSS selectors or DOM positions.
+- Treat every command as literal. Keep quoted names and flags unchanged.
+- Run UI actions through `.cursor/skills/verify-codex-desktop/scripts/control-desktop browser ...`.
+- Inspect sidecar state and RPC traces through `.cursor/skills/verify-codex-desktop/scripts/control-desktop inspect-state --run-id $RUN_ID`.
+- Always run `cleanup --run-id $RUN_ID` when done; proof artifacts in `/tmp/codex-desktop-proofs/$RUN_ID/` survive cleanup.
+
+## Proof and skip reporting
+
+- Capture the user action and the resulting state, not only the final screen.
+- UI proof includes an ARIA snapshot (`browser snapshot --aria`) and a screenshot (`browser screenshot`) with the app shell visible.
+- Side-effect proof includes `inspect-state --path ...` showing persisted threads/turns/files or `opened-paths.jsonl`.
+- Persistence proof includes switching away and reopening/resuming from a second user-facing view.
+- Record the feature ID and entry point used with every artifact.
+- Report an unreachable path with the attempted command and the unmet precondition.
+- Do not report a skipped entry point as verified through a different path.
+
+## Feature entry contract
+
+Each feature file starts with an H1 title and one paragraph describing the user-visible behavior. It then uses exactly four H2 sections in this order:
+
+1. `Sub-features` lists short IDs with one line for each behavior.
+2. `How to get to it (user POV)` lists every user entry point.
+3. `Driving it with control-desktop` starts with `Preconditions:` and uses labeled bullets that pair each user action with an exact command and observable result.
+4. `Gotchas` lists traps that can waste or invalidate a verification run.
+
+Keep implementation details out of the map. Name only user paths, stable handles, required state, commands, and observable proof.
+
+## Features
+
+- [Chat turn](./chat-turn.md) covers sending prompts, streaming replies, interrupting in-flight turns, message copy/feedback, and transcript persistence across thread switches.
+- [Approvals](./approvals.md) covers command execution and file change approval cards, accepting, denying, Escape handling, and verifying workspace side effects.
+- [Threads and projects](./threads-and-projects.md) covers creating, switching, searching, sorting, renaming, archiving/deleting threads, plus workspace chip switching and Create project.
+- [Settings and controls](./settings-and-controls.md) covers opening Settings via rail, topbar menu, native menu, and slash commands, inspecting tabs, and changing model/effort/permissions.
+- [Router login gate](./login-gate.md) covers the sign-in gate (`launch --gate`), wrong/right key, router model picker, Settings > Account and Log out.
+- [Workspace panels](./workspace-panels.md) covers toggling the Outputs/Sources right inspector and Split-view file browser, fuzzy-searching files, and opening a file.
+- [Shell layout and menus](./shell-layout-and-menus.md) covers UI-SPEC layout geometry, native menu events, TopBar engine restart, and responsive split-view behavior.
+- [Bugfix regressions](./bugfix-regressions.md) covers bundle icons, ProjectBar tooltip, >12 workspace retention and internal popover scroll, TopBar About Codex, ANSI output stripping, delayed fileChange/patchUpdated & RightPanel output open, serverRequest/resolved auto-dismiss, and dynamic UsageLimitCard.

@@ -19,3 +19,8 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+
+[lints.rust]
+# `router_standalone` lets `rustc --test --cfg router_standalone src/router.rs`
+# check the dependency-free half of that module without building Tauri.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(router_standalone)'] }

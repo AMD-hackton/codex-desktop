@@ -68,3 +68,16 @@ export function formatUsage(usage: ThreadTokenUsage | null | undefined): string 
 function tokenCount(value: number | null | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
 }
+
+/**
+ * Whole-number percentage of the context window still free, from
+ * `last.totalTokens` (the latest active context size). Returns null unless the
+ * engine reported a positive `modelContextWindow`.
+ */
+export function contextLeftPercent(usage: ThreadTokenUsage | null | undefined): number | null {
+  if (!usage) return null;
+  const window = usage.modelContextWindow;
+  if (typeof window !== "number" || !Number.isFinite(window) || window <= 0) return null;
+  const used = tokenCount(usage.last?.totalTokens) || tokenCount(usage.total?.totalTokens);
+  return Math.max(0, Math.min(100, Math.round((1 - used / window) * 100)));
+}

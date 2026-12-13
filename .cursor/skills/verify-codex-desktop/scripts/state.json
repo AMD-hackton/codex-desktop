@@ -1,0 +1,130 @@
+{
+  "threads": {
+    "thr-seed-audit": {
+      "thread": {
+        "id": "thr-seed-audit",
+        "sessionId": "sess-thr-seed-audit",
+        "forkedFromId": null,
+        "parentThreadId": null,
+        "preview": "Audit workspace",
+        "ephemeral": false,
+        "modelProvider": "openai",
+        "createdAt": 1797090662,
+        "updatedAt": 1797090762,
+        "recencyAt": 1797090762,
+        "status": {
+          "type": "idle"
+        },
+        "path": "/home/antigravity/openai/codex/.cursor/skills/verify-codex-desktop/scripts/thr-seed-audit.jsonl",
+        "cwd": "/home/antigravity/openai/codex/.cursor/skills/verify-codex-desktop/scripts",
+        "cliVersion": "0.142.5",
+        "source": "appServer",
+        "threadSource": null,
+        "agentNickname": null,
+        "agentRole": null,
+        "gitInfo": null,
+        "name": null,
+        "turns": []
+      },
+      "model": "gpt-5.3-codex",
+      "effort": null,
+      "permissionProfile": ":workspace",
+      "archived": false,
+      "turns": [
+        {
+          "id": "turn-seed-audit-1",
+          "items": [
+            {
+              "type": "userMessage",
+              "id": "item-seed-audit-u1",
+              "clientId": null,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Audit workspace",
+                  "text_elements": []
+                }
+              ]
+            },
+            {
+              "type": "agentMessage",
+              "id": "item-seed-audit-a1",
+              "text": "Workspace audit completed. Checked README.md and src/hello.ts.",
+              "phase": "final_answer",
+              "memoryCitation": null
+            }
+          ],
+          "itemsView": "full",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1797090662,
+          "completedAt": 1797090762,
+          "durationMs": 420
+        }
+      ]
+    },
+    "thr-seed-fix": {
+      "thread": {
+        "id": "thr-seed-fix",
+        "sessionId": "sess-thr-seed-fix",
+        "forkedFromId": null,
+        "parentThreadId": null,
+        "preview": "Fix streaming bug",
+        "ephemeral": false,
+        "modelProvider": "openai",
+        "createdAt": 1797089462,
+        "updatedAt": 1797089562,
+        "recencyAt": 1797089562,
+        "status": {
+          "type": "idle"
+        },
+        "path": "/home/antigravity/openai/codex/.cursor/skills/verify-codex-desktop/scripts/thr-seed-fix.jsonl",
+        "cwd": "/home/antigravity/openai/codex/.cursor/skills/verify-codex-desktop/scripts",
+        "cliVersion": "0.142.5",
+        "source": "appServer",
+        "threadSource": null,
+        "agentNickname": null,
+        "agentRole": null,
+        "gitInfo": null,
+        "name": null,
+        "turns": []
+      },
+      "model": "gpt-5.3-codex",
+      "effort": "medium",
+      "permissionProfile": ":workspace",
+      "archived": false,
+      "turns": [
+        {
+          "id": "turn-seed-fix-1",
+          "items": [
+            {
+              "type": "userMessage",
+              "id": "item-seed-fix-u1",
+              "clientId": null,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Fix streaming bug",
+                  "text_elements": []
+                }
+              ]
+            },
+            {
+              "type": "agentMessage",
+              "id": "item-seed-fix-a1",
+              "text": "Streaming delta handling verified.",
+              "phase": "final_answer",
+              "memoryCitation": null
+            }
+          ],
+          "itemsView": "full",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1797089462,
+          "completedAt": 1797089562,
+          "durationMs": 610
+        }
+      ]
+    }
+  }
+}

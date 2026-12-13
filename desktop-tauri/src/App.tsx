@@ -1,5 +1,13 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { connect, resetConnection } from "./lib/rpc";
+import { providerListModels } from "./lib/api/provider";
 import {
   archiveThread,
   deleteThread,
@@ -22,6 +30,7 @@ import {
   saveActiveWorkspace,
   saveWorkspaces,
   workspaceKey,
+  workspaceName,
 } from "./lib/workspaces";
 import {
   loadProjects,
@@ -42,6 +51,7 @@ import { ErrorBanner } from "./components/panels/ErrorBanner";
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
 import { PermissionPicker } from "./components/panels/PermissionPicker";
+import { WindowBar } from "./components/chrome/WindowBar";
 import { IconRail } from "./components/chrome/IconRail";
 import { TopBar } from "./components/chrome/TopBar";
 import { TabBar } from "./components/chrome/TabBar";
@@ -52,11 +62,44 @@ import type { PanelEntry } from "./components/panels/RightPanel";
 import type { SettingsTabKey } from "./components/panels/SettingsTabs";
 
 // Guards the one-time boot against React StrictMode double-invoking effects in
-// dev. A failed boot resets it so the Restart button can try again.
+// dev. Restart increments `bootGeneration` and re-runs `runBoot` directly.
 let bootStarted = false;
+let bootGeneration = 0;
+let threadsSeq = 0;
+let modelsSeq = 0;
+let threadsRefreshInFlight = false;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const uaDataPlatform = (
+    navigator as Navigator & { userAgentData?: { platform?: string } }
+  ).userAgentData?.platform;
+  const platform = uaDataPlatform || navigator.platform;
+  if (platform) return /mac/i.test(platform);
+  return /Macintosh|Mac OS/i.test(navigator.userAgent);
+}
+
+function findClosestHistoryIndex(
+  stack: string[],
+  targetId: string,
+  preferredIndex: number,
+): number {
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < stack.length; i += 1) {
+    if (stack[i] !== targetId) continue;
+    const distance =
+      preferredIndex >= 0 ? Math.abs(i - preferredIndex) : stack.length - 1 - i;
+    if (distance < bestDistance || (distance === bestDistance && i > bestIndex)) {
+      bestDistance = distance;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
 }
 
 function engineInfo(init: unknown): EngineInfo | null {
@@ -157,7 +200,11 @@ function sourcesOf(items: UiItem[]): PanelEntry[] {
  * Loads the sidebar. A failure keeps the previous list and clears the "stale"
  * flag so the notification that triggered the refresh cannot loop forever.
  */
-async function refreshThreads(): Promise<void> {
+async function refreshThreads(generation: number = bootGeneration): Promise<void> {
+  if (generation !== bootGeneration) return;
+  const seq = ++threadsSeq;
+  threadsRefreshInFlight = true;
+  store.clearThreadsStale();
   try {
     // `thread/list` defaults to filtering by the *current* model provider, so a
     // pinned router would hide every thread created under another backend. An
@@ -168,29 +215,44 @@ async function refreshThreads(): Promise<void> {
       // created by this app-server client. Sub-agent threads stay out.
       sourceKinds: ["cli", "vscode", "appServer"],
     });
+    if (generation !== bootGeneration || seq !== threadsSeq) return;
+    const staleDuringFlight = store.threadsStale;
     store.setThreads(page?.data ?? []);
+    if (staleDuringFlight) store.markThreadsStale();
   } catch (err) {
+    if (generation !== bootGeneration || seq !== threadsSeq) return;
     store.clearThreadsStale();
     store.setThreadsLoading(false);
     console.warn("thread/list failed:", err);
+  } finally {
+    if (seq === threadsSeq) threadsRefreshInFlight = false;
   }
 }
 
-async function refreshModels(): Promise<void> {
+async function refreshModels(generation: number = bootGeneration): Promise<void> {
+  if (generation !== bootGeneration) return;
+  const seq = ++modelsSeq;
   try {
     const page = await listModels();
+    if (generation !== bootGeneration || seq !== modelsSeq) return;
     store.setModels(page?.data ?? []);
   } catch (err) {
+    if (generation !== bootGeneration || seq !== modelsSeq) return;
     console.warn("model/list failed:", err);
   }
 }
 
-async function refreshPermissionProfiles(): Promise<void> {
+/** Router-backed providers: ask Rust (curl) for the router's own model list. */
+async function refreshRouterModels(generation: number = bootGeneration): Promise<void> {
+  if (generation !== bootGeneration) return;
+  const seq = ++modelsSeq;
   try {
-    const page = await listPermissionProfiles({ cwd: store.cwd || undefined });
-    store.setPermissionProfiles(page?.data ?? []);
+    const models = await providerListModels();
+    if (generation !== bootGeneration || seq !== modelsSeq) return;
+    store.setRouterModels(models);
   } catch (err) {
-    console.warn("permissionProfile/list failed:", err);
+    if (generation !== bootGeneration || seq !== modelsSeq) return;
+    console.warn("provider_list_models failed:", err);
   }
 }
 
@@ -199,18 +261,29 @@ async function refreshPermissionProfiles(): Promise<void> {
  * is read-only, and a managed requirement can forbid this profile, so a failed
  * update leaves the engine's choice in place rather than failing the chat.
  */
-async function applyDefaultPermission(threadId?: string): Promise<void> {
-  if (!threadId) return;
+async function applyDefaultPermission(
+  threadId?: string,
+  isCurrent: () => boolean = () => true,
+): Promise<void> {
+  if (!threadId || !isCurrent()) return;
   try {
     await updateThreadSettings({ threadId, permissions: DEFAULT_PERMISSION_ID });
-    store.setThreadMeta({ permissionProfile: DEFAULT_PERMISSION_ID });
+    if (isCurrent() && store.threadId === threadId) {
+      store.setThreadMeta({ permissionProfile: DEFAULT_PERMISSION_ID });
+    }
   } catch (err) {
     console.warn("default permission profile failed:", err);
   }
 }
 
-async function boot(workspace: string | null): Promise<string | null> {
+async function boot(
+  workspace: string | null,
+  generation: number,
+  onThreadAttached?: (threadId: string) => void,
+  shouldClearSavedWorkspace: () => boolean = () => true,
+): Promise<string | null> {
   const { cwd, init, provider } = await connect(store.handleMessage);
+  if (generation !== bootGeneration) return null;
   store.setEngine(engineInfo(init));
   store.setProvider(provider ?? null);
   // `ephemeral` stays false: the desktop client must persist and resume
@@ -220,73 +293,307 @@ async function boot(workspace: string | null): Promise<string | null> {
   try {
     result = await startThread({ cwd: workspace ?? cwd, ephemeral: false });
   } catch (err) {
+    if (generation !== bootGeneration) return null;
     if (!workspace) throw err;
     // The remembered project can be renamed or deleted between launches; a
     // stale choice must not turn into a boot failure. Fall back to the folder
     // the engine was started in and forget it.
     used = null;
-    saveActiveWorkspace(null);
     result = await startThread({ cwd, ephemeral: false });
+    if (generation !== bootGeneration) return null;
+    if (shouldClearSavedWorkspace()) {
+      saveActiveWorkspace(null);
+    }
   }
+  if (generation !== bootGeneration) return null;
   // The first chat also seeds the active project, so an unset workspace still
   // shows the folder the session is actually running in.
   used = result?.cwd ?? used ?? cwd;
   store.attachThread(result?.thread, result?.cwd ?? cwd, metaOf(result));
-  await applyDefaultPermission(result?.thread?.id);
+  if (typeof result?.thread?.id === "string") {
+    onThreadAttached?.(result.thread.id);
+  }
+  await applyDefaultPermission(result?.thread?.id, () => generation === bootGeneration);
+  if (generation !== bootGeneration) return null;
   // Catalogue calls are independent of the chat surface: a failure here must
   // never fail the boot.
-  void refreshThreads();
+  void refreshThreads(generation);
   // With a pinned provider the engine still reports the OpenAI catalogue,
   // which that backend does not serve; the picker is locked instead.
-  if (!provider) void refreshModels();
-  void refreshPermissionProfiles();
+  if (!provider) void refreshModels(generation);
+  else void refreshRouterModels(generation);
   return used;
 }
 
 export default function App() {
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [bootSeq, setBootSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpenRef = useRef(settingsOpen);
+  useLayoutEffect(() => {
+    settingsOpenRef.current = settingsOpen;
+  }, [settingsOpen]);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
+  const [settingsTabNonce, setSettingsTabNonce] = useState(0);
   const [switching, setSwitching] = useState(false);
+  const switchSeqRef = useRef(0);
+  const startChatSeqRef = useRef(0);
+  const workspaceSeqRef = useRef(0);
+  const pendingThreadIdRef = useRef<string | null>(null);
+  const chatSectionRef = useRef<HTMLElement | null>(null);
+  const usageCardRef = useRef<HTMLDivElement | null>(null);
+  const composerSlotRef = useRef<HTMLDivElement | null>(null);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  const isStartChatInFlight = () =>
+    startChatSeqRef.current !== 0 && startChatSeqRef.current === switchSeqRef.current;
+
+  const focusComposerOrChat = () => {
+    requestAnimationFrame(() => {
+      const target =
+        composerSlotRef.current?.querySelector<HTMLElement>("textarea:not(:disabled)") ??
+        composerSlotRef.current?.querySelector<HTMLElement>(".composer button:not(:disabled)") ??
+        chatSectionRef.current;
+      target?.focus();
+    });
+  };
 
   // Shell chrome. The reference layout keeps the rail always visible and lets
   // the sidebar, the second pane and the inspector collapse independently.
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
+  const splitOpenRef = useRef(splitOpen);
+  useLayoutEffect(() => {
+    splitOpenRef.current = splitOpen;
+  }, [splitOpen]);
+
+  const toggleSplit = () => {
+    const next = !splitOpenRef.current;
+    splitOpenRef.current = next;
+    setSplitOpen(next);
+    // Below ~1280px the chat column cannot hold split panes and the
+    // 300px inspector at once, so the inspector steps aside.
+    if (next && window.innerWidth < 1280) setRightPanelOpen(false);
+  };
+
+  // Visited-thread navigation history for WindowBar Back/Forward controls.
+  const historyRef = useRef<{ stack: string[]; index: number }>({ stack: [], index: -1 });
+  const historyNavSeqRef = useRef(0);
+  const pendingHistoryTargetRef = useRef<string | null>(null);
+  const pendingHistoryOriginIndexRef = useRef(-1);
+  const [historyNav, setHistoryNav] = useState({ stack: [] as string[], index: -1 });
+
+  const setHistoryState = (stack: string[], index: number) => {
+    historyRef.current = { stack, index };
+    if (mountedRef.current) {
+      setHistoryNav({ stack, index });
+    }
+  };
+
+  const reconcileHistoryToAttached = (preferredIndex = -1) => {
+    const current = historyRef.current;
+    const attachedId = store.threadId;
+    if (!attachedId || current.stack.length === 0) return;
+    const preferred = preferredIndex >= 0 ? preferredIndex : current.index;
+    const matchIndex = findClosestHistoryIndex(current.stack, attachedId, preferred);
+    if (matchIndex !== -1 && matchIndex !== current.index) {
+      setHistoryState(current.stack, matchIndex);
+    }
+  };
+
+  const supersedeHistoryNavigation = () => {
+    if (pendingHistoryTargetRef.current === null) return;
+    const originIndex = pendingHistoryOriginIndexRef.current;
+    historyNavSeqRef.current += 1;
+    pendingHistoryTargetRef.current = null;
+    pendingHistoryOriginIndexRef.current = -1;
+    reconcileHistoryToAttached(originIndex);
+  };
+
+  const cancelPendingTarget = (id: string) => {
+    if (pendingHistoryTargetRef.current === id) {
+      const originIndex = pendingHistoryOriginIndexRef.current;
+      historyNavSeqRef.current += 1;
+      pendingHistoryTargetRef.current = null;
+      pendingHistoryOriginIndexRef.current = -1;
+      reconcileHistoryToAttached(originIndex);
+    }
+    if (pendingThreadIdRef.current === id) {
+      switchSeqRef.current += 1;
+      pendingThreadIdRef.current = null;
+      setSwitching(false);
+      if (!store.threadId && !isStartChatInFlight() && store.connection === "ready") {
+        void startChatIn(activeWorkspaceRef.current ?? store.cwd);
+      }
+    }
+  };
+
+  const recordHistoryThread = (threadId: string | null | undefined) => {
+    if (typeof threadId !== "string" || !threadId.trim()) return;
+    const { stack, index } = historyRef.current;
+    if (index >= 0 && stack[index] === threadId) return;
+    const head = index >= 0 ? stack.slice(0, index + 1) : [];
+    const combined = [...head, threadId];
+    const next = combined.length > 100 ? combined.slice(-100) : combined;
+    setHistoryState(next, next.length - 1);
+  };
+
+  const pruneHistoryThread = (threadId: string) => {
+    if (!threadId) return;
+    const originBeforePrune = pendingHistoryOriginIndexRef.current;
+    let invalidatedNav = false;
+    if (pendingHistoryTargetRef.current === threadId) {
+      historyNavSeqRef.current += 1;
+      pendingHistoryTargetRef.current = null;
+      pendingHistoryOriginIndexRef.current = -1;
+      invalidatedNav = true;
+    }
+    if (pendingThreadIdRef.current === threadId) {
+      switchSeqRef.current += 1;
+      pendingThreadIdRef.current = null;
+      setSwitching(false);
+    }
+
+    const { stack, index } = historyRef.current;
+    if (stack.length === 0) return;
+
+    const next: string[] = [];
+    let droppedBeforeOrAtIndex = 0;
+    let droppedBeforeOrAtOrigin = 0;
+    let changed = false;
+
+    for (let i = 0; i < stack.length; i += 1) {
+      const entry = stack[i];
+      if (entry === threadId || (next.length > 0 && next[next.length - 1] === entry)) {
+        if (i <= index) droppedBeforeOrAtIndex += 1;
+        if (originBeforePrune >= 0 && i <= originBeforePrune) droppedBeforeOrAtOrigin += 1;
+        changed = true;
+        continue;
+      }
+      next.push(entry);
+    }
+
+    if (next.length === 0) {
+      pendingHistoryOriginIndexRef.current = -1;
+      setHistoryState([], -1);
+      return;
+    }
+
+    const adjustedOrigin =
+      originBeforePrune >= 0
+        ? Math.min(next.length - 1, Math.max(0, originBeforePrune - droppedBeforeOrAtOrigin))
+        : -1;
+    if (!invalidatedNav && originBeforePrune >= 0) {
+      pendingHistoryOriginIndexRef.current = adjustedOrigin;
+    }
+
+    let nextIndex = -1;
+    if (index >= 0) {
+      nextIndex = Math.min(next.length - 1, Math.max(-1, index - droppedBeforeOrAtIndex));
+    }
+
+    const pendingTarget = pendingHistoryTargetRef.current;
+    const preferredId =
+      pendingTarget && pendingTarget !== threadId ? pendingTarget : store.threadId;
+    if (preferredId && preferredId !== threadId) {
+      const currentAtNext = nextIndex >= 0 ? next[nextIndex] : null;
+      if (currentAtNext !== preferredId) {
+        const searchFrom =
+          pendingTarget && pendingTarget !== threadId
+            ? nextIndex
+            : adjustedOrigin >= 0
+              ? adjustedOrigin
+              : nextIndex;
+        const matchIndex = findClosestHistoryIndex(next, preferredId, searchFrom);
+        if (matchIndex !== -1) {
+          nextIndex = matchIndex;
+        }
+      }
+    }
+
+    if (!changed && nextIndex === index) return;
+    setHistoryState(next, nextIndex);
+  };
+
+  const clearHistory = () => {
+    historyNavSeqRef.current += 1;
+    pendingHistoryTargetRef.current = null;
+    pendingHistoryOriginIndexRef.current = -1;
+    setHistoryState([], -1);
+  };
 
   // Projects shown in the sidebar. The active project is where the next chat
   // starts; every project's chats are listed under it, so this is a choice of
   // destination, not a filter. The engine has no project entity, so a project
   // is the repository root above the `cwd` its threads were started with.
   const [activeWorkspace, setActiveWorkspace] = useState<string | null>(loadActiveWorkspace);
+  const activeWorkspaceRef = useRef(activeWorkspace);
+  useLayoutEffect(() => {
+    activeWorkspaceRef.current = activeWorkspace;
+  }, [activeWorkspace]);
   const [pickedWorkspaces, setPickedWorkspaces] = useState<string[]>(loadWorkspaces);
   // Project root per workspace key, resolved by Rust (`workspace_projects`).
   const [projectRoots, setProjectRoots] = useState<Record<string, string>>({});
   // Projects the user created by hand, which win over the derived git root.
   const [userProjects, setUserProjects] = useState<UserProject[]>(loadProjects);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const createProjectOpenRef = useRef(createProjectOpen);
+  useLayoutEffect(() => {
+    createProjectOpenRef.current = createProjectOpen;
+  }, [createProjectOpen]);
 
   const runBoot = () => {
     bootStarted = true;
+    const generation = ++bootGeneration;
+    threadsSeq += 1;
+    modelsSeq += 1;
+    threadsRefreshInFlight = false;
+    const switchSeqAtStart = switchSeqRef.current;
+    const workspaceSeqAtStart = workspaceSeqRef.current;
     // Boot creates the first thread, so it has to honour the remembered
     // project; `boot` reports back the one it actually used.
-    void boot(loadActiveWorkspace())
+    void boot(
+      loadActiveWorkspace(),
+      generation,
+      (threadId) => {
+        if (generation !== bootGeneration) return;
+        if (!mountedRef.current) return;
+        if (switchSeqAtStart === switchSeqRef.current) {
+          recordHistoryThread(threadId);
+        }
+      },
+      () => generation === bootGeneration && workspaceSeqAtStart === workspaceSeqRef.current,
+    )
       .then((used) => {
+        if (generation !== bootGeneration) return;
+        if (!mountedRef.current) return;
         setBootError(null);
-        setActiveWorkspace(used);
+        if (
+          generation === bootGeneration &&
+          switchSeqAtStart === switchSeqRef.current &&
+          workspaceSeqAtStart === workspaceSeqRef.current
+        ) {
+          activeWorkspaceRef.current = used;
+          setActiveWorkspace(used);
+        }
       })
       .catch((err: unknown) => {
+        if (generation !== bootGeneration) return;
         const message = errorMessage(err);
-        setBootError(message);
+        if (mountedRef.current) setBootError(message);
         store.markDead(message);
       });
   };
 
   useEffect(() => {
-    if (bootStarted) return;
-    runBoot();
+    mountedRef.current = true;
+    if (!bootStarted) runBoot();
+    return () => {
+      mountedRef.current = false;
+    };
     // `runBoot` only touches setters and module-level helpers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -294,13 +601,18 @@ export default function App() {
   // Notifications such as `thread/unarchived` invalidate the sidebar; refetch
   // once per invalidation rather than after every store revision.
   useEffect(() => {
-    if (store.connection !== "ready" || !store.threadsStale) return;
+    if (store.connection !== "ready" || !store.threadsStale || threadsRefreshInFlight) return;
     void refreshThreads();
   }, [revision]);
 
   const restart = () => {
-    bootStarted = false;
+    switchSeqRef.current += 1;
+    startChatSeqRef.current = 0;
+    pendingThreadIdRef.current = null;
+    setSwitching(false);
     setBootError(null);
+    setBootSeq((n) => n + 1);
+    clearHistory();
     resetConnection();
     store.markStarting();
     runBoot();
@@ -308,26 +620,72 @@ export default function App() {
 
   const connected = store.connection === "ready";
   const canEditThread = connected && !!store.threadId;
+  const canGoBack = connected && historyNav.index > 0;
+  const canGoForward =
+    connected && historyNav.index >= 0 && historyNav.index < historyNav.stack.length - 1;
+
+  const currentCwd = store.cwd;
+  useEffect(() => {
+    if (!connected) {
+      store.setPermissionProfiles([]);
+      return undefined;
+    }
+    let cancelled = false;
+    void listPermissionProfiles({ cwd: currentCwd || undefined })
+      .then((page) => {
+        if (!cancelled) store.setPermissionProfiles(page?.data ?? []);
+      })
+      .catch((err: unknown) => {
+        console.warn("permissionProfile/list failed:", err);
+        if (!cancelled) store.setPermissionProfiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, currentCwd, bootSeq]);
 
   /** Starts a thread in `folder` (or the engine's folder) and makes it active. */
-  const startChatIn = async (folder: string | null | undefined) => {
-    if (!connected || switching) return;
+  const startChatIn = async (
+    folder: string | null | undefined,
+    options: { preserveError?: boolean } = {},
+  ) => {
+    if (store.connection !== "ready") return;
+    const gen = bootGeneration;
+    supersedeHistoryNavigation();
+    const seq = ++switchSeqRef.current;
+    startChatSeqRef.current = seq;
+    pendingThreadIdRef.current = null;
     setSwitching(true);
     try {
       const result = await startThread({ cwd: folder || undefined, ephemeral: false });
+      if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
+      if (startChatSeqRef.current === seq) startChatSeqRef.current = 0;
+      const preservedError = options.preserveError ? store.errorText : "";
       store.attachThread(result?.thread, result?.cwd ?? folder ?? store.cwd, metaOf(result));
-      await applyDefaultPermission(result?.thread?.id);
-      void refreshThreads();
+      if (preservedError) store.pushError(preservedError);
+      recordHistoryThread(result?.thread?.id);
+      await applyDefaultPermission(
+        result?.thread?.id,
+        () => gen === bootGeneration && seq === switchSeqRef.current,
+      );
+      if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
+      void refreshThreads(gen);
+      splitOpenRef.current = false;
       setSplitOpen(false);
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration && seq === switchSeqRef.current) {
+        store.pushError(errorMessage(err));
+      }
     } finally {
-      setSwitching(false);
+      if (startChatSeqRef.current === seq) startChatSeqRef.current = 0;
+      if (gen === bootGeneration && seq === switchSeqRef.current) setSwitching(false);
     }
   };
 
   /** Remembers a folder in the sidebar and makes it the destination for new chats. */
   const rememberWorkspace = (path: string | null) => {
+    workspaceSeqRef.current += 1;
+    activeWorkspaceRef.current = path;
     setActiveWorkspace(path);
     saveActiveWorkspace(path);
     if (!path) return;
@@ -339,7 +697,7 @@ export default function App() {
   };
 
   // New chats land in the active project.
-  const newThread = () => startChatIn(activeWorkspace ?? store.cwd);
+  const newThread = () => startChatIn(activeWorkspaceRef.current ?? store.cwd);
 
   /**
    * Points new chats at a folder and remembers it. The open transcript is left
@@ -365,7 +723,10 @@ export default function App() {
   /** "Don't work in a project": new chats fall back to the engine folder. */
   const clearWorkspace = () => rememberWorkspace(null);
 
-  const openNewProject = () => setCreateProjectOpen(true);
+  const openNewProject = () => {
+    createProjectOpenRef.current = true;
+    setCreateProjectOpen(true);
+  };
 
   /**
    * Saves a user-created project and makes its first folder the destination.
@@ -380,6 +741,7 @@ export default function App() {
       saveProjects(next);
       return next;
     });
+    createProjectOpenRef.current = false;
     setCreateProjectOpen(false);
     setPickedWorkspaces((prev) => {
       const next = mergeWorkspaces([...folders, ...prev]);
@@ -389,17 +751,32 @@ export default function App() {
     rememberWorkspace(folders[0]);
   };
 
-  const selectThread = async (id: string) => {
-    if (!connected || switching || id === store.threadId) return;
+  const selectThread = async (
+    id: string,
+    options: { recordHistory?: boolean } = {},
+  ): Promise<"ok" | "aborted" | "error"> => {
+    const recordHistory = options.recordHistory !== false;
+    if (store.connection !== "ready") return "aborted";
+    if (id === store.threadId) {
+      if (recordHistory) supersedeHistoryNavigation();
+      if (pendingThreadIdRef.current !== null && pendingThreadIdRef.current !== id) {
+        switchSeqRef.current += 1;
+        pendingThreadIdRef.current = null;
+        setSwitching(false);
+      }
+      if (recordHistory) recordHistoryThread(id);
+      return "ok";
+    }
+    if (pendingThreadIdRef.current === id) return "aborted";
+    if (recordHistory) supersedeHistoryNavigation();
+    const gen = bootGeneration;
+    const seq = ++switchSeqRef.current;
+    pendingThreadIdRef.current = id;
     setSwitching(true);
+    let shouldRecoverEmptyThread = false;
     try {
       const result = await resumeThread({ threadId: id, excludeTurns: true });
-      store.attachThread(result?.thread, result?.cwd ?? store.cwd, metaOf(result));
-      // Opening a chat also selects its project, so the next new chat stays
-      // next to the conversation the user is looking at.
-      if (result?.cwd && !sameWorkspace(result.cwd, activeWorkspace)) {
-        rememberWorkspace(result.cwd);
-      }
+      if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
 
       // Hydration source: on this engine version the paginated
       // `initialTurnsPage` comes back empty even for threads that do have
@@ -408,12 +785,26 @@ export default function App() {
       if (turns.length === 0) {
         try {
           const read = await readThread({ threadId: id, includeTurns: true });
+          if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
           turns = read?.thread?.turns ?? [];
         } catch (err) {
+          if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
           console.warn("thread/read failed:", err);
         }
       }
+      if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
+
+      store.attachThread(result?.thread, result?.cwd ?? store.cwd, metaOf(result));
+      if (recordHistory) {
+        recordHistoryThread(result?.thread?.id ?? id);
+      }
+      // Opening a chat also selects its project, so the next new chat stays
+      // next to the conversation the user is looking at.
+      if (result?.cwd && !sameWorkspace(result.cwd, activeWorkspaceRef.current)) {
+        rememberWorkspace(result.cwd);
+      }
       store.hydrateItems(turns);
+      splitOpenRef.current = false;
       setSplitOpen(false);
 
       // A thread resumes with the model it was created under. Under a pinned
@@ -422,107 +813,244 @@ export default function App() {
       if (pinned && result?.model !== pinned) {
         try {
           await updateThreadSettings({ threadId: id, model: pinned });
+          if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
           store.setThreadMeta({ model: pinned });
         } catch (err) {
-          store.pushError(errorMessage(err));
+          if (gen === bootGeneration && seq === switchSeqRef.current) {
+            store.pushError(errorMessage(err));
+          }
         }
       }
+      return "ok";
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration && seq === switchSeqRef.current) {
+        if (recordHistory && pendingHistoryTargetRef.current === null) {
+          reconcileHistoryToAttached();
+        }
+        store.pushError(errorMessage(err));
+        shouldRecoverEmptyThread = !store.threadId && store.connection === "ready";
+        return "error";
+      }
+      return "aborted";
     } finally {
-      setSwitching(false);
+      if (gen === bootGeneration && seq === switchSeqRef.current) {
+        pendingThreadIdRef.current = null;
+        setSwitching(false);
+        if (shouldRecoverEmptyThread && !isStartChatInFlight()) {
+          void startChatIn(activeWorkspaceRef.current ?? store.cwd, { preserveError: true });
+        }
+      }
     }
   };
 
+  const navigateHistory = async (delta: -1 | 1) => {
+    if (store.connection !== "ready") return;
+    const { stack, index } = historyRef.current;
+    const nextIndex = delta < 0 ? index - 1 : index + 1;
+    if (nextIndex < 0 || nextIndex >= stack.length) return;
+    const targetId = stack[nextIndex];
+    if (!targetId) return;
+
+    if (pendingHistoryTargetRef.current === null) {
+      pendingHistoryOriginIndexRef.current = index;
+    }
+    const navSeq = ++historyNavSeqRef.current;
+    pendingHistoryTargetRef.current = targetId;
+    setHistoryState(stack, nextIndex);
+
+    if (targetId === store.threadId) {
+      if (pendingThreadIdRef.current !== null && pendingThreadIdRef.current !== targetId) {
+        switchSeqRef.current += 1;
+        pendingThreadIdRef.current = null;
+        setSwitching(false);
+      }
+      pendingHistoryTargetRef.current = null;
+      pendingHistoryOriginIndexRef.current = -1;
+      return;
+    }
+
+    const outcome = await selectThread(targetId, { recordHistory: false });
+    if (navSeq !== historyNavSeqRef.current) return;
+
+    const originIndex = pendingHistoryOriginIndexRef.current;
+    pendingHistoryTargetRef.current = null;
+    pendingHistoryOriginIndexRef.current = -1;
+
+    if (outcome === "error") {
+      const current = historyRef.current;
+      const attachedId = store.threadId;
+      if (attachedId && attachedId !== targetId) {
+        const preferred = originIndex >= 0 ? originIndex : current.index;
+        const matchIndex = findClosestHistoryIndex(current.stack, attachedId, preferred);
+        if (matchIndex !== -1) {
+          setHistoryState(current.stack, matchIndex);
+          return;
+        }
+      }
+      if (
+        current.stack.length > 0 &&
+        originIndex >= 0 &&
+        originIndex < current.stack.length &&
+        current.stack[originIndex] !== targetId &&
+        current.index !== originIndex
+      ) {
+        setHistoryState(current.stack, originIndex);
+      }
+    }
+  };
+
+  const goBack = () => navigateHistory(-1);
+  const goForward = () => navigateHistory(1);
+
   const rename = async (id: string, name: string) => {
+    const gen = bootGeneration;
     try {
       await renameThread({ threadId: id, name });
+      if (gen !== bootGeneration) return;
       store.setThreadName(id, name);
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   const archive = async (id: string) => {
+    const gen = bootGeneration;
+    cancelPendingTarget(id);
     try {
       await archiveThread({ threadId: id });
+      if (gen !== bootGeneration) return;
       store.removeThread(id);
-      // Archiving the open thread would leave the composer pointed at a
-      // thread the sidebar no longer offers; move to a fresh one.
-      if (id === store.threadId) await newThread();
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   const remove = async (id: string) => {
+    const gen = bootGeneration;
+    cancelPendingTarget(id);
     try {
       await deleteThread({ threadId: id });
+      if (gen !== bootGeneration) return;
       store.removeThread(id);
-      // Deleting the open thread leaves the engine pointing at a thread that
-      // no longer exists; move the UI to a fresh one.
-      if (id === store.threadId) await newThread();
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   const selectModel = async (id: string) => {
+    const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || !connected || store.provider) return;
+    // A provider may offer several models (`routerModels`); only ids it
+    // lists are selectable, because the picker is built from that list.
+    if (!threadId || store.connection !== "ready") return;
+    if (store.provider && !store.routerModels.some((entry) => entry.id === id)) return;
     try {
       await updateThreadSettings({ threadId, model: id });
-      store.setThreadMeta({ model: id });
+      if (gen === bootGeneration && store.threadId === threadId) {
+        store.setThreadMeta({ model: id });
+      }
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   const selectEffort = async (next: string | null) => {
+    const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || !connected || store.provider) return;
+    if (!threadId || store.connection !== "ready" || store.provider) return;
     try {
       await updateThreadSettings({ threadId, effort: next });
-      store.setThreadMeta({ effort: next });
+      if (gen === bootGeneration && store.threadId === threadId) {
+        store.setThreadMeta({ effort: next });
+      }
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   const selectPermission = async (id: string) => {
+    const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || !connected) return;
+    if (!threadId || store.connection !== "ready") return;
     try {
       await updateThreadSettings({ threadId, permissions: id });
-      store.setThreadMeta({ permissionProfile: id });
+      if (gen === bootGeneration && store.threadId === threadId) {
+        store.setThreadMeta({ permissionProfile: id });
+      }
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
     }
   };
 
   // Opens the settings sheet on a specific tab. The Help -> About item and the
   // rail's gear both land here, so the About panel is reachable.
   const openSettings = (tab: SettingsTabKey = "general") => {
+    settingsOpenRef.current = true;
     setSettingsTab(tab);
+    setSettingsTabNonce((n) => n + 1);
     setSettingsOpen(true);
+  };
+
+  const isModalOpen = () =>
+    settingsOpenRef.current ||
+    createProjectOpenRef.current ||
+    store.serverRequests.length > 0 ||
+    document.querySelector("dialog[open], [aria-modal='true']") !== null;
+
+  const isInlineRenameFocused = (target?: EventTarget | null) => {
+    const renameSelector = ".thread-list-rename-input, .thread-list__rename-input";
+    const targetEl = target instanceof Element ? target : null;
+    const activeEl =
+      document.activeElement instanceof Element ? document.activeElement : null;
+    return Boolean(
+      targetEl?.closest(renameSelector) || activeEl?.closest(renameSelector),
+    );
+  };
+
+  const handleThreadRemoved = (id: string, wasActive: boolean) => {
+    const cancelledPendingSwitch = pendingThreadIdRef.current === id;
+    pruneHistoryThread(id);
+    // Removing the open thread (or the only pending switch after the active
+    // thread was already cleared) must move the UI to a fresh chat once.
+    if (
+      (wasActive || cancelledPendingSwitch) &&
+      !store.threadId &&
+      pendingThreadIdRef.current === null &&
+      !isStartChatInFlight() &&
+      store.connection === "ready"
+    ) {
+      void startChatIn(activeWorkspaceRef.current ?? store.cwd);
+    }
   };
 
   // Native menu events (see src-tauri/src/menu.rs). The listener is optional:
   // in a plain browser the import fails and the app keeps working.
   const actions = useRef({
     newThread,
-    openSettings: () => openSettings(),
+    openSettings: (tab?: SettingsTabKey) => openSettings(tab),
     toggleSidebar: () => setSidebarOpen((open) => !open),
     togglePanel: () => setRightPanelOpen((open) => !open),
     reload: () => window.location.reload(),
   });
-  actions.current = {
-    newThread,
-    openSettings: () => openSettings(),
-    toggleSidebar: () => setSidebarOpen((open) => !open),
-    togglePanel: () => setRightPanelOpen((open) => !open),
-    reload: () => window.location.reload(),
-  };
+  const onThreadRemovedRef = useRef(handleThreadRemoved);
+  useLayoutEffect(() => {
+    actions.current = {
+      newThread,
+      openSettings: (tab?: SettingsTabKey) => openSettings(tab),
+      toggleSidebar: () => setSidebarOpen((open) => !open),
+      togglePanel: () => setRightPanelOpen((open) => !open),
+      reload: () => window.location.reload(),
+    };
+    onThreadRemovedRef.current = handleThreadRemoved;
+  });
+
+  useEffect(
+    () =>
+      store.subscribeThreadRemoved((id, wasActive) =>
+        onThreadRemovedRef.current(id, wasActive),
+      ),
+    [],
+  );
 
   // Slash commands dispatch a DOM event instead of importing shell state, so
   // the palette stays a dumb presentational list.
@@ -534,13 +1062,13 @@ export default function App() {
           void actions.current.newThread();
           break;
         case "model":
-          openSettings("model");
+          actions.current.openSettings("model");
           break;
         case "approvals":
-          openSettings("permissions");
+          actions.current.openSettings("permissions");
           break;
         case "status":
-          openSettings("general");
+          actions.current.openSettings("general");
           break;
         default:
           break;
@@ -557,16 +1085,35 @@ export default function App() {
       try {
         const { listen } = await import("@tauri-apps/api/event");
         const bind = async (event: string, run: () => void) => {
+          if (cancelled) return;
           const off = await listen(event, () => run());
           if (cancelled) off();
           else offs.push(off);
         };
-        await bind("desktop://new-chat", () => void actions.current.newThread());
-        await bind("desktop://settings", () => actions.current.openSettings());
-        await bind("desktop://about", () => openSettings("about"));
-        await bind("desktop://toggle-sidebar", () => actions.current.toggleSidebar());
-        await bind("desktop://toggle-panel", () => actions.current.togglePanel());
-        await bind("desktop://reload", () => actions.current.reload());
+        await bind("desktop://new-chat", () => {
+          if (isModalOpen()) return;
+          void actions.current.newThread();
+        });
+        await bind("desktop://settings", () => {
+          if (isModalOpen()) return;
+          actions.current.openSettings();
+        });
+        await bind("desktop://about", () => {
+          if (isModalOpen()) return;
+          actions.current.openSettings("about");
+        });
+        await bind("desktop://toggle-sidebar", () => {
+          if (isModalOpen() || isInlineRenameFocused()) return;
+          actions.current.toggleSidebar();
+        });
+        await bind("desktop://toggle-panel", () => {
+          if (isModalOpen()) return;
+          actions.current.togglePanel();
+        });
+        await bind("desktop://reload", () => {
+          if (isModalOpen()) return;
+          actions.current.reload();
+        });
       } catch {
         // Not running inside Tauri (or the menu plugin is unavailable).
       }
@@ -577,8 +1124,46 @@ export default function App() {
     };
   }, []);
 
+  // Global webview shortcuts matching src-tauri/src/menu.rs accelerators so
+  // plain browser/Playwright runs and custom-chrome windows work identically.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (isModalOpen()) return;
+      const isMac = isMacPlatform();
+      const cmdOrCtrl = isMac
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey;
+      if (!cmdOrCtrl || event.altKey || event.repeat) return;
+
+      const inThreadRenameInput = isInlineRenameFocused(event.target);
+
+      const key = event.key.toLowerCase();
+      if (key === "n" && !event.shiftKey) {
+        event.preventDefault();
+        void actions.current.newThread();
+      } else if (key === "b" && event.shiftKey) {
+        event.preventDefault();
+        actions.current.togglePanel();
+      } else if (key === "b" && !event.shiftKey) {
+        if (inThreadRenameInput) return;
+        event.preventDefault();
+        actions.current.toggleSidebar();
+      } else if (event.key === "," && !event.shiftKey) {
+        event.preventDefault();
+        actions.current.openSettings();
+      } else if (key === "r" && !event.shiftKey) {
+        event.preventDefault();
+        actions.current.reload();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // The newest error wins: a stale boot error must not mask a live failure.
-  const error = store.errorText || bootError;
+  // A quota failure is already explained by UsageLimitCard; a second red banner is redundant.
+  const error = (store.quotaExhausted && !(store.connection === "dead") ? "" : store.errorText) || bootError;
   const isDead = store.connection === "dead";
 
   const activeThread = store.threads.find((thread) => thread.id === store.threadId) ?? null;
@@ -594,15 +1179,29 @@ export default function App() {
   // The locked option must be the same id the trigger receives, otherwise the
   // picker shows "Select model" with nothing checked under a pinned provider.
   const pinnedModelId = store.model ?? provider?.model ?? "default";
-  const modelOptions = provider
-    ? [
-        {
-          id: pinnedModelId,
-          label: store.model ?? provider.model ?? "provider default",
-          provider: provider.name || provider.id,
-          description: "Pinned by the desktop provider config",
-        },
+  const routerOptions = store.routerModels.map((entry) => ({
+    id: entry.id,
+    label: entry.id,
+    provider: provider?.name || provider?.id,
+    description:
+      [
+        entry.ownedBy ? `by ${entry.ownedBy}` : null,
+        entry.contextLength ? `${Math.round(entry.contextLength / 1000)}k context` : null,
       ]
+        .filter(Boolean)
+        .join(" · ") || undefined,
+  }));
+  const modelOptions = provider
+    ? routerOptions.length > 0
+      ? routerOptions
+      : [
+          {
+            id: pinnedModelId,
+            label: store.model ?? provider.model ?? "provider default",
+            provider: provider.name || provider.id,
+            description: "Pinned by the desktop provider config",
+          },
+        ]
     : store.models.map((entry) => ({
         id: entry.id,
         label: entry.displayName || entry.model || entry.id,
@@ -680,7 +1279,7 @@ export default function App() {
       onSelectEffort={(next) => void selectEffort(next)}
       // A pinned provider serves exactly one model; switching would send
       // an id that backend does not know.
-      disabled={!canEditThread || !!provider}
+      disabled={!canEditThread || switching || (!!provider && store.routerModels.length < 2)}
     />
   );
 
@@ -689,147 +1288,194 @@ export default function App() {
       profiles={profileOptions}
       selectedId={store.permissionProfile}
       onSelect={(id) => void selectPermission(id)}
-      disabled={!canEditThread}
+      disabled={!canEditThread || switching}
     />
   );
 
   return (
     <div className="app-shell">
-      <IconRail
-        active="chat"
+      <WindowBar
+        sidebarOpen={sidebarOpen}
+        canGoBack={canGoBack}
+        canGoForward={canGoForward}
+        rightPanelOpen={rightPanelOpen}
+        splitOpen={splitOpen}
+        onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        onGoBack={() => void goBack()}
+        onGoForward={() => void goForward()}
         onNewChat={() => void newThread()}
-        onSelect={() => setSidebarOpen(true)}
         onOpenSettings={() => openSettings()}
+        onOpenAbout={() => openSettings("about")}
+        onRestart={restart}
+        onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
+        onToggleSplit={toggleSplit}
+        onReload={() => window.location.reload()}
       />
 
-      {sidebarOpen && (
-        <aside className="app-sidebar">
-          <ThreadList
-            threads={store.threads}
-            activeThreadId={store.threadId}
-            loading={store.threadsLoading || switching}
-            onSelect={(id) => void selectThread(id)}
-            onNew={() => void newThread()}
-            onRename={(id, name) => void rename(id, name)}
-            onArchive={(id) => void archive(id)}
-            onDelete={(id) => void remove(id)}
-            workspaces={workspaces}
-            projectInfo={projectInfo}
-            activeWorkspace={activeWorkspace}
-            onActivateWorkspace={chooseWorkspace}
-            onNewChatIn={newChatIn}
-            onBrowseWorkspace={() => void browseWorkspace()}
-            onNewProject={openNewProject}
-          />
-        </aside>
-      )}
-
-      <main className="app-main">
-        <TopBar
-          title={title}
-          connected={connected}
-          providerName={provider?.name ?? null}
-          rightPanelOpen={rightPanelOpen}
+      <div className="app-body">
+        <IconRail
+          active="chat"
           splitOpen={splitOpen}
-          onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
-          onToggleSplit={() => {
-            const next = !splitOpen;
-            setSplitOpen(next);
-            // Below ~1280px the chat column cannot hold split panes and the
-            // 300px inspector at once, so the inspector steps aside.
-            if (next && window.innerWidth < 1280) setRightPanelOpen(false);
-          }}
+          onNewChat={() => void newThread()}
+          onSelect={() => setSidebarOpen(true)}
+          onToggleSplit={toggleSplit}
           onOpenSettings={() => openSettings()}
-          onRestart={restart}
-          onShare={() => {
-            void navigator.clipboard?.writeText(title).catch(() => undefined);
-          }}
         />
 
-        {error && (
-          <ErrorBanner
-            message={error}
-            severity={isDead ? "fatal" : "error"}
-            // A fatal banner must not leave the app in a dead, unexplainable
-            // state, so dismissal is only offered for recoverable errors.
-            onDismiss={
-              isDead
-                ? undefined
-                : () => {
-                    setBootError(null);
-                    store.clearError();
-                  }
-            }
-            onRestart={isDead ? restart : undefined}
-          />
+        {sidebarOpen && (
+          <aside className="app-sidebar">
+            <ThreadList
+              threads={store.threads}
+              activeThreadId={store.threadId}
+              loading={store.threadsLoading || switching}
+              onSelect={(id) => void selectThread(id)}
+              onNew={() => void newThread()}
+              onRename={(id, name) => void rename(id, name)}
+              onArchive={(id) => void archive(id)}
+              onDelete={(id) => void remove(id)}
+              workspaces={workspaces}
+              projectInfo={projectInfo}
+              activeWorkspace={activeWorkspace}
+              onActivateWorkspace={chooseWorkspace}
+              onNewChatIn={newChatIn}
+              onBrowseWorkspace={() => void browseWorkspace()}
+              onNewProject={openNewProject}
+            />
+          </aside>
         )}
 
-        <div className="app-workspace">
-          <div className="app-center">
-            {splitOpen && (
-              <TabBar
-                tabs={[{ id: store.threadId ?? "new", title }]}
-                activeTabId={store.threadId ?? "new"}
-                onSelect={() => undefined}
-                onNewTab={() => void newThread()}
+        <main className="app-main">
+          <TopBar
+            title={title}
+            quietTitle={store.items.length === 0 && title === "New chat"}
+            connected={connected}
+            providerName={provider?.name ?? null}
+            rightPanelOpen={rightPanelOpen}
+            splitOpen={splitOpen}
+            onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
+            onToggleSplit={toggleSplit}
+            onOpenSettings={() => openSettings()}
+            onOpenAbout={() => openSettings("about")}
+            onRestart={restart}
+            onShare={() => {
+              void navigator.clipboard?.writeText(title).catch(() => undefined);
+            }}
+          />
+
+          {error && (
+            <div ref={errorBannerRef}>
+              <ErrorBanner
+                message={error}
+                severity={isDead ? "fatal" : "error"}
+                // A fatal banner must not leave the app in a dead, unexplainable
+                // state, so dismissal is only offered for recoverable errors.
+                onDismiss={
+                  isDead
+                    ? undefined
+                    : () => {
+                        const shouldRestoreFocus = Boolean(
+                          document.activeElement &&
+                            errorBannerRef.current?.contains(document.activeElement),
+                        );
+                        setBootError(null);
+                        store.clearError();
+                        if (shouldRestoreFocus) focusComposerOrChat();
+                      }
+                }
+                onRestart={isDead ? restart : undefined}
+              />
+            </div>
+          )}
+
+          <div className="app-workspace">
+            <div className="app-center">
+              {splitOpen && (
+                <TabBar
+                  tabs={[{ id: store.threadId ?? "new", title }]}
+                  activeTabId={store.threadId ?? "new"}
+                  onSelect={() => undefined}
+                  onNewTab={() => void newThread()}
+                />
+              )}
+
+              <div className="app-panes">
+                <section
+                  className="app-chat"
+                  aria-label="Conversation"
+                  tabIndex={-1}
+                  ref={chatSectionRef}
+                >
+                  <Transcript workspaceName={activeWorkspace ? workspaceName(activeWorkspace) : null} />
+                  {store.quotaExhausted && (
+                    <div className="app-usage" ref={usageCardRef}>
+                      <UsageLimitCard
+                        resetsAt={store.rateLimitResetAt}
+                        onDismiss={() => {
+                          const shouldRestoreFocus = Boolean(
+                            document.activeElement &&
+                              usageCardRef.current?.contains(document.activeElement),
+                          );
+                          store.dismissQuota();
+                          if (shouldRestoreFocus) focusComposerOrChat();
+                        }}
+                        onOpenSettings={() => openSettings("general")}
+                      />
+                    </div>
+                  )}
+                  <div className="app-composer-slot" ref={composerSlotRef}>
+                    <Composer
+                      permissionSlot={permissionPicker}
+                      modelSlot={modelPicker}
+                      contextSlot={
+                        <ProjectBar
+                          workspace={activeWorkspace}
+                          workspaces={workspaces}
+                          onActivate={chooseWorkspace}
+                          onClear={clearWorkspace}
+                          onBrowseFolder={() => void browseWorkspace()}
+                          onNewProject={openNewProject}
+                        />
+                      }
+                      busy={switching}
+                    />
+                  </div>
+                </section>
+
+                {splitOpen && (
+                  <aside className="app-browser" aria-label="New tab">
+                    <FileBrowser
+                      cwd={store.cwd}
+                      suggested={outputs.map((entry) => ({
+                        id: entry.id,
+                        name: entry.title,
+                        path: entry.path ?? "",
+                        kind: "file",
+                      }))}
+                      onOpenFile={(path) => {
+                        void openPath(path, store.cwd).catch((err) => store.pushError(errorMessage(err)));
+                      }}
+                    />
+                  </aside>
+                )}
+              </div>
+            </div>
+
+            {rightPanelOpen && (
+              <RightPanel
+                outputs={outputs}
+                sources={sources}
+                onClose={() => setRightPanelOpen(false)}
+                onOpen={(entry) => {
+                  if (!entry.path) return;
+                  void openPath(entry.path, store.cwd).catch((err) =>
+                    store.pushError(errorMessage(err)),
+                  );
+                }}
               />
             )}
-
-            <div className="app-panes">
-              <section className="app-chat" aria-label="Conversation">
-                <Transcript />
-                {store.quotaExhausted && (
-                  <div className="app-usage">
-                    <UsageLimitCard />
-                  </div>
-                )}
-                <div className="app-composer-slot">
-                  <Composer
-                    permissionSlot={permissionPicker}
-                    modelSlot={modelPicker}
-                    contextSlot={
-                      <ProjectBar
-                        workspace={activeWorkspace}
-                        workspaces={workspaces}
-                        onActivate={chooseWorkspace}
-                        onClear={clearWorkspace}
-                        onBrowseFolder={() => void browseWorkspace()}
-                        onNewProject={openNewProject}
-                      />
-                    }
-                    busy={switching}
-                  />
-                </div>
-              </section>
-
-              {splitOpen && (
-                <aside className="app-browser" aria-label="New tab">
-                  <FileBrowser
-                    cwd={store.cwd}
-                    suggested={outputs.map((entry) => ({
-                      id: entry.id,
-                      name: entry.title,
-                      path: entry.path ?? "",
-                      kind: "file",
-                    }))}
-                    onOpenFile={(path) => {
-                      void openPath(path).catch((err) => store.pushError(errorMessage(err)));
-                    }}
-                  />
-                </aside>
-              )}
-            </div>
           </div>
-
-          {rightPanelOpen && (
-            <RightPanel
-              outputs={outputs}
-              sources={sources}
-              onClose={() => setRightPanelOpen(false)}
-            />
-          )}
-        </div>
-      </main>
+        </main>
+      </div>
 
       <ApprovalStack />
       <SettingsDialog
@@ -837,7 +1483,10 @@ export default function App() {
         // approval card and make every control behind it inert. Step aside while
         // a request is waiting for an answer.
         open={settingsOpen && store.serverRequests.length === 0}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          settingsOpenRef.current = false;
+          setSettingsOpen(false);
+        }}
         connected={connected}
         cwd={store.cwd}
         engine={store.engine}
@@ -851,10 +1500,14 @@ export default function App() {
         onSelectPermission={(id) => void selectPermission(id)}
         provider={store.provider}
         initialTab={settingsTab}
+        tabRequestKey={settingsTabNonce}
       />
       <CreateProjectDialog
         open={createProjectOpen}
-        onClose={() => setCreateProjectOpen(false)}
+        onClose={() => {
+          createProjectOpenRef.current = false;
+          setCreateProjectOpen(false);
+        }}
         onCreate={createProject}
         onPickFolder={pickFolder}
       />

@@ -7,6 +7,7 @@ export type TopBarProps = {
   title: string;
   connected: boolean;
   providerName?: string | null;
+  quietTitle?: boolean;
   rightPanelOpen: boolean;
   splitOpen: boolean;
   onToggleRightPanel(): void;
@@ -14,12 +15,14 @@ export type TopBarProps = {
   onOpenSettings(): void;
   onRestart?(): void;
   onShare?(): void;
+  onOpenAbout?(): void;
 };
 
 export function TopBar({
   title,
   connected,
   providerName,
+  quietTitle = false,
   rightPanelOpen,
   splitOpen,
   onToggleRightPanel,
@@ -27,29 +30,34 @@ export function TopBar({
   onOpenSettings,
   onRestart,
   onShare,
+  onOpenAbout,
 }: TopBarProps): ReactElement {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuId = useId();
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const openFocusTargetRef = useRef<"first" | "last">("first");
 
-  const restartDisabled = !connected || !onRestart;
+  const restartDisabled = !onRestart;
   const provider = typeof providerName === "string" ? providerName.trim() : "";
 
   useEffect(() => {
     if (!menuOpen) return;
 
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: PointerEvent) => {
       if (!(event.target instanceof Node)) return;
       if (anchorRef.current?.contains(event.target)) return;
       setMenuOpen(false);
-      // The browser applies its own focus after mousedown. Only pull focus back
+      // The browser applies its own focus after pointerdown. Only pull focus back
       // here when the click landed on something that cannot take it, otherwise
       // the two focus moves race and the clicked control ends up unfocused.
-      const target = event.target instanceof Element ? event.target : null;
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target.parentElement;
       const focusable = target?.closest(
-        "button, a[href], input, select, textarea, [tabindex]",
+        "button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex], [contenteditable]:not([contenteditable='false'])",
       );
       if (!focusable) triggerRef.current?.focus();
     };
@@ -64,22 +72,29 @@ export function TopBar({
       triggerRef.current?.focus();
     };
 
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [menuOpen]);
 
-  // Land focus on the first enabled command so the menu is keyboard-navigable
-  // the moment it opens.
+  // Land focus on the first (or last, when opened via ArrowUp) enabled command
+  // so the menu is keyboard-navigable the moment it opens.
   useEffect(() => {
     if (!menuOpen) return;
-    const first = menuRef.current?.querySelector<HTMLButtonElement>(
+    const target = openFocusTargetRef.current;
+    openFocusTargetRef.current = "first";
+    const items = menuRef.current?.querySelectorAll<HTMLButtonElement>(
       '[role="menuitem"]:not([disabled])',
     );
-    first?.focus();
+    if (!items || items.length === 0) {
+      menuRef.current?.focus();
+      return;
+    }
+    const item = target === "last" ? items[items.length - 1] : items[0];
+    item?.focus();
   }, [menuOpen]);
 
   const moveFocus = (direction: 1 | -1 | "first" | "last") => {
@@ -99,7 +114,7 @@ export function TopBar({
       return;
     }
 
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    const index = items.findIndex((item) => item === document.activeElement);
     const next =
       index < 0
         ? direction === 1
@@ -115,7 +130,7 @@ export function TopBar({
   };
 
   const openSettings = () => {
-    closeMenu(false);
+    closeMenu(true);
     onOpenSettings();
   };
 
@@ -125,17 +140,26 @@ export function TopBar({
     onRestart?.();
   };
 
+  const openAbout = () => {
+    if (!onOpenAbout) return;
+    closeMenu(true);
+    onOpenAbout();
+  };
+
   return (
     <header className="top-bar">
       <span
-        className="top-bar__dot"
+        className={quietTitle ? "top-bar__dot top-bar__dot--quiet" : "top-bar__dot"}
         data-connected={connected ? "true" : "false"}
         role="img"
         aria-label={connected ? "Connected" : "Disconnected"}
         title={connected ? "Connected" : "Disconnected"}
       />
 
-      <h1 className="top-bar__title" title={title}>
+      <h1
+        className={quietTitle ? "top-bar__title visually-hidden" : "top-bar__title"}
+        title={title}
+      >
         {title}
       </h1>
 
@@ -156,11 +180,27 @@ export function TopBar({
             aria-expanded={menuOpen}
             aria-controls={menuOpen ? menuId : undefined}
             title="More"
-            onClick={() => setMenuOpen((open) => !open)}
+            onClick={() => {
+              openFocusTargetRef.current = "first";
+              setMenuOpen((open) => !open);
+            }}
             onKeyDown={(event) => {
               if (event.key === "ArrowDown") {
                 event.preventDefault();
-                setMenuOpen(true);
+                if (menuOpen) {
+                  moveFocus("first");
+                } else {
+                  openFocusTargetRef.current = "first";
+                  setMenuOpen(true);
+                }
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                if (menuOpen) {
+                  moveFocus("last");
+                } else {
+                  openFocusTargetRef.current = "last";
+                  setMenuOpen(true);
+                }
               }
             }}
           >
@@ -174,6 +214,7 @@ export function TopBar({
               className="top-bar__menu"
               role="menu"
               aria-label="More actions"
+              tabIndex={-1}
               onKeyDown={(event) => {
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
@@ -197,6 +238,7 @@ export function TopBar({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="top-bar__menu-item"
                 onClick={openSettings}
               >
@@ -205,6 +247,7 @@ export function TopBar({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="top-bar__menu-item"
                 disabled={restartDisabled}
                 onClick={restart}
@@ -214,8 +257,10 @@ export function TopBar({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="top-bar__menu-item"
-                disabled
+                disabled={!onOpenAbout}
+                onClick={openAbout}
               >
                 About Codex
               </button>
@@ -242,7 +287,7 @@ export function TopBar({
           aria-pressed={rightPanelOpen}
           onClick={onToggleRightPanel}
         >
-          <Icon name="documents" size={16} />
+          <Icon name="panel-right" size={16} />
         </button>
 
         <button

@@ -1,109 +1,190 @@
 # Codex Desktop — UI rebuild spec
 
-Target: match the Codex desktop shell pixel-for-pixel in feel — a neutral near-black app,
-a 52px icon rail, a 266px sidebar, a single centered 760px conversation column, warm
-user bubbles, a compact tool-row transcript, and a floating composer. No more bordered
-"debug cards", no status footer, no blue-on-black wireframe look.
+Target: match the Codex desktop shell in look and feel — a warm-ivory (`#fcf8f1`) outer
+window chrome (`WindowBar` 36px, `IconRail` 52px, `ThreadList` sidebar 266px) framing a
+floating pure-white (`#ffffff`) rounded main workspace card (`14px` top-left radius), a
+52px top bar, a single centered 700px conversation column, warm light user bubbles
+(`#f4f1ea`), a compact tool-row transcript, and a floating pure-white composer fused with
+a recessed `#f6f4f1` top project tray. No bordered "debug cards", no bottom status footer,
+no dark wireframe look.
 
-Everything below is binding. The reference screenshots show: dark neutral surfaces, thin
-1px separators, 13–15px UI text, one warm brown for the user's own messages, blue only
-for primary actions (Upgrade), and an orange circular send button.
+Everything below is binding. The light shell uses: warm-ivory outer chrome (`#fcf8f1`),
+pure-white working sheet (`#ffffff`), thin 1px warm-stone separators (`#ebe7df` /
+`#ece8e0`), 13–15px UI text in `#1a1c1f` / `#524e47` / `#635f57`, warm sand `#f4f1ea` for
+the user's own messages, blue `#2164dc` (and soft sky-blue `#e8f4fc` pills) for primary
+actions and focus rings, and warm orange `#e07640` (`#f6bd9b` when disabled) for the
+circular send button.
 
 ## Hard rules for every file
 
 1. No new npm dependencies. React 19 + the existing Tauri API only.
 2. Never edit files you do not own. The owner list is in "File ownership". `App.tsx`,
-   `src/store/appStore.ts`, `src/components/Transcript.tsx`, `src/styles/tokens.css`,
-   `src/components/icons.tsx` and `src/main.tsx` belong to the integrator.
+   `src/app.css`, `src/components/Composer.tsx`, `src/store/appStore.ts`,
+   `src/components/Transcript.tsx`, `src/styles/tokens.css`, `src/components/icons.tsx`,
+   `src/main.tsx`, `src-tauri/src/lib.rs`, `src-tauri/tauri.conf.json`, and
+   `src-tauri/capabilities/default.json` belong to the integrator.
 3. Styling: CSS file next to the component, imported by the component
    (`import "./foo.css";`). Do **not** use inline styles except for values computed at
-   runtime (widths, transforms). Read colours from `src/styles/tokens.css` variables; do
-   not hard-code hex values except where this spec explicitly gives one.
-4. Scope every selector with a root class you own (`.rail`, `.sidebar`, `.topbar`,
-   `.composer`, …). Never style bare `button`, `input`, `header`, `.item` globally.
+   runtime (widths, transforms, anchor coordinates). Read colours from
+   `src/styles/tokens.css` variables; do not hard-code hex values except where this spec
+   explicitly gives one.
+4. Scope every selector with a root class you own (`.window-bar`, `.icon-rail`,
+   `.thread-list`, `.top-bar`, `.composer`, …). Never style bare `button`, `input`,
+   `header`, `.item` globally.
 5. TypeScript strict. No `any` unless the neighbouring protocol type forces it. Keep the
    existing exported prop types of components you rewrite byte-compatible (add optional
    props only).
 6. Accessibility is part of "looks finished": every icon-only button needs `aria-label`
-   and a `title`; menus/popovers need `role="menu"`/`role="menuitem"`, Escape to close,
-   and focus return; hover-only affordances must also appear on `:focus-visible`.
+   and a `title`; menus/popovers need `role="menu"`/`role="menuitem"` (or listbox/dialog),
+   Escape to close, and focus return; hover-only affordances must also appear on
+   `:focus-visible`.
 7. Keep it robust: never assume a field exists on protocol data. Guard arrays and strings.
 8. Do not run the dev server. `pnpm exec tsc --noEmit` is allowed, but expect failures from
    files other agents are writing; only your own file must be clean of obvious type errors.
 
 ## Tokens you must use
 
-From `src/styles/tokens.css` (already written):
+From `src/styles/tokens.css` (`color-scheme: light`):
 
 | Token | Value | Use |
 |---|---|---|
-| `--bg` | `#191919` | app + transcript |
-| `--bg-rail` | `#141414` | icon rail |
-| `--bg-elevated` | `#1f1f1f` | composer, usage card |
-| `--bg-inset` | `#232323` | search fields, tiles |
-| `--bg-hover` | `#262626` | row hover |
-| `--bg-selected` | `#303030` | selected thread, active rail icon |
-| `--border` | `#2c2c2c` | separators |
-| `--border-strong` | `#3a3a3a` | input borders |
-| `--text` | `#ececec` | primary |
-| `--text-secondary` | `#b6b6b6` | body text, labels |
-| `--text-muted` | `#8d8d8d` | meta, placeholders |
-| `--text-faint` | `#6e6e6e` | disabled |
-| `--accent` | `#3f6df5` | Upgrade, links |
-| `--user-bubble` | `#8e4c30` | user message background |
-| `--user-bubble-text` | `#f7ede6` | user message text |
-| `--send` | `#c26341` | send button |
-| `--rail-w` | `52px` | icon rail |
-| `--sidebar-w` | `266px` | sidebar |
-| `--topbar-h` | `52px` | top bar |
-| `--content-max` | `760px` | conversation column |
-| `--panel-w` | `300px` | right panel |
-| `--font-ui` / `--font-mono` | see file | type |
-| radii | 5/7/10/14/18/999 | small controls → bubbles |
+| `--bg` | `#ffffff` | floating main workspace sheet, transcript, chat pane, right panel, file browser |
+| `--bg-chrome` | `#fcf8f1` | outer window chrome (`WindowBar`, `TabBar`, settings tab rail) |
+| `--bg-rail` | `#fcf8f1` | icon rail |
+| `--bg-sidebar` | `#fcf8f1` | sidebar (`ThreadList`) |
+| `--bg-elevated` | `#ffffff` | composer card, usage limit card, attachment cards, dialogs, sidebar search |
+| `--bg-inset` | `#f6f4f1` | recessed project tray, search fields, code blocks, icon plates, dialog inputs |
+| `--bg-hover` | `#f2efe9` | row and button hover |
+| `--bg-active` | `#e8e4dc` | pressed/active control state |
+| `--bg-selected` | `#efece5` | selected thread, active rail/topbar/tab item, selected picker/palette row |
+| `--bg-overlay` | `#ffffff` | menus, popovers, slash command palette |
+| `--bg-backdrop` | `rgba(26, 28, 31, 0.28)` | modal dialog and approval overlay backdrop (paired with `blur(2px)`) |
+| `--border` | `#ebe7df` | separators, card borders, popover borders |
+| `--border-sheet` | `#ece8e0` | top and left border of the floating main workspace sheet |
+| `--border-strong` | `#ded9cf` | stronger borders (ghost pills, dialog dashed/name rows, search input) |
+| `--border-input` | `#d4cfc5` | focused composer border, settings inputs, empty-hero project underline |
+| `--text` | `#1a1c1f` | primary ink |
+| `--text-secondary` | `#524e47` | body text, labels |
+| `--text-muted` | `#635f57` | meta, secondary chrome, placeholders |
+| `--text-faint` | `#8f897f` | disabled states, composer placeholder, timestamps |
+| `--text-inverse` | `#ffffff` | text/icons on dark or saturated fills |
+| `--hero-mark` | `#bababb` | empty transcript hero `CodexMark` |
+| `--accent` | `#2164dc` | focus rings, links, Upgrade text, Create project submit |
+| `--accent-hover` | `#1b5cd1` | accent hover, unread rail badge background |
+| `--accent-soft` | `#e8f4fc` | soft sky-blue primary pill background (`UsageLimitCard`, `RightPanel` hover) |
+| `--accent-soft-hover` | `#d8ecfb` | hover state for `--accent-soft` |
+| `--user-bubble` | `#f4f1ea` | warm light user message bubble background |
+| `--user-bubble-hover` | `#ece7dd` | user bubble hover |
+| `--user-bubble-text` | `#1a1c1f` | user message text |
+| `--send` | `#e07640` | circular send button |
+| `--send-hover` | `#cf6530` | send button hover |
+| `--send-disabled` | `#f6bd9b` | disabled send button |
+| `--avatar-bg` | `#b85a00` | user avatar badge in `IconRail` |
+| `--danger` | `#c9332b` | destructive actions, errors |
+| `--warning` | `#9a6105` | approval alert icon, warnings |
+| `--success` | `#187a3b` | connected status dot, added diff lines |
+| `--banner-warning-*` | `#fef8e7` / `#f0dc9e` / `#7a5308` | warning slim banner bg / border / text |
+| `--banner-error-*` | `#fdf2f2` / `#f3c8c8` / `#9e2020` | error slim banner bg / border / text |
+| `--banner-fatal-*` | `#fceaea` / `#ebb3b3` / `#8a1616` | fatal slim banner bg / border / text |
+| `--windowbar-h` | `36px` | top window bar height |
+| `--rail-w` | `52px` | icon rail width |
+| `--sidebar-w` | `266px` | sidebar width |
+| `--topbar-h` | `52px` | thread top bar height |
+| `--tabbar-h` | `44px` | split-view tab strip height |
+| `--content-max` | `700px` | conversation column max width |
+| `--panel-w` | `300px` | right panel width |
+| `--font-ui` | `"Segoe UI Variable Text", "Segoe UI", …` | UI & prose font stack |
+| `--font-mono` | `"Cascadia Mono", ui-monospace, …` | monospace stack |
+| `--shadow-card` | `0 4px 20px rgba(26, 28, 31, 0.05), 0 1px 3px rgba(26, 28, 31, 0.04)` | floating usage card |
+| `--shadow-composer` | `0 4px 18px rgba(26, 28, 31, 0.05), 0 1px 2px rgba(26, 28, 31, 0.03)` | floating composer card |
+| `--shadow-menu` | `0 12px 32px rgba(26, 28, 31, 0.11), 0 2px 6px rgba(26, 28, 31, 0.04)` | menus, popovers, palette |
+| `--shadow-dialog` | `0 24px 64px rgba(26, 28, 31, 0.16)` | modal dialogs and approval cards |
+| radii | `5 / 7 / 10 / 14 / 18 / 999` (`--radius-xs` .. `--radius-pill`) | small controls → bubbles/pills |
+| `::selection` | `rgba(33, 100, 220, 0.16)` | text selection highlight |
 
-Type scale: UI chrome 13.5px/1.4; sidebar titles 13.5px; top-bar title 14px 600;
-conversation prose 15px/1.65; meta 12px; monospace 12.5px/1.5.
+Type scale: body/UI base `14px/1.5`; window bar & menus `13px`; sidebar brand `17px 700`,
+nav/projects `13.5px`, workspaces/chats `13px`, section label `12px 500`; top-bar title
+`14px 600`; empty hero heading `28px 450` (`24px` below `860px`); conversation prose
+`15px` (`1.55` user bubble, `1.68` agent); composer `14.5px/1.5`; meta `11.5–12px`;
+monospace `12–12.5px` (inline code `13px`).
 
 ## Icons
 
-`src/components/icons.tsx` exports:
+`src/components/icons.tsx` exports 58 icons (`IconName`) plus `Icon` and `CodexMark`:
 
 ```ts
 type IconName =
-  | "new-chat" | "chat" | "agent" | "folder" | "more" | "plug" | "grid" | "help"
-  | "sliders" | "search" | "chevron-down" | "chevron-up" | "chevron-right"
-  | "chevron-left" | "panel-left" | "panel-right" | "split" | "documents" | "share" | "copy"
-  | "thumb-up" | "thumb-down" | "speaker" | "terminal" | "file" | "image"
-  | "globe" | "paperclip" | "mic" | "arrow-up" | "stop" | "x" | "check" | "alert"
-  | "gear" | "trash" | "archive" | "refresh" | "clock" | "code" | "link" | "file-plus";
+  | "new-chat" | "chat" | "agent" | "folder" | "folder-plus" | "plus" | "ban"
+  | "monitor" | "more" | "plug" | "grid" | "help" | "sliders" | "search"
+  | "chevron-down" | "chevron-up" | "chevron-right" | "chevron-left"
+  | "panel-left" | "panel-right" | "split" | "share" | "copy"
+  | "thumb-up" | "thumb-down" | "speaker" | "terminal" | "file" | "documents"
+  | "image" | "globe" | "paperclip" | "mic" | "arrow-up" | "stop" | "x"
+  | "check" | "alert" | "gear" | "trash" | "archive" | "refresh" | "clock"
+  | "code" | "link" | "file-plus" | "home-filled" | "home" | "pages"
+  | "calendar-check" | "history-cycle" | "git-branch" | "filter" | "sparkle"
+  | "quota-gauge" | "window-minimize" | "window-maximize" | "window-close";
 
-<Icon name="search" size={16} />           // decorative
-<Icon name="search" size={16} title="Search" /> // labelled
-<CodexMark size={22} />
+<Icon name="search" size={16} />              // decorative (aria-hidden)
+<Icon name="search" size={16} title="Search" /> // labelled (role="img")
+<CodexMark size={22} />                         // default 22; 48 in empty transcript hero
 ```
 
-Icons are 24×24, stroke 1.7, `currentColor`. Size them at 14–18px in chrome, 16px in rows.
+Icons are drawn on a `24×24` viewBox using `currentColor`, `strokeWidth = 1.7` (rounded
+caps/joins), with solid-fill shapes for `stop`, `home-filled`, `sparkle`, `quota-gauge`
+(12-dot circular ring), and inner accent dots in `more`, `help`, and `alert`. Size them at
+13–18px in chrome and 14–16px in rows. `CodexMark` renders a 6-lobe cloud-scallop ring with
+an inner terminal `>` chevron (`strokeWidth={1.65}`).
 
 ## Shell layout (integrator-owned, for context)
 
+The main desktop window (`1180×760`, min `760×520`) runs frameless (`"decorations": false`
+in `src-tauri/tauri.conf.json`) with window drag and caption permissions
+(`core:window:allow-minimize`, `core:window:allow-toggle-maximize`,
+`core:window:allow-close`, `core:window:allow-start-dragging` in
+`src-tauri/capabilities/default.json`).
+
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ rail 52 │ sidebar 266 │ top bar 52                                │
-│         │             ├───────────────────────────┬──────────────┤
-│         │             │ transcript (760px col)    │ right panel  │
-│         │             │                           │ 300 (opt)    │
-│         │             │ usage card (opt)          │              │
-│         │             │ composer                  │              │
-└──────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│ WindowBar 36px (--bg-chrome #fcf8f1: toggle, Back/Fwd, menu, drag, ──▢✕)│
+├──────┬──────────┬───────────────────────────────────────────────────────┤
+│ rail │ sidebar  │ ╭─ .app-main (--bg #ffffff, top-left radius 14px) ────│
+│ 52px │ 266px    │ │ TopBar 52px                                         │
+│      │ (opt)    │ ├──────────────────────────────────────────┬──────────┤
+│      │          │ │ TabBar 44px (--bg-chrome, when split)    │ Right    │
+│      │          │ ├────────────────────────┬─────────────────┤ Panel    │
+│      │          │ │ Transcript (700px col) │ FileBrowser     │ 300px    │
+│      │          │ │   or empty hero        │ (split pane,    │ (opt)    │
+│      │          │ │ UsageLimitCard (opt)   │  min 320px)     │          │
+│      │          │ │ ProjectBar + Composer  │                 │          │
+└──────┴──────────┴─┴────────────────────────┴─────────────────┴──────────┘
 ```
 
-There is **no** bottom status bar. Errors render as a slim banner directly under the top
-bar. The right panel and the tabbed file-browser pane are toggles from the top bar.
+- `.app-shell` is a full-height flex column on `--bg-chrome` (`#fcf8f1`), stacking
+  `WindowBar` above `.app-body` (`flex: 1; display: flex; flex-direction: row`).
+- `.app-body` places `IconRail` (`52px`), collapsible `.app-sidebar` (`266px`, `ThreadList`),
+  and `.app-main` (floating `#ffffff` sheet with `border-top-left-radius: 14px`, `1px`
+  `--border-sheet` top and left borders, `box-shadow: -1px 0 12px rgba(26, 28, 31, 0.025)`,
+  and `overflow: hidden`).
+- Inside `.app-main`: `TopBar` (`52px`), conditional slim `ErrorBanner` directly beneath it,
+  and `.app-workspace` (`.app-center` alongside optional `RightPanel`). When `splitOpen` is
+  active, `.app-center` stacks `TabBar` (`44px`) over `.app-panes` (`.app-chat` beside
+  `.app-browser` `min-width: 320px`, `260px` at `<=860px`). Below `1280px`, opening split
+  view automatically closes `RightPanel` so the panes fit.
+- There is **no** bottom status bar.
+- Empty hero (`Transcript.tsx` + `app.css`): when `store.items.length === 0 &&
+  store.connection === "ready"`, `.transcript.transcript--empty` vertically centers
+  `.transcript-empty` (`padding-bottom: 48px; gap: 14px`): `<CodexMark size={48} />` in
+  `var(--hero-mark)` (`#bababb`) above a `28px` (`font-weight: 450`, `letter-spacing: -0.025em`, `24px` at
+  `<=860px`) heading reading `What should we work on in <workspaceName>?` (with
+  `<workspaceName>` underlined via `text-decoration: underline dotted var(--border-input)`
+  at `6px` offset, `1.5px` thickness) or `What should we work on?` when no workspace is set.
 
 ## File ownership
 
 | # | Owner files (create/edit only these) |
 |---|---|
+| 0 | `src/components/chrome/WindowBar.tsx`, `src/components/chrome/window-bar.css` |
 | 1 | `src/components/chrome/IconRail.tsx`, `src/components/chrome/icon-rail.css` |
 | 2 | `src/components/panels/ThreadList.tsx`, `src/components/panels/thread-list.css` |
 | 3 | `src/components/chrome/TopBar.tsx`, `src/components/chrome/top-bar.css` |
@@ -115,11 +196,12 @@ bar. The right panel and the tabbed file-browser pane are toggles from the top b
 | 9 | `src/components/items/FileChangeCard.tsx` |
 | 10 | `src/components/items/AttachmentCard.tsx`, `src/components/items/attachment-card.css` |
 | 11 | `src/components/message/MessageActions.tsx`, `src/components/message/message-actions.css` |
-| 12 | `src/components/composer/ComposerInput.tsx`, `src/components/composer/composer.css` |
+| 12 | `src/components/composer/ComposerInput.tsx`, `src/components/composer/composer.css`, `src/components/composer/ProjectBar.tsx`, `src/components/composer/ProjectPicker.tsx`, `src/components/composer/project-bar.css` |
+| 12c | `src/components/CreateProjectDialog.tsx`, `src/components/create-project.css` |
 | 13 | `src/components/panels/ModelPicker.tsx`, `src/components/panels/model-picker.css` |
 | 14 | `src/components/panels/PermissionPicker.tsx`, `src/components/panels/permission-picker.css` |
 | 15 | `src/components/panels/UsageLimitCard.tsx`, `src/components/panels/usage-limit.css` |
-| 16 | `src/components/panels/RightPanel.tsx`, `src/components/panels/right-panel.css` |
+| 16 | `src/components/panels/RightPanel.tsx`, `src/components/panels/right-panel.css`, `src/components/panels/ErrorBanner.tsx`, `src/components/panels/error-banner.css` |
 | 17 | `src/components/chrome/TabBar.tsx`, `src/components/chrome/tab-bar.css`, `src/components/panels/FileBrowser.tsx`, `src/components/panels/file-browser.css` |
 | 18 | `src/components/SettingsDialog.tsx`, `src/components/settings.css` |
 | 19 | `src/components/ApprovalStack.tsx`, `src/components/approval.css` |
@@ -147,6 +229,7 @@ type ToolRowProps = {
   detail?: ReactNode;     // expanded panel
   defaultOpen?: boolean;
   disabled?: boolean;     // no chevron, not expandable
+  small?: boolean;        // 12.5px variant used by SubAgentRow
 };
 ```
 
@@ -167,101 +250,212 @@ type AttachmentCardProps = {
 
 ## Component specs
 
+### 0. WindowBar (`WindowBar.tsx`)
+
+Props:
+
+```ts
+export type WindowBarProps = {
+  sidebarOpen: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  rightPanelOpen: boolean;
+  splitOpen: boolean;
+  onToggleSidebar(): void;
+  onGoBack(): void;
+  onGoForward(): void;
+  onNewChat(): void;
+  onOpenSettings(): void;
+  onOpenAbout(): void;
+  onRestart(): void;
+  onToggleRightPanel(): void;
+  onToggleSplit(): void;
+  onReload(): void;
+};
+```
+
+36px (`--windowbar-h`) full-width bar, `padding: 0 4px 0 10px`, `gap: 6px`, `z-index: 60`,
+`background: var(--bg-chrome)`, `color: var(--text-secondary)`, `user-select: none`,
+`data-tauri-drag-region` on the header and drag spacer:
+
+- **Left navigation controls (`.window-bar__controls`)**: `gap: 2px`, three `26×26` icon
+  buttons (`radius: --radius-xs`, `--text-muted`, hover/focus `--bg-hover` + `--text`,
+  disabled `opacity: 0.45` `--text-faint`):
+  - Sidebar toggle (`panel-left` 15px, `aria-pressed={sidebarOpen}`,
+    `aria-label="Hide sidebar" | "Show sidebar"`, `title="Toggle sidebar"`).
+  - Back (`chevron-left` 14px, `disabled={!canGoBack}`) and Forward (`chevron-right` 14px,
+    `disabled={!canGoForward}`), driven by `App`'s visited-thread history stack (capped at
+    100 entries, pruned on archive/delete, cleared on restart; requires `connected`).
+- **Application menubar (`.window-bar__menubar`, `role="menubar"`, `gap: 1px`)**: four
+  triggers (`File`, `Edit`, `View`, `Help`), `padding: 4px 8px`, `13px`, `font-weight: 450`,
+  `radius: --radius-xs`, `--text-muted`, hover `--bg-hover` + `--text`, open
+  `aria-expanded="true"` `--bg-selected` + `--text`. Roving `tabIndex`, Left/Right/Home/End/
+  ArrowDown/ArrowUp/Enter/Space keyboard navigation, hover-switching while a menu is open,
+  and capture-phase outside click / Escape / window-blur dismissal.
+  - Dropdown `.window-bar__menu`: `position: absolute; top: 100%; left: 0; z-index: 80`,
+    `min-width: 212px`, `padding: 4px`, `bg: var(--bg-overlay)`, `border: 1px solid
+    var(--border)`, `radius: --radius-md`, `--shadow-menu`. Items `28px`, `--radius-sm`,
+    `13px`, shortcut labels `11.5px` `--text-faint`.
+  - **File**: `New Chat` (`Ctrl+N`), `Settings…` (`Ctrl+,`), `Restart Engine`, separator,
+    `Quit` (calls Tauri `win.close()`).
+  - **Edit**: `Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Select All` — remembers the most
+    recent external `focusin` target and dispatches `document.execCommand` with
+    `navigator.clipboard` / `setRangeText` fallbacks for editable targets.
+  - **View** (`hasChecks`): `Toggle Sidebar` (`Ctrl+B`), `Toggle Right Panel`
+    (`Ctrl+Shift+B`), `Toggle Split View`, separator, `Reload` (`Ctrl+R`); checked items
+    show a 14px slot with `check` `13px`.
+  - **Help**: `About Codex` (opens Settings `About` tab).
+- **Drag region (`.window-bar__drag`)**: `flex: 1 1 auto; height: 100%`,
+  `data-tauri-drag-region`, double-click calls `win.toggleMaximize()`.
+- **Windows caption controls (`.window-bar__caption`)**: three `38×32` buttons
+  (`radius: --radius-xs`, `--text-secondary`, hover `--bg-hover`, active `--bg-active`):
+  - Minimize (`window-minimize` 13px → `win.minimize()`).
+  - Maximize / Restore (`window-maximize` 13px, or overlapping-squares `RestoreGlyph` 13px
+    when `win.isMaximized()` tracked via `win.onResized`, → `win.toggleMaximize()`).
+  - Close (`window-close` 13px → `win.close()`; hover `#e81123` / active `#c50f1f` with
+    `#ffffff` foreground). All Tauri window calls catch cleanly in plain browser/test runs.
+
 ### 1. IconRail (`IconRail.tsx`)
 
 Props:
 
 ```ts
-type IconRailProps = {
+export type IconRailProps = {
   active?: "chat" | "agent" | "projects" | null;
-  onNewChat(): void;
+  splitOpen?: boolean;
+  onNewChat?(): void;
   onSelect?(id: "chat" | "agent" | "projects"): void;
+  onToggleSplit?(): void;
   onOpenSettings(): void;
-  badgeCount?: number;   // badge on the chat item, hidden when 0
+  badgeCount?: number;   // badge on the Chats item, hidden when 0 (caps at "99+")
   initials?: string;     // default "AS"
 };
 ```
 
-52px wide, full height, column, centred, `padding: 10px 0 12px`, `gap: 4px`, bg
-`--bg-rail`, right border. Logo button 36×36 at the top (colour `#dcdcdc`). Then the
-primary group: new chat (`new-chat`), chat (`chat`, may carry a 14px badge), agent
-(`agent`), projects (`folder`), more (`more`, inert). Buttons 34×34, radius 8, icon 18,
-colour `--text-muted`; hover `--bg-hover` + `--text`; active `--bg-selected` + `--text`.
-Bottom group (`margin-top:auto`): `plug`, `grid`, `help` (settings), then a 24px 1px
-divider, then a 26px round avatar with `--bg-selected` background and 10.5px 600 initials.
-Tooltips via `title`.
+52px (`--rail-w`) wide, full height, flex column, centred, `padding: 10px 0 14px`,
+`gap: 4px`, `background: var(--bg-rail)` (`#fcf8f1`), ultra-subtle right border
+(`1px solid color-mix(in srgb, var(--text) 4%, transparent)`). No top logo button (the
+`CodexMark` sits in the empty transcript hero instead). Buttons `36×36`, `radius:
+--radius-md`, icon `18px`, `--text-muted`; hover/focus-visible `--bg-selected` + `--text`;
+active (`aria-current="page"` or `aria-pressed="true"`) `--bg-selected` + `--text`; disabled
+`opacity: 0.72` `cursor: default`:
 
-### 2. Sidebar (`ThreadList.tsx`) — rewrite
+- Top group (`.icon-rail__group`):
+  - **Chats**: `home-filled` when `active === "chat"`, else `home`; optional `14px` pill
+    badge (`background: var(--accent-hover)`, `--text-inverse`, `10px 600`, `2px`
+    `--bg-rail` ring); invokes `onSelect("chat")` or falls back to `onNewChat?.()`.
+  - **Workspace files**: `pages`, `aria-pressed={Boolean(splitOpen)}` when `onToggleSplit`
+    is provided, toggles split view (`disabled={!onToggleSplit}`).
+  - **Tasks** (`calendar-check`), **History** (`history-cycle`), **More** (`more`): disabled
+    placeholders with `(coming soon)` titles.
+- Middle group (`.icon-rail__group--mid`, `margin-top: 14px`):
+  - **Worktrees** (`git-branch`), **Apps** (`grid`): disabled placeholders.
+- Bottom group (`.icon-rail__group--bottom`, `margin-top: auto`):
+  - **Settings** (`help`, calls `onOpenSettings`).
+  - **Avatar**: `26×26` circle (`margin-top: 4px`, `background: var(--avatar-bg)` `#b85a00`,
+    `color: var(--text-inverse)`, `10.5px 700` initials, `role="img"`).
 
-Keep the existing prop type (`threads, activeThreadId, loading, onSelect, onNew,
-onRename?, onArchive?, onDelete?`), add `onOpenSettings?(): void`, and the workspace props
-(`workspaces, projectInfo, activeWorkspace, onActivateWorkspace, onNewChatIn,
-onBrowseWorkspace`). It is the whole sidebar column:
+### 2. Sidebar (`ThreadList.tsx`)
 
-- Width `--sidebar-w`, bg `--bg-sidebar`, right border, `padding: 8px 8px 0`, column.
-- Header row 44px: left the group title **`Projects`** + `chevron-down` (opens the workspace
-  menu — the folders new chats can run in; 14px `chevron-down`, padding 0 8, radius 8, hover
-  `--bg-hover`), right two 28px icon buttons: `sliders` (sort menu) and `plus` (Create project).
-- Nav rows (30px, radius 8, gap 10, padding 0 8, 13.5px): `New chat` (`new-chat`). Hover
-  `--bg-hover`. The folder switcher is the header title's menu, so there is no second nav row.
-- Sort menu (header `sliders`): 168px popover under the button, `--bg-overlay`, border,
-  radius `--radius-md`, `--shadow-menu`. Items `Search chats…` (opens the search row, which has
-  no icon of its own any more), then `Newest first` / `Oldest first` as
-  `role="menuitemradio"` (checked one is `--text`). The choice persists in
-  `codex.desktop.sort-oldest-first` and orders chats inside a workspace and the projects
-  themselves; the active project and inside it the active workspace still come first.
-- Workspace menu (`WorkspaceMenu.tsx`): fixed popover anchored to the trigger, min 248px,
-  `--bg-overlay`, border, radius 10, shadow `--shadow-menu`. One `role="menuitemradio"` row per
-  workspace (`folder`, name + 11px parent path, `check` when active); separator;
-  `Open folder…` (`folder-plus`). Escape/Tab return focus to the trigger, outside click
-  dismisses, arrows/Home/End move.
-- Scope: a **workspace** is the thread `cwd`. The engine has no project entity, so the
-  **project** above it is, in order: a user-created project that claims the folder, else the
-  nearest ancestor that holds a `.git` entry (Rust `workspace_projects`,
-  `src-tauri/src/projects.rs`); a folder outside any repository is its own project.
-  `App` resolves this once into `projectInfo: Record<workspaceKey, ProjectRef>` and both the
-  sidebar and the composer chip read it. User projects live in localStorage
-  (`codex.desktop.projects`, `src/lib/projects.ts`) and only group existing folders — no
-  directory is created on disk. The active workspace is where `New chat` / `thread/start`
-  run; picking one from the menu only changes that destination (the open transcript is
-  untouched).
+Props:
+
+```ts
+export interface ThreadListProps {
+  threads: Thread[];
+  activeThreadId: string | null;
+  loading?: boolean;
+  onSelect(id: string): void;
+  onNew(): void;
+  onRename?(id: string, name: string): void;
+  onArchive?(id: string): void;
+  onDelete?(id: string): void;
+  workspaces?: string[];
+  projectInfo?: Record<string, ProjectRef>;
+  activeWorkspace?: string | null;
+  onActivateWorkspace?(path: string): void;
+  onNewChatIn?(path: string): void;
+  onBrowseWorkspace?(): void;
+  onNewProject?(): void;
+}
+```
+
+Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
+
+- `padding: 8px 10px 0`, `background: var(--bg-sidebar)` (`#fcf8f1`), `border-right: 0`,
+  column.
+- Header row (`44px`, `padding: 0 8px 0 10px`): left button (`.thread-list-workspace`,
+  `32px` height, `padding: 0 6px`, `margin-left: -6px`, radius 8, hover/expanded
+  `--bg-hover`) displays **`Codex`** (`17px 700`, `letter-spacing: -0.02em`) +
+  `chevron-down` (`13px` `--text-muted`) and opens `WorkspaceMenu`; right cluster holds two
+  `28×28` icon buttons (`--radius-sm`, `--text-secondary`, hover `--bg-hover` + `--text`,
+  open/pressed `--bg-selected` + `--text`): `filter` `16px` (sort menu) and `search`
+  `16px` (toggles search row).
+- Sort menu (`.thread-list-sort`): `position: absolute; top: 40px; right: 32px`, `168px`,
+  `--bg-overlay`, `border: 1px solid var(--border)`, `radius: 12px`, `--shadow-menu`,
+  `padding: 4px`. Items `30px` `--radius-sm`: `Search chats…`, then `Newest first` /
+  `Oldest first` as `role="menuitemradio"` (checked one is `--text` `font-weight: 500`).
+  Persists in `codex.desktop.sort-oldest-first` and orders chats inside a workspace and the
+  projects themselves; the active project and inside it the active workspace still come
+  first.
+- Inline search row (`.thread-list-search`, shown when open): `32px`, `margin: 2px 0 6px`,
+  `padding: 0 8px`, `border: 1px solid var(--border-strong)`, `radius: 9px`,
+  `background: var(--bg-elevated)`, `:focus-within` border `--accent`; `search` `14px`,
+  `13px` input (`placeholder="Search threads…"`), `20×20` clear `x` (`12px`) button. Escape
+  clears & closes.
+- Nav row (`.thread-list-nav-row`, `32px`, `radius: 8px`, `gap: 8px`, `padding: 0 8px`,
+  `13.5px 450`, `--text`, hover `--bg-hover`): `new-chat` `16px` + `New chat`.
+- Section header (`.thread-list-section-head`, `28px`, `margin-top: 10px`,
+  `padding: 0 8px 0 10px`): `Projects` (`12px 500` `--text-muted`) + `24×24` `plus`
+  (`14px`) button (`New project`, calls `onNewProject`).
+- `WorkspaceMenu` (`WorkspaceMenu.tsx`): fixed popover anchored to the trigger,
+  `min-width: 248px`, `max-height: min(420px, calc(100vh - 16px))`, `--bg-overlay`,
+  `border: 1px solid var(--border)`, `radius: 14px`, `--shadow-menu`, `padding: 6px`. One
+  `role="menuitemradio"` row per workspace (`folder` 14, name + 11px parent path, active row
+  `--bg-selected` + `check` 13 in `--accent`); separator; `Open folder…` (`folder-plus`
+  14). Escape/Tab return focus to the trigger, outside click/scroll/resize dismiss,
+  arrows/Home/End move.
+- Scope: a **workspace** is the thread `cwd`. The **project** above it is, in order: a
+  user-created project claiming the folder, else the nearest ancestor holding a `.git`
+  entry (Rust `workspace_projects`, `src-tauri/src/projects.rs`); a folder outside any
+  repository is its own project. `App` resolves this once into `projectInfo`. User projects
+  live in localStorage (`codex.desktop.projects`, `src/lib/projects.ts`) and only group
+  existing folders. Picking a workspace changes where `New chat` / `thread/start` run
+  without touching the open transcript.
 - Chats are listed **project → workspace → chat**:
-  - Project row: 28px, 12.5px 600 `--text-secondary`, 13px `chevron-down` / `chevron-right`,
-    padding `0 6 0 4`, click folds/unfolds the project (persisted in
-    `codex.desktop.collapsed-projects`). Searching forces every project open so a match cannot
-    hide behind a folded section.
-  - **One folder per project → no workspace row.** The usual case is a project with a single
-    folder, and a row that repeats the only destination is just an extra layer, so those chats
-    hang straight under the project row and the project row's hover `new-chat` button starts a
-    chat in that folder. The row's tooltip names the folder. A project that spans two or more
-    folders keeps the workspace level below.
-  - Workspace row: 28px, indented 14px, `folder` 15 + `workspaceName` 13px `--text-secondary`,
-    click = make active (`--text`), hover reveals a 24px `new-chat` button that starts a chat
-    there.
-  - Chat rows: 30px, indented another 18px under the workspace name.
-  Order: the active project first (it may have no chats yet), inside it the active workspace
-  first, then newest chat activity; ties sort by name and empty folders last. A known folder
-  with no chats still renders its row, so a freshly opened folder is visible before its first
-  chat.
-- Thread rows: 30px, radius 8, 13.5px, colour `--text-secondary`, single-line truncation,
-  `padding: 0 6px 0 8px`, `gap: 6px`. Active: bg `--bg-selected`, colour `--text`.
-  Hover/focus/active reveal a trailing 24px `more` button that opens a row menu with
-  Rename / Archive / Delete.
-- Row menu: absolutely positioned 160px popover, `--bg-overlay`, border, radius 10,
-  shadow `--shadow-menu`, items 30px 13px, danger for Delete. Escape/outside-click closes;
-  focus returns to the trigger.
-- Inline rename form replaces the row: 28px input, `--bg-inset`, border `--accent`,
-  radius 6, Save/Cancel hidden (Enter commits, Escape cancels, blur cancels).
-- Empty/loading/search-empty states: 12.5px `--text-muted`, `padding: 8px`.
-- The list scrolls; the header/nav stay fixed. Search matches a project name (all of its
-  workspaces stay), a workspace name (all of its chats stay), or a chat row.
+  - Project row (`.thread-list-project-row`): `30px`, `13.5px 500` `--text`, `folder` 15,
+    `padding: 0 6px 0 7px`, `radius: 8px`, hover `--bg-hover`, `.is-active` `--bg-selected`
+    (when its sole workspace is active and none of its chats is active). Click
+    folds/unfolds (`codex.desktop.collapsed-projects`); searching expands every project.
+  - **One folder per project → no workspace row.** `is-sole` collapses the extra workspace
+    layer; chats hang under the project row with `padding-left: 28px`, and the project
+    row's hover `24×24` `new-chat` (`14px`) button starts a chat in that folder.
+  - Workspace row: `30px`, indented `14px`, `folder` 15 + `workspaceName` `13px`
+    `--text-secondary`, click makes active (`--text`), hover reveals a `24×24` `new-chat`
+    (`14px`) button.
+  - Chat rows: `30px`, indented another `18px` under the workspace name. Order: active
+    project first, inside it active workspace first, then newest chat activity; ties sort by
+    name and empty folders last. Known empty folders still render a row.
+- Thread rows: `30px`, `radius: 8px`, `13px`, `--text-secondary`, `padding: 0 10px 0 8px`,
+  `gap: 6px`. Hover/focus `--bg-hover` + `--text`; active `--bg-selected` + `--text`. At
+  rest, long titles fade-clip with an `82%→100%` horizontal mask; hover/focus/active/
+  menu-open apply `padding-right: 38px` and reveal a trailing `24×24` `more` (`16px`)
+  button for Rename / Archive / Delete.
+- Row menu: fixed `160px` popover, `--bg-overlay`, `border: 1px solid var(--border)`,
+  `radius: 12px`, `--shadow-menu`, `padding: 4px`, items `30px 13px`, `.is-danger`
+  `--danger` for Delete. Escape/outside-click/scroll/resize close; focus returns to trigger.
+- Inline rename form replaces the row: `26px` input, `--bg-elevated`, `border: 1px solid
+  var(--accent)`, `radius: 6px`, `13px` (Enter commits, Escape/blur cancels).
+- Empty/loading/search-empty states: `12.5px` `--text-muted`, `padding: 8px 10px`.
+- The list scrolls; the header/nav/section-head stay fixed.
+
 ### 3. TopBar (`TopBar.tsx`)
 
 ```ts
-type TopBarProps = {
+export type TopBarProps = {
   title: string;
   connected: boolean;
   providerName?: string | null;
+  quietTitle?: boolean;
   rightPanelOpen: boolean;
   splitOpen: boolean;
   onToggleRightPanel(): void;
@@ -269,17 +463,27 @@ type TopBarProps = {
   onOpenSettings(): void;
   onRestart?(): void;
   onShare?(): void;
+  onOpenAbout?(): void;
 };
 ```
 
-52px, `padding: 0 12px 0 20px`, gap 8, no bottom border, bg `--bg`. Title 14px 600,
-truncate, `max-width: 46ch`; if `providerName` is set render a 11.5px `--text-muted` chip
-after the title (`padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px`).
-Right cluster (`margin-left:auto`, gap 2): 28px icon buttons `more`, `share`, `documents`,
-`split` (the last one active with bg `--bg-selected` when `rightPanelOpen`; `documents` is the
-artifacts/right-panel toggle and `split` the side-by-side view). `more` opens a
-160px menu: Settings, Restart (disabled when `!connected`), About Codex (disabled).
-A small 7px dot before the title indicates connection (`--success` ready, `--danger` dead).
+52px (`--topbar-h`), `padding: 0 12px 0 20px`, `gap: 8px`, no bottom border,
+`background: var(--bg)` (`#ffffff`). A small `7px` dot before the title indicates
+connection (`--success` ready, `--danger` dead). When `quietTitle` is true (e.g., empty
+`"New chat"` view), `.top-bar__dot--quiet` shrinks the dot to `6px` at `opacity: 0.45`
+(kept at `opacity: 1` when disconnected) and hides `<h1 className="top-bar__title">` with
+`.visually-hidden` so the blank hero surface stays clean while preserving the accessible
+heading. Title `14px 600`, truncate, `max-width: 46ch`; optional `providerName` renders a
+`11.5px` `--text-muted` pill (`padding: 1px 7px; border: 1px solid var(--border);
+border-radius: 999px; max-width: 160px`). Right cluster (`margin-left: auto`, `gap: 2px`):
+four `28×28` icon buttons (`16px` icons, `--radius-sm`, `--text-muted`, hover `--bg-hover`
++ `--text`, `aria-pressed="true"` `--bg-selected` + `--text`): `more`, `share`,
+`panel-right` (toggles `rightPanelOpen`), and `split` (toggles `splitOpen`). `more` opens
+a `160px` menu (`--bg-overlay`, `border: 1px solid var(--border)`, `radius: 12px`,
+`--shadow-menu`): `Settings`, `Restart` (enabled whenever `onRestart` is provided, even
+when `!connected`), and `About Codex` (opens Settings `About` tab when `onOpenAbout` is
+provided, disabled when omitted; `SettingsDialog` / `SettingsTabs` accept
+`tabRequestKey?: number` so repeated requests re-select `initialTab`).
 
 ### 4. UserMessage
 
@@ -287,35 +491,37 @@ Render every non-text input part as an `AttachmentCard` **above** a right-aligne
 
 - Wrapper `.user-message`: column, `align-items: flex-end`, `gap: 8px`,
   `max-width: 100%`; attachment cards are left-aligned within the same column
-  (`align-self: flex-start`) and cap at 420px.
-- Bubble: max-width 78%, bg `--user-bubble`, colour `--user-bubble-text`,
-  `padding: 9px 14px`, radius 16, font 15px/1.55, `white-space: pre-wrap`,
-  `overflow-wrap: anywhere`. Use `<div>` not `<pre>` (inherit the UI font).
-- Map `image`/`localImage` → kind `image` (name from basename or "Image"), `skill`/`mention`
-  → `doc` with subtitle "Skill"/"Mention", anything else → `other` with its type.
-  Derive a stable id: `${part.type}-${index}`. `onOpen` may be omitted (no handler yet) —
-  in that case `AttachmentCard` must not render the Open control.
+  (`align-self: flex-start`) and cap at `min(420px, 100%)`.
+- Bubble `.user-message-bubble`: `max-width: 78%`, `padding: 10px 15px`,
+  `border: 1px solid var(--border)`, `border-radius: 18px`, `background: var(--user-bubble)`
+  (`#f4f1ea`), `color: var(--user-bubble-text)` (`#1a1c1f`), `font-family: var(--font-ui)`,
+  `15px/1.55`, `white-space: pre-wrap`, `overflow-wrap: anywhere`, `dir="auto"`. Use
+  `<div>` not `<pre>`.
+- Map `image`/`localImage` → kind `image` (name from basename or `"Image"`),
+  `skill`/`mention` → `doc` with subtitle `"Skill"`/`"Mention"`, anything else → `other`
+  with its type. Derive a stable id: `${part.type}-${index}`. `onOpen` may be omitted — in
+  that case `AttachmentCard` does not render the Open control.
 
 ### 5. AgentMessage + markdown (`lib/format/markdown.tsx`)
 
 `renderMarkdown(text: string): ReactNode` — safe subset, no `dangerouslySetInnerHTML`:
 
 - Blank-line separated paragraphs.
-- Inline: `**bold**`, `*italic*`/`_italic_`, `` `code` `` (mono, `--bg-inset`, 2px 5px,
-  radius 5, 13px), `[label](url)` → underlined `--accent` anchor with
-  `target="_blank" rel="noreferrer"` (only `http(s)`/`mailto:` are allowed; anything else
-  renders as plain text).
+- Inline: `**bold**`, `*italic*`/`_italic_`, `` `code` `` (mono, `--bg-inset`,
+  `border: 1px solid var(--border)`, 2px 5px, `--radius-xs`, 13px), `[label](url)` →
+  underlined `--accent` anchor with `target="_blank" rel="noreferrer"` (only
+  `http(s)`/`mailto:` are allowed; anything else renders as plain text).
 - Block: `-`/`*` bullet lists, `1.` ordered lists, `#`–`###` headings (15/15.5px 600),
   `---` horizontal rule (1px `--border`, 16px vertical margin), fenced ``` blocks
-  (mono 12.5px, `--bg-inset`, radius 8, padding 10 12, overflow auto).
+  (mono 12.5px, `--bg-inset`, `border: 1px solid var(--border)`, radius 8, padding 10 12,
+  overflow auto).
 - Unclosed emphasis/code at the end of a streaming message must render literally, never
   throw.
 
 `AgentMessage` root `.agent-message`: 15px/1.68, `--text`, `max-width` inherited from the
 column, padding `2px 0`. Paragraph gap 12px, list padding-left 22px. Streaming cursor: a
-2px×16px inline-block bar in `--text-muted` with the existing blink animation name
-`cursor-blink` (define it in your CSS if needed). Memory citations: 11.5px `--text-muted`,
-margin-top 8px.
+2px×16px inline-block bar in `--text-muted` with the `cursor-blink` animation. Memory
+citations: 11.5px `--text-muted`, margin-top 8px.
 
 ### 6. ActivityGroup
 
@@ -323,28 +529,28 @@ margin-top 8px.
 type ActivityGroupProps = { items: UiItem[]; durationMs: number | null; running: boolean };
 ```
 
-Header row 28px: `Worked for 2m 20s`-style label (`Worked for {formatDuration(durationMs)}`,
-`formatDuration` from `src/lib/format/duration`), 13px `--text-muted`, chevron-right 12
-that rotates 90° when open, hover `--bg-hover`, radius 7, `align-self: flex-start`.
-Right of the label: nothing when idle; a 12px spinner dot animation when `running`.
-Default open = `running`; the user can toggle. When closed, render only the header.
-Children: `items.map(item => <ThreadItemView item={item.raw} streaming={running} />)` with
-a left indent guide: 1px `--border` line at `left: 7px` behind the rows, rows padded
+Header row 28px: `Worked for 2m 20s`-style label (`Worked for {formatDurationAlways(durationMs)}`,
+from `src/lib/format/duration`), 13px `--text-muted`, chevron-right 12 that rotates 90°
+when open, hover `--bg-hover`, radius `--radius-sm`, `align-self: flex-start`. Right of
+the label: nothing when idle; a 6px pulsing dot (12px slot) when `running`. Default open =
+`running`; the user can toggle. When closed, render only the header. Children:
+`items.map(item => <ThreadItemView item={item.raw} streaming={running} />)` with a left
+indent guide: 1px `--border` line at `left: 7px` behind the rows, rows padded
 `padding-left: 24px`. Gap between rows 1px. If `durationMs` is null and `!running`, header
-reads `Worked` and still toggles.
+reads `Worked` (`Working` while running) and still toggles.
 
 ### 7. ToolRow
 
-Root `.tool-row`: `width: 100%`, radius 7, colour `--text-secondary`; 28px min height,
-`padding: 0 6px`, `gap: 8px`, `align-items: center`. Icon 15px `--text-muted`. `verb`
-13px `--text-muted`. `label` 13px `--text-secondary`, truncate; `mono` → `--font-mono`
-12.5px. `meta` `margin-left:auto`, 11.5px `--text-faint`. Status dot/colour: running
-shimmer text (`--text-muted`), error `--danger`, ok default. Head is a `<button>` when
-`detail` exists (full-width, inherit colours, no border/background, hover
-`--bg-hover`), otherwise a `<div>`. Expandable rows put a `chevron-right` 12px at the end
-that rotates when open. Detail panel: `margin: 4px 0 6px 23px`, bg `--bg-inset`, border
-1px `--border`, radius 8, padding 8 10, max-height 320px, overflow auto; monospace
-content 12px/1.55 `--text-secondary`.
+Root `.tool-row`: `width: 100%`, radius `--radius-sm`, colour `--text-secondary`; 28px min
+height, `padding: 0 6px`, `gap: 8px`, `align-items: center`. Icon 15px `--text-muted`.
+`verb` 13px `--text-muted`. `label` 13px `--text-secondary`, truncate; `mono` →
+`--font-mono` 12.5px. `meta` `margin-left:auto`, 11.5px `--text-faint`. Status dot/colour:
+running shimmer text (`--text-muted`), error `--danger`, ok default. Head is a `<button>`
+when `detail` exists (full-width, inherit colours, no border/background, hover `--bg-hover`),
+otherwise a `<div>`. Expandable rows put a `chevron-right` 12px at the end that rotates when
+open. Detail panel: `margin: 4px 0 6px 23px`, bg `--bg-inset`, border 1px `--border`,
+radius 8, padding 8 10, max-height 320px, overflow auto; monospace content 12px/1.55
+`--text-secondary`. Optional `small` prop sets `12.5px` on `.tool-row__head`.
 
 ### 8. CommandCard
 
@@ -352,9 +558,9 @@ Keep the item prop. Render one `ToolRow`: icon `terminal`, `verb="Ran"`, `label`
 command text (mono, truncate at one line; the full command lives in the expanded panel as
 a `<pre>`), `meta` = `exit N` (and duration when known), `status` from
 `item.status`/`exitCode`. Detail: full command, cwd (12px `--text-muted`, mono, truncated
-path), output `<pre>` (keep the 200k truncation logic and the >4k collapse behaviour by
-defaulting the row closed), plus the truncation note. Empty output → no detail, so the row
-is not expandable.
+path), output `<pre>` (ANSI-stripped, keep the 200k truncation logic and the >4k collapse
+behaviour by defaulting the row closed), plus the truncation note. Empty output → no detail,
+so the row is not expandable.
 
 ### 9. FileChangeCard
 
@@ -369,102 +575,181 @@ max-height 280px). Keep the move-path suffix.
 Root `.attachment-card`: inline-flex, `gap: 10px`, `align-items: center`,
 `padding: 9px 12px`, border 1px `--border`, radius 12, bg `--bg-elevated`,
 `max-width: 100%`, min-height 54. Icon plate 34×34, radius 8, bg `--bg-inset`, icon 17 in
-`--text-secondary` (kind: pdf → `file` with a 9px "PDF" label? keep icon only). Text
-column: `name` 13.5px `--text` (truncate, `max-width: 300px`), `subtitle` 11.5px
-`--text-muted` (uppercase for extension). When `onOpen`, render a trailing pill
-(`padding: 3px 10px`, border 1px `--border-strong`, radius 999, 12px, `--text-secondary`)
-labelled `Open` plus `chevron-down` 12 — a plain button (no menu). When `onRemove`, a 24px
-`x` button after it. `compact` → min-height 40, icon 26, no subtitle row.
+`--text-secondary`. Text column: `name` 13.5px `--text` (truncate, `max-width: 300px`),
+`subtitle` 11.5px `--text-muted` (uppercase for extension). When `onOpen`, render a
+trailing pill (`padding: 3px 10px`, border 1px `--border-strong`, radius 999, 12px,
+`--text-secondary`) labelled `Open` plus `chevron-down` 12 — a plain button (no menu).
+When `onRemove`, a 24px `x` button after it. `compact` → min-height 40, icon plate 26, no
+subtitle row.
 
 ### 11. MessageActions
 
 Row under an agent message: `display:flex; gap: 2px; align-items:center;
-margin-top: 6px;`. Five 26×26 icon buttons, 15px icons, `--text-muted`, hover
+margin-top: 6px;`. Five 26×26 icon buttons, 15px icons, `--text-muted`, hover/focus
 `--bg-hover` + `--text`: `copy` (writes text via `navigator.clipboard.writeText`, swaps to
 `check` for 1.2s), `thumb-up`, `thumb-down` (visual selection only), `speaker`, `more`.
 `aria-label`s: Copy, Good response, Bad response, Read aloud, More actions. Keep it
-honest: like/dislike/read-aloud do nothing yet but show a pressed/active style.
+honest: like/dislike/read-aloud do nothing yet (`aria-pressed` for thumbs, `aria-disabled`
+for read-aloud/more).
 
 ### 12. ComposerInput
 
-Keep props (`disabled, running, busy, placeholder, value, onChange, onSubmit, onStop`).
-`Composer` also takes `contextSlot?: ReactNode`, rendered **above** the box, inside
-`.composer-stack`.
+`Composer.tsx` owns `{ permissionSlot?, modelSlot?, contextSlot?, busy? }` and wraps
+`<SlashCommandPalette />`, `{contextSlot}`, and `<ComposerInput />` inside
+`.composer-stack`. Keep `ComposerInputProps`:
 
-Root `.composer`: `width: min(var(--content-max), 100%)`, `margin: 0 auto`,
-`padding: 10px 12px 8px`, bg `--bg-elevated`, border 1px `--border-strong`, radius 16,
-`box-shadow: 0 1px 0 rgba(255,255,255,0.03) inset`, `display:flex; flex-direction:column`.
-`textarea`: transparent bg, no border, `padding: 2px 2px 8px`, 15px/1.5, min-height 26,
-max-height 200, resize none, placeholder `--text-muted`, outline none; keep the existing
-auto-resize + IME + Enter/Shift+Enter logic untouched.
-Bottom row (`margin-top: 4px`, height 32, gap 8, align center):
-- Attach: 28×28, **no border** (the reference reads as plain glyph at rest), bg transparent,
-  `Icon name="plus"` 17px, colour `--text-secondary`. `aria-label="Attach"`; disabled with a
+```ts
+export interface ComposerInputProps {
+  disabled?: boolean;
+  running?: boolean;
+  busy?: boolean;
+  placeholder?: string;
+  value?: string;
+  onChange?(value: string): void;
+  onSubmit(value: string): void;
+  onStop?(): void;
+  permissionSlot?: ReactNode;
+  modelSlot?: ReactNode;
+  statusSlot?: ReactNode;
+  popup?: {
+    role?: string;
+    expanded?: boolean;
+    controls?: string;
+    activeDescendant?: string;
+  };
+}
+```
+
+`Composer.tsx` also owns two things outside `ComposerInput`:
+
+- `/compact` (palette category `Session`) calls `compactThread` (`thread/compact/start`,
+  `src/lib/api/threads.ts`) for `store.threadId`. It is a no-op while disconnected, without a
+  thread, or already compacting; while a turn is running it calls `store.pushError(...)` instead
+  of the engine. Failures also go through `store.pushError`. The existing `CompactionDivider`
+  renders the resulting `contextCompaction` item.
+- A status line `.composer-context` (`role="status"`, `12px`, `--text-muted`, passed as `statusSlot` so it sits
+  in the toolbar before the model picker) shows `Compacting context…` until the compaction item/turn
+  arrives (30s cap), otherwise `NN% context left` (`contextLeftPercent` in `src/lib/format/tokens.ts`,
+  from `usage.last.totalTokens` vs `modelContextWindow`; `aria-label="NN% of the context window
+  left"`). Hidden when `modelContextWindow` is null.
+
+Root `.composer`: `position: relative; z-index: 2` (sits above the recessed `.project-bar`
+tray), `width: min(var(--content-max), 100%)`, `margin: 0 auto`, `padding: 14px 14px 10px
+16px`, `background: var(--bg-elevated)` (`#ffffff`), `border: 1px solid var(--border)`,
+`border-radius: 20px`, `box-shadow: var(--shadow-composer)`, `:focus-within` shifts border
+to `var(--border-input)`.
+
+`textarea` (`.composer-textarea`): transparent bg, no border, `padding: 0 2px 10px`,
+`14.5px/1.5`, `min-height: 40px`, `max-height: 200px`, `resize: none`, placeholder
+`--text-faint`, outline none; keep the existing `ResizeObserver` auto-resize + 60ms IME
+grace + Enter/Shift+Enter logic and ARIA `popup` wiring. (`ComposerInput` defaults
+`placeholder` to `"Work with Codex"`; `Composer` passes `"Do anything"` or `"Waiting for
+engine…"` when disabled.)
+
+Bottom toolbar (`.composer-toolbar`, `height: 34px`, `margin-top: 2px`, `gap: 8px`,
+`align-items: center`):
+
+- Attach: `28×28` pill (`--radius-pill`), borderless transparent, `Icon name="plus"` `17px`,
+  `--text-secondary` (disabled `opacity: 0.85`). `aria-label="Attach"`; disabled with a
   title saying attachments are not wired yet.
-- `PermissionPicker` mount point: render `{permissionSlot}` — the integrator passes it.
-  Add optional prop `permissionSlot?: ReactNode` rendered here; when absent render the text
-  `Approve for me` as a disabled-looking ghost button.
-- Spacer.
-- Optional `statusSlot?: ReactNode` (spinner) before the model.
-- Model trigger slot: optional prop `modelSlot?: ReactNode`. When absent, render nothing.
-- Mic 28×28 icon button (`mic`), `aria-label="Dictate"`, disabled while `disabled`.
-- Send: 30×30 circle; when `running && onStop` → `stop` icon, bg `--bg-hover`; otherwise
-  `arrow-up` on `--send`. Enabled only when `!disabled && !busy && !running && text.trim()`;
-  disabled bg `#4a3327`, icon `rgba(255,255,255,0.65)`. `aria-label="Send message"` /
-  `"Stop generating"`.
-Placeholder default: `Do anything`.
+- `PermissionPicker` mount point: render `{permissionSlot}`; when absent, render the
+  disabled `.composer-permission` ghost button (`height: 26px`, `13px`, `--text-faint`)
+  reading `Approve for me`.
+- Spacer (`.composer-spacer`, `flex: 1 1 auto`).
+- Optional `statusSlot?: ReactNode` before the model.
+- Model trigger slot `{modelSlot}` (`.composer-toolbar > .model-picker { flex: 0 1 auto;
+  min-width: 0 }` so the model label ellipsizes before fixed buttons overflow in narrow
+  split views). When absent, render nothing.
+- Mic: `28×28` pill, `Icon name="mic"` `15px`, `--text-secondary` (disabled `opacity: 0.85`),
+  `aria-label="Dictate"`, disabled.
+- Send / Stop (`.composer-send`): `32×32` circle (`--radius-pill`); when
+  `running && onStop` → `.composer-send-stop` (`stop` `13px` icon, `background:
+  var(--bg-selected)`, `color: var(--text)`, hover `--bg-active`); otherwise `arrow-up`
+  `16px` on `var(--send)` (`#e07640`, hover `--send-hover` `#cf6530`), `color:
+  var(--text-inverse)`. Enabled only when `!disabled && !busy && !running && text.trim()`;
+  disabled `background: var(--send-disabled)` (`#f6bd9b`), `color: var(--text-inverse)`,
+  `opacity: 1`. `aria-label="Send message"` / `"Stop generating"`.
 
 ### 12b. ProjectBar + ProjectPicker (`components/composer/`)
 
-Chip row in `contextSlot`, centred over the composer column, one 24px line, gap 6:
-`monitor` 14px + `This computer` (12.5px `--text-secondary`), then the project chip —
-`folder` 14px + the **active workspace** name, radius 999, bg `--bg-subtle`, and an `x`
-11px button (`Stop working in <name>`) that clears the project. With no workspace the chip
-reads `Choose a project` and hides the `x`.
+Tray `.project-bar` in `contextSlot`: a recessed warm-stone tray fused behind the top edge
+of `.composer` (`position: relative; z-index: 1`, `width: min(calc(var(--content-max) -
+24px), calc(100% - 24px))`, `margin: 0 auto -14px`, `padding: 8px 16px 20px`, `background:
+var(--bg-inset)` `#f6f4f1`, `border: 1px solid color-mix(in srgb, var(--border) 65%,
+transparent)`, `border-bottom: 0`, `border-radius: 16px 16px 0 0`, `gap: 16px`). Inside are
+two borderless `24px` inline items (`13px` `--text-secondary`, `gap: 6px`):
 
-Chip press opens `ProjectPicker` **upward** (`position: absolute; bottom: 100%`), 307px
-wide, bg `--bg-overlay`, border `--border-strong`, radius 12, `--shadow-menu`, max-height
-~360 with the list scrolling:
-- search row (`search` 14px + `<input type="search">`, placeholder `Search projects`,
-  autofocused) — filters on `name + path`;
-- `role="radiogroup"` of `role="radio"` rows: `folder` icon, name (`--text`), detail
-  (`--text-muted`, 11px), `check` 13px on the active one; `title` = full path;
-  ↑/↓ moves focus, Escape dismisses;
-- separator, then three actions: `plus` **New project**, `folder-plus` **Open folder…**,
-  `ban` **Don’t work in a project**.
-Outside pointer-down on anything except the chip dismisses; a resize/scroll dismisses too.
+- `monitor` `14px` + `This computer`
+- Project chip (`.project-bar__chip`): `folder` `14px` + active workspace name (`max-width:
+  240px` truncated; or `Choose a project` in `--text-muted` when none), plus a `20×20`
+  pill `x` `11px` remove button (`Stop working in <name>`, `opacity: 0.45` at rest → `1` on
+  chip hover/focus-within, hover `--bg-active`) that clears the project and is hidden when
+  no workspace is active.
+
+Chip press opens `ProjectPicker` **upward** (`position: absolute; left: 0; bottom:
+calc(100% + 12px)`), `width: 320px`, `max-width: min(320px, calc(100vw - 48px))`,
+`max-height: min(360px, calc(100vh - 180px))`, `padding: 6px`, `bg: var(--bg-overlay)`,
+`border: 1px solid var(--border)`, `radius: 14px`, `--shadow-menu`:
+
+- Search row (`.project-picker__search`): `height: 32px`, `padding: 0 8px`,
+  `margin-bottom: 4px`, `border-bottom: 1px solid var(--border)`, `search` `14px` +
+  `<input type="search">` (`13px`, placeholder `Search projects`, autofocused) — filters on
+  `name + path`.
+- `role="radiogroup"` scrolling list (`max-height: min(320px, 50vh)`) of `min-height: 40px`
+  `role="radio"` rows: `folder` `14px`, `13px` name (`--text-secondary`, `--text` when
+  checked), `11px` detail (`--text-muted`), `check` `13px` on active; `title` = full path;
+  roving `tabIndex`, ↑/↓ moves focus, Escape dismisses and returns focus to chip.
+- Separator (`1px` `--border`), then three `34px` actions (`13px`, `14px` icons):
+  `plus` **New project**, `folder-plus` **Open folder…**, `ban` **Don’t work in a
+  project**.
+
+Outside pointer-down (except the chip), blur outside, window resize, and external scroll
+dismiss.
 
 ### 12c. CreateProjectDialog (`components/CreateProjectDialog.tsx`)
 
-Native `<dialog>` + `showModal()` like `SettingsDialog`, 440px, bg `--bg-elevated`, radius
-`--radius-lg`, `--shadow-dialog`. Header 48px with the title `Create project`; body has a
-name field (`folder` 14px inside a bordered, inset row, placeholder `Project name`), the
-label `Source folders`, one inset row per folder (name + 11px path + `x` remove), a dashed
-**Add a folder on this computer** row with a trailing `Add` button, and a footer with
-`Cancel` + primary `Create project` (enabled only with a name and ≥1 folder). Escape and
+Native `<dialog>` + `showModal()` like `SettingsDialog`, `440px` (`max-height: min(80vh,
+640px)`), bg `--bg-elevated`, `border: 1px solid var(--border)`, radius `--radius-lg`,
+`--shadow-dialog`, `::backdrop` in `--bg-backdrop` with `blur(2px)`. Header `48px` with
+title `Create project`; body has a name field (`folder` `15px` inside a bordered, inset
+row, placeholder `Project name`), the label `Source folders`, one inset row per folder
+(name + `11px` path + `x` remove), a dashed **Add a folder on this computer** row with a
+trailing `Add` button, and a footer with `Cancel` + primary `Create project` (bg
+`--accent`, text `--text-inverse`, enabled only with a name and ≥1 folder). Escape and
 Cancel close; Create saves the project and makes its first folder the destination.
 
 ### 13. ModelPicker (inline variant)
 
 Keep props exactly (`models, selectedModel, effort, efforts, onSelectModel,
-onSelectEffort, disabled`). New trigger: **text only**, no border/background:
-`display:inline-flex; gap:6px; padding:2px 6px; radius 8;` label = model display name
-13px 600 `--text-secondary`, effort = `High`/`Medium` 13px `--text-muted`. Hover
-`--bg-hover`. Disabled → opacity 0.55, cursor default, but the popover must not open.
-Chevron 12 only on hover/focus. Popover: `bottom: calc(100% + 8px); right: 0`, width 280,
-bg `--bg-overlay`, border `--border-strong`, radius 12, shadow, padding 6. Rows 32px,
-13px, selected row bg `--bg-selected` + check icon. Section labels 11px `--text-muted`
-uppercase tracking .04em, padding 8px 8px 4px. Keep all keyboard behaviour (arrows, Enter,
-Escape, outside click) from the current implementation.
+onSelectEffort, disabled`). Trigger (`.model-picker__trigger`): **text only**, no
+border/background: `display: inline-flex; gap: 6px; padding: 2px 6px; border-radius: 8px;`
+model display name `13px 500` `--text`, effort (`High`/`Medium`) `13px 400`
+`--text-muted`. Hover/focus-visible/expanded `--bg-hover`. Disabled → `opacity: 0.65`,
+`cursor: default`, popover must not open. `chevron-up` `12px` is `opacity: 0` at rest,
+visible on hover/focus-visible/expanded, and rotates `180deg` when expanded.
+
+Popover (`.model-picker__panel`): `bottom: calc(100% + 8px); right: 0`, `width: 280px`,
+`max-height: min(420px, 60vh)`, `bg: var(--bg-overlay)`, `border: 1px solid var(--border)`,
+`radius: 14px`, `box-shadow: var(--shadow-menu)`, `padding: 6px`. Rows `32px`, `13px`,
+`--radius-sm`, hover `--bg-hover`, selected (`aria-checked="true"`) `--bg-selected` +
+`--text` + `check` `14px` (selected hover `--bg-active`). Section labels `11px 600`
+`--text-muted` uppercase tracking `.04em`, `padding: 8px 8px 4px`. Keep all keyboard
+behaviour (arrows, Home/End, Escape, outside click, blur).
 
 ### 14. PermissionPicker ("Approve for me")
 
-Keep props. Trigger: ghost text button, 13px, `--text-secondary`, `padding: 2px 8px`,
-radius 8, gap 6, `chevron-down` 12 at the end; hover `--bg-hover` + `--text`. Popover
-opens **upward** (`bottom: calc(100% + 8px)`, left 0), width 280, radius 12, bg
-`--bg-overlay`, border, shadow, padding 6. Rows 34px with 12.5px label and 11.5px
-description, selected bg `--bg-selected` + `check`. Preserve keyboard navigation, escape,
-focus return. `disabled` → opacity .5.
+Keep props (`profiles, selectedId, onSelect, disabled`). Trigger: borderless ghost text
+button, `13px`, `--text-muted`, `padding: 2px 8px`, `border-radius: 8px`, `gap: 6px`,
+hover/focus-visible/expanded `--bg-hover` + `--text`; `chevron-down` `12px` hidden at rest
+(`opacity: 0`), visible on hover/focus-visible/expanded and rotated `180deg` when open.
+`disabled` → `opacity: 0.65`.
+
+Popover opens **upward** (`bottom: calc(100% + 8px); left: 0`), `width: 280px`,
+`padding: 6px`, `radius: 14px`, `bg: var(--bg-overlay)`, `border: 1px solid var(--border)`,
+`box-shadow: var(--shadow-menu)`. Option rows `min-height: 34px`, `padding: 6px 8px`,
+`radius: --radius-sm`, with `13px` label (`font-weight: 500` when selected) and `11.5px`
+`--text-muted` description; active `--bg-hover`, selected `--bg-selected` + `check` `14px`.
+Preserve keyboard navigation, Escape, and focus return.
 
 The engine names its presets with a leading colon and sends no copy, so the picker owns the
 English names: `:read-only` → **Read only**, `:workspace` → **Approve for me**,
@@ -476,24 +761,47 @@ engine's own default instead of failing the chat.
 
 ### 15. UsageLimitCard
 
-Props: `{ onReset?(): void; onUpgrade?(): void }`. Only rendered by the integrator when
-the store says quota is exhausted.
+Props: `{ resetsAt?: number | null; onDismiss?(): void; onOpenSettings?(): void;
+onReset?(): void; onUpgrade?(): void }`. Only rendered by the integrator when the store
+says quota is exhausted. In that state `App` suppresses the slim `ErrorBanner` (unless the
+engine is dead), so the card is the sole quota surface — no red banner.
 
-Card: `width: min(var(--content-max), 100%); margin: 0 auto; padding: 14px 16px;
-border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-elevated)`.
-Row 1: `agent` icon 16 `--text-secondary` + title `You're out of Codex and Work usage`
-15px 600 `--text`. Body 13.5px `--text-secondary`, line-height 1.55, max-width 60ch:
-`Your plan's limits reset on 1 Jan 2027 at 07:00. Upgrade for higher limits or reset
-your usage to keep working.` Buttons row (`margin-top: 12px; gap: 8px`): `Reset usage`
-(pill, transparent, border `--border-strong`, 13px, height 30, padding 0 14) and `Upgrade`
-(pill, bg `--accent`, colour white, no border). Both keyboard focusable.
+Horizontal floating card (`.usage-limit`): `display: flex; flex-direction: row;
+align-items: center; justify-content: space-between; gap: 16px` (stacks vertically at
+`<=720px`), `width: min(var(--content-max), 100%)`, `margin: 0 auto`, `padding: 15px 18px
+15px 20px`, `border: 1px solid var(--border)`, `border-radius: 22px`, `background:
+var(--bg-elevated)` (`#ffffff`), `box-shadow: var(--shadow-card)`.
+
+- Left lead cluster (`.usage-limit__lead`, `gap: 14px`): `Icon name="quota-gauge"` `20px`
+  in `--text-secondary` + stacked copy (`gap: 2px`): title `You're out of Codex and Work
+  usage` (`14px 600` `--text`) and body (`13px` `--text-muted`, `line-height: 1.45`,
+  `max-width: 46ch`, `role="status"`): when `resetsAt` is a valid future timestamp (Unix
+  seconds, or ms when `>= 1e12`), format dynamically as `Your plan's usage limit is
+  expected to reset around <locale date/time>.`; otherwise fall back to `You've reached your
+  current usage limit. Check your account or provider settings to continue working.`.
+- Right actions row (`.usage-limit__actions`, `gap: 8px`, `height: 34px`, `padding: 0 15px`,
+  `radius: --radius-pill`, `13px 600`): renders conditionally only for provided handlers:
+  - `Dismiss` / `Reset usage`: ghost pills (`border: 1px solid var(--border-strong)`,
+    `background: var(--bg-elevated)`, `color: var(--text)`, hover `--bg-hover`).
+  - `Open settings`: ghost pill when `onUpgrade` is present; primary pill (with `Icon
+    name="sparkle"` `14px`) when `!onUpgrade`.
+  - `Upgrade`: primary pill — soft sky-blue `background: var(--accent-soft)` (`#e8f4fc`),
+    `color: var(--accent)` (`#2164dc`), `border: 1px solid transparent`, hover
+    `--accent-soft-hover` (`#d8ecfb`) + `--accent-hover`, with leading `Icon
+    name="sparkle"` `14px`. All rendered buttons are keyboard focusable.
 
 ### 16. RightPanel
 
 Props:
 
 ```ts
-type PanelEntry = { id: string; title: string; detail?: string; kind?: "file" | "web" | "image" };
+type PanelEntry = {
+  id: string;
+  title: string;
+  detail?: string;
+  path?: string;
+  kind?: "file" | "web" | "image";
+};
 type RightPanelProps = {
   outputs: PanelEntry[];
   sources: PanelEntry[];
@@ -502,31 +810,41 @@ type RightPanelProps = {
 };
 ```
 
-300px, border-left, column, `padding: 12px 12px 0`, bg `--bg`. Header row 32px:
-`Outputs · {n}` 13px 600 + 24px icon button `x` (`aria-label="Close panel"`).
-Output rows: 40px, radius 8, gap 8, hover `--bg-hover`, icon plate 26px (`file`), title
-12.5px truncate, detail 11px `--text-muted` truncate. Empty state: `No outputs yet` 12px
-`--text-muted` padding 4px 8px 12px.
-Section `Sources` (13px 600, `margin-top: 18px`, chevron toggle, count 12px
-`--text-muted`), rows like outputs with `globe`. Footer `View all` 12px `--accent`
-as a text button, only when a list is longer than 6. Scroll the body.
+300px (`--panel-w`), border-left `--border`, column, `padding: 12px 12px 0`, bg `--bg`.
+Header row 32px: `Outputs · {n}` 13px 600 + 24px icon button `x`
+(`aria-label="Close panel"`). Output rows: 40px, radius `--radius-sm`, gap 8, icon plate
+26px (`file`, `border: 1px solid var(--border)`, bg `--bg-inset`), title 12.5px truncate,
+detail 11px `--text-muted` truncate. When `onOpen` is provided and an entry has a
+non-empty `path` (such as `Outputs` backed by files on disk), render an interactive
+`<button>` row (`hover` / `:focus-visible` `--bg-hover`, click invokes `onOpen(entry)`);
+when `path` is absent (such as `Sources`) or `onOpen` is omitted, render a non-clickable
+`<div>` row instead. Empty state: `No outputs yet` 12px `--text-muted` padding 4px 8px
+12px. Section `Sources` (13px 600, `margin-top: 18px`, chevron toggle, count 12px
+`--text-muted`), rows like outputs with `globe`. Footer `Show all ({n})` / `Show less`
+12px `--accent` text button (hover `--accent-soft` + `--accent-hover`), only when a list
+is longer than 6. Scroll the body.
 
 ### 17. TabBar + FileBrowser
 
-TabBar props: `{ tabs: { id: string; title: string }[]; activeTabId: string;
+`TabBar` props: `{ tabs: { id: string; title: string }[]; activeTabId: string;
 onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
-44px, bg `--bg-rail`, border-bottom `--border`, `padding: 0 8px`, gap 2, align stretch.
-Tab: `padding: 0 12px`, `min-width: 120px; max-width: 240px`, radius 8 8 0 0,
-13px, `--text-muted`, hover bg `--bg-hover`; active bg `--bg`, colour `--text`,
-`box-shadow: inset 0 -2px 0 var(--accent)` — no, the reference has no accent underline:
-active is simply a lighter rounded tab. Use bg `--bg-elevated` + `--text`.
-Close `x` 24px appears on hover/active. New tab: 28px `paperclip`? No — use `Icon
-name="new-chat"`? That is square+pencil; for "new tab" use a plain `+` drawn as text
-(13px) — acceptable. Use text `+` inside a 28px icon button, `aria-label="New tab"`.
 
-FileBrowser props: `{ cwd: string; suggested: { id: string; name: string; path: string;
-kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void }`.
-It performs the search itself:
+- `44px` (`--tabbar-h`), `background: var(--bg-chrome)` (`#fcf8f1`), `border-bottom: 1px
+  solid var(--border)`, `padding: 0 8px`, `gap: 4px`, `align-items: center`.
+- Tab list scrolls horizontally with hidden scrollbars (`gap: 4px`).
+- Tab (`.tab-bar__tab`): `height: 30px`, `flex: 0 1 240px`, `min-width: 120px; max-width:
+  240px`, `border: 1px solid transparent`, `border-radius: 8px`, `13px`, `--text-muted`,
+  hover `--bg-hover` + `--text-secondary`. Active tab (`[data-active="true"]`): floating
+  pure-white pill (`background: var(--bg)` `#ffffff`, `border-color: var(--border)`,
+  `box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 6%, transparent)`, `color:
+  var(--text)`, `font-weight: 500`, no accent underline).
+- Close `x` (`12px` inside `22×22`) appears on hover/focus-within/active (`--bg-selected` on
+  hover). New tab: `28×28` icon button (`radius: --radius-sm`) rendering text `+` (`13px`
+  `--text-muted`, hover `--bg-hover` + `--text`), `aria-label="New tab"`.
+
+`FileBrowser` props: `{ cwd: string; suggested: { id: string; name: string; path: string;
+kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void }`. It performs the
+search itself:
 
 ```ts
 import { fuzzyFileSearch, fuzzyPaths } from "../../lib/api/files";
@@ -534,57 +852,104 @@ fuzzyFileSearch({ query, roots: [cwd], cancellationToken: token })
 ```
 
 Debounce 180ms, drop stale responses (compare a ref token), cap 40 results, show
-`Searching…` while in flight and `No matches` when empty, ignore queries shorter than 2
-chars. Layout: flex 1, `padding: 20px 22px`, column, gap 18, overflow auto.
-Search field 38px, bg `--bg-inset`, border 1px `--border-strong`, radius 10, icon
-`search` 16 `--text-muted` at left, input transparent 14px, focus border `--accent`.
-Section label 13px 600 `--text-secondary` (`Open`, `Suggested`). Open tiles: row gap 10;
-tile 108×76, border 1px `--border`, radius 12, column, centred, gap 8, icon 20
-(`terminal`, `chat`, `globe`), label 13px; hover `--bg-hover`; each tile `disabled` with
-`title` explaining it is not wired yet (keeps the panel honest).
-Suggested rows: 38px, radius 8, hover `--bg-hover`, icon `file`, name 13px, path 11px
-`--text-muted` truncate. Search results: path relative to cwd, icon `file`, same row
-style, click → `onOpenFile`.
+`Searching…` while in flight and `No matches` / `Search failed` / `No workspace folder yet`
+appropriately, ignore queries shorter than 2 chars. Layout: flex 1, `padding: 20px 22px`,
+column, `gap: 18px`, `background: var(--bg)` (`#ffffff`), overflow auto. Search field `38px`,
+`background: var(--bg-inset)` (`#f6f4f1`), `border: 1px solid var(--border)`,
+`radius: --radius-md`, icon `search` `16px` `--text-muted` at left, input transparent
+`14px`, `:focus-within` border `--accent`. Section labels `13px 600` `--text-secondary`
+(`Open`, `Results`, `Suggested`). Open tiles: row `gap: 10px`; tile `108×76`, `border: 1px
+solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`, icon `20px` (`terminal`,
+`chat`, `globe`), label `13px`; each tile `disabled` (`--text-faint`) with `title`
+explaining it is not wired yet. Suggested rows: `38px`, `radius: --radius-sm`, hover
+`--bg-hover`, icon `file`/`image` `15px`, name `13px`, path `11px` `--text-muted` truncate.
+Search results: path relative to `cwd`, icon `file` `15px`, same row style, click →
+`onOpenFile`.
 
 ### 18. SettingsDialog
 
 Keep every prop and the `<dialog>` mechanics. Restyle only:
 
-- `width: min(720px, calc(100vw - 40px))`, `max-height: min(80vh, 720px)`, bg
-  `--bg-elevated`, border `--border-strong`, radius 14, shadow `--shadow-dialog`,
-  colour `--text`, backdrop `rgba(0,0,0,0.6)`.
-- Header 48px, padding 0 16, border-bottom `--border`, title 14px 600, close 28px `x`
-  icon button.
-- Body: two columns — left tab rail 168px (bg transparent, `padding: 8px`), right content
-  `padding: 18px 20px`, `overflow:auto`. The existing `SettingsTabs` component owns the
-  tab buttons; style them through `.settings-dialog` scoped selectors: 30px rows,
-  radius 8, 13px, `--text-secondary`, active bg `--bg-selected` + `--text`.
-- Content typography: section title 13px 600, body 12.5px `--text-secondary`, the existing
-  `.settings-grid`/`.config-table`/`.profile-item` classes you may restyle (they are only
-  used here). Inputs 30px, bg `--bg-inset`, border `--border-strong`, radius 7.
-- Keep all class names that `SettingsTabs.tsx` relies on (`settings-tablist`,
-  `settings-tab`, `settings-tab-active`, `settings-panel`, `settings-section`) working.
+- `width: min(720px, calc(100vw - 40px))`, `max-height: min(80vh, 720px)`, `bg:
+  var(--bg-elevated)` (`#ffffff`), `border: 1px solid var(--border)`, `radius: 16px`,
+  `box-shadow: var(--shadow-dialog)`, `color: var(--text)`. `::backdrop`:
+  `background: var(--bg-backdrop)` (`rgba(26, 28, 31, 0.28)`) with
+  `-webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px)`.
+- Header `48px`, `padding: 0 16px`, `border-bottom: 1px solid var(--border)`, title
+  `14px 600`, close `28×28` `x` (`16px`) icon button.
+- Body: two columns — left tab rail `168px` (`128px` below `620px`) on warm chrome
+  (`background: var(--bg-chrome)` `#fcf8f1`, `border-right: 1px solid var(--border)`,
+  `padding: 8px`, `gap: 2px`), right content `padding: 18px 20px`, `overflow-y: auto`.
+  `SettingsTabs` owns the tab buttons; style them through `.settings-dialog` scoped
+  selectors: `30px` rows, `radius: --radius-sm`, `13px`, `--text-secondary`, hover
+  `--bg-hover` + `--text`, active `bg: var(--bg-selected)` + `--text` `500`. Pickers
+  inside `.settings-dialog` override popover placement to open downward (`top: calc(100% +
+  8px); bottom: auto`) so the scrolling pane never clips them.
+- Content typography: section title `13px 600`, body `12.5px` `--text-secondary`, inline
+  `code` `12.5px` `--bg-inset`, `.profile-item` `1px solid var(--border)` `--radius-md`
+  `--bg`, `.settings-grid`/`.config-table` scoped here. Inputs `30px`, `bg:
+  var(--bg-inset)`, `border: 1px solid var(--border-input)`, `radius: --radius-sm`.
+- Keep all class names that `SettingsTabs.tsx` relies on (`settings-tabs`,
+  `settings-tablist`, `settings-tab`, `settings-tab-active`, `settings-panel`,
+  `settings-section`) working.
 - Delete nothing from behaviour: provider rows, read-only model tab, permission list.
+- Tabs (rail order): General, Model, Permissions, **Account**, Config, Experimental, About.
+  **Account** (`panels/AccountPanel.tsx`): `.settings-grid` with API key (masked `sk-…abcd`, never the full key; the router base URL is
+  deliberately not shown), a muted note that the key is stored
+  in plaintext with owner-only permissions, and a **Log out** button (`.settings-danger-button`,
+  `--danger` text, 1px `--border-input`). Log out → `provider_logout` → webview reload → sign-in
+  gate. With an env-supplied key the button is replaced by an explanation.
+
+### 18b. LoginGate (`components/LoginGate.tsx`, `login-gate.css`)
+
+Rendered by `main.tsx` instead of `App` while `provider_status.loggedIn` is false (and skipped when
+the command does not exist, i.e. plain `vite`). Full-screen `<main>` on `--bg-chrome`, one centred
+`<form class="login-card">` (`max-width: 380px`, frosted: `--bg-elevated` at 82% via `color-mix`,
+1px translucent light border, `--radius-xl`, `--shadow-dialog`, `backdrop-filter: blur(24px)
+saturate(1.3)`; text stays on a near-opaque surface for AA) over a glass backdrop: a decorative
+faux app shell (`.login-backdrop`: sidebar rows, transcript bubbles, composer bar from plain divs
+and tokens; `aria-hidden`, `inert`, `pointer-events: none`, hidden sidebar below 720px) under a
+full-screen `.login-veil` (`backdrop-filter: blur(20px) saturate(1.2)` + translucent `--bg-chrome`
+/ `--accent-soft` tint). `@supports not (backdrop-filter)` falls back to a solid tinted veil and an
+opaque card. A `data-tauri-drag-region` strip sits on top. Top to bottom: `CodexMark` tile,
+`h1` "Welcome to Codex" (`aria-labelledby`), one subline, a single **API key** field
+(`type=password`, `autoComplete=off`, autofocus, placeholder `sk-…`) with an eye toggle button
+(`aria-label` "Show API key"/"Hide API key", `aria-pressed`), an inline `role="alert"` error (plain
+`--danger` text, `aria-invalid` + `aria-describedby` on the input; invalid key → "The router
+rejected this API key. Check it and try again."), a full-width primary **Continue** button
+(`--accent`; spinner + "Signing in…", disabled and `aria-busy` while pending), and a muted hint
+that the key is stored on this computer in plaintext with owner-only permissions. The router base
+URL is an internal constant and is **never displayed** on the gate. The key is cleared from
+component state on success. Enter submits; focus rings are `2px solid var(--accent)`; below 440px
+the card padding shrinks; `prefers-reduced-motion` disables the entrance animation. Light theme
+only (the token set has no dark variant yet).
+
+With a provider, the composer `ModelPicker` is built from `provider_list_models` (label = model id,
+description `by <owner> · <n>k context`) and is enabled when the router lists two or more models.
 
 ### 19. ApprovalStack
 
 Keep the approval request logic and the three actions (deny / allow for session / allow
-once). Visual: full-screen `rgba(0,0,0,0.62)` backdrop, centred card
-`width: min(560px, 100%)`, bg `--bg-elevated`, border `--border-strong`, radius 14,
-shadow, padding 18 20. Title 14px 600; description 13px `--text-secondary`; code/diff
-blocks mono 12px on `--bg-inset`, radius 8, max-height 240, border `--border`. Actions
-row right-aligned, gap 8: `Deny` (ghost pill, border, `--text-secondary`), `Allow for
-session` (ghost pill), `Allow once` (primary: bg `--text`, colour `--text-inverse`,
-radius pill, height 32, padding 0 16). Focus the least-destructive action on open;
-Escape denies; keep the existing keyboard/ARIA behaviour.
+once). Visual: full-screen `var(--bg-backdrop)` (`rgba(26, 28, 31, 0.28)`) backdrop with
+`-webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px)`, centred stack
+`width: min(560px, 100%)`, card `padding: 18px 20px`, `bg: var(--bg-elevated)` (`#ffffff`),
+`border: 1px solid var(--border)`, `radius: 16px`, `box-shadow: var(--shadow-dialog)`.
+Header `alert` `16px` in `--warning` + title `14px 600`; description `13px`
+`--text-secondary`; code/diff blocks mono `12px` on `--bg-inset`, `radius: 8px`,
+`max-height: 240px`, `border: 1px solid var(--border)`. Actions row right-aligned, `gap:
+8px`, `32px` height pill buttons (`13px`): `Deny` (ghost pill, `border: 1px solid
+var(--border-strong)`, `--text-secondary`), `Allow for session` (borderless ghost pill,
+`--text-secondary`), `Allow once` (primary dark ink pill: `bg: var(--text)`, `border: 1px
+solid var(--text)`, `color: var(--text-inverse)`, `font-weight: 600`). Focus the
+least-destructive action on open; Escape denies; keep the existing keyboard/ARIA/blind-diff
+behaviour.
 
 ### 20. ReasoningBlock + PlanBlock
 
 `ReasoningBlock`: collapsed row by default (like a tool row): 13px `--text-muted`,
-italic-free label `Thought for a moment`? Use `Reasoning` as the label, chevron toggles,
-expanded content 13.5px `--text-secondary` on a 1px `--border` left rule with
-`padding-left: 12px`, max-height 320 scroll. No card chrome. Streaming → label
-`Thinking…` with the same shimmer.
+label `Reasoning`, chevron toggles, expanded content 13.5px `--text-secondary` on a 1px
+`--border` left rule with `padding-left: 12px`, max-height 320 scroll. No card chrome.
+Streaming → label `Thinking…` with the same shimmer.
 
 `PlanBlock`: same row geometry, label `Plan`, icon `check`, expanded content is an
 ordered list 13.5px/1.6, each entry prefixed by a hollow circle; keep item.text raw
@@ -594,12 +959,13 @@ splitting by lines.
 
 All three become `ToolRow`-based rows (no cards):
 - ToolOutputBlock: icon `terminal`, verb `Output`, label = first line / `tool output`,
-  mono, detail = full text `<pre>` (guard non-strings, cap 200k like CommandCard).
+  mono, detail = full text `<pre>` (ANSI-stripped, guard non-strings, cap 200k like
+  CommandCard).
 - WebSearchCard: icon `globe`, verb `Searched`, label = query, detail = result list
   (title 13px, url 11.5px `--text-muted`, 6px gaps) or the raw text fallback.
-- McpToolCard: icon `plugin` → use `plug`, verb `Called`, label = `server.tool`,
-  `meta` = status, detail = arguments/result JSON in `<pre>` (stringify safely, catch
-  cycles with a try/catch → `String(value)`).
+- McpToolCard: icon `plug`, verb `Called`, label = `server.tool`, `meta` = status, detail =
+  arguments/result JSON in `<pre>` (stringify safely, catch cycles with a try/catch →
+  `String(value)`).
 
 ### 22. ImageView + CollabAgentCard + SubAgentRow
 
@@ -607,8 +973,8 @@ All three become `ToolRow`-based rows (no cards):
   path caption 11.5px `--text-muted`, truncate; row gap 8; click opens nothing.
 - CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`, label = receivers,
   detail = agent list (name + status) 12.5px.
-- SubAgentRow: single 28px line, icon `agent`, 12.5px, `--text-muted` label
-  `activity`, agent name `--text-secondary`.
+- SubAgentRow: single 28px line (`small` variant), icon `agent`, 12.5px, `--text-muted`
+  label `activity`, agent name `--text-secondary`.
 
 ### 23. Small items
 
@@ -620,7 +986,7 @@ All of these must look like transcript *text*, not boxes:
 - CompactionDivider: centred 11.5px `--text-faint` `Context compacted` between two 1px
   `--border` lines (flex, gap 10).
 - DynamicToolCard: `ToolRow` icon `code`, verb `Ran tool`, label = tool name, mono,
-  detail = args/output.
+  detail = args/output (ANSI-stripped).
 - ImageGenerationCard: `ToolRow` icon `image`, verb `Generated`, label = prompt snippet,
   detail = result path/url 12px.
 - UnknownItem: 12.5px `--text-faint` line `Unsupported item: <type>` with `alert` icon;
@@ -629,10 +995,12 @@ All of these must look like transcript *text*, not boxes:
 ### 25. SlashCommandPalette
 
 Keep the props and keyboard handling from the current file. Restyle: container for the
-composer's popover — full width of the composer column, bg `--bg-overlay`, border
-`--border-strong`, radius 12, shadow, padding 4, `margin-bottom: 6px`. Items 32px,
-radius 7, selected bg `--bg-selected`; name mono 12.5px `--text`; category 11px
-`--text-muted`; description 12px `--text-muted`. Empty state same 12px.
+composer's popover — full width of the composer column (`--content-max`), `bg:
+var(--bg-overlay)`, `border: 1px solid var(--border)`, `radius: 14px`,
+`box-shadow: var(--shadow-menu)`, `padding: 6px`, `margin-bottom: 6px`. Items `32px`,
+`radius: --radius-sm`, hover `--bg-hover`, selected `--bg-selected`; name mono `12.5px`
+`--text`; category `11px` `--text-muted`; description `12px` `--text-muted`. Empty state
+same `12px`.
 
 ## 24. Rust menu (`src-tauri/src/menu.rs`)
 
@@ -642,12 +1010,12 @@ Provide:
 pub fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>>
 ```
 
-Menus matching the reference: **File** (New Chat `Ctrl+N` → emit `desktop://new-chat`,
-Settings… `Ctrl+,` → emit `desktop://settings`, Quit `Ctrl+Q`), **Edit** (Undo, Redo, —,
-Cut, Copy, Paste, Select All — all predefined items so standard shortcuts work), **View**
-(Toggle Sidebar `Ctrl+B` → `desktop://toggle-sidebar`, Toggle Panel `Ctrl+Shift+B` →
-`desktop://toggle-panel`, Reload `Ctrl+R` → `desktop://reload`), **Help** (About Codex →
-`desktop://about`). Use `tauri::menu::{MenuBuilder, SubmenuBuilder, MenuItemBuilder,
+Menus: **File** (New Chat `CmdOrCtrl+N` → emit `desktop://new-chat`, Settings… `CmdOrCtrl+,`
+→ emit `desktop://settings`, Quit `CmdOrCtrl+Q`), **Edit** (Undo, Redo, —, Cut, Copy,
+Paste, Select All — all predefined items so standard shortcuts work), **View** (Toggle
+Sidebar `CmdOrCtrl+B` → `desktop://toggle-sidebar`, Toggle Panel `CmdOrCtrl+Shift+B` →
+`desktop://toggle-panel`, Reload `CmdOrCtrl+R` → `desktop://reload`), **Help** (About Codex
+→ `desktop://about`). Use `tauri::menu::{MenuBuilder, SubmenuBuilder, MenuItemBuilder,
 PredefinedMenuItem}` and `tauri::Emitter` for events. Keep every id stable and documented
 in a comment. Do not edit `lib.rs` — the integrator wires `build_menu` in `setup` and adds
 the event listeners. Keep the file warning-free under `cargo check` on Windows.

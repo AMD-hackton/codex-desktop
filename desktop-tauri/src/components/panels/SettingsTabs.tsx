@@ -5,17 +5,21 @@ export interface SettingsTabsProps {
   general: ReactNode;
   model: ReactNode;
   permissions: ReactNode;
+  account: ReactNode;
   config: ReactNode;
   experimental: ReactNode;
   about: ReactNode;
   /** Tab to reveal when the dialog opens (e.g. the Help -> About menu item). */
   defaultTab?: SettingsTabKey;
+  /** Monotonic counter from the parent so reopening the same default tab still resets active tab. */
+  tabRequestKey?: number;
 }
 
 export type SettingsTabKey =
   | "general"
   | "model"
   | "permissions"
+  | "account"
   | "config"
   | "experimental"
   | "about";
@@ -24,6 +28,7 @@ const TABS: ReadonlyArray<{ key: SettingsTabKey; label: string }> = [
   { key: "general", label: "General" },
   { key: "model", label: "Model" },
   { key: "permissions", label: "Permissions" },
+  { key: "account", label: "Account" },
   { key: "config", label: "Config" },
   { key: "experimental", label: "Experimental" },
   { key: "about", label: "About" },
@@ -33,10 +38,12 @@ export function SettingsTabs({
   general,
   model,
   permissions,
+  account,
   config,
   experimental,
   about,
   defaultTab = "general",
+  tabRequestKey,
 }: SettingsTabsProps) {
   const [active, setActive] = useState<SettingsTabKey>(defaultTab);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -45,12 +52,13 @@ export function SettingsTabs({
   // follow the prop instead of only reading it once at mount.
   useEffect(() => {
     setActive(defaultTab);
-  }, [defaultTab]);
+  }, [defaultTab, tabRequestKey]);
 
   const panels: Record<SettingsTabKey, ReactNode> = {
     general,
     model,
     permissions,
+    account,
     config,
     experimental,
     about,

@@ -1,0 +1,1570 @@
+#!/usr/bin/env python3
+"""Deterministic NDJSON-over-stdio mock of `codex app-server` for verification."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import copy
+import json
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+# Emulates `-c model=...` from the shell's provider overrides (see router_bridge.py).
+DEFAULT_MODEL = os.environ.get("CODEX_FAKE_DEFAULT_MODEL") or "gpt-5.3-codex"
+
+
+class MethodNotFoundError(Exception):
+    """Raised when a JSON-RPC method is not implemented by the fake server."""
+
+
+class FakeCodexServer:
+    def __init__(self, codex_home: Path, launch_cwd: str) -> None:
+        self.codex_home = codex_home
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.codex_home / "state.json"
+        self.trace_path = self.codex_home / "rpc-trace.jsonl"
+        self.launch_cwd = launch_cwd
+
+        self.io_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.pending_lock = threading.Lock()
+        self.pending_cond = threading.Condition(self.pending_lock)
+        self.pending_server_requests: dict[str, dict[str, Any]] = {}
+        self.active_turns: dict[str, threading.Event] = {}
+        self.worker_threads: set[threading.Thread] = set()
+        self.eof_ev = threading.Event()
+        self.req_seq = 0
+        self.item_seq = 0
+        self.turn_seq = 0
+        self.thread_seq = 0
+
+        self.state = self._load_or_seed_state()
+        self._seed_sequences_from_state()
+
+    def _next_num(self, kind: str) -> int:
+        with self.state_lock:
+            if kind == "req":
+                self.req_seq += 1
+                return self.req_seq
+            if kind == "item":
+                self.item_seq += 1
+                return self.item_seq
+            if kind == "turn":
+                self.turn_seq += 1
+                return self.turn_seq
+            self.thread_seq += 1
+            return self.thread_seq
+
+    def _seed_sequences_from_state(self) -> None:
+        threads = self.state.get("threads")
+        if not isinstance(threads, dict):
+            return
+        max_thread_seq = len(threads)
+        max_turn_seq = 0
+        max_item_seq = 0
+        for tid, record in threads.items():
+            if isinstance(tid, str):
+                parts = tid.rsplit("-", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    max_thread_seq = max(max_thread_seq, int(parts[1]))
+            if not isinstance(record, dict):
+                continue
+            turns = record.get("turns")
+            if not isinstance(turns, list):
+                continue
+            max_turn_seq += len(turns)
+            for turn in turns:
+                if not isinstance(turn, dict):
+                    continue
+                turn_id = turn.get("id")
+                if isinstance(turn_id, str):
+                    t_parts = turn_id.rsplit("-", 1)
+                    if len(t_parts) == 2 and t_parts[1].isdigit():
+                        max_turn_seq = max(max_turn_seq, int(t_parts[1]))
+                items = turn.get("items")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            tail = item["id"].rsplit("-", 1)[-1]
+                            digits = "".join(ch for ch in tail if ch.isdigit())
+                            if digits:
+                                max_item_seq = max(max_item_seq, int(digits))
+        self.thread_seq = max(self.thread_seq, max_thread_seq)
+        self.turn_seq = max(self.turn_seq, max_turn_seq)
+        self.item_seq = max(self.item_seq, max_item_seq)
+
+    def _load_or_seed_state(self) -> dict[str, Any]:
+        if self.state_path.exists():
+            try:
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("threads"), dict):
+                    return data
+            except Exception:
+                pass
+
+        now = int(time.time())
+        seed_threads = {
+            "thr-seed-audit": {
+                "thread": self._make_thread_obj(
+                    thread_id="thr-seed-audit",
+                    cwd=self.launch_cwd,
+                    preview="Audit workspace",
+                    created_at=now - 1200,
+                    updated_at=now - 1100,
+                ),
+                "model": DEFAULT_MODEL,
+                "effort": None,
+                "permissionProfile": ":workspace",
+                "archived": False,
+                "turns": [
+                    {
+                        "id": "turn-seed-audit-1",
+                        "items": [
+                            {
+                                "type": "userMessage",
+                                "id": "item-seed-audit-u1",
+                                "clientId": None,
+                                "content": [
+                                    {"type": "text", "text": "Audit workspace", "text_elements": []}
+                                ],
+                            },
+                            {
+                                "type": "agentMessage",
+                                "id": "item-seed-audit-a1",
+                                "text": "Workspace audit completed. Checked README.md and src/hello.ts.",
+                                "phase": "final_answer",
+                                "memoryCitation": None,
+                            },
+                        ],
+                        "itemsView": "full",
+                        "status": "completed",
+                        "error": None,
+                        "startedAt": now - 1200,
+                        "completedAt": now - 1100,
+                        "durationMs": 420,
+                    }
+                ],
+            },
+            "thr-seed-fix": {
+                "thread": self._make_thread_obj(
+                    thread_id="thr-seed-fix",
+                    cwd=self.launch_cwd,
+                    preview="Fix streaming bug",
+                    created_at=now - 2400,
+                    updated_at=now - 2300,
+                ),
+                "model": DEFAULT_MODEL,
+                "effort": "medium",
+                "permissionProfile": ":workspace",
+                "archived": False,
+                "turns": [
+                    {
+                        "id": "turn-seed-fix-1",
+                        "items": [
+                            {
+                                "type": "userMessage",
+                                "id": "item-seed-fix-u1",
+                                "clientId": None,
+                                "content": [
+                                    {"type": "text", "text": "Fix streaming bug", "text_elements": []}
+                                ],
+                            },
+                            {
+                                "type": "agentMessage",
+                                "id": "item-seed-fix-a1",
+                                "text": "Streaming delta handling verified.",
+                                "phase": "final_answer",
+                                "memoryCitation": None,
+                            },
+                        ],
+                        "itemsView": "full",
+                        "status": "completed",
+                        "error": None,
+                        "startedAt": now - 2400,
+                        "completedAt": now - 2300,
+                        "durationMs": 610,
+                    }
+                ],
+            },
+        }
+        raw_extra = os.environ.get("VERIFY_EXTRA_WORKSPACES", "").strip()
+        if raw_extra:
+            try:
+                extra_folders = json.loads(raw_extra)
+            except Exception as exc:
+                sys.stderr.write(f"[fake-codex] warning: malformed VERIFY_EXTRA_WORKSPACES: {exc}\n")
+                sys.stderr.flush()
+                extra_folders = []
+            else:
+                if not isinstance(extra_folders, list):
+                    sys.stderr.write(
+                        "[fake-codex] warning: VERIFY_EXTRA_WORKSPACES must be a JSON array, "
+                        f"got {type(extra_folders).__name__}\n"
+                    )
+                    sys.stderr.flush()
+                    extra_folders = []
+            for idx, folder in enumerate(extra_folders):
+                if not isinstance(folder, str):
+                    sys.stderr.write(
+                        f"[fake-codex] warning: ignoring non-string VERIFY_EXTRA_WORKSPACES[{idx}]: {folder!r}\n"
+                    )
+                    sys.stderr.flush()
+                    continue
+                clean_folder = folder.strip()
+                if not clean_folder:
+                    sys.stderr.write(
+                        f"[fake-codex] warning: ignoring empty VERIFY_EXTRA_WORKSPACES[{idx}]\n"
+                    )
+                    sys.stderr.flush()
+                    continue
+                try:
+                    is_dir = Path(clean_folder).is_dir()
+                except OSError:
+                    is_dir = False
+                if not is_dir:
+                    sys.stderr.write(
+                        f"[fake-codex] warning: VERIFY_EXTRA_WORKSPACES directory missing: {clean_folder}\n"
+                    )
+                    sys.stderr.flush()
+                tid = f"thr-seed-extra-{idx + 1:02d}"
+                ts = now - 3600 - (idx * 60)
+                folder_name = Path(clean_folder).name or clean_folder
+                preview = f"Seed chat in {folder_name}"
+                seed_threads[tid] = {
+                    "thread": self._make_thread_obj(
+                        thread_id=tid,
+                        cwd=clean_folder,
+                        preview=preview,
+                        created_at=ts,
+                        updated_at=ts,
+                    ),
+                    "model": DEFAULT_MODEL,
+                    "effort": None,
+                    "permissionProfile": ":workspace",
+                    "archived": False,
+                    "turns": [
+                        {
+                            "id": f"turn-seed-extra-{idx + 1:02d}-1",
+                            "items": [
+                                {
+                                    "type": "userMessage",
+                                    "id": f"item-seed-extra-{idx + 1:02d}-u1",
+                                    "clientId": None,
+                                    "content": [
+                                        {"type": "text", "text": preview, "text_elements": []}
+                                    ],
+                                },
+                                {
+                                    "type": "agentMessage",
+                                    "id": f"item-seed-extra-{idx + 1:02d}-a1",
+                                    "text": "Seeded extra workspace chat.",
+                                    "phase": "final_answer",
+                                    "memoryCitation": None,
+                                },
+                            ],
+                            "itemsView": "full",
+                            "status": "completed",
+                            "error": None,
+                            "startedAt": ts,
+                            "completedAt": ts,
+                            "durationMs": 420,
+                        }
+                    ],
+                }
+        state = {"threads": seed_threads}
+        self._write_state_unlocked(state)
+        return state
+
+    def _make_thread_obj(
+        self,
+        *,
+        thread_id: str,
+        cwd: str,
+        preview: str,
+        created_at: int,
+        updated_at: int,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": thread_id,
+            "sessionId": f"sess-{thread_id}",
+            "forkedFromId": None,
+            "parentThreadId": None,
+            "preview": preview,
+            "ephemeral": False,
+            "modelProvider": "openai",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "recencyAt": updated_at,
+            "status": {"type": "idle"},
+            "path": str(self.codex_home / f"{thread_id}.jsonl"),
+            "cwd": cwd,
+            "cliVersion": "0.142.5",
+            "source": "appServer",
+            "threadSource": None,
+            "agentNickname": None,
+            "agentRole": None,
+            "gitInfo": None,
+            "name": name,
+            "turns": [],
+        }
+
+    def _write_state_unlocked(self, state: dict[str, Any]) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    def _save_state(self) -> None:
+        with self.state_lock:
+            self._write_state_unlocked(self.state)
+
+    def _trace(self, direction: str, payload: dict[str, Any]) -> None:
+        entry = {
+            "ts": time.time(),
+            "dir": direction,
+            "msg": payload,
+        }
+        line = json.dumps(entry, separators=(",", ":"))
+        with self.io_lock:
+            try:
+                with self.trace_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, separators=(",", ":"))
+        trace_line = json.dumps(
+            {"ts": time.time(), "dir": "out", "msg": payload}, separators=(",", ":")
+        )
+        with self.io_lock:
+            try:
+                with self.trace_path.open("a", encoding="utf-8") as fh:
+                    fh.write(trace_line + "\n")
+            except OSError:
+                pass
+            try:
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                pass
+
+    def _notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _item_started(self, thread_id: str, turn_id: str, item: dict[str, Any]) -> None:
+        self._notify(
+            "item/started",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": item,
+                "startedAtMs": int(time.time() * 1000),
+            },
+        )
+
+    def _item_completed(self, thread_id: str, turn_id: str, item: dict[str, Any]) -> None:
+        self._notify(
+            "item/completed",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": item,
+                "completedAtMs": int(time.time() * 1000),
+            },
+        )
+
+    def _reply(self, req_id: Any, result: Any) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _reply_error(self, req_id: Any, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def _server_request(
+        self,
+        req_id: str,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 120.0,
+        on_sent: Callable[[], None] | None = None,
+        interrupt_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        if (interrupt_ev is not None and interrupt_ev.is_set()) or self.eof_ev.is_set():
+            return {"interrupted": True}
+
+        box: dict[str, Any] = {}
+        thread_id = str(params.get("threadId") or "")
+        entry: dict[str, Any] = {
+            "box": box,
+            "thread_id": thread_id,
+            "resolved_emitted": False,
+        }
+        with self.pending_cond:
+            self.pending_server_requests[req_id] = entry
+
+        try:
+            self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            if on_sent is not None:
+                on_sent()
+
+            def _ready() -> bool:
+                return (
+                    "result" in box
+                    or "error" in box
+                    or (interrupt_ev is not None and interrupt_ev.is_set())
+                    or self.eof_ev.is_set()
+                )
+
+            with self.pending_cond:
+                woke = self.pending_cond.wait_for(_ready, timeout=timeout)
+                if "result" in box or "error" in box:
+                    self.pending_server_requests.pop(req_id, None)
+                    return box
+
+                popped = self.pending_server_requests.pop(req_id, None)
+                interrupted = (
+                    (interrupt_ev is not None and interrupt_ev.is_set())
+                    or self.eof_ev.is_set()
+                )
+                should_emit_resolved = (
+                    interrupted
+                    and popped is not None
+                    and not popped.get("resolved_emitted", False)
+                )
+                if should_emit_resolved and popped is not None:
+                    popped["resolved_emitted"] = True
+
+            if interrupted:
+                if should_emit_resolved and thread_id:
+                    self._notify(
+                        "serverRequest/resolved",
+                        {"threadId": thread_id, "requestId": req_id},
+                    )
+                return {"interrupted": True}
+
+            if not woke:
+                return {"error": {"code": -32000, "message": "approval request timed out"}}
+            return box
+        except BaseException:
+            with self.pending_cond:
+                self.pending_server_requests.pop(req_id, None)
+            raise
+
+    def run(self) -> None:
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception as exc:
+                    sys.stderr.write(f"[fake-codex] bad json: {exc}\n")
+                    sys.stderr.flush()
+                    continue
+
+                if not isinstance(msg, dict):
+                    continue
+
+                self._trace("in", msg)
+
+                # Client response to a server-initiated request
+                if "method" not in msg:
+                    if msg.get("id") is not None:
+                        key = str(msg["id"])
+                        with self.pending_cond:
+                            entry = self.pending_server_requests.pop(key, None)
+                            if entry is not None:
+                                box = entry["box"]
+                                if "error" in msg:
+                                    box["error"] = msg["error"]
+                                else:
+                                    box["result"] = msg.get("result")
+                                self.pending_cond.notify_all()
+                    continue
+
+                method = msg.get("method")
+                req_id = msg.get("id")
+                params = msg.get("params")
+                if not isinstance(params, dict):
+                    params = {}
+
+                if req_id is None:
+                    # Notification (e.g., `initialized`)
+                    continue
+
+                try:
+                    result = self._dispatch(str(method), params)
+                    self._reply(req_id, result)
+                except MethodNotFoundError as exc:
+                    self._reply_error(req_id, -32601, f"Method not found: {exc}")
+                except KeyError as exc:
+                    self._reply_error(req_id, -32602, f"not found: {exc}")
+                except Exception as exc:
+                    self._reply_error(req_id, -32603, str(exc))
+        finally:
+            self.eof_ev.set()
+            with self.pending_cond:
+                self.pending_cond.notify_all()
+            with self.state_lock:
+                workers = list(self.worker_threads)
+            deadline = time.monotonic() + 2.0
+            for worker in workers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                worker.join(timeout=remaining)
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "initialize":
+            return {
+                "userAgent": "fake-codex-app-server/0.142.5-verify",
+                "codexHome": str(self.codex_home),
+                "platformOs": sys.platform,
+                "platformFamily": "windows" if sys.platform.startswith("win") else "unix",
+            }
+
+        if method == "thread/start":
+            now = int(time.time())
+            cwd = str(params.get("cwd") or self.launch_cwd)
+            model = str(params.get("model") or DEFAULT_MODEL)
+            with self.state_lock:
+                self.thread_seq += 1
+                thread_id = f"thr-{now}-{self.thread_seq}"
+                while thread_id in self.state["threads"]:
+                    self.thread_seq += 1
+                    thread_id = f"thr-{now}-{self.thread_seq}"
+                thread_obj = self._make_thread_obj(
+                    thread_id=thread_id,
+                    cwd=cwd,
+                    preview="",
+                    created_at=now,
+                    updated_at=now,
+                )
+                record = {
+                    "thread": thread_obj,
+                    "model": model,
+                    "effort": params.get("effort"),
+                    "permissionProfile": ":read-only",
+                    "archived": False,
+                    "turns": [],
+                }
+                self.state["threads"][thread_id] = record
+                self._write_state_unlocked(self.state)
+                started_thread = copy.deepcopy(thread_obj)
+                payload = self._thread_session_payload(record)
+
+            self._notify("thread/started", {"thread": started_thread})
+            return payload
+
+        if method == "thread/list":
+            want_archived = bool(params.get("archived", False))
+            filter_cwd = params.get("cwd")
+            allowed_cwds: set[str] | None = None
+            if isinstance(filter_cwd, list):
+                if len(filter_cwd) > 0:
+                    allowed_cwds = {str(c) for c in filter_cwd if isinstance(c, str)}
+            elif isinstance(filter_cwd, str) and filter_cwd:
+                allowed_cwds = {filter_cwd}
+            filter_providers = params.get("modelProviders")
+            filter_sources = params.get("sourceKinds")
+            rows: list[dict[str, Any]] = []
+            with self.state_lock:
+                for record in self.state["threads"].values():
+                    if bool(record.get("archived", False)) != want_archived:
+                        continue
+                    t = record["thread"]
+                    if allowed_cwds is not None and t.get("cwd") not in allowed_cwds:
+                        continue
+                    if isinstance(filter_providers, list) and len(filter_providers) > 0:
+                        if t.get("modelProvider") not in filter_providers:
+                            continue
+                    if isinstance(filter_sources, list) and len(filter_sources) > 0:
+                        if t.get("source") not in filter_sources:
+                            continue
+                    row = copy.deepcopy(t)
+                    row["turns"] = []
+                    rows.append(row)
+            rows.sort(key=lambda item: item.get("updatedAt", 0), reverse=True)
+            return {"data": rows, "nextCursor": None}
+
+        if method == "thread/read":
+            thread_id = str(params.get("threadId") or "")
+            include_turns = bool(params.get("includeTurns", False))
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                thread_copy = copy.deepcopy(record["thread"])
+                thread_copy["turns"] = copy.deepcopy(record["turns"]) if include_turns else []
+            return {"thread": thread_copy}
+
+        if method == "thread/resume":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                payload = self._thread_session_payload(record)
+            # Mirrors codex-cli 0.142.5 where initialTurnsPage is empty so
+            # App.tsx falls back to `thread/read { includeTurns: true }`.
+            payload["initialTurnsPage"] = {"data": [], "nextCursor": None}
+            return payload
+
+        if method == "thread/name/set":
+            thread_id = str(params.get("threadId") or "")
+            name = params.get("name")
+            if name is not None:
+                name = str(name)
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                record["thread"]["name"] = name
+                record["thread"]["updatedAt"] = int(time.time())
+                self._write_state_unlocked(self.state)
+            self._notify("thread/name/updated", {"threadId": thread_id, "threadName": name})
+            return {}
+
+        if method == "thread/archive":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                record["archived"] = True
+                self._write_state_unlocked(self.state)
+            self._notify("thread/archived", {"threadId": thread_id})
+            return {}
+
+        if method == "thread/delete":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                if thread_id not in self.state["threads"]:
+                    raise KeyError(thread_id)
+                del self.state["threads"][thread_id]
+                self._write_state_unlocked(self.state)
+            self._notify("thread/deleted", {"threadId": thread_id})
+            return {}
+
+        if method == "thread/settings/update":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                if "model" in params and isinstance(params["model"], str):
+                    record["model"] = params["model"]
+                if "effort" in params:
+                    record["effort"] = params["effort"]
+                if "permissions" in params and isinstance(params["permissions"], str):
+                    record["permissionProfile"] = params["permissions"]
+                settings_obj = self._thread_settings_obj(record)
+                self._write_state_unlocked(self.state)
+            self._notify(
+                "thread/settings/updated",
+                {"threadId": thread_id, "threadSettings": settings_obj},
+            )
+            return {}
+
+        if method == "model/list":
+            return {
+                "data": [
+                    {
+                        "id": "gpt-5.3-codex",
+                        "model": "gpt-5.3-codex",
+                        "upgrade": None,
+                        "upgradeInfo": None,
+                        "availabilityNux": None,
+                        "displayName": "GPT-5.3 Codex",
+                        "description": "Default coding model",
+                        "hidden": False,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast responses"},
+                            {"reasoningEffort": "medium", "description": "Balanced reasoning"},
+                            {"reasoningEffort": "high", "description": "Deep reasoning"},
+                        ],
+                        "defaultReasoningEffort": "medium",
+                        "inputModalities": ["text", "image"],
+                        "supportsPersonality": True,
+                        "additionalSpeedTiers": [],
+                        "serviceTiers": [],
+                        "defaultServiceTier": None,
+                        "isDefault": True,
+                    },
+                    {
+                        "id": "gpt-5.2",
+                        "model": "gpt-5.2",
+                        "upgrade": None,
+                        "upgradeInfo": None,
+                        "availabilityNux": None,
+                        "displayName": "GPT-5.2",
+                        "description": "Fast general model",
+                        "hidden": False,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast responses"},
+                            {"reasoningEffort": "medium", "description": "Balanced reasoning"},
+                        ],
+                        "defaultReasoningEffort": "low",
+                        "inputModalities": ["text"],
+                        "supportsPersonality": False,
+                        "additionalSpeedTiers": [],
+                        "serviceTiers": [],
+                        "defaultServiceTier": None,
+                        "isDefault": False,
+                    },
+                ],
+                "nextCursor": None,
+            }
+
+        if method == "permissionProfile/list":
+            return {
+                "data": [
+                    {"id": ":read-only", "description": None, "allowed": True},
+                    {"id": ":workspace", "description": None, "allowed": True},
+                    {"id": ":danger-full-access", "description": None, "allowed": True},
+                ]
+            }
+
+        if method == "config/read":
+            return {
+                "config": {
+                    "model": DEFAULT_MODEL,
+                    "approval_policy": "on-request",
+                    "sandbox_mode": "workspace-write",
+                },
+                "origins": {},
+                "layers": None,
+            }
+
+        if method == "fuzzyFileSearch":
+            return self._fuzzy_search(params)
+
+        if method == "turn/start":
+            thread_id = str(params.get("threadId") or "")
+            started_at = int(time.time())
+            interrupt_ev = threading.Event()
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                cwd = str(record["thread"]["cwd"])
+                existing_turn_ids = {
+                    t.get("id") for t in record.get("turns", []) if isinstance(t, dict)
+                }
+                self.turn_seq += 1
+                turn_id = f"turn-{started_at}-{self.turn_seq}"
+                while turn_id in existing_turn_ids or turn_id in self.active_turns:
+                    self.turn_seq += 1
+                    turn_id = f"turn-{started_at}-{self.turn_seq}"
+                turn_stub = {
+                    "id": turn_id,
+                    "items": [],
+                    "itemsView": "full",
+                    "status": "inProgress",
+                    "error": None,
+                    "startedAt": started_at,
+                    "completedAt": None,
+                    "durationMs": None,
+                }
+                self.active_turns[turn_id] = interrupt_ev
+                inputs = copy.deepcopy(params.get("input")) if isinstance(params.get("input"), list) else []
+                worker = threading.Thread(
+                    target=self._run_turn,
+                    args=(thread_id, cwd, turn_id, started_at, inputs, interrupt_ev),
+                    daemon=True,
+                )
+                self.worker_threads.add(worker)
+            worker.start()
+            return {"turn": turn_stub}
+
+        if method == "thread/compact/start":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                if thread_id not in self.state["threads"]:
+                    raise KeyError(thread_id)
+            worker = threading.Thread(target=self._run_compaction, args=(thread_id,), daemon=True)
+            with self.state_lock:
+                self.worker_threads.add(worker)
+            worker.start()
+            return {}
+
+        if method == "turn/interrupt":
+            turn_id = str(params.get("turnId") or "")
+            with self.state_lock:
+                ev = self.active_turns.get(turn_id)
+            if ev is not None:
+                ev.set()
+                with self.pending_cond:
+                    self.pending_cond.notify_all()
+            return {}
+
+        raise MethodNotFoundError(f"unsupported method: {method}")
+
+    def _thread_settings_obj(self, record: dict[str, Any]) -> dict[str, Any]:
+        cwd = record["thread"]["cwd"]
+        perm_id = record.get("permissionProfile") or ":workspace"
+        return {
+            "cwd": cwd,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandboxPolicy": {"type": "workspaceWrite"},
+            "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
+            "model": record.get("model") or DEFAULT_MODEL,
+            "modelProvider": "openai",
+            "serviceTier": None,
+            "effort": record.get("effort"),
+            "summary": None,
+            "collaborationMode": "default",
+            "multiAgentMode": "explicitRequestOnly",
+            "personality": None,
+        }
+
+    def _thread_session_payload(self, record: dict[str, Any]) -> dict[str, Any]:
+        perm_id = record.get("permissionProfile") or ":read-only"
+        thread_copy = copy.deepcopy(record["thread"])
+        thread_copy["turns"] = []
+        return {
+            "thread": thread_copy,
+            "model": record.get("model") or DEFAULT_MODEL,
+            "modelProvider": "openai",
+            "serviceTier": None,
+            "cwd": record["thread"]["cwd"],
+            "runtimeWorkspaceRoots": [record["thread"]["cwd"]],
+            "instructionSources": [],
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandbox": {"type": "workspaceWrite"},
+            "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
+            "reasoningEffort": record.get("effort"),
+            "multiAgentMode": "explicitRequestOnly",
+        }
+
+    def _fuzzy_search(self, params: dict[str, Any]) -> dict[str, Any]:
+        query = str(params.get("query") or "").strip().lower()
+        roots = params.get("roots")
+        if not query or not isinstance(roots, list):
+            return {"files": []}
+        results: list[dict[str, Any]] = []
+        for root_entry in roots:
+            if not isinstance(root_entry, str) or not root_entry:
+                continue
+            root_path = Path(root_entry)
+            if not root_path.exists():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_path):
+                dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "target")]
+                for fname in filenames:
+                    full = Path(dirpath) / fname
+                    rel = full.relative_to(root_path).as_posix()
+                    low = rel.lower()
+                    if query in low or _subsequence_match(query, low):
+                        score = 100 if query in low else 50
+                        results.append(
+                            {
+                                "root": str(root_path),
+                                "path": rel,
+                                "match_type": "file",
+                                "file_name": fname,
+                                "score": score,
+                                "indices": [],
+                            }
+                        )
+        results.sort(key=lambda r: (-r["score"], r["path"]))
+        return {"files": results[:40]}
+
+    def _run_turn(
+        self,
+        thread_id: str,
+        cwd: str,
+        turn_id: str,
+        started_at: int,
+        inputs: list[Any],
+        interrupt_ev: threading.Event,
+    ) -> None:
+        try:
+            self._run_turn_impl(thread_id, cwd, turn_id, started_at, inputs, interrupt_ev)
+        finally:
+            with self.state_lock:
+                self.active_turns.pop(turn_id, None)
+                self.worker_threads.discard(threading.current_thread())
+
+    def _run_turn_impl(
+        self,
+        thread_id: str,
+        cwd: str,
+        turn_id: str,
+        started_at: int,
+        inputs: list[Any],
+        interrupt_ev: threading.Event,
+    ) -> None:
+        start_perf = time.monotonic()
+        prompt_parts: list[str] = []
+        content_items: list[dict[str, Any]] = []
+        for part in inputs:
+            if isinstance(part, dict):
+                content_items.append(part)
+                if part.get("type") == "text" and isinstance(part.get("text"), str):
+                    prompt_parts.append(part["text"])
+        prompt = "\n".join(prompt_parts).strip()
+
+        if prompt:
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    if not record["thread"].get("preview"):
+                        record["thread"]["preview"] = prompt
+                    now_sec = int(time.time())
+                    record["thread"]["updatedAt"] = now_sec
+                    record["thread"]["recencyAt"] = now_sec
+                    self._write_state_unlocked(self.state)
+
+        turn_started_payload = {
+            "id": turn_id,
+            "items": [],
+            "itemsView": "full",
+            "status": "inProgress",
+            "error": None,
+            "startedAt": started_at,
+            "completedAt": None,
+            "durationMs": None,
+        }
+        self._notify("turn/started", {"threadId": thread_id, "turn": turn_started_payload})
+
+        user_item = {
+            "type": "userMessage",
+            "id": f"item-{turn_id}-u{self._next_num('item')}",
+            "clientId": None,
+            "content": content_items or [{"type": "text", "text": prompt, "text_elements": []}],
+        }
+        self._item_started(thread_id, turn_id, user_item)
+        self._item_completed(thread_id, turn_id, user_item)
+
+        turn_items: list[dict[str, Any]] = [user_item]
+        low_prompt = prompt.lower()
+        final_status = "completed"
+        turn_error: dict[str, Any] | None = None
+
+        if "approve command" in low_prompt or "run command" in low_prompt:
+            cmd_id = f"item-{turn_id}-cmd{self._next_num('item')}"
+            cmd_start = time.monotonic()
+            cmd_item = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": "echo verified-command",
+                "cwd": cwd,
+                "processId": None,
+                "source": "agent",
+                "status": "inProgress",
+                "commandActions": [],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, cmd_item)
+            req_id = f"apr-cmd-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "item/commandExecution/requestApproval",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": cmd_id,
+                    "startedAtMs": int(time.time() * 1000),
+                    "environmentId": None,
+                    "reason": "Run command requested by user",
+                    "command": "echo verified-command",
+                    "cwd": cwd,
+                    "commandActions": [],
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            if resp.get("interrupted"):
+                cmd_item["status"] = "declined"
+                cmd_item["durationMs"] = max(1, int((time.monotonic() - cmd_start) * 1000))
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                decision = result_obj.get("decision") if "result" in resp else "decline"
+                if decision in ("accept", "acceptForSession"):
+                    out = "\u001b[32mverified-command\u001b[0m\n"
+                    self._notify(
+                        "item/commandExecution/outputDelta",
+                        {"threadId": thread_id, "turnId": turn_id, "itemId": cmd_id, "delta": out},
+                    )
+                    cmd_item["status"] = "completed"
+                    cmd_item["aggregatedOutput"] = out
+                    cmd_item["exitCode"] = 0
+                    cmd_item["durationMs"] = 45
+                    reply_text = "Command executed: verified-command"
+                else:
+                    cmd_item["status"] = "declined"
+                    cmd_item["durationMs"] = 12
+                    reply_text = "Command was declined."
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "patch update" in low_prompt:
+            file_id = f"item-{turn_id}-fc{self._next_num('item')}"
+            target_path = str(Path(cwd) / "patched-by-update.txt")
+            delayed_changes = [
+                {
+                    "path": target_path,
+                    "kind": {"type": "add"},
+                    "diff": "+patched via item/fileChange/patchUpdated\n",
+                }
+            ]
+            fc_item = {
+                "type": "fileChange",
+                "id": file_id,
+                "changes": [],
+                "status": "inProgress",
+            }
+            self._item_started(thread_id, turn_id, fc_item)
+            req_id = f"apr-patch-{self._next_num('req')}"
+
+            patch_cancelled = threading.Event()
+            patch_applied = threading.Event()
+            timer_box: dict[str, threading.Timer | None] = {"timer": None}
+
+            def send_patch_update() -> None:
+                if patch_cancelled.is_set() or interrupt_ev.is_set() or self.eof_ev.is_set():
+                    return
+                patch_applied.set()
+                self._notify(
+                    "item/fileChange/patchUpdated",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": file_id,
+                        "changes": delayed_changes,
+                    },
+                )
+
+            def arm_patch_timer() -> None:
+                if patch_cancelled.is_set() or interrupt_ev.is_set() or self.eof_ev.is_set():
+                    return
+                t = threading.Timer(0.5, send_patch_update)
+                t.daemon = True
+                timer_box["timer"] = t
+                t.start()
+
+            try:
+                resp = self._server_request(
+                    req_id,
+                    "item/fileChange/requestApproval",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": file_id,
+                        "startedAtMs": int(time.time() * 1000),
+                        "reason": "Apply delayed patch to patched-by-update.txt",
+                        "grantRoot": cwd,
+                    },
+                    on_sent=arm_patch_timer,
+                    interrupt_ev=interrupt_ev,
+                )
+            finally:
+                patch_cancelled.set()
+                t = timer_box["timer"]
+                if t is not None:
+                    t.cancel()
+                    t.join(timeout=1.0)
+
+            if resp.get("interrupted"):
+                if patch_applied.is_set():
+                    fc_item["changes"] = delayed_changes
+                fc_item["status"] = "declined"
+                self._item_completed(thread_id, turn_id, fc_item)
+                turn_items.append(fc_item)
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                decision = result_obj.get("decision") if "result" in resp else "decline"
+                if patch_applied.is_set() or decision in ("accept", "acceptForSession"):
+                    fc_item["changes"] = delayed_changes
+                if decision in ("accept", "acceptForSession"):
+                    try:
+                        Path(target_path).write_text(
+                            "patched via item/fileChange/patchUpdated\n", encoding="utf-8"
+                        )
+                    except OSError as exc:
+                        sys.stderr.write(f"[fake-codex] failed to write {target_path}: {exc}\n")
+                        sys.stderr.flush()
+                        fc_item["status"] = "failed"
+                        reply_text = f"Failed to write patched-by-update.txt: {exc}"
+                    else:
+                        fc_item["status"] = "completed"
+                        reply_text = "Applied delayed patch to patched-by-update.txt."
+                else:
+                    fc_item["status"] = "declined"
+                    reply_text = "Delayed patch was declined."
+                self._item_completed(thread_id, turn_id, fc_item)
+                turn_items.append(fc_item)
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "approve file" in low_prompt or "edit file" in low_prompt:
+            file_id = f"item-{turn_id}-fc{self._next_num('item')}"
+            target_path = str(Path(cwd) / "verified-output.txt")
+            changes = [
+                {
+                    "path": target_path,
+                    "kind": {"type": "add"},
+                    "diff": "+created by verified turn\n",
+                }
+            ]
+            fc_item = {
+                "type": "fileChange",
+                "id": file_id,
+                "changes": changes,
+                "status": "inProgress",
+            }
+            self._item_started(thread_id, turn_id, fc_item)
+            req_id = f"apr-file-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "item/fileChange/requestApproval",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": file_id,
+                    "startedAtMs": int(time.time() * 1000),
+                    "reason": "Create verified-output.txt in workspace",
+                    "grantRoot": cwd,
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            if resp.get("interrupted"):
+                fc_item["status"] = "declined"
+                self._item_completed(thread_id, turn_id, fc_item)
+                turn_items.append(fc_item)
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                decision = result_obj.get("decision") if "result" in resp else "decline"
+                if decision in ("accept", "acceptForSession"):
+                    try:
+                        Path(target_path).write_text("created by verified turn\n", encoding="utf-8")
+                    except OSError as exc:
+                        sys.stderr.write(f"[fake-codex] failed to write {target_path}: {exc}\n")
+                        sys.stderr.flush()
+                        fc_item["status"] = "failed"
+                        reply_text = f"Failed to write verified-output.txt: {exc}"
+                    else:
+                        fc_item["status"] = "completed"
+                        reply_text = "Created verified-output.txt."
+                else:
+                    fc_item["status"] = "declined"
+                    reply_text = "File edit was declined."
+                self._item_completed(thread_id, turn_id, fc_item)
+                turn_items.append(fc_item)
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "slow" in low_prompt:
+            reason_id = f"item-{turn_id}-r{self._next_num('item')}"
+            reason_item = {
+                "type": "reasoning",
+                "id": reason_id,
+                "summary": [],
+                "content": [],
+            }
+            self._item_started(thread_id, turn_id, reason_item)
+            reason_text = "Analyzing slow request..."
+            self._notify(
+                "item/reasoning/summaryTextDelta",
+                {"threadId": thread_id, "turnId": turn_id, "itemId": reason_id, "delta": reason_text, "summaryIndex": 0},
+            )
+            reason_item["summary"] = [reason_text]
+            self._item_completed(thread_id, turn_id, reason_item)
+            turn_items.append(reason_item)
+
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+            else:
+                agent_id = f"item-{turn_id}-a{self._next_num('item')}"
+                agent_item = {
+                    "type": "agentMessage",
+                    "id": agent_id,
+                    "text": "",
+                    "phase": "final_answer",
+                    "memoryCitation": None,
+                }
+                self._item_started(thread_id, turn_id, agent_item)
+                accumulated = ""
+                for step in range(15):
+                    if interrupt_ev.wait(0.4):
+                        final_status = "interrupted"
+                        break
+                    chunk = f"chunk-{step + 1} "
+                    accumulated += chunk
+                    self._notify(
+                        "item/agentMessage/delta",
+                        {"threadId": thread_id, "turnId": turn_id, "itemId": agent_id, "delta": chunk},
+                    )
+                agent_item["text"] = accumulated
+                self._item_completed(thread_id, turn_id, agent_item)
+                turn_items.append(agent_item)
+
+        elif "auto resolve" in low_prompt:
+            cmd_id = f"item-{turn_id}-cmd{self._next_num('item')}"
+            cmd_start = time.monotonic()
+            cmd_item = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": "echo auto-resolved",
+                "cwd": cwd,
+                "processId": None,
+                "source": "agent",
+                "status": "inProgress",
+                "commandActions": [],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, cmd_item)
+            req_id = f"apr-auto-{self._next_num('req')}"
+
+            auto_cancelled = threading.Event()
+            resolved_externally = threading.Event()
+            timer_box: dict[str, threading.Timer | None] = {"timer": None}
+
+            def auto_resolve_request() -> None:
+                if auto_cancelled.is_set() or interrupt_ev.is_set() or self.eof_ev.is_set():
+                    return
+                with self.pending_cond:
+                    if auto_cancelled.is_set() or interrupt_ev.is_set() or self.eof_ev.is_set():
+                        return
+                    entry = self.pending_server_requests.pop(req_id, None)
+                    if entry is None:
+                        return
+                    entry["resolved_emitted"] = True
+                    entry["box"]["result"] = {"decision": "decline", "_external": True}
+                    resolved_externally.set()
+                    self.pending_cond.notify_all()
+                self._notify(
+                    "serverRequest/resolved",
+                    {"threadId": thread_id, "requestId": req_id},
+                )
+
+            def arm_auto_timer() -> None:
+                if auto_cancelled.is_set() or interrupt_ev.is_set() or self.eof_ev.is_set():
+                    return
+                t = threading.Timer(1.2, auto_resolve_request)
+                t.daemon = True
+                timer_box["timer"] = t
+                t.start()
+
+            try:
+                resp = self._server_request(
+                    req_id,
+                    "item/commandExecution/requestApproval",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": cmd_id,
+                        "startedAtMs": int(time.time() * 1000),
+                        "environmentId": None,
+                        "reason": "Command waiting for external resolution",
+                        "command": "echo auto-resolved",
+                        "cwd": cwd,
+                        "commandActions": [],
+                    },
+                    on_sent=arm_auto_timer,
+                    interrupt_ev=interrupt_ev,
+                )
+            finally:
+                auto_cancelled.set()
+                t = timer_box["timer"]
+                if t is not None:
+                    t.cancel()
+                    t.join(timeout=1.0)
+
+            if resp.get("interrupted"):
+                cmd_item["status"] = "declined"
+                cmd_item["durationMs"] = max(1, int((time.monotonic() - cmd_start) * 1000))
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+                decision = result_obj.get("decision") if "result" in resp else "decline"
+                if resolved_externally.is_set() or result_obj.get("_external"):
+                    cmd_item["status"] = "declined"
+                    cmd_item["durationMs"] = 1200
+                    reply_text = "Approval resolved externally."
+                elif decision in ("accept", "acceptForSession"):
+                    out = "auto-resolved\n"
+                    self._notify(
+                        "item/commandExecution/outputDelta",
+                        {"threadId": thread_id, "turnId": turn_id, "itemId": cmd_id, "delta": out},
+                    )
+                    cmd_item["status"] = "completed"
+                    cmd_item["aggregatedOutput"] = out
+                    cmd_item["exitCode"] = 0
+                    cmd_item["durationMs"] = max(1, int((time.monotonic() - cmd_start) * 1000))
+                    reply_text = "Command executed: auto-resolved"
+                else:
+                    cmd_item["status"] = "declined"
+                    cmd_item["durationMs"] = max(1, int((time.monotonic() - cmd_start) * 1000))
+                    reply_text = "Command was declined."
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "trigger quota" in low_prompt:
+            reset_ts = int(time.time()) + 7200
+            self._notify(
+                "account/rateLimits/updated",
+                {
+                    "rateLimits": {
+                        "limitId": None,
+                        "limitName": None,
+                        "primary": {
+                            "usedPercent": 100,
+                            "windowDurationMins": 300,
+                            "resetsAt": reset_ts,
+                        },
+                        "secondary": None,
+                        "credits": None,
+                        "individualLimit": None,
+                        "planType": None,
+                        "rateLimitReachedType": None,
+                    }
+                },
+            )
+            final_status = "failed"
+            turn_error = {
+                "message": "Quota exceeded for workspace",
+                "codexErrorInfo": "usageLimitExceeded",
+                "additionalDetails": "Try again after the reset window.",
+            }
+
+        else:
+            reason_id = f"item-{turn_id}-r{self._next_num('item')}"
+            reason_item = {"type": "reasoning", "id": reason_id, "summary": [], "content": []}
+            self._item_started(thread_id, turn_id, reason_item)
+            summary = "Checked workspace context."
+            self._notify(
+                "item/reasoning/summaryTextDelta",
+                {"threadId": thread_id, "turnId": turn_id, "itemId": reason_id, "delta": summary, "summaryIndex": 0},
+            )
+            reason_item["summary"] = [summary]
+            self._item_completed(thread_id, turn_id, reason_item)
+            turn_items.append(reason_item)
+
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+            else:
+                ws_id = f"item-{turn_id}-ws{self._next_num('item')}"
+                ws_item = {
+                    "type": "webSearch",
+                    "id": ws_id,
+                    "query": f"docs: {prompt[:40]}" if prompt else "codex docs",
+                    "action": {"type": "search", "query": f"docs: {prompt[:40]}" if prompt else "codex docs"},
+                }
+                self._item_started(thread_id, turn_id, ws_item)
+                self._item_completed(thread_id, turn_id, ws_item)
+                turn_items.append(ws_item)
+
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+                else:
+                    reply_text = "pong" if "pong" in low_prompt else f"Verified response for: {prompt}"
+                    agent_item = self._stream_agent_message(
+                        thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                    )
+                    turn_items.append(agent_item)
+                    if interrupt_ev.is_set():
+                        final_status = "interrupted"
+
+        duration_ms = max(1, int((time.monotonic() - start_perf) * 1000))
+        completed_at = int(time.time())
+        turn_completed = {
+            "id": turn_id,
+            "items": turn_items,
+            "itemsView": "full",
+            "status": final_status,
+            "error": turn_error,
+            "startedAt": started_at,
+            "completedAt": completed_at,
+            "durationMs": duration_ms,
+        }
+
+        with self.state_lock:
+            self.active_turns.pop(turn_id, None)
+            record = self.state["threads"].get(thread_id)
+            if record is not None:
+                record["turns"].append(copy.deepcopy(turn_completed))
+                record["thread"]["updatedAt"] = completed_at
+                record["thread"]["recencyAt"] = completed_at
+                self._write_state_unlocked(self.state)
+
+        if not (final_status == "failed" and turn_error is not None):
+            self._notify(
+                "thread/tokenUsage/updated",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "tokenUsage": {
+                        "total": {
+                            "totalTokens": 120,
+                            "inputTokens": 90,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 30,
+                            "reasoningOutputTokens": 10,
+                        },
+                        "last": {
+                            "totalTokens": 48000,
+                            "inputTokens": 90,
+                            "cachedInputTokens": 0,
+                            "outputTokens": 30,
+                            "reasoningOutputTokens": 10,
+                        },
+                        "modelContextWindow": 200000,
+                    },
+                },
+            )
+        self._notify("turn/completed", {"threadId": thread_id, "turn": turn_completed})
+
+    def _run_compaction(self, thread_id: str) -> None:
+        """Emit the notifications the engine sends for a manual compaction."""
+        time.sleep(1.2)  # keep the transient "Compacting context…" state observable
+        started_at = int(time.time())
+        with self.state_lock:
+            self.turn_seq += 1
+            turn_id = f"turn-{started_at}-{self.turn_seq}"
+        base = {
+            "id": turn_id,
+            "items": [],
+            "itemsView": "full",
+            "status": "inProgress",
+            "error": None,
+            "startedAt": started_at,
+            "completedAt": None,
+            "durationMs": None,
+        }
+        self._notify("turn/started", {"threadId": thread_id, "turn": base})
+        item = {"type": "contextCompaction", "id": f"item-{turn_id}-c{self._next_num('item')}"}
+        self._item_started(thread_id, turn_id, item)
+        self._item_completed(thread_id, turn_id, item)
+        self._notify("thread/compacted", {"threadId": thread_id, "turnId": turn_id})
+        usage = {
+            "totalTokens": 12000,
+            "inputTokens": 9000,
+            "cachedInputTokens": 0,
+            "outputTokens": 3000,
+            "reasoningOutputTokens": 0,
+        }
+        self._notify(
+            "thread/tokenUsage/updated",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "tokenUsage": {"total": usage, "last": usage, "modelContextWindow": 200000},
+            },
+        )
+        done = dict(base, items=[item], status="completed", completedAt=int(time.time()), durationMs=1)
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if record is not None:
+                record["turns"].append(copy.deepcopy(done))
+                self._write_state_unlocked(self.state)
+        self._notify("turn/completed", {"threadId": thread_id, "turn": done})
+
+    def _stream_agent_message(
+        self,
+        thread_id: str,
+        turn_id: str,
+        text: str,
+        interrupt_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        agent_id = f"item-{turn_id}-a{self._next_num('item')}"
+        agent_item = {
+            "type": "agentMessage",
+            "id": agent_id,
+            "text": "",
+            "phase": "final_answer",
+            "memoryCitation": None,
+        }
+        self._item_started(thread_id, turn_id, agent_item)
+        midpoint = max(1, len(text) // 2)
+        accumulated = ""
+        for chunk in (text[:midpoint], text[midpoint:]):
+            if interrupt_ev is not None and interrupt_ev.is_set():
+                break
+            if chunk:
+                self._notify(
+                    "item/agentMessage/delta",
+                    {"threadId": thread_id, "turnId": turn_id, "itemId": agent_id, "delta": chunk},
+                )
+                accumulated += chunk
+                if interrupt_ev is not None:
+                    if interrupt_ev.wait(0.02):
+                        break
+                else:
+                    time.sleep(0.02)
+        agent_item["text"] = accumulated
+        self._item_completed(thread_id, turn_id, agent_item)
+        return agent_item
+
+
+def _subsequence_match(needle: str, haystack: str) -> bool:
+    idx = 0
+    for ch in haystack:
+        if idx < len(needle) and ch == needle[idx]:
+            idx += 1
+    return idx == len(needle)
+
+
+def main() -> int:
+    # Accept optional `-c key=value` pairs before `app-server` (matching provider.rs + rpc.rs)
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "-c" and i + 1 < len(args):
+            i += 2
+        else:
+            break
+    if i >= len(args) or args[i] != "app-server":
+        sys.stderr.write(f"fake-codex-server only supports `[ -c k=v ] app-server`, got: {args}\n")
+        return 2
+
+    codex_home = Path(os.environ.get("CODEX_HOME") or os.getcwd()).resolve()
+    launch_cwd = os.getcwd()
+    server = FakeCodexServer(codex_home=codex_home, launch_cwd=launch_cwd)
+    server.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

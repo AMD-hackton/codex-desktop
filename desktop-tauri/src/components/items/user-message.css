@@ -18,8 +18,9 @@
 
 .user-message-bubble {
   max-width: 78%;
-  padding: 9px 14px;
-  border-radius: 16px;
+  padding: 10px 15px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
   background: var(--user-bubble);
   color: var(--user-bubble-text);
   font-family: var(--font-ui);

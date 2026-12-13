@@ -1,6 +1,6 @@
 /* Approval modal — a dimmed full-screen backdrop with one or more request
    cards stacked oldest-first. Every surface, line and text colour comes from
-   tokens.css; the backdrop is the one value the spec pins explicitly. */
+   tokens.css. */
 
 /* --- Backdrop ------------------------------------------------------------ */
 
@@ -11,7 +11,9 @@
   display: flex;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.62);
+  background: var(--bg-backdrop);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
   overflow-y: auto;
 }
 
@@ -25,12 +27,16 @@
   margin: auto 0;
 }
 
+.approval-stack-list:focus {
+  outline: none;
+}
+
 /* --- Card ---------------------------------------------------------------- */
 
 .approval-card {
   padding: 18px 20px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  border-radius: 16px;
   background: var(--bg-elevated);
   box-shadow: var(--shadow-dialog);
   color: var(--text);
@@ -111,6 +117,15 @@
   overflow-wrap: anywhere;
 }
 
+.approval-card-thread-label {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 /* --- Unsupported request payload ---------------------------------------- */
 
 .approval-card-details {
@@ -157,7 +172,7 @@
 
 .approval-card-actions button:disabled {
   cursor: default;
-  opacity: 0.55;
+  opacity: 0.65;
 }
 
 /* Deny: ghost pill with a visible border and secondary text. */
@@ -193,7 +208,7 @@
   background: var(--bg-active);
 }
 
-/* Allow once: the single primary action, inverted against the dark shell. */
+/* Allow once: the single primary action, dark primary ink pill. */
 .approval-card-allow {
   border: 1px solid var(--text);
   background: var(--text);
@@ -202,15 +217,24 @@
 }
 
 .approval-card-allow:hover:not(:disabled) {
-  filter: brightness(1.06);
+  border-color: color-mix(in srgb, var(--text) 86%, var(--bg-elevated));
+  background: color-mix(in srgb, var(--text) 86%, var(--bg-elevated));
 }
 
 .approval-card-allow:active:not(:disabled) {
-  filter: brightness(0.96);
+  border-color: color-mix(in srgb, var(--text) 78%, var(--bg-elevated));
+  background: color-mix(in srgb, var(--text) 78%, var(--bg-elevated));
 }
 
-.approval-card-allow:disabled {
-  border-color: var(--bg-selected);
-  background: var(--bg-selected);
-  color: var(--text-faint);
+.approval-card-actions .approval-card-allow:disabled {
+  border-color: var(--bg-active);
+  background: var(--bg-active);
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .approval-card-actions button {
+    transition: none;
+  }
 }

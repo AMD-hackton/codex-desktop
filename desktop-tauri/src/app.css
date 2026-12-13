@@ -1,16 +1,25 @@
 /* ---------------------------------------------------------------------------
    Shell layout only. Component styling lives next to each component; this file
-   owns the three-column frame (rail / sidebar / main) and the conversation
-   column that every transcript block shares.
+   owns the outer window shell, the three-column body frame (rail / sidebar /
+   floating main sheet), and the conversation column that every transcript
+   block shares.
 --------------------------------------------------------------------------- */
 
 .app-shell {
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--bg);
+  background: var(--bg-chrome);
   color: var(--text);
+}
+
+.app-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
 }
 
 .app-sidebar {
@@ -27,10 +36,17 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  background: var(--bg);
+  border-top-left-radius: 14px;
+  border-top: 1px solid var(--border-sheet);
+  border-left: 1px solid var(--border-sheet);
+  overflow: hidden;
+  box-shadow: -1px 0 12px rgba(26, 28, 31, 0.025);
 }
 
 .app-workspace {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: row;
@@ -58,6 +74,7 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
+  container: app-chat / inline-size;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -76,13 +93,13 @@
 .app-usage {
   display: flex;
   justify-content: center;
-  padding: 4px 24px 10px;
+  padding: 4px 24px 12px;
 }
 
 .app-composer-slot {
   display: flex;
   justify-content: center;
-  padding: 6px 24px 18px;
+  padding: 4px 24px 16px;
   background: linear-gradient(to bottom, transparent 0%, var(--bg) 55%);
 }
 
@@ -104,6 +121,12 @@
   gap: 18px;
 }
 
+.transcript--empty {
+  min-height: 100%;
+  justify-content: center;
+  padding-bottom: 48px;
+}
+
 .transcript-entry {
   display: flex;
   flex-direction: column;
@@ -114,15 +137,31 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 16vh 0 32px;
-  color: var(--text-muted);
+  gap: 14px;
+  padding: 24px 16px;
+  text-align: center;
 }
 
-.transcript-empty p {
+.transcript-empty__mark {
+  color: var(--hero-mark);
+  display: inline-flex;
+}
+
+.transcript-empty__heading {
   margin: 0;
-  font-size: 15px;
-  color: var(--text-secondary);
+  color: var(--text);
+  font-size: 28px;
+  font-weight: 450;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+
+.transcript-empty__project {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--border-input);
+  text-underline-offset: 6px;
+  text-decoration-thickness: 1.5px;
 }
 
 @media (max-width: 1080px) {
@@ -147,5 +186,9 @@
   .app-usage {
     padding-left: 12px;
     padding-right: 12px;
+  }
+
+  .transcript-empty__heading {
+    font-size: 24px;
   }
 }

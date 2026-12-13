@@ -1,5 +1,6 @@
-/* Left icon rail: 52px, near-black, one 1px right border. Every selector is
-   scoped under .icon-rail so nothing leaks into the rest of the shell. */
+/* Left icon rail: 52px warm-ivory chrome with an ultra-subtle separator. Every
+   selector is scoped under .icon-rail so nothing leaks into the rest of the
+   shell. */
 
 .icon-rail {
   display: flex;
@@ -9,9 +10,9 @@
   flex: 0 0 auto;
   width: var(--rail-w);
   height: 100%;
-  padding: 10px 0 12px;
+  padding: 10px 0 14px;
   background: var(--bg-rail);
-  border-right: 1px solid var(--border);
+  border-right: 1px solid color-mix(in srgb, var(--text) 4%, transparent);
   user-select: none;
 }
 
@@ -23,35 +24,12 @@
   width: 100%;
 }
 
+.icon-rail__group--mid {
+  margin-top: 14px;
+}
+
 .icon-rail__group--bottom {
   margin-top: auto;
-}
-
-.icon-rail__logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: #dcdcdc;
-  transition:
-    background-color 0.12s ease,
-    color 0.12s ease;
-}
-
-.icon-rail__logo:hover,
-.icon-rail__logo:focus-visible {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
-.icon-rail__logo:active {
-  background: var(--bg-selected);
 }
 
 .icon-rail__btn {
@@ -60,11 +38,11 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--text-muted);
   transition:
@@ -76,24 +54,21 @@
   display: block;
 }
 
-.icon-rail__btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
+.icon-rail__btn:hover:not(:disabled),
 .icon-rail__btn:focus-visible:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--bg-selected);
   color: var(--text);
 }
 
-.icon-rail__btn[aria-current="page"] {
+.icon-rail__btn[aria-current="page"],
+.icon-rail__btn[aria-pressed="true"] {
   background: var(--bg-selected);
   color: var(--text);
 }
 
 .icon-rail__btn:disabled {
   cursor: default;
-  opacity: 0.55;
+  opacity: 0.72;
 }
 
 .icon-rail__badge {
@@ -107,22 +82,14 @@
   height: 14px;
   padding: 0 4px;
   border-radius: var(--radius-pill);
-  /* Darkening the accent keeps white 10px digits above 4.5:1; the raw accent
-     against either token text colour lands just under it. */
-  background: color-mix(in srgb, var(--accent) 82%, black);
-  color: var(--text);
+  /* Darkened accent keeps 10px white numerals crisp above 4.5:1 contrast. */
+  background: var(--accent-hover);
+  color: var(--text-inverse);
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
   box-shadow: 0 0 0 2px var(--bg-rail);
   pointer-events: none;
-}
-
-.icon-rail__divider {
-  flex: 0 0 auto;
-  width: 24px;
-  height: 1px;
-  background: var(--border);
 }
 
 .icon-rail__avatar {
@@ -132,11 +99,12 @@
   flex: 0 0 auto;
   width: 26px;
   height: 26px;
+  margin-top: 4px;
   border-radius: var(--radius-pill);
-  background: var(--bg-selected);
-  color: var(--text);
+  background: var(--avatar-bg);
+  color: var(--text-inverse);
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 700;
   line-height: 1;
   letter-spacing: 0.02em;
 }

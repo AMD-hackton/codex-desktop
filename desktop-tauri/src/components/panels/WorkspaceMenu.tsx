@@ -73,8 +73,8 @@ export function WorkspaceMenu({
       Math.max(MARGIN, anchor.left),
       Math.max(MARGIN, window.innerWidth - width - MARGIN),
     );
-    setPosition({ top, left });
-  }, [anchor.top, anchor.bottom, anchor.left, width]);
+    setPosition((prev) => (prev.top === top && prev.left === left ? prev : { top, left }));
+  }, [anchor.top, anchor.bottom, anchor.left, width, workspaces.length]);
 
   useEffect(() => {
     const node = panelRef.current;
@@ -93,24 +93,34 @@ export function WorkspaceMenu({
       if (trigger?.contains(target)) return;
       dismissRef.current(false);
     };
+    // Capture Escape at the document level so it still closes the menu and does
+    // not leak to ApprovalStack even if focus landed on non-focusable space.
+    const handleDocEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissRef.current(true);
+    };
     // A fixed-position menu would detach from its trigger while the window or
-    // the sidebar scrolls, so it closes instead of drifting.
-    const handleViewportChange = () => dismissRef.current(false);
+    // the sidebar scrolls, so external scrolls close it while internal scroll does not.
+    const handleResize = () => dismissRef.current(false);
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      dismissRef.current(false);
+    };
     document.addEventListener("pointerdown", handlePointerDown, true);
-    window.addEventListener("resize", handleViewportChange);
-    window.addEventListener("scroll", handleViewportChange, true);
+    document.addEventListener("keydown", handleDocEscape, true);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true);
-      window.removeEventListener("resize", handleViewportChange);
-      window.removeEventListener("scroll", handleViewportChange, true);
+      document.removeEventListener("keydown", handleDocEscape, true);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [trigger]);
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const items = itemsIn(panelRef.current);
-    if (items.length === 0) return;
-    const current = items.indexOf(document.activeElement as HTMLElement);
-
     if (event.key === "Escape") {
       // Keep the dialog / approval handlers behind the sidebar from also
       // reacting to this Escape.
@@ -125,6 +135,11 @@ export function WorkspaceMenu({
       onDismiss(true);
       return;
     }
+
+    const items = itemsIn(panelRef.current);
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (current < 0) {
@@ -150,6 +165,8 @@ export function WorkspaceMenu({
       role="menu"
       id="thread-list-workspace-menu"
       aria-label="Workspaces"
+      aria-describedby={workspaces.length === 0 ? "thread-list-workspace-menu-empty" : undefined}
+      tabIndex={-1}
       ref={panelRef}
       style={{ top: position.top, left: position.left, width }}
       onKeyDown={handleKeyDown}
@@ -179,7 +196,7 @@ export function WorkspaceMenu({
       })}
 
       {workspaces.length === 0 && (
-        <p className="workspace-menu__empty" role="presentation">
+        <p className="workspace-menu__empty" id="thread-list-workspace-menu-empty">
           No projects yet. Open a folder to add one.
         </p>
       )}

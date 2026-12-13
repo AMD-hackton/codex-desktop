@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ReactElement } from "react";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
@@ -62,6 +62,9 @@ type PanelRowProps = {
 function PanelRow({ entry, fallbackIcon, onOpen }: PanelRowProps): ReactElement {
   const title = titleOf(entry);
   const detail = detailOf(entry);
+  const tooltip =
+    (typeof entry.path === "string" && entry.path.trim()) ||
+    (detail && detail !== title ? `${title} — ${detail}` : title);
 
   const body = (
     <>
@@ -75,15 +78,20 @@ function PanelRow({ entry, fallbackIcon, onOpen }: PanelRowProps): ReactElement 
     </>
   );
 
-  if (!onOpen) {
-    return <div className="right-panel-row">{body}</div>;
+  const canOpen = Boolean(onOpen && typeof entry.path === "string" && entry.path.trim().length > 0);
+  if (!canOpen || !onOpen) {
+    return (
+      <div className="right-panel-row" title={tooltip}>
+        {body}
+      </div>
+    );
   }
 
   return (
     <button
       type="button"
       className="right-panel-row right-panel-row-button"
-      title={title}
+      title={tooltip}
       onClick={() => onOpen(entry)}
     >
       {body}
@@ -92,17 +100,18 @@ function PanelRow({ entry, fallbackIcon, onOpen }: PanelRowProps): ReactElement 
 }
 
 type PanelListProps = {
+  id: string;
   entries: PanelEntry[];
   expanded: boolean;
   fallbackIcon: "file" | "globe";
   onOpen?: (entry: PanelEntry) => void;
 };
 
-function PanelList({ entries, expanded, fallbackIcon, onOpen }: PanelListProps): ReactElement {
+function PanelList({ id, entries, expanded, fallbackIcon, onOpen }: PanelListProps): ReactElement {
   const visible = expanded ? entries : entries.slice(0, PREVIEW_LIMIT);
 
   return (
-    <div className="right-panel-list">
+    <div id={id} className="right-panel-list">
       {visible.map((entry, index) => (
         <PanelRow
           key={`${entry.id}-${index}`}
@@ -128,6 +137,11 @@ export function RightPanel({
   const [sourcesExpanded, setSourcesExpanded] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(true);
 
+  const outputsListId = useId();
+  const sourcesId = useId();
+  const sourcesListId = useId();
+  const sourcesHeadingId = useId();
+
   return (
     <aside className="right-panel" aria-label="Outputs and sources">
       <div className="right-panel-header">
@@ -149,6 +163,7 @@ export function RightPanel({
         ) : (
           <>
             <PanelList
+              id={outputsListId}
               entries={outputList}
               expanded={outputsExpanded}
               fallbackIcon="file"
@@ -159,6 +174,12 @@ export function RightPanel({
                 type="button"
                 className="right-panel-view-all"
                 aria-expanded={outputsExpanded}
+                aria-controls={outputsListId}
+                aria-label={
+                  outputsExpanded
+                    ? "Show less outputs"
+                    : `Show all ${outputList.length} outputs`
+                }
                 onClick={() => setOutputsExpanded((value) => !value)}
               >
                 {outputsExpanded ? "Show less" : `Show all (${outputList.length})`}
@@ -167,28 +188,31 @@ export function RightPanel({
           </>
         )}
 
-        <section className="right-panel-section">
-          <button
-            type="button"
-            className="right-panel-section-toggle"
-            aria-expanded={sourcesOpen}
-            aria-controls="right-panel-sources"
-            onClick={() => setSourcesOpen((open) => !open)}
-          >
-            <span className="right-panel-section-chevron">
-              <Icon name={sourcesOpen ? "chevron-down" : "chevron-right"} size={12} />
-            </span>
-            <span className="right-panel-section-title">Sources</span>
-            <span className="right-panel-section-count">{sourceList.length}</span>
-          </button>
+        <section className="right-panel-section" aria-labelledby={sourcesHeadingId}>
+          <h3 id={sourcesHeadingId} className="right-panel-section-heading">
+            <button
+              type="button"
+              className="right-panel-section-toggle"
+              aria-expanded={sourcesOpen}
+              aria-controls={sourcesOpen ? sourcesId : undefined}
+              onClick={() => setSourcesOpen((open) => !open)}
+            >
+              <span className="right-panel-section-chevron">
+                <Icon name={sourcesOpen ? "chevron-down" : "chevron-right"} size={12} />
+              </span>
+              <span className="right-panel-section-title">Sources</span>{" "}
+              <span className="right-panel-section-count">{sourceList.length}</span>
+            </button>
+          </h3>
 
           {sourcesOpen ? (
-            <div id="right-panel-sources">
+            <div id={sourcesId} className="right-panel-section-body">
               {sourceList.length === 0 ? (
                 <p className="right-panel-empty">No sources yet</p>
               ) : (
                 <>
                   <PanelList
+                    id={sourcesListId}
                     entries={sourceList}
                     expanded={sourcesExpanded}
                     fallbackIcon="globe"
@@ -199,6 +223,12 @@ export function RightPanel({
                       type="button"
                       className="right-panel-view-all"
                       aria-expanded={sourcesExpanded}
+                      aria-controls={sourcesListId}
+                      aria-label={
+                        sourcesExpanded
+                          ? "Show less sources"
+                          : `Show all ${sourceList.length} sources`
+                      }
                       onClick={() => setSourcesExpanded((value) => !value)}
                     >
                       {sourcesExpanded ? "Show less" : `Show all (${sourceList.length})`}

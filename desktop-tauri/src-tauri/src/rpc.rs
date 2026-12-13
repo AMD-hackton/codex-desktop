@@ -9,7 +9,7 @@
 use crate::provider::ProviderConfig;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -24,29 +24,30 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 type PendingMap = HashMap<i64, oneshot::Sender<Result<Value, String>>>;
 
 #[derive(Default)]
-struct Shared {
-    pending: Mutex<PendingMap>,
-    channel: Mutex<Option<UnboundedSender<String>>>,
+struct SharedState {
     /// Incremented on every start/teardown. A reader task only acts on EOF when
     /// its generation is still current, so a dying old child cannot fail the
     /// requests of the child that replaced it.
-    generation: AtomicU64,
+    generation: u64,
+    pending: PendingMap,
+    channel: Option<UnboundedSender<String>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<SharedState>,
 }
 
 impl Shared {
-    fn pending(&self) -> std::sync::MutexGuard<'_, PendingMap> {
-        self.pending.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    fn channel(&self) -> std::sync::MutexGuard<'_, Option<UnboundedSender<String>>> {
-        self.channel.lock().unwrap_or_else(|err| err.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
 pub struct Hub {
     shared: Arc<Shared>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    child: tokio::sync::Mutex<Option<Child>>,
+    stdin: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,
+    child: Arc<tokio::sync::Mutex<Option<(u64, Child)>>>,
     start_lock: tokio::sync::Mutex<()>,
     next_id: AtomicI64,
 }
@@ -55,8 +56,8 @@ impl Hub {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Shared::default()),
-            stdin: tokio::sync::Mutex::new(None),
-            child: tokio::sync::Mutex::new(None),
+            stdin: Arc::new(tokio::sync::Mutex::new(None)),
+            child: Arc::new(tokio::sync::Mutex::new(None)),
             start_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicI64::new(1),
         }
@@ -92,12 +93,10 @@ impl Hub {
         sink: UnboundedSender<String>,
     ) -> Result<Value, String> {
         // `app_start` is also the explicit restart path: the frontend calls it
-        // again only after `resetConnection()`. Tear a previous child down
-        // rather than refusing, or Restart would permanently fail after any
-        // boot error that left the process alive.
-        if self.stdin.lock().await.is_some() {
-            self.teardown("restarting engine").await;
-        }
+        // again only after `resetConnection()`. Tear any previous child down
+        // unconditionally rather than refusing or checking `stdin`, so
+        // lingering slots, pending requests, or channels always reset cleanly.
+        self.teardown("restarting engine").await;
 
         let mut command = Command::new(bin);
         // `-c` globals must precede the subcommand; `app-server` then runs with
@@ -135,16 +134,31 @@ impl Hub {
             });
         }
 
-        *self.stdin.lock().await = Some(stdin);
-        *self.child.lock().await = Some(child);
-        *self.shared.channel.lock().unwrap() = Some(sink);
-        let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = {
+            let mut s = self.shared.state();
+            s.generation += 1;
+            s.channel = Some(sink);
+            s.generation
+        };
 
-        tokio::spawn(reader_task(self.shared.clone(), stdout, generation));
+        *self.stdin.lock().await = Some((generation, stdin));
+        *self.child.lock().await = Some((generation, child));
+
+        if self.shared.state().generation != generation {
+            self.teardown("engine shut down").await;
+            return Err("engine shut down".to_string());
+        }
+
+        tokio::spawn(reader_task(
+            self.shared.clone(),
+            self.stdin.clone(),
+            self.child.clone(),
+            stdout,
+            generation,
+        ));
 
         // Any failure past this point must tear the child down again, otherwise
-        // `stdin` stays populated and every retry returns "engine is already
-        // started" for the lifetime of the process.
+        // the spawned child process would stay alive until the next restart.
         let init = match tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             self.request(
@@ -190,24 +204,45 @@ impl Hub {
     /// Stops the child, drops the channel, and fails every in-flight request so
     /// a subsequent `start` observes a clean slate.
     async fn teardown(&self, reason: &str) {
-        // Invalidate the current reader generation first: once it finishes its
-        // EOF path it must not touch the pending map or channel of a successor.
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
-        *self.stdin.lock().await = None;
-        if let Some(mut child) = self.child.lock().await.take() {
-            let _ = child.kill().await;
+        let generation = {
+            let mut s = self.shared.state();
+            // Invalidate the current reader generation first: once it finishes its
+            // EOF path it must not touch the pending map or channel of a successor.
+            s.generation += 1;
+            let generation = s.generation;
+            s.channel = None;
+            for (_, tx) in s.pending.drain() {
+                let _ = tx.send(Err(reason.to_string()));
+            }
+            generation
+        };
+
+        // Kill the child before locking `stdin` so any stalled writer unblocks
+        // with BrokenPipe instead of hanging shutdown.
+        let taken_child = {
+            let mut guard = self.child.lock().await;
+            if matches!(&*guard, Some((g, _)) if *g < generation) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, mut child)) = taken_child {
+            if child.kill().await.is_err() {
+                let _ = child.wait().await;
+            }
         }
-        *self.shared.channel() = None;
-        let mut pending = self.shared.pending();
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(reason.to_string()));
+
+        let mut guard = self.stdin.lock().await;
+        if matches!(&*guard, Some((g, _)) if *g < generation) {
+            *guard = None;
         }
     }
 
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.shared.pending().insert(id, tx);
+        self.shared.state().pending.insert(id, tx);
 
         let mut message = json!({
             "jsonrpc": "2.0",
@@ -219,13 +254,13 @@ impl Hub {
         }
 
         if let Err(err) = self.write_message(&message).await {
-            self.shared.pending().remove(&id);
+            self.shared.state().pending.remove(&id);
             return Err(err);
         }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Err(_) => {
-                self.shared.pending().remove(&id);
+                self.shared.state().pending.remove(&id);
                 Err(format!("request `{method}` timed out"))
             }
             Ok(Err(_)) => Err("engine connection closed".to_string()),
@@ -268,7 +303,9 @@ impl Hub {
 
     async fn write_message(&self, message: &Value) -> Result<(), String> {
         let mut guard = self.stdin.lock().await;
-        let stdin = guard.as_mut().ok_or("engine is not running")?;
+        let Some((_, ref mut stdin)) = *guard else {
+            return Err("engine is not running".to_string());
+        };
 
         let mut line = serde_json::to_string(message).map_err(|err| err.to_string())?;
         line.push('\n');
@@ -294,17 +331,26 @@ impl Hub {
 fn validate_response_id(id: &Value) -> Result<(), String> {
     match id {
         Value::String(_) => Ok(()),
-        Value::Number(number) if number.is_i64() => Ok(()),
+        Value::Number(number) if number.is_i64() || number.is_u64() => Ok(()),
         other => Err(format!("invalid response id: {other}")),
     }
 }
 
-async fn reader_task(shared: Arc<Shared>, stdout: ChildStdout, generation: u64) {
+async fn reader_task(
+    shared: Arc<Shared>,
+    stdin_slot: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,
+    child_slot: Arc<tokio::sync::Mutex<Option<(u64, Child)>>>,
+    stdout: ChildStdout,
+    generation: u64,
+) {
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
 
     loop {
         buf.clear();
+        if buf.capacity() > 1024 * 1024 {
+            buf.shrink_to(8 * 1024);
+        }
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) => break, // EOF
             Ok(_) => {
@@ -328,7 +374,13 @@ async fn reader_task(shared: Arc<Shared>, stdout: ChildStdout, generation: u64) 
                 // Responses have an id but no method; resolve the waiting request.
                 if value.get("method").is_none() {
                     if let Some(id) = value.get("id").and_then(Value::as_i64) {
-                        let sender = shared.pending().remove(&id);
+                        let sender = {
+                            let mut s = shared.state();
+                            if s.generation != generation {
+                                break;
+                            }
+                            s.pending.remove(&id)
+                        };
                         if let Some(tx) = sender {
                             let result = match value.get("error") {
                                 Some(error) => Err(format!(
@@ -349,8 +401,14 @@ async fn reader_task(shared: Arc<Shared>, stdout: ChildStdout, generation: u64) 
 
                 // Notifications and server-initiated requests go straight to the UI.
                 let line = serde_json::to_string(&value).unwrap_or_else(|_| line.to_string());
-                if let Some(sink) = shared.channel().as_ref() {
-                    let _ = sink.send(line);
+                {
+                    let s = shared.state();
+                    if s.generation != generation {
+                        break;
+                    }
+                    if let Some(sink) = s.channel.as_ref() {
+                        let _ = sink.send(line);
+                    }
                 }
             }
             Err(err) => {
@@ -360,24 +418,44 @@ async fn reader_task(shared: Arc<Shared>, stdout: ChildStdout, generation: u64) 
         }
     }
 
-    // EOF: fail everything still waiting, then tell the UI the engine is gone.
-    // Dropping the sink afterwards lets the channel pump task exit; the next
-    // `start` installs a fresh one. A reader whose generation was superseded by
-    // a restart must not touch the successor's state.
-    if shared.generation.load(Ordering::SeqCst) != generation {
+    // EOF (or superseded generation): bail immediately if teardown already
+    // bumped the generation so a stale reader never takes a live child away
+    // from teardown's kill path or touches a successor's state.
+    if shared.state().generation != generation {
         return;
     }
 
-    let mut pending = shared.pending();
-    for (_, tx) in pending.drain() {
-        let _ = tx.send(Err("engine exited".to_string()));
+    {
+        let mut g = stdin_slot.lock().await;
+        if matches!(&*g, Some((id, _)) if *id == generation) {
+            *g = None;
+        }
     }
-    drop(pending);
-    let mut channel = shared.channel();
-    if let Some(sink) = channel.as_ref() {
-        let _ = sink.send(r#"{"jsonrpc":"2.0","method":"__engine/exited"}"#.to_string());
+
+    let taken = {
+        let mut g = child_slot.lock().await;
+        if matches!(&*g, Some((id, _)) if *id == generation) {
+            g.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, mut child)) = taken {
+        let _ = child.wait().await;
     }
-    *channel = None;
+
+    // Drop the sink afterwards by setting `channel = None` so the channel pump
+    // task exits; the next `start` installs a fresh one.
+    let mut s = shared.state();
+    if s.generation == generation {
+        for (_, tx) in s.pending.drain() {
+            let _ = tx.send(Err("engine exited".to_string()));
+        }
+        if let Some(sink) = s.channel.as_ref() {
+            let _ = sink.send(r#"{"jsonrpc":"2.0","method":"__engine/exited"}"#.to_string());
+        }
+        s.channel = None;
+    }
 }
 
 #[cfg(test)]

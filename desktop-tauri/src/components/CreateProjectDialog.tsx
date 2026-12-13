@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
-import { workspaceDetail, workspaceName } from "../lib/workspaces";
+import { sameWorkspace, workspaceDetail, workspaceName } from "../lib/workspaces";
 import "./create-project.css";
 
 export interface CreateProjectDialogProps {
@@ -25,20 +25,42 @@ export function CreateProjectDialog({
 }: CreateProjectDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const nameRef = useRef<HTMLInputElement | null>(null);
+  const addTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const removeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const sessionRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const pickingRef = useRef(false);
+  const pointerDownOnBackdropRef = useRef(false);
   const [name, setName] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
 
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) {
+    sessionRef.current += 1;
+    pickingRef.current = false;
+    setPicking(false);
+    pointerDownOnBackdropRef.current = false;
+
+    if (open) {
       setName("");
       setFolders([]);
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
+      setPickError(null);
     }
+
+    const dialog = dialogRef.current;
+    if (dialog) {
+      if (open && !dialog.open) {
+        dialog.showModal();
+      } else if (!open && dialog.open) {
+        dialog.close();
+      }
+    }
+
+    return () => {
+      sessionRef.current += 1;
+    };
   }, [open]);
 
   // The name is the first thing to fill in, so start there.
@@ -47,18 +69,45 @@ export function CreateProjectDialog({
   }, [open]);
 
   const addFolder = async () => {
-    if (picking) return;
+    if (picking || pickingRef.current) return;
+    const session = sessionRef.current;
+    pickingRef.current = true;
     setPicking(true);
+    setPickError(null);
     try {
-      const folder = await onPickFolder();
+      const raw = await onPickFolder();
+      if (session !== sessionRef.current) return;
+      const folder = raw?.trim();
       if (!folder) return;
       setFolders((current) =>
-        current.some((entry) => entry.toLowerCase() === folder.toLowerCase())
+        current.some((entry) => sameWorkspace(entry, folder))
           ? current
           : [...current, folder],
       );
+    } catch (err) {
+      if (session !== sessionRef.current) return;
+      const message =
+        err instanceof Error
+          ? (err.message ?? "")
+          : err == null
+            ? ""
+            : String(err);
+      setPickError(message.trim() || "Could not open folder picker.");
     } finally {
-      setPicking(false);
+      if (session === sessionRef.current) {
+        pickingRef.current = false;
+        setPicking(false);
+      }
+    }
+  };
+
+  const removeFolder = (path: string, index: number) => {
+    const nextPath = folders[index + 1] ?? folders[index - 1];
+    setFolders((current) => current.filter((entry) => entry !== path));
+    if (nextPath) {
+      removeButtonRefs.current.get(nextPath)?.focus();
+    } else {
+      addTriggerRef.current?.focus();
     }
   };
 
@@ -70,15 +119,26 @@ export function CreateProjectDialog({
       ref={dialogRef}
       className="create-project"
       aria-labelledby="create-project-title"
-      onClose={onClose}
+      onClose={() => {
+        if (openRef.current) onClose();
+      }}
       onCancel={(event) => {
         // One close path: tell React, and let the [open] effect close the
         // element so the two never disagree.
         event.preventDefault();
         onClose();
       }}
+      onPointerDown={(event) => {
+        pointerDownOnBackdropRef.current =
+          event.button === 0 && event.target === dialogRef.current;
+      }}
+      onPointerCancel={() => {
+        pointerDownOnBackdropRef.current = false;
+      }}
       onClick={(event) => {
-        if (event.target === dialogRef.current) onClose();
+        const startedOnBackdrop = pointerDownOnBackdropRef.current;
+        pointerDownOnBackdropRef.current = false;
+        if (startedOnBackdrop && event.target === dialogRef.current) onClose();
       }}
     >
       <form
@@ -113,29 +173,34 @@ export function CreateProjectDialog({
 
           {folders.length > 0 && (
             <ul className="create-project__folders">
-              {folders.map((path) => (
-                <li key={path} className="create-project__folder">
-                  <Icon name="folder" size={14} className="create-project__folder-icon" />
-                  <span className="create-project__folder-text">
-                    <span className="create-project__folder-name">
-                      {workspaceName(path) || path}
+              {folders.map((path, index) => {
+                const label = workspaceName(path) || path;
+                const removeLabel = `Remove ${label}`;
+                return (
+                  <li key={path} className="create-project__folder" title={path}>
+                    <Icon name="folder" size={14} className="create-project__folder-icon" />
+                    <span className="create-project__folder-text">
+                      <span className="create-project__folder-name">{label}</span>
+                      <span className="create-project__folder-path">
+                        {workspaceDetail(path) || path}
+                      </span>
                     </span>
-                    <span className="create-project__folder-path">
-                      {workspaceDetail(path) || path}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="create-project__folder-remove"
-                    aria-label={`Remove ${workspaceName(path) || path}`}
-                    onClick={() =>
-                      setFolders((current) => current.filter((entry) => entry !== path))
-                    }
-                  >
-                    <Icon name="x" size={11} />
-                  </button>
-                </li>
-              ))}
+                    <button
+                      ref={(node) => {
+                        if (node) removeButtonRefs.current.set(path, node);
+                        else removeButtonRefs.current.delete(path);
+                      }}
+                      type="button"
+                      className="create-project__folder-remove"
+                      aria-label={removeLabel}
+                      title={removeLabel}
+                      onClick={() => removeFolder(path, index)}
+                    >
+                      <Icon name="x" size={11} />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
 
@@ -144,7 +209,8 @@ export function CreateProjectDialog({
               type="button"
               className="create-project__add"
               aria-label="Add a folder on this computer"
-              disabled={picking}
+              aria-disabled={picking || undefined}
+              aria-busy={picking || undefined}
               onClick={() => void addFolder()}
             >
               <Icon name="folder-plus" size={14} />
@@ -154,14 +220,22 @@ export function CreateProjectDialog({
               <Icon name="chevron-down" size={12} className="create-project__add-chevron" />
             </button>
             <button
+              ref={addTriggerRef}
               type="button"
               className="create-project__add-button"
-              disabled={picking}
+              aria-disabled={picking || undefined}
+              aria-busy={picking || undefined}
               onClick={() => void addFolder()}
             >
               {picking ? "Adding…" : "Add"}
             </button>
           </div>
+
+          {pickError && (
+            <p className="create-project__error" role="alert">
+              {pickError}
+            </p>
+          )}
         </div>
 
         <footer className="create-project__footer">

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { Icon } from "../icons";
 import { sameWorkspace, workspaceDetail, workspaceName } from "../../lib/workspaces";
 import "./project-bar.css";
@@ -15,7 +21,7 @@ export interface ProjectPickerProps {
   onNewProject(): void;
   /** Stops pinning a project: new chats fall back to the engine folder. */
   onClear(): void;
-  onDismiss(): void;
+  onDismiss(restoreFocus: boolean): void;
 }
 
 /**
@@ -47,6 +53,19 @@ export function ProjectPicker({
   }, []);
 
   useEffect(() => {
+    // Capture-phase Escape on document ensures dismissal still restores focus
+    // even if clicking non-focusable interior chrome dropped focus onto <body>.
+    const onDocKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissRef.current(true);
+    };
+    document.addEventListener("keydown", onDocKeyDown, true);
+    return () => document.removeEventListener("keydown", onDocKeyDown, true);
+  }, []);
+
+  useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -54,17 +73,22 @@ export function ProjectPicker({
       // The chip toggles the picker itself; treating its press as an outside
       // click would close and reopen in one gesture.
       if (trigger?.contains(target)) return;
-      dismissRef.current();
+      dismissRef.current(false);
     };
-    // A popover pinned to a scrolling composer would drift, so it closes.
-    const handleViewportChange = () => dismissRef.current();
+    // A popover pinned to a scrolling composer would drift, so external scrolls
+    // and resizes close it while scrolling the list inside it does not.
+    const handleResize = () => dismissRef.current(false);
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
+      dismissRef.current(false);
+    };
     document.addEventListener("pointerdown", handlePointerDown, true);
-    window.addEventListener("resize", handleViewportChange);
-    window.addEventListener("scroll", handleViewportChange, true);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true);
-      window.removeEventListener("resize", handleViewportChange);
-      window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [trigger]);
 
@@ -75,6 +99,15 @@ export function ProjectPicker({
       )
     : workspaces;
 
+  const checkedIndex = rows.findIndex((path) => sameWorkspace(path, activePath));
+  const defaultRovingIndex = checkedIndex >= 0 ? checkedIndex : 0;
+  const listKey = `${needle}\0${activePath ?? ""}\0${rows.join("\0")}`;
+  const [roving, setRoving] = useState<{ key: string; index: number } | null>(null);
+  const rovingIndex =
+    roving && roving.key === listKey && roving.index >= 0 && roving.index < rows.length
+      ? roving.index
+      : defaultRovingIndex;
+
   const radios = () =>
     Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? []);
 
@@ -82,23 +115,30 @@ export function ProjectPicker({
     const items = radios();
     if (items.length === 0) return;
     const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (current < 0) {
-      items[direction === 1 ? 0 : items.length - 1]?.focus();
-      return;
-    }
-    items[(current + direction + items.length) % items.length]?.focus();
+    const next =
+      current < 0
+        ? direction === 1
+          ? 0
+          : items.length - 1
+        : (current + direction + items.length) % items.length;
+    setRoving({ key: listKey, index: next });
+    items[next]?.focus();
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onDismiss();
-      return;
-    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       moveFocus(event.key === "ArrowDown" ? 1 : -1);
+    }
+  };
+
+  const handleBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
+    if (
+      event.relatedTarget instanceof Node &&
+      !rootRef.current?.contains(event.relatedTarget) &&
+      !trigger?.contains(event.relatedTarget)
+    ) {
+      dismissRef.current(false);
     }
   };
 
@@ -109,6 +149,7 @@ export function ProjectPicker({
       role="dialog"
       aria-label="Projects"
       onKeyDown={handleKeyDown}
+      onBlur={handleBlur}
     >
       <div className="project-picker__search">
         <Icon name="search" size={14} className="project-picker__search-icon" />
@@ -119,13 +160,16 @@ export function ProjectPicker({
           placeholder="Search projects"
           aria-label="Search projects"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setRoving(null);
+          }}
         />
       </div>
 
-      {rows.length > 0 ? (
+      {rows.length > 0 && (
         <div className="project-picker__list" role="radiogroup" aria-label="Projects">
-          {rows.map((path) => {
+          {rows.map((path, index) => {
             const active = sameWorkspace(path, activePath);
             const name = workspaceName(path) || path;
             const detail = workspaceDetail(path);
@@ -135,9 +179,12 @@ export function ProjectPicker({
                 type="button"
                 role="radio"
                 aria-checked={active}
-                tabIndex={-1}
+                tabIndex={index === rovingIndex ? 0 : -1}
                 className="project-picker__row"
                 title={path}
+                onFocus={() => {
+                  if (rovingIndex !== index) setRoving({ key: listKey, index });
+                }}
                 onClick={() => onPick(path)}
               >
                 <Icon name="folder" size={14} className="project-picker__row-icon" />
@@ -150,11 +197,19 @@ export function ProjectPicker({
             );
           })}
         </div>
-      ) : (
-        <p className="project-picker__empty" role="status">
-          {needle ? `No projects match “${query.trim()}”.` : "No projects yet."}
-        </p>
       )}
+
+      <div
+        className={rows.length === 0 ? "project-picker__empty" : undefined}
+        role="status"
+        aria-live="polite"
+      >
+        {rows.length === 0
+          ? needle
+            ? `No projects match “${query.trim()}”.`
+            : "No projects yet."
+          : null}
+      </div>
 
       <div className="project-picker__separator" role="separator" />
 

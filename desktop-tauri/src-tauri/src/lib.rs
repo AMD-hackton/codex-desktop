@@ -1,9 +1,11 @@
 mod menu;
 mod projects;
 mod provider;
+mod router;
 mod rpc;
 
-use provider::ProviderConfig;
+use provider::{ProviderConfig, ProviderStatus};
+use router::{RouterError, RouterModel};
 use rpc::Hub;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -34,6 +36,63 @@ async fn app_start(
 
     let init = state.start(&bin, &cwd, provider, channel).await?;
     Ok(json!({ "cwd": cwd, "init": init, "provider": provider_summary }))
+}
+
+/// Login state for the gate and Settings > Account.
+#[tauri::command]
+fn provider_status() -> ProviderStatus {
+    provider::status()
+}
+
+/// `GET {base}/models` against the router, through the system `curl` (the
+/// webview cannot: the router's CORS preflight answers 401). Without
+/// arguments it uses the configured base URL and the stored key.
+#[tauri::command]
+async fn provider_list_models(
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<Vec<RouterModel>, RouterError> {
+    let base = base_url
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(provider::default_base_url);
+    let key = api_key
+        .filter(|value| !value.trim().is_empty())
+        .or_else(provider::stored_api_key)
+        .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
+    router::fetch_models(&base, &key).await
+}
+
+/// Validates the key against the router, then stores it (plaintext, mode 0600)
+/// together with the default model (the first the router lists). The webview
+/// boots the engine afterwards, and `app_start` picks the provider up.
+#[tauri::command]
+async fn provider_login(api_key: String) -> Result<Value, RouterError> {
+    let base = provider::default_base_url();
+    let key = api_key.trim().to_string();
+    let models = router::fetch_models(&base, &key).await?;
+    let default_model = models
+        .first()
+        .map(|model| model.id.clone())
+        .ok_or_else(|| RouterError::new("bad_response", "the router lists no models"))?;
+    let base = router::validate_base_url(&base)?;
+    provider::save_login(&base, &key, &default_model)
+        .map_err(|message| RouterError::new("storage", message))?;
+    Ok(json!({ "status": provider::status(), "models": models }))
+}
+
+/// Forgets the stored key and stops the engine. A key supplied through the
+/// environment cannot be removed from here.
+#[tauri::command]
+async fn provider_logout(state: tauri::State<'_, Arc<Hub>>) -> Result<ProviderStatus, RouterError> {
+    if provider::status().source == "environment" {
+        return Err(RouterError::new(
+            "invalid_input",
+            "the API key comes from the environment; unset CODEX_DESKTOP_API_KEY instead",
+        ));
+    }
+    provider::clear_login().map_err(|message| RouterError::new("storage", message))?;
+    state.shutdown().await;
+    Ok(provider::status())
 }
 
 #[tauri::command]
@@ -80,34 +139,287 @@ async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
         .map_err(|_| "folder picker closed without a result".to_string())
 }
 
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "app",
+    "appimage",
+    "applescript",
+    "application",
+    "appx",
+    "appxbundle",
+    "bash",
+    "bat",
+    "chm",
+    "cmd",
+    "com",
+    "command",
+    "cpl",
+    "csh",
+    "desktop",
+    "diagcab",
+    "dmg",
+    "exe",
+    "gadget",
+    "hta",
+    "img",
+    "inetloc",
+    "inf",
+    "iso",
+    "jar",
+    "js",
+    "jse",
+    "ksh",
+    "library-ms",
+    "lnk",
+    "mpkg",
+    "msc",
+    "msi",
+    "msix",
+    "msixbundle",
+    "msp",
+    "pif",
+    "pkg",
+    "ps1",
+    "psd1",
+    "psm1",
+    "py",
+    "pyw",
+    "reg",
+    "scf",
+    "scpt",
+    "scptd",
+    "scr",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "sh",
+    "terminal",
+    "tool",
+    "url",
+    "vbe",
+    "vbs",
+    "vhd",
+    "vhdx",
+    "vsto",
+    "webloc",
+    "workflow",
+    "wsf",
+    "wsh",
+    "zsh",
+];
+
+fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+
+    let resolved_root = match root {
+        Some(raw) => {
+            let trimmed_root = raw.trim();
+            if trimmed_root.is_empty() {
+                return Err("workspace root cannot be empty".to_string());
+            }
+            Some(
+                std::path::Path::new(trimmed_root)
+                    .canonicalize()
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            format!("workspace root not found: {trimmed_root}")
+                        } else {
+                            format!("cannot resolve workspace root {trimmed_root}: {err}")
+                        }
+                    })?,
+            )
+        }
+        None => None,
+    };
+
+    let target = std::path::Path::new(trimmed);
+    let candidate = match &resolved_root {
+        Some(root_path) if target.is_relative() => root_path.join(target),
+        _ => target.to_path_buf(),
+    };
+
+    // Resolve first so a relative or `..`-laden path (or symlink) cannot
+    // smuggle a target past the containment or file-type check.
+    let resolved = candidate.canonicalize().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("not found: {path}")
+        } else {
+            format!("cannot resolve {path}: {err}")
+        }
+    })?;
+
+    if let Some(root_path) = &resolved_root {
+        if !resolved.starts_with(root_path) {
+            return Err("path is outside the active workspace".to_string());
+        }
+    }
+
+    if !resolved.is_file() {
+        return Err(format!("not a regular file: {path}"));
+    }
+
+    if let Some(ext) = resolved.extension().and_then(|value| value.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_OPEN_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(format!("refusing to open executable file type .{lower}"));
+        }
+    }
+
+    Ok(resolved)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn strip_windows_verbatim_prefix(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+    if raw.contains('\0') {
+        return Err("path contains null byte".to_string());
+    }
+
+    let candidate = if raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\unc\"))
+    {
+        let rest = &raw[8..];
+        let mut parts = rest.split(['\\', '/']);
+        let valid_unc = matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(server), Some(share), Some(subpath))
+                if !server.is_empty() && !share.is_empty() && !subpath.is_empty()
+        );
+        if !valid_unc {
+            return Err(format!("invalid verbatim UNC path: {raw}"));
+        }
+        format!(r"\\{rest}")
+    } else if let Some(after) = raw.strip_prefix(r"\\?\") {
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            if bytes.len() == 3 {
+                return Err(format!("path has no file name: {raw}"));
+            }
+            after.to_string()
+        } else if after.is_empty() {
+            return Err(format!("invalid verbatim path: {raw}"));
+        } else {
+            // Keep other `\\?\` shapes (such as volume GUID paths) verbatim.
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+
+    let mut parts = candidate.split(['\\', '/']).peekable();
+    while let Some(part) = parts.next() {
+        let is_last = parts.peek().is_none();
+        if is_last {
+            if part.is_empty() {
+                return Err(format!("path has no file name: {raw}"));
+            }
+            if part.ends_with('.') || part.ends_with(' ') {
+                return Err(format!(
+                    "refusing to open path with trailing dot or space in file name: {raw}"
+                ));
+            }
+        } else if !part.is_empty()
+            && part != "."
+            && part != ".."
+            && (part.ends_with('.') || part.ends_with(' '))
+        {
+            return Err(format!(
+                "refusing to open path with trailing dot or space in component: {raw}"
+            ));
+        }
+    }
+
+    Ok(candidate)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn shell_friendly_path(resolved: &std::path::Path) -> Result<std::ffi::OsString, String> {
+    let Some(raw_name) = resolved.file_name() else {
+        return Err(format!("path has no file name: {}", resolved.display()));
+    };
+    let file_name = raw_name.to_str().ok_or_else(|| {
+        format!(
+            "cannot represent file name as UTF-8: {}",
+            resolved.display()
+        )
+    })?;
+    if file_name.ends_with('.') || file_name.ends_with(' ') {
+        return Err(format!(
+            "refusing to open path with trailing dot or space in file name: {}",
+            resolved.display()
+        ));
+    }
+    let raw = resolved
+        .to_str()
+        .ok_or_else(|| format!("cannot represent path as UTF-8: {}", resolved.display()))?;
+    strip_windows_verbatim_prefix(raw).map(std::ffi::OsString::from)
+}
+
+#[cfg(target_os = "windows")]
+fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let shell_path = shell_friendly_path(resolved)?;
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut file: Vec<u16> = shell_path.as_os_str().encode_wide().collect();
+    file.push(0);
+
+    // SW_SHOWNORMAL = 1; Win32 returns an HINSTANCE > 32 on success.
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (code as usize) <= 32 {
+        return Err(format!(
+            "cannot open {} (ShellExecuteW code {code})",
+            resolved.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Hands a workspace file to the OS default handler. The split-view browser
 /// lists real files but has no editor of its own, so a click must not be inert.
 #[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
-    let target = std::path::Path::new(&path);
-    if !target.exists() {
-        return Err(format!("not found: {path}"));
-    }
-    // Resolve first so a relative or `..`-laden path cannot smuggle a target
-    // past the existence check.
-    let resolved = target
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve {path}: {err}"))?
-        .to_string_lossy()
-        .into_owned();
+fn open_path(path: String, root: Option<String>) -> Result<(), String> {
+    let resolved = validate_open_path(&path, root.as_deref())?;
 
     #[cfg(target_os = "windows")]
-    let mut command = {
-        // `start` is a cmd builtin; the empty argument is the window title.
-        let mut command = std::process::Command::new("cmd");
-        command.arg("/C").arg("start").arg("").arg(&resolved);
-        command
-    };
+    {
+        return open_resolved_windows(&resolved);
+    }
 
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("open");
-        command.arg(&resolved);
+        command.arg("--").arg(&resolved);
         command
     };
 
@@ -118,10 +430,21 @@ fn open_path(path: String) -> Result<(), String> {
         command
     };
 
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("cannot open {path}: {err}"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = command
+            .spawn()
+            .map_err(|err| format!("cannot open {path}: {err}"))?;
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 
 pub fn run() {
@@ -139,7 +462,11 @@ pub fn run() {
             rpc_respond_error,
             open_path,
             pick_folder,
-            projects::workspace_projects
+            projects::workspace_projects,
+            provider_status,
+            provider_list_models,
+            provider_login,
+            provider_logout
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -151,4 +478,239 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("failed to run Codex Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("codex-open-path-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn allows_regular_file_inside_workspace_root() {
+        let root = scratch_dir("allow");
+        let file = root.join("notes.md");
+        fs::write(&file, "# hi\n").unwrap();
+
+        let resolved = validate_open_path(file.to_str().unwrap(), Some(root.to_str().unwrap()))
+            .expect("regular file inside workspace should pass");
+        assert_eq!(resolved, file.canonicalize().unwrap());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_paths() {
+        for empty in ["", "   ", "\t\n"] {
+            let err = validate_open_path(empty, None).unwrap_err();
+            assert!(
+                err.contains("empty"),
+                "expected empty error for {empty:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_workspace_roots() {
+        let root = scratch_dir("empty-root");
+        let file = root.join("notes.md");
+        fs::write(&file, "# hi\n").unwrap();
+
+        for empty_root in ["", "   ", "\t\n"] {
+            let err = validate_open_path(file.to_str().unwrap(), Some(empty_root)).unwrap_err();
+            assert!(
+                err.contains("workspace root cannot be empty"),
+                "expected empty workspace root error for {empty_root:?}: {err}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_relative_path_against_workspace_root() {
+        let root = scratch_dir("relative");
+        let subdir = root.join("src");
+        fs::create_dir_all(&subdir).unwrap();
+        let file = subdir.join("notes.md");
+        fs::write(&file, "# relative\n").unwrap();
+
+        let resolved = validate_open_path("src/notes.md", Some(root.to_str().unwrap()))
+            .expect("relative path should resolve against workspace root");
+        assert_eq!(resolved, file.canonicalize().unwrap());
+
+        let missing_root = root.join("nonexistent-root");
+        let root_err =
+            validate_open_path("notes.md", Some(missing_root.to_str().unwrap())).unwrap_err();
+        assert!(
+            root_err.contains("workspace root not found"),
+            "unexpected missing root error: {root_err}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_outside_workspace_and_traversal() {
+        let base = scratch_dir("outside");
+        let ws = base.join("ws");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&outside, "secret").unwrap();
+
+        let traversal = ws.join("..").join("secret.txt");
+        let err = validate_open_path(traversal.to_str().unwrap(), Some(ws.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("outside"), "unexpected error: {err}");
+
+        let rel_err = validate_open_path("../secret.txt", Some(ws.to_str().unwrap())).unwrap_err();
+        assert!(rel_err.contains("outside"), "unexpected error: {rel_err}");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rejects_executable_extensions_and_directories() {
+        assert!(
+            BLOCKED_OPEN_EXTENSIONS.windows(2).all(|w| w[0] < w[1]),
+            "BLOCKED_OPEN_EXTENSIONS must remain sorted and deduplicated"
+        );
+
+        let root = scratch_dir("blocked");
+        for name in [
+            "run.bat",
+            "run.exe",
+            "run.EXE",
+            "foo.png.exe",
+            "run.ps1",
+            "run.sh",
+            "app.appimage",
+            "shortcut.desktop",
+            "disk.dmg",
+            "pkg.msix",
+            "tool.py",
+            "link.url",
+            "drive.vhd",
+            "clip.webloc",
+        ] {
+            let file = root.join(name);
+            fs::write(&file, "echo hi").unwrap();
+            let err = validate_open_path(file.to_str().unwrap(), Some(root.to_str().unwrap()))
+                .unwrap_err();
+            assert!(
+                err.contains("executable"),
+                "expected executable error for {name}: {err}"
+            );
+        }
+
+        let dir_err =
+            validate_open_path(root.to_str().unwrap(), Some(root.to_str().unwrap())).unwrap_err();
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected dir error: {dir_err}"
+        );
+
+        let missing_err = validate_open_path(
+            root.join("missing.txt").to_str().unwrap(),
+            Some(root.to_str().unwrap()),
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.contains("not found"),
+            "unexpected missing error: {missing_err}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escaping_workspace_root() {
+        let base = scratch_dir("symlink-outside");
+        let ws = base.join("ws");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&outside, "secret").unwrap();
+
+        let link = ws.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = validate_open_path("escape.txt", Some(ws.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("outside"), "unexpected error: {err}");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_targeting_blocked_extension() {
+        let root = scratch_dir("symlink-exec");
+        let script = root.join("payload.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+
+        let link = root.join("readme.txt");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+
+        let err = validate_open_path("readme.txt", Some(root.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("executable"), "unexpected error: {err}");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_and_rejects_trailing_dot_or_space() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\ws\file.txt").unwrap(),
+            r"C:\ws\file.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\c:\ws\file.txt").unwrap(),
+            r"c:\ws\file.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\srv\sh\f.txt").unwrap(),
+            r"\\srv\sh\f.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Volume{1234}\ws\file.txt").unwrap(),
+            r"\\?\Volume{1234}\ws\file.txt"
+        );
+        assert_eq!(
+            shell_friendly_path(std::path::Path::new(r"\\?\C:\ws\file.txt")).unwrap(),
+            std::ffi::OsString::from(r"C:\ws\file.txt")
+        );
+
+        for invalid in [
+            "",
+            r"\\?\",
+            r"\\?\C:\",
+            r"\\?\UNC\",
+            r"\\?\UNC\srv",
+            r"\\?\UNC\srv\sh",
+            r"\\?\UNC\srv\sh\",
+            r"\\?\C:\ws\evil.exe.",
+            r"\\?\C:\ws\evil.exe ",
+            r"\\?\UNC\srv\sh\evil.exe.",
+            r"\\?\UNC\srv\sh\evil.exe ",
+            r"C:\ws\evil.exe.",
+            r"C:\ws\evil.exe ",
+            r"\\?\C:\ws\dir.\file.txt",
+            "C:\\ws\\bad\0.txt",
+        ] {
+            assert!(
+                strip_windows_verbatim_prefix(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+
+        assert!(shell_friendly_path(std::path::Path::new(r"\\?\C:\ws\evil.exe.")).is_err());
+        assert!(shell_friendly_path(std::path::Path::new(r"\\?\C:\ws\evil.exe ")).is_err());
+    }
 }

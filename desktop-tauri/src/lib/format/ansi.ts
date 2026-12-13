@@ -45,45 +45,80 @@ function skipStringSequence(input: string, start: number): number {
   return length;
 }
 
-/** Index just past a CSI sequence introduced at `start`, or `start + 1`. */
+/**
+ * Index just past a CSI sequence introduced at `start`, the offending byte if
+ * malformed, or `input.length` if unterminated.
+ */
 function skipCsi(input: string, start: number): number {
   const length = input.length;
   for (let i = start; i < length; i += 1) {
     const code = input.charCodeAt(i);
     if (isCsiFinal(code)) return i + 1;
-    if (!isCsiBody(code)) return start;
+    if (!isCsiBody(code)) return i;
   }
-  return start;
+  return length;
 }
 
 /**
- * Collapse carriage-return overwrites, approximating a terminal line by keeping
- * the last segment written after the final `\r`. A trailing `\r` (e.g. before a
- * newline) leaves the previous text on screen, so the last non-empty segment wins.
+ * Normalises `\r\n` to `\n` and resolves `\r` overwrites on each line in a
+ * single linear pass by jumping directly between `\r` occurrences.
+ *
+ * A trailing `\r` (e.g. before `\n` or EOF) leaves the previous text on screen,
+ * so the last non-empty segment on each line wins.
  */
-function collapseCarriageReturns(line: string): string {
-  if (!line.includes("\r")) return line;
+function resolveCarriageReturns(text: string): string {
+  const length = text.length;
+  const out: string[] = [];
+  let pos = 0;
 
-  const segments = line.split("\r");
-  const last = segments[segments.length - 1] ?? "";
-  if (last.length > 0) return last;
+  while (pos < length) {
+    const cr = text.indexOf("\r", pos);
+    if (cr === -1) {
+      out.push(pos === 0 ? text : text.slice(pos));
+      break;
+    }
 
-  for (let i = segments.length - 2; i >= 0; i -= 1) {
-    const segment = segments[i] ?? "";
-    if (segment.length > 0) return segment;
+    if (cr + 1 < length && text.charCodeAt(cr + 1) === 0x0a) {
+      if (cr > pos) out.push(text.slice(pos, cr));
+      out.push("\n");
+      pos = cr + 2;
+      continue;
+    }
+
+    const prevLf = cr > pos ? text.lastIndexOf("\n", cr - 1) : -1;
+    const lineStart = prevLf >= pos ? prevLf + 1 : pos;
+    if (lineStart > pos) out.push(text.slice(pos, lineStart));
+
+    const lf = text.indexOf("\n", cr + 1);
+    let end = lf === -1 ? length : text.charCodeAt(lf - 1) === 0x0d ? lf - 1 : lf;
+
+    while (end > lineStart && text.charCodeAt(end - 1) === 0x0d) {
+      end -= 1;
+    }
+    if (end > lineStart) {
+      const lastCr = text.lastIndexOf("\r", end - 1);
+      out.push(text.slice(lastCr >= lineStart ? lastCr + 1 : lineStart, end));
+    }
+
+    if (lf === -1) break;
+    out.push("\n");
+    pos = lf + 1;
   }
-  return "";
+
+  return out.join("");
 }
 
 /**
- * Removes ANSI escape sequences (CSI, OSC, DCS, charset/simple escapes) and
- * resolves `\r` overwrites by keeping the last segment written on each line.
+ * Removes ANSI escape sequences (CSI, OSC, DCS, ECMA-48 nF and Fp/Fe/Fs escapes)
+ * and resolves `\r` overwrites by keeping the last segment written on each line.
  *
  * An unterminated string sequence consumes the remainder of the input, which
  * matches what a terminal would do with a dangling OSC/DCS payload.
  */
 export function stripAnsi(input: string): string {
-  if (!hasAnsi(input) && !input.includes("\r")) return input;
+  if (!hasAnsi(input)) {
+    return input.includes("\r") ? resolveCarriageReturns(input) : input;
+  }
 
   const length = input.length;
   const out: string[] = [];
@@ -99,17 +134,28 @@ export function stripAnsi(input: string): string {
         continue;
       }
       if (next === 0x5b) {
-        const end = skipCsi(input, i + 2);
-        i = end > i + 2 ? end : i + 1;
+        i = skipCsi(input, i + 2);
         continue;
       }
-      // Charset designation: ESC ( ) # followed by one character.
-      if (next === 0x28 || next === 0x29 || next === 0x23) {
-        i += 3;
+      // ECMA-48 nF escapes: ESC + intermediate bytes (0x20–0x2f) + optional final byte (0x30–0x7e).
+      if (next >= 0x20 && next <= 0x2f) {
+        let j = i + 2;
+        while (j < length) {
+          const byte = input.charCodeAt(j);
+          if (byte >= 0x20 && byte <= 0x2f) {
+            j += 1;
+            continue;
+          }
+          if (byte >= 0x30 && byte <= 0x7e) {
+            j += 1;
+          }
+          break;
+        }
+        i = j;
         continue;
       }
-      // Two-byte escapes such as ESC =, ESC >, ESC 7, ESC M, ESC c.
-      if ((next >= 0x40 && next <= 0x5a) || (next >= 0x5c && next <= 0x5f) || next === 0x60) {
+      // Two-byte ECMA-48 Fp/Fe/Fs escapes (0x30–0x7e): ESC =, ESC >, ESC 7, ESC 8, ESC c, etc.
+      if (next >= 0x30 && next <= 0x7e) {
         i += 2;
         continue;
       }
@@ -118,8 +164,7 @@ export function stripAnsi(input: string): string {
     }
 
     if (code === C1_CSI) {
-      const end = skipCsi(input, i + 1);
-      i = end > i + 1 ? end : i + 1;
+      i = skipCsi(input, i + 1);
       continue;
     }
 
@@ -139,13 +184,8 @@ export function stripAnsi(input: string): string {
     i = j;
   }
 
-  // Normalise CRLF first so `\r\n` is not mistaken for an overwrite.
-  return out
-    .join("")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map(collapseCarriageReturns)
-    .join("\n");
+  const stripped = out.join("");
+  return stripped.includes("\r") ? resolveCarriageReturns(stripped) : stripped;
 }
 
 /** Returns true when the text contains any ANSI escape introducer (ESC or C1). */

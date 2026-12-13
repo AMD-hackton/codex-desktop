@@ -2,60 +2,67 @@
    Design tokens for the Codex desktop shell.
 
    Every component stylesheet reads from these variables; no component should
-   hard-code a surface, text or accent colour. The shell is deliberately
-   neutral: near-black surfaces, one warm colour for the user's own messages,
-   and blue reserved for primary actions.
+   hard-code a surface, text or accent colour. Warm-ivory outer chrome frames
+   the floating pure-white workspace sheet, with blue reserved for primary
+   actions and warm orange for the send control.
 --------------------------------------------------------------------------- */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
   /* Surfaces */
-  --bg: #191919;
-  --bg-rail: #141414;
-  --bg-sidebar: #191919;
-  --bg-elevated: #1f1f1f;
-  --bg-inset: #232323;
-  --bg-hover: #262626;
-  --bg-active: #2e2e2e;
-  --bg-selected: #303030;
-  --bg-overlay: #202020;
+  --bg: #ffffff;
+  --bg-chrome: #fcf8f1;
+  --bg-rail: #fcf8f1;
+  --bg-sidebar: #fcf8f1;
+  --bg-elevated: #ffffff;
+  --bg-inset: #f6f4f1;
+  --bg-hover: #f2efe9;
+  --bg-active: #e8e4dc;
+  --bg-selected: #efece5;
+  --bg-overlay: #ffffff;
+  --bg-backdrop: rgba(26, 28, 31, 0.28);
 
   /* Lines */
-  --border: #2c2c2c;
-  --border-strong: #3a3a3a;
-  --border-input: #383838;
+  --border: #ebe7df;
+  --border-sheet: #ece8e0;
+  --border-strong: #ded9cf;
+  --border-input: #d4cfc5;
 
   /* Text */
-  --text: #ececec;
-  --text-secondary: #b6b6b6;
-  --text-muted: #8d8d8d;
-  --text-faint: #6e6e6e;
-  --text-inverse: #141414;
+  --text: #1a1c1f;
+  --text-secondary: #524e47;
+  --text-muted: #635f57;
+  --text-faint: #8f897f;
+  --text-inverse: #ffffff;
+  --hero-mark: #bababb;
 
   /* Accents */
-  --accent: #3f6df5;
-  --accent-hover: #5480ff;
-  --accent-soft: rgba(63, 109, 245, 0.16);
-  --user-bubble: #8e4c30;
-  --user-bubble-hover: #995337;
-  --user-bubble-text: #f7ede6;
-  --send: #d4713a;
-  --send-hover: #e2814a;
-  --danger: #e5534b;
-  --warning: #d9a13b;
-  --success: #4ac26a;
+  --accent: #2164dc;
+  --accent-hover: #1b5cd1;
+  --accent-soft: #e8f4fc;
+  --accent-soft-hover: #d8ecfb;
+  --user-bubble: #f4f1ea;
+  --user-bubble-hover: #ece7dd;
+  --user-bubble-text: #1a1c1f;
+  --send: #e07640;
+  --send-hover: #cf6530;
+  --send-disabled: #f6bd9b;
+  --avatar-bg: #b85a00;
+  --danger: #c9332b;
+  --warning: #9a6105;
+  --success: #187a3b;
 
-  /* Slim banner tints (the only place the shell departs from neutral grey). */
-  --banner-warning-bg: #2c2413;
-  --banner-warning-border: #4a3a17;
-  --banner-warning-text: #e8ce93;
-  --banner-error-bg: #331a1b;
-  --banner-error-border: #4f2325;
-  --banner-error-text: #f2b8b5;
-  --banner-fatal-bg: #3a1416;
-  --banner-fatal-border: #5e1d20;
-  --banner-fatal-text: #ffcdc9;
+  /* Slim banner tints */
+  --banner-warning-bg: #fef8e7;
+  --banner-warning-border: #f0dc9e;
+  --banner-warning-text: #7a5308;
+  --banner-error-bg: #fdf2f2;
+  --banner-error-border: #f3c8c8;
+  --banner-error-text: #9e2020;
+  --banner-fatal-bg: #fceaea;
+  --banner-fatal-border: #ebb3b3;
+  --banner-fatal-text: #8a1616;
 
   /* Geometry */
   --radius-xs: 5px;
@@ -65,11 +72,12 @@
   --radius-xl: 18px;
   --radius-pill: 999px;
 
+  --windowbar-h: 36px;
   --rail-w: 52px;
   --sidebar-w: 266px;
   --topbar-h: 52px;
   --tabbar-h: 44px;
-  --content-max: 760px;
+  --content-max: 700px;
   --panel-w: 300px;
 
   --font-ui: "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui,
@@ -77,8 +85,10 @@
   --font-mono: "Cascadia Mono", ui-monospace, "SF Mono", "JetBrains Mono", Consolas,
     monospace;
 
-  --shadow-menu: 0 14px 36px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --shadow-dialog: 0 32px 80px rgba(0, 0, 0, 0.65);
+  --shadow-card: 0 4px 20px rgba(26, 28, 31, 0.05), 0 1px 3px rgba(26, 28, 31, 0.04);
+  --shadow-composer: 0 4px 18px rgba(26, 28, 31, 0.05), 0 1px 2px rgba(26, 28, 31, 0.03);
+  --shadow-menu: 0 12px 32px rgba(26, 28, 31, 0.11), 0 2px 6px rgba(26, 28, 31, 0.04);
+  --shadow-dialog: 0 24px 64px rgba(26, 28, 31, 0.16);
 }
 
 * {
@@ -93,7 +103,7 @@ body,
 }
 
 body {
-  background: var(--bg);
+  background: var(--bg-chrome);
   color: var(--text);
   font-family: var(--font-ui);
   font-size: 14px;
@@ -124,7 +134,7 @@ a {
 }
 
 ::selection {
-  background: rgba(63, 109, 245, 0.35);
+  background: rgba(33, 100, 220, 0.16);
 }
 
 :focus-visible {
@@ -135,7 +145,7 @@ a {
 /* Thin, neutral scrollbars: the shell must not look like a browser. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #3a3a3a transparent;
+  scrollbar-color: #ddd8ce transparent;
 }
 
 ::-webkit-scrollbar {
@@ -148,14 +158,14 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #3a3a3a;
+  background: #ddd8ce;
   border: 3px solid transparent;
   background-clip: padding-box;
   border-radius: var(--radius-pill);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #4a4a4a;
+  background: #cbc5b9;
   border: 3px solid transparent;
   background-clip: padding-box;
 }

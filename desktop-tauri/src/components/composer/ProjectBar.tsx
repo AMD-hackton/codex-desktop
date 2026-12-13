@@ -33,14 +33,14 @@ export function ProjectBar({
   onNewProject,
 }: ProjectBarProps) {
   const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [triggerEl, setTriggerEl] = useState<HTMLButtonElement | null>(null);
   const mainRef = useRef<HTMLButtonElement | null>(null);
   const label = workspace ? workspaceName(workspace) || workspace : "";
 
-  /** Only a dismissal puts focus back on the chip; actions move it elsewhere. */
-  const dismiss = () => {
+  /** Only Escape returns focus to the chip; outside dismissals leave focus where it went. */
+  const dismiss = (restoreFocus: boolean) => {
     setOpen(false);
-    mainRef.current?.focus();
+    if (restoreFocus) mainRef.current?.focus();
   };
 
   return (
@@ -50,7 +50,7 @@ export function ProjectBar({
         <span className="project-bar__computer-label">This computer</span>
       </span>
 
-      <div className="project-bar__chip-wrap" ref={wrapRef}>
+      <div className="project-bar__chip-wrap">
         <div
           className={["project-bar__chip", workspace ? "" : "is-empty"]
             .filter(Boolean)
@@ -62,8 +62,11 @@ export function ProjectBar({
             className="project-bar__chip-main"
             aria-haspopup="dialog"
             aria-expanded={open}
-            title="Change the project for this chat"
-            onClick={() => setOpen((value) => !value)}
+            title="Choose the project folder for new chats"
+            onClick={(event) => {
+              setTriggerEl(event.currentTarget);
+              setOpen((value) => !value);
+            }}
           >
             <Icon name="folder" size={14} />
             <span className="project-bar__chip-name">
@@ -77,7 +80,11 @@ export function ProjectBar({
               className="project-bar__chip-remove"
               aria-label={`Stop working in ${label}`}
               title="Don't work in this project"
-              onClick={onClear}
+              onClick={() => {
+                setOpen(false);
+                onClear();
+                mainRef.current?.focus();
+              }}
             >
               <Icon name="x" size={11} />
             </button>
@@ -88,21 +95,25 @@ export function ProjectBar({
           <ProjectPicker
             workspaces={workspaces}
             activePath={workspace}
-            trigger={wrapRef.current}
+            trigger={triggerEl}
             onPick={(path) => {
               setOpen(false);
+              mainRef.current?.focus();
               onActivate(path);
             }}
             onBrowse={() => {
               setOpen(false);
+              mainRef.current?.focus();
               onBrowseFolder();
             }}
             onNewProject={() => {
               setOpen(false);
+              mainRef.current?.focus();
               onNewProject();
             }}
             onClear={() => {
               setOpen(false);
+              mainRef.current?.focus();
               onClear();
             }}
             onDismiss={dismiss}

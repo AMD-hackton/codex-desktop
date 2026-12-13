@@ -1,3 +1,4 @@
+import type { RouterModel } from "../lib/api/provider";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
 import type { Model } from "../lib/protocol/v2/Model";
 import type { PermissionProfileSummary } from "../lib/protocol/v2/PermissionProfileSummary";
@@ -43,9 +44,30 @@ export type PendingServerRequest = {
   id: number | string;
   method: string;
   params: any;
+  threadId: string | null;
 };
 
 type Listener = () => void;
+type ThreadRemovedListener = (id: string, wasActive: boolean) => void;
+
+const MAX_STREAM_CHARS = 4 * 1024 * 1024;
+
+function appendBounded(current: string, delta: string): { text: string; truncated: boolean } {
+  if (!delta) return { text: current, truncated: false };
+  if (current.length >= MAX_STREAM_CHARS) return { text: current, truncated: true };
+  const remaining = MAX_STREAM_CHARS - current.length;
+  if (delta.length <= remaining) return { text: current + delta, truncated: false };
+  let end = remaining;
+  const last = delta.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return { text: current + delta.slice(0, end), truncated: true };
+}
+
+/** Server requests that are account/host-wide rather than tied to a single thread. */
+const GLOBAL_REQUEST_METHODS = new Set([
+  "account/chatgptAuthTokens/refresh",
+  "attestation/generate",
+]);
 
 /** Message shapes the engine uses when an account runs out of allowance. */
 const QUOTA_RE = /usage limit|out of .*usage|insufficient_quota|quota exceeded/i;
@@ -96,7 +118,7 @@ function syntheticItem(id: string, type: string): any {
   }
 }
 
-function makeItem(id: string, type: string, raw: any): UiItem {
+function makeItem(id: string, type: string, raw: any, truncatedItems?: Set<string>): UiItem {
   const item: UiItem = {
     id,
     type,
@@ -108,7 +130,7 @@ function makeItem(id: string, type: string, raw: any): UiItem {
     completed: false,
     turnId: null,
   };
-  seedAccumulators(item, raw);
+  seedAccumulators(item, raw, truncatedItems);
   return item;
 }
 
@@ -119,32 +141,56 @@ function makeItem(id: string, type: string, raw: any): UiItem {
  * or emptier than what the stream already produced. The longer value wins and
  * is written back into `raw`, which is what the transcript renders.
  */
-function seedAccumulators(item: UiItem, raw: any): void {
+function seedAccumulators(item: UiItem, raw: any, truncatedItems?: Set<string>): void {
   if (!raw || typeof raw !== "object") return;
   const type = typeof raw.type === "string" ? raw.type : item.type;
   switch (type) {
     case "agentMessage": {
       const incoming = typeof raw.text === "string" ? raw.text : "";
-      if (incoming.length >= item.agentText.length) item.agentText = incoming;
-      else raw.text = item.agentText;
+      const { text: bounded, truncated } = appendBounded("", incoming);
+      if (truncated) truncatedItems?.add(item.id);
+      if (bounded.length >= item.agentText.length) {
+        item.agentText = bounded;
+        if (truncated) raw.text = bounded;
+      } else {
+        raw.text = item.agentText;
+      }
       break;
     }
     case "plan": {
       const incoming = typeof raw.text === "string" ? raw.text : "";
-      if (incoming.length >= item.planText.length) item.planText = incoming;
-      else raw.text = item.planText;
+      const { text: bounded, truncated } = appendBounded("", incoming);
+      if (truncated) truncatedItems?.add(item.id);
+      if (bounded.length >= item.planText.length) {
+        item.planText = bounded;
+        if (truncated) raw.text = bounded;
+      } else {
+        raw.text = item.planText;
+      }
       break;
     }
     case "commandExecution": {
       const incoming = typeof raw.aggregatedOutput === "string" ? raw.aggregatedOutput : "";
-      if (incoming.length >= item.outputText.length) item.outputText = incoming;
-      else raw.aggregatedOutput = item.outputText;
+      const { text: bounded, truncated } = appendBounded("", incoming);
+      if (truncated) truncatedItems?.add(item.id);
+      if (bounded.length >= item.outputText.length) {
+        item.outputText = bounded;
+        if (truncated) raw.aggregatedOutput = bounded;
+      } else {
+        raw.aggregatedOutput = item.outputText;
+      }
       break;
     }
     case "reasoning": {
       const incoming = reasoningTextOf(raw);
-      if (incoming.length >= item.reasoningText.length) {
-        item.reasoningText = incoming;
+      const { text: bounded, truncated } = appendBounded("", incoming);
+      if (truncated) truncatedItems?.add(item.id);
+      if (bounded.length >= item.reasoningText.length) {
+        item.reasoningText = bounded;
+        if (truncated) {
+          raw.summary = [bounded];
+          raw.content = [];
+        }
       } else {
         raw.summary = [item.reasoningText];
         raw.content = [];
@@ -180,6 +226,7 @@ class AppStore {
    * API in this client, so the card is shown on evidence, not on every launch.
    */
   quotaExhausted = false;
+  rateLimitResetAt: number | null = null;
   usageText = "";
   usage: ThreadTokenUsage | null = null;
   model: string | null = null;
@@ -198,9 +245,14 @@ class AppStore {
    * reports the OpenAI model catalogue, so the UI must not offer it.
    */
   provider: EngineProvider | null = null;
+  /** Models the provider's router lists (`provider_list_models`); empty until fetched. */
+  routerModels: RouterModel[] = [];
 
   private byId = new Map<string, UiItem>();
+  private fileChangesByItem = new Map<string, { threadId: string | null; changes: any[] }>();
+  private truncatedItems = new Set<string>();
   private listeners = new Set<Listener>();
+  private threadRemovedListeners = new Set<ThreadRemovedListener>();
   private revision = 0;
   private notifiedRevision = -1;
   private notifyScheduled = false;
@@ -209,6 +261,13 @@ class AppStore {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  };
+
+  subscribeThreadRemoved = (listener: ThreadRemovedListener): (() => void) => {
+    this.threadRemovedListeners.add(listener);
+    return () => {
+      this.threadRemovedListeners.delete(listener);
     };
   };
 
@@ -229,7 +288,73 @@ class AppStore {
   private resetTranscript(): void {
     this.items = [];
     this.byId.clear();
-    this.serverRequests = [];
+    this.truncatedItems.clear();
+    this.turnDurations = {};
+  }
+
+  private recordFileChanges(
+    threadId: string | null,
+    itemId: string | undefined,
+    rawOrChanges: any,
+  ): boolean {
+    if (typeof itemId !== "string" || !itemId) return false;
+    const rawChanges = Array.isArray(rawOrChanges)
+      ? rawOrChanges
+      : rawOrChanges && typeof rawOrChanges === "object"
+        ? rawOrChanges.changes
+        : null;
+    if (!Array.isArray(rawChanges) || rawChanges.length === 0) return false;
+    const changes = rawChanges
+      .filter((entry) => entry !== null && typeof entry === "object")
+      .map((entry) => ({ ...entry }));
+    if (changes.length === 0) return false;
+    const normalizedThreadId =
+      typeof threadId === "string" && threadId.length > 0 ? threadId : null;
+    this.fileChangesByItem.set(`${normalizedThreadId ?? ""}:${itemId}`, {
+      threadId: normalizedThreadId,
+      changes,
+    });
+    return true;
+  }
+
+  getFileChanges(itemId: string, threadId?: string | null): ReadonlyArray<unknown> {
+    if (!itemId) return [];
+    if (threadId) {
+      const cached = this.fileChangesByItem.get(`${threadId}:${itemId}`);
+      if (cached) return cached.changes;
+      if (threadId !== this.threadId) return [];
+    }
+    const active = this.items.find((c) => c.id === itemId && c.type === "fileChange");
+    const rawChanges = (active?.raw as { changes?: unknown } | undefined)?.changes;
+    if (Array.isArray(rawChanges)) return rawChanges;
+    return this.fileChangesByItem.get(`:${itemId}`)?.changes ?? [];
+  }
+
+  private pruneThreadRequests(threadId: string | null): boolean {
+    if (threadId === null) return false;
+    const prevLength = this.serverRequests.length;
+    this.serverRequests = this.serverRequests.filter((req) => req.threadId !== threadId);
+    return this.serverRequests.length !== prevLength;
+  }
+
+  private pruneFileChanges(threadId: string | null): boolean {
+    const prefix = `${threadId ?? ""}:`;
+    let changed = false;
+    for (const [key, entry] of this.fileChangesByItem) {
+      if (entry.threadId !== threadId) continue;
+      const itemId = key.slice(prefix.length);
+      const stillReferenced = this.serverRequests.some(
+        (req) =>
+          (req.threadId === threadId || req.threadId === null) &&
+          typeof req.params?.itemId === "string" &&
+          req.params.itemId === itemId,
+      );
+      if (!stillReferenced) {
+        this.fileChangesByItem.delete(key);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   private upsert(
@@ -244,7 +369,7 @@ class AppStore {
     let item = this.byId.get(id);
     if (!item) {
       const resolved = type ?? "unknown";
-      item = makeItem(id, resolved, raw ?? syntheticItem(id, resolved));
+      item = makeItem(id, resolved, raw ?? syntheticItem(id, resolved), this.truncatedItems);
       // The notification's own turn id wins: an item can arrive before
       // `turn/started`, or after `turn/completed` cleared the active turn.
       item.turnId = turnId ?? this.activeTurnId;
@@ -257,8 +382,20 @@ class AppStore {
 
       if (type && item.type === "unknown") item.type = type;
       if (raw !== undefined) {
-        item.raw = raw;
-        seedAccumulators(item, raw);
+        let nextRaw = raw;
+        if (item.type === "fileChange" && nextRaw && typeof nextRaw === "object") {
+          const incomingChanges = (nextRaw as { changes?: unknown }).changes;
+          const prevChanges = (item.raw as { changes?: unknown } | undefined)?.changes;
+          if (
+            (!Array.isArray(incomingChanges) || incomingChanges.length === 0) &&
+            Array.isArray(prevChanges) &&
+            prevChanges.length > 0
+          ) {
+            nextRaw = { ...nextRaw, changes: prevChanges };
+          }
+        }
+        item.raw = nextRaw;
+        seedAccumulators(item, nextRaw, this.truncatedItems);
       }
     }
 
@@ -266,18 +403,32 @@ class AppStore {
     return item;
   }
 
+  private clearActiveThread(): void {
+    this.threadId = null;
+    this.resetTranscript();
+    this.setUsageInternal(null);
+    // Switching or detaching abandons the old turn: its completion event is
+    // discarded by the transcript-scoped guard below, so the running state
+    // must be cleared here or the composer stays locked forever.
+    this.turnStatus = "idle";
+    this.activeTurnId = null;
+    this.turnStartedAt = null;
+    if (this.quotaExhausted) {
+      this.quotaExhausted = false;
+      this.rateLimitResetAt = null;
+    }
+    this.model = null;
+    this.effort = null;
+    this.permissionProfile = null;
+    if (this.connection === "ready") {
+      this.errorText = "";
+    }
+  }
+
   attachThread(thread: any, cwd: string, meta?: ThreadMeta): void {
     if (typeof thread?.id === "string") {
       if (this.threadId !== thread.id) {
-        this.resetTranscript();
-        this.setUsageInternal(null);
-        // Switching threads abandons the old turn: its completion event is
-        // discarded by the transcript-scoped guard below, so the running state
-        // must be cleared here or the composer stays locked forever.
-        this.turnStatus = "idle";
-        this.activeTurnId = null;
-        this.turnStartedAt = null;
-        this.quotaExhausted = false;
+        this.clearActiveThread();
       }
       this.threadId = thread.id;
       this.upsertThread(thread);
@@ -353,12 +504,26 @@ class AppStore {
   }
 
   removeThread(id: string): void {
+    const wasActive = this.threadId === id;
+    if (wasActive) {
+      this.clearActiveThread();
+    }
     this.threads = this.threads.filter((thread) => thread.id !== id);
+    this.pruneThreadRequests(id);
+    this.pruneFileChanges(id);
     this.bump();
+    for (const listener of [...this.threadRemovedListeners]) {
+      listener(id, wasActive);
+    }
   }
 
   setModels(models: Model[]): void {
     this.models = Array.isArray(models) ? models : [];
+    this.bump();
+  }
+
+  setRouterModels(models: RouterModel[]): void {
+    this.routerModels = Array.isArray(models) ? models : [];
     this.bump();
   }
 
@@ -460,10 +625,14 @@ class AppStore {
     this.errorText = message;
     this.turnStatus = "idle";
     this.activeTurnId = null;
+    this.turnStartedAt = null;
+    this.quotaExhausted = false;
+    this.rateLimitResetAt = null;
     this.threadsLoading = false;
     // A dead engine can never receive an answer; never leave a modal that
     // looks actionable.
     this.serverRequests = [];
+    this.fileChangesByItem.clear();
     this.bump();
   }
 
@@ -472,7 +641,11 @@ class AppStore {
     this.errorText = "";
     this.turnStatus = "idle";
     this.activeTurnId = null;
+    this.turnStartedAt = null;
+    this.quotaExhausted = false;
+    this.rateLimitResetAt = null;
     this.serverRequests = [];
+    this.fileChangesByItem.clear();
     this.bump();
   }
 
@@ -486,8 +659,16 @@ class AppStore {
     this.bump();
   }
 
+  dismissQuota(): void {
+    this.quotaExhausted = false;
+    this.errorText = "";
+    this.bump();
+  }
+
   resolveServerRequest(id: number | string): void {
-    this.serverRequests = this.serverRequests.filter((req) => req.id !== id);
+    this.serverRequests = this.serverRequests.filter(
+      (req) => !(typeof req.id === typeof id && req.id === id),
+    );
     this.bump();
   }
 
@@ -497,17 +678,35 @@ class AppStore {
       this.errorText = "Engine process exited.";
       this.turnStatus = "idle";
       this.activeTurnId = null;
+      this.turnStartedAt = null;
+      this.quotaExhausted = false;
+      this.rateLimitResetAt = null;
+      this.threadsLoading = false;
       this.serverRequests = [];
+      this.fileChangesByItem.clear();
       this.bump();
       return;
     }
 
     // Server-initiated request: must be answered by a person.
     if (msg.method && msg.id !== undefined) {
-      if (!this.serverRequests.some((req) => req.id === msg.id)) {
+      const reqId = msg.id;
+      const reqParams: any = msg.params ?? {};
+      const rawThreadId =
+        typeof reqParams?.threadId === "string" && reqParams.threadId
+          ? reqParams.threadId
+          : typeof reqParams?.conversationId === "string" && reqParams.conversationId
+            ? reqParams.conversationId
+            : null;
+      const reqThreadId =
+        rawThreadId ??
+        (!GLOBAL_REQUEST_METHODS.has(msg.method) && this.turnStatus === "inProgress"
+          ? this.threadId
+          : null);
+      if (!this.serverRequests.some((req) => typeof req.id === typeof reqId && req.id === reqId)) {
         this.serverRequests = [
           ...this.serverRequests,
-          { id: msg.id, method: msg.method, params: msg.params ?? {} },
+          { id: reqId, method: msg.method, params: reqParams, threadId: reqThreadId },
         ];
         this.bump();
       }
@@ -518,33 +717,155 @@ class AppStore {
 
     const params: any = msg.params ?? {};
     const method = msg.method;
+
+    // Global request/rate-limit notifications apply regardless of active thread.
+    if (method === "serverRequest/resolved") {
+      const reqId = params.requestId;
+      if (typeof reqId === "string" || typeof reqId === "number") {
+        const prevLength = this.serverRequests.length;
+        this.serverRequests = this.serverRequests.filter(
+          (req) => !(typeof req.id === typeof reqId && req.id === reqId),
+        );
+        if (this.serverRequests.length !== prevLength) {
+          this.bump();
+        }
+      }
+      return;
+    }
+
+    if (method === "account/rateLimits/updated") {
+      const rl = params.rateLimits;
+      if (rl && typeof rl === "object") {
+        const windows: Array<{ window: any; exhausted: boolean }> = [];
+        if (rl.primary && typeof rl.primary === "object") {
+          windows.push({
+            window: rl.primary,
+            exhausted: typeof rl.primary.usedPercent === "number" && rl.primary.usedPercent >= 100,
+          });
+        }
+        if (rl.secondary && typeof rl.secondary === "object") {
+          windows.push({
+            window: rl.secondary,
+            exhausted:
+              typeof rl.secondary.usedPercent === "number" && rl.secondary.usedPercent >= 100,
+          });
+        }
+        if (rl.individualLimit && typeof rl.individualLimit === "object") {
+          windows.push({
+            window: rl.individualLimit,
+            exhausted:
+              typeof rl.individualLimit.remainingPercent === "number" &&
+              rl.individualLimit.remainingPercent <= 0,
+          });
+        }
+        if (windows.length > 0) {
+          const validReset = (w: any): number | null => {
+            const r = w?.resetsAt;
+            return typeof r === "number" && Number.isFinite(r) && r > 0 ? r : null;
+          };
+          let nextReset: number | null = null;
+          for (const entry of windows) {
+            if (entry.exhausted) {
+              const r = validReset(entry.window);
+              if (r !== null) {
+                nextReset = r;
+                break;
+              }
+            }
+          }
+          if (nextReset === null) {
+            for (const entry of windows) {
+              const r = validReset(entry.window);
+              if (r !== null) {
+                nextReset = r;
+                break;
+              }
+            }
+          }
+          if (this.rateLimitResetAt !== nextReset) {
+            this.rateLimitResetAt = nextReset;
+            this.bump();
+          }
+        }
+      }
+      return;
+    }
+
     // Item, turn, usage and settings events belong to exactly one thread. A
     // turn still running in another thread must never append to the open
     // transcript (the authoritative copy is refetched on resume).
-    const eventThreadId = typeof params.threadId === "string" ? params.threadId : null;
+    const eventThreadId =
+      typeof params.threadId === "string" && params.threadId ? params.threadId : null;
     const foreignThread =
-      eventThreadId !== null && this.threadId !== null && eventThreadId !== this.threadId;
+      eventThreadId !== null && eventThreadId !== this.threadId;
     const transcriptScoped =
       method.startsWith("item/") ||
       method.startsWith("turn/") ||
       method === "error" ||
       method === "thread/tokenUsage/updated" ||
       method === "thread/settings/updated";
-    if (foreignThread && transcriptScoped) return;
+
+    if (method === "item/fileChange/patchUpdated") {
+      const itemId = typeof params.itemId === "string" ? params.itemId : "";
+      const existing = !foreignThread && itemId ? this.byId.get(itemId) : undefined;
+      if (existing?.completed) return;
+      const recorded =
+        itemId && Array.isArray(params.changes)
+          ? this.recordFileChanges(eventThreadId ?? this.threadId, itemId, params.changes)
+          : false;
+      if (foreignThread) {
+        if (recorded) this.bump();
+        return;
+      }
+    }
+
+    if (
+      (method === "item/started" || method === "item/completed") &&
+      params.item?.type === "fileChange" &&
+      Array.isArray(params.item?.changes) &&
+      params.item.changes.length > 0
+    ) {
+      const itemId = typeof params.item.id === "string" ? params.item.id : "";
+      const existing = !foreignThread && itemId ? this.byId.get(itemId) : undefined;
+      if (!(method === "item/started" && existing?.completed)) {
+        const recorded = this.recordFileChanges(
+          eventThreadId ?? this.threadId,
+          params.item.id,
+          params.item.changes,
+        );
+        if (foreignThread) {
+          if (recorded) this.bump();
+          return;
+        }
+      }
+    }
+
+    if (foreignThread && transcriptScoped) {
+      if ((method === "turn/completed" || method === "turn/started") && eventThreadId !== null) {
+        const prunedRequests = this.pruneThreadRequests(eventThreadId);
+        const prunedPatches = this.pruneFileChanges(eventThreadId);
+        const staleChanged = method === "turn/completed" && !this.threadsStale;
+        if (method === "turn/completed") this.threadsStale = true;
+        if (prunedRequests || prunedPatches || staleChanged) this.bump();
+      }
+      return;
+    }
 
     switch (method) {
       case "thread/started": {
         const thread = params.thread;
         const threadId = thread?.id;
         if (typeof threadId === "string") {
-          // Sub-agent threads are not sidebar entries.
-          if (thread?.parentThreadId === null || thread?.parentThreadId === undefined) {
+          const isTopLevel =
+            thread?.parentThreadId === null || thread?.parentThreadId === undefined;
+          // Sub-agent threads are not sidebar entries and must never claim the view.
+          if (isTopLevel) {
             this.upsertThread(thread);
-          }
-          // Only the open thread (or the very first one) may claim the view.
-          if (this.threadId === null || this.threadId === threadId) {
-            if (this.threadId !== threadId) this.resetTranscript();
-            this.threadId = threadId;
+            // Only the open thread (or the very first one) may claim the view.
+            if (this.threadId === null || this.threadId === threadId) {
+              if (this.threadId !== threadId) this.resetTranscript();
+              this.threadId = threadId;
+            }
           }
         }
         break;
@@ -554,6 +875,12 @@ class AppStore {
         this.errorText = "";
         // A turn that the engine accepted proves the quota block is gone.
         this.quotaExhausted = false;
+        this.rateLimitResetAt = null;
+        const targetThreadId = eventThreadId ?? this.threadId;
+        if (targetThreadId !== null) {
+          this.pruneThreadRequests(targetThreadId);
+          this.pruneFileChanges(targetThreadId);
+        }
         const turnId = params.turn?.id;
         if (typeof turnId === "string") this.activeTurnId = turnId;
         this.turnStartedAt = Date.now();
@@ -578,8 +905,13 @@ class AppStore {
         }
         this.activeTurnId = null;
         this.turnStartedAt = null;
-        // The engine can no longer accept an answer to a request from this turn.
-        this.serverRequests = [];
+        // Clear pending requests belonging to the thread that just finished,
+        // leaving requests from other threads and global requests intact.
+        const targetThreadId = eventThreadId ?? this.threadId;
+        if (targetThreadId !== null) {
+          this.pruneThreadRequests(targetThreadId);
+        }
+        this.pruneFileChanges(targetThreadId);
         // A failed turn carries its reason on the turn payload; surface it or
         // the transcript silently stops with no explanation.
         const turn = params.turn;
@@ -627,56 +959,140 @@ class AppStore {
       case "item/completed":
         this.upsert(params.item?.id, params.item?.type, params.item, true, params.turnId);
         break;
+      case "item/fileChange/patchUpdated": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        if (!itemId || !Array.isArray(params.changes)) return;
+        const existing = this.byId.get(itemId);
+        if (existing?.completed) return;
+        const hasValidChanges = params.changes.some(
+          (entry: unknown) => entry !== null && typeof entry === "object",
+        );
+        if (!hasValidChanges) return;
+        const item = this.upsert(itemId, "fileChange", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        item.raw = {
+          ...(item.raw ?? { id: item.id, type: "fileChange", status: "inProgress" }),
+          changes: params.changes,
+        };
+        break;
+      }
       case "item/agentMessage/delta": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (!delta) break;
-        const item = this.upsert(params.itemId, "agentMessage", undefined, undefined, params.turnId);
-        if (item && !item.completed) {
-          item.agentText += delta;
-          // Replace, never mutate: memoised item components compare `raw` by
-          // reference to tell whether anything changed.
-          if (item.raw) item.raw = { ...item.raw, text: item.agentText };
+        if (!itemId || !delta) return;
+        const existing = this.byId.get(itemId);
+        if (existing && (existing.completed || this.truncatedItems.has(itemId))) return;
+        const turnChanged =
+          existing &&
+          typeof params.turnId === "string" &&
+          params.turnId.length > 0 &&
+          existing.turnId !== params.turnId;
+        const item = this.upsert(itemId, "agentMessage", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        const { text: nextText, truncated } = appendBounded(item.agentText, delta);
+        if (truncated) this.truncatedItems.add(item.id);
+        if (nextText === item.agentText) {
+          if (!existing || turnChanged) break;
+          return;
         }
+        item.agentText = nextText;
+        // Replace, never mutate: memoised item components compare `raw` by
+        // reference to tell whether anything changed.
+        if (item.raw) item.raw = { ...item.raw, text: item.agentText };
         break;
       }
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (!delta) break;
-        const item = this.upsert(params.itemId, "reasoning", undefined, undefined, params.turnId);
-        if (item && !item.completed) {
-          item.reasoningText += delta;
-          if (item.raw) {
-            item.raw = { ...item.raw, summary: [item.reasoningText], content: [] };
-          }
+        if (!itemId || !delta) return;
+        const existing = this.byId.get(itemId);
+        if (existing && (existing.completed || this.truncatedItems.has(itemId))) return;
+        const turnChanged =
+          existing &&
+          typeof params.turnId === "string" &&
+          params.turnId.length > 0 &&
+          existing.turnId !== params.turnId;
+        const item = this.upsert(itemId, "reasoning", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        const { text: nextText, truncated } = appendBounded(item.reasoningText, delta);
+        if (truncated) this.truncatedItems.add(item.id);
+        if (nextText === item.reasoningText) {
+          if (!existing || turnChanged) break;
+          return;
+        }
+        item.reasoningText = nextText;
+        if (item.raw) {
+          item.raw = { ...item.raw, summary: [item.reasoningText], content: [] };
         }
         break;
       }
       case "item/plan/delta": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (!delta) break;
-        const item = this.upsert(params.itemId, "plan", undefined, undefined, params.turnId);
-        if (item && !item.completed) {
-          item.planText += delta;
-          if (item.raw) item.raw = { ...item.raw, text: item.planText };
+        if (!itemId || !delta) return;
+        const existing = this.byId.get(itemId);
+        if (existing && (existing.completed || this.truncatedItems.has(itemId))) return;
+        const turnChanged =
+          existing &&
+          typeof params.turnId === "string" &&
+          params.turnId.length > 0 &&
+          existing.turnId !== params.turnId;
+        const item = this.upsert(itemId, "plan", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        const { text: nextText, truncated } = appendBounded(item.planText, delta);
+        if (truncated) this.truncatedItems.add(item.id);
+        if (nextText === item.planText) {
+          if (!existing || turnChanged) break;
+          return;
         }
+        item.planText = nextText;
+        if (item.raw) item.raw = { ...item.raw, text: item.planText };
         break;
       }
       case "item/commandExecution/outputDelta": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (!delta) break;
-        const item = this.upsert(params.itemId, "commandExecution", undefined, undefined, params.turnId);
-        if (item && !item.completed) {
-          item.outputText += delta;
-          if (item.raw) item.raw = { ...item.raw, aggregatedOutput: item.outputText };
+        if (!itemId || !delta) return;
+        const existing = this.byId.get(itemId);
+        if (existing && (existing.completed || this.truncatedItems.has(itemId))) return;
+        const turnChanged =
+          existing &&
+          typeof params.turnId === "string" &&
+          params.turnId.length > 0 &&
+          existing.turnId !== params.turnId;
+        const item = this.upsert(itemId, "commandExecution", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        const { text: nextText, truncated } = appendBounded(item.outputText, delta);
+        if (truncated) this.truncatedItems.add(item.id);
+        if (nextText === item.outputText) {
+          if (!existing || turnChanged) break;
+          return;
         }
+        item.outputText = nextText;
+        if (item.raw) item.raw = { ...item.raw, aggregatedOutput: item.outputText };
         break;
       }
       case "item/fileChange/outputDelta": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const delta = typeof params.delta === "string" ? params.delta : "";
-        if (!delta) break;
-        const item = this.upsert(params.itemId, "fileChange", undefined, undefined, params.turnId);
-        if (item && !item.completed) item.outputText += delta;
+        if (!itemId || !delta) return;
+        const existing = this.byId.get(itemId);
+        if (existing && (existing.completed || this.truncatedItems.has(itemId))) return;
+        const turnChanged =
+          existing &&
+          typeof params.turnId === "string" &&
+          params.turnId.length > 0 &&
+          existing.turnId !== params.turnId;
+        const item = this.upsert(itemId, "fileChange", undefined, undefined, params.turnId);
+        if (!item || item.completed) return;
+        const { text: nextText, truncated } = appendBounded(item.outputText, delta);
+        if (truncated) this.truncatedItems.add(item.id);
+        if (nextText === item.outputText) {
+          if (!existing || turnChanged) break;
+          return;
+        }
+        item.outputText = nextText;
         break;
       }
       case "thread/name/updated": {
@@ -689,9 +1105,10 @@ class AppStore {
       }
       case "thread/archived":
       case "thread/deleted": {
-        const threadId = params.threadId;
-        if (typeof threadId === "string") this.removeThread(threadId);
-        break;
+        const threadId =
+          typeof params.threadId === "string" && params.threadId ? params.threadId : null;
+        if (threadId) this.removeThread(threadId);
+        return;
       }
       case "thread/unarchived": {
         // The sidebar filters archived threads out, so an unarchived thread

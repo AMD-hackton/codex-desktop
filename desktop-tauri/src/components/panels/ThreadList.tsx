@@ -162,6 +162,7 @@ export function ThreadList({
   const [menu, setMenu] = useState<RowMenu | null>(null);
   const [focusRowId, setFocusRowId] = useState<string | null>(null);
   const [wsAnchor, setWsAnchor] = useState<WorkspaceMenuAnchor | null>(null);
+  const [wsTrigger, setWsTrigger] = useState<HTMLElement | null>(null);
   const [sortOpen, setSortOpen] = useState(false);
   // Chat order: newest first by default, oldest first when the user asked.
   const [oldestFirst, setOldestFirst] = useState(loadSortOldestFirst);
@@ -172,6 +173,8 @@ export function ThreadList({
   );
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchButtonRef = useRef<HTMLButtonElement | null>(null);
+  const searchReturnRef = useRef<HTMLButtonElement | null>(null);
   const headerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -264,7 +267,10 @@ export function ThreadList({
         const activeA = sameWorkspace(a.path, activeWorkspace) ? 1 : 0;
         const activeB = sameWorkspace(b.path, activeWorkspace) ? 1 : 0;
         if (activeA !== activeB) return activeB - activeA;
-        const delta = dir * (newestOf(b) - newestOf(a));
+        const timeA = newestOf(a);
+        const timeB = newestOf(b);
+        if ((timeA === 0) !== (timeB === 0)) return timeA === 0 ? 1 : -1;
+        const delta = dir * (timeB - timeA);
         return delta !== 0 ? delta : a.label.localeCompare(b.label);
       });
     }
@@ -272,7 +278,10 @@ export function ThreadList({
       const activeA = activeProjectKey && a.key === activeProjectKey ? 1 : 0;
       const activeB = activeProjectKey && b.key === activeProjectKey ? 1 : 0;
       if (activeA !== activeB) return activeB - activeA;
-      const delta = dir * (newest(b) - newest(a));
+      const timeA = newest(a);
+      const timeB = newest(b);
+      if ((timeA === 0) !== (timeB === 0)) return timeA === 0 ? 1 : -1;
+      const delta = dir * (timeB - timeA);
       return delta !== 0 ? delta : a.label.localeCompare(b.label);
     });
     return list;
@@ -305,9 +314,11 @@ export function ThreadList({
   const visible = useMemo(
     () =>
       projectsShown.flatMap((project) =>
-        project.workspaces.flatMap((workspace) => workspace.threads),
+        !needle && collapsed.has(project.key)
+          ? []
+          : project.workspaces.flatMap((workspace) => workspace.threads),
       ),
-    [projectsShown],
+    [projectsShown, needle, collapsed],
   );
 
   const toggleProject = (key: string) => {
@@ -333,6 +344,14 @@ export function ThreadList({
     if (!menu) return;
     if (!threads.some((thread) => thread.id === menu.threadId)) setMenu(null);
   }, [menu, threads]);
+
+  useEffect(() => {
+    if (!renamingId) return;
+    if (!threads.some((thread) => thread.id === renamingId)) {
+      setRenamingId(null);
+      setDraftName("");
+    }
+  }, [renamingId, threads]);
 
   useEffect(() => {
     if (!menu) return;
@@ -361,16 +380,20 @@ export function ThreadList({
       setMenu(null);
       triggerRef.current?.focus();
     };
-    const handleViewportChange = () => setMenu(null);
+    const handleResize = () => setMenu(null);
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      setMenu(null);
+    };
     document.addEventListener("pointerdown", handlePointerDown, true);
     document.addEventListener("keydown", handleEscape, true);
-    window.addEventListener("resize", handleViewportChange);
-    window.addEventListener("scroll", handleViewportChange, true);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true);
       document.removeEventListener("keydown", handleEscape, true);
-      window.removeEventListener("resize", handleViewportChange);
-      window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [menu]);
 
@@ -378,19 +401,46 @@ export function ThreadList({
     if (searchOpen) searchInputRef.current?.focus();
   }, [searchOpen]);
 
+  const closeSort = (restoreFocus: boolean) => {
+    setSortOpen(false);
+    if (restoreFocus) headerRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!sortOpen) return;
+    const node = sortRef.current;
+    const target =
+      node?.querySelector<HTMLElement>('[aria-checked="true"]') ??
+      node?.querySelector<HTMLElement>('[role="menuitem"], [role="menuitemradio"]');
+    target?.focus();
+  }, [sortOpen]);
+
   // The sort menu hangs off the header, so a pointer anywhere else closes it.
   useEffect(() => {
     if (!sortOpen) return undefined;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
+      if (headerRef.current?.contains(target)) return;
       if (sortRef.current?.contains(target)) return;
+      const focusInsideSort = sortRef.current?.contains(document.activeElement) ?? false;
       setSortOpen(false);
+      // The browser focuses the clicked control after pointerdown; only step in
+      // when the click landed on something that cannot hold focus while focus was
+      // inside the menu, so a user is not dropped on <body>.
+      const element = target instanceof Element ? target : target.parentElement;
+      if (
+        focusInsideSort &&
+        !element?.closest("button, a[href], input, select, textarea, [tabindex]")
+      ) {
+        headerRef.current?.focus();
+      }
     };
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      setSortOpen(false);
+      event.stopPropagation();
+      closeSort(true);
     };
     document.addEventListener("pointerdown", handlePointerDown, true);
     document.addEventListener("keydown", handleEscape, true);
@@ -401,9 +451,39 @@ export function ThreadList({
   }, [sortOpen]);
 
   const chooseSort = (oldest: boolean) => {
-    setSortOpen(false);
+    closeSort(true);
     setOldestFirst(oldest);
     saveSortOldestFirst(oldest);
+  };
+
+  const handleSortKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      closeSort(true);
+      return;
+    }
+
+    const items = Array.from(
+      sortRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemradio"]') ??
+        [],
+    );
+    if (items.length === 0) return;
+    const current = items.findIndex((item) => item === document.activeElement);
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (current < 0) {
+        items[event.key === "ArrowUp" ? items.length - 1 : 0]?.focus();
+        return;
+      }
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + delta + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
   };
 
   useEffect(() => {
@@ -440,6 +520,7 @@ export function ThreadList({
     const actionCount = (canRename ? 1 : 0) + (canArchive ? 1 : 0) + (canDelete ? 1 : 0);
     if (actionCount === 0) return;
     setWsAnchor(null);
+    setSortOpen(false);
     triggerRef.current = trigger;
     const rect = trigger.getBoundingClientRect();
     const height =
@@ -499,11 +580,9 @@ export function ThreadList({
     }
   };
 
-  const toggleSearch = () => {
+  const openSearch = () => {
     if (searchOpen) {
-      setSearchOpen(false);
-      setQuery("");
-      headerRef.current?.focus();
+      searchInputRef.current?.focus();
       return;
     }
     setSearchOpen(true);
@@ -520,7 +599,9 @@ export function ThreadList({
     const trigger = event.currentTarget;
     const rect = trigger.getBoundingClientRect();
     wsReturnRef.current = trigger;
+    setWsTrigger(trigger);
     setMenu(null); // one popover at a time
+    setSortOpen(false);
     setWsAnchor({
       top: rect.bottom + 4,
       // Flipping above needs the trigger's top edge, not its bottom.
@@ -536,12 +617,12 @@ export function ThreadList({
   };
 
   const pickWorkspace = (path: string) => {
-    setWsAnchor(null);
+    closeWorkspaceMenu(true);
     onActivateWorkspace?.(path);
   };
 
   const browseWorkspace = () => {
-    setWsAnchor(null);
+    closeWorkspaceMenu(true);
     onBrowseWorkspace?.();
   };
 
@@ -555,7 +636,7 @@ export function ThreadList({
           aria-haspopup="menu"
           aria-expanded={wsAnchor !== null}
           aria-controls={wsAnchor ? "thread-list-workspace-menu" : undefined}
-          aria-label={activeWorkspace ? `Workspace: ${activeWorkspace}` : "Workspace"}
+          aria-label={activeWorkspace ? `Projects (${activeWorkspace})` : "Projects"}
           title={
             canOpenWorkspaceMenu
               ? activeWorkspace || "Choose the project new chats start in"
@@ -563,43 +644,70 @@ export function ThreadList({
           }
           disabled={!canOpenWorkspaceMenu}
         >
-          <span className="thread-list-workspace-name">Projects</span>
-          <Icon name="chevron-down" size={14} />
+          <span className="thread-list-workspace-name">Codex</span>
+          <Icon name="chevron-down" size={13} />
         </button>
         <div className="thread-list-header-actions">
           <button
             type="button"
             className="thread-list-icon-button"
             ref={headerRef}
-            onClick={() => setSortOpen((open) => !open)}
+            onClick={() => {
+              if (sortOpen) {
+                setSortOpen(false);
+                return;
+              }
+              setMenu(null);
+              setWsAnchor(null);
+              setSortOpen(true);
+            }}
             aria-haspopup="menu"
             aria-expanded={sortOpen}
             aria-label="Sort chats"
             title="Sort chats"
           >
-            <Icon name="sliders" size={16} />
+            <Icon name="filter" size={16} />
           </button>
           <button
             type="button"
             className="thread-list-icon-button"
-            onClick={onNewProject}
-            disabled={!onNewProject}
-            aria-label="New project"
-            title="New project"
+            ref={searchButtonRef}
+            onClick={() => {
+              if (searchOpen) {
+                setQuery("");
+                setSearchOpen(false);
+                return;
+              }
+              setMenu(null);
+              setWsAnchor(null);
+              setSortOpen(false);
+              searchReturnRef.current = searchButtonRef.current;
+              openSearch();
+            }}
+            aria-pressed={searchOpen}
+            aria-label="Search chats"
+            title="Search chats"
           >
-            <Icon name="plus" size={16} />
+            <Icon name="search" size={16} />
           </button>
         </div>
 
         {sortOpen && (
-          <div ref={sortRef} className="thread-list-sort" role="menu" aria-label="Sort chats">
+          <div
+            ref={sortRef}
+            className="thread-list-sort"
+            role="menu"
+            aria-label="Sort chats"
+            onKeyDown={handleSortKeyDown}
+          >
             <button
               type="button"
               role="menuitem"
               className="thread-list-menu-item"
               onClick={() => {
-                setSortOpen(false);
-                toggleSearch();
+                closeSort(false);
+                searchReturnRef.current = headerRef.current;
+                openSearch();
               }}
             >
               Search chats…
@@ -641,7 +749,7 @@ export function ThreadList({
               event.preventDefault();
               setQuery("");
               setSearchOpen(false);
-              headerRef.current?.focus();
+              (searchReturnRef.current ?? headerRef.current)?.focus();
             }}
           />
           {query.length > 0 && (
@@ -677,6 +785,20 @@ export function ThreadList({
         </button>
       </div>
 
+      <div className="thread-list-section-head">
+        <span className="thread-list-section-label">Projects</span>
+        <button
+          type="button"
+          className="thread-list-icon-button thread-list-section-add"
+          onClick={onNewProject}
+          disabled={!onNewProject}
+          aria-label="New project"
+          title="New project"
+        >
+          <Icon name="plus" size={14} />
+        </button>
+      </div>
+
       <div className="thread-list-scroll">
         {loading && (
           <div className="thread-list-empty" role="status">
@@ -707,12 +829,23 @@ export function ThreadList({
               // straight under the project row, whose `+` starts a chat there.
               const soleWorkspace =
                 project.workspaces.length === 1 ? project.workspaces[0] : undefined;
+              const soleProjectActive =
+                soleWorkspace !== undefined &&
+                sameWorkspace(soleWorkspace.path, activeWorkspace) &&
+                !soleWorkspace.threads.some((thread) => thread.id === activeThreadId);
               const projectTitle =
                 (soleWorkspace?.path || project.path) || "Threads without a workspace";
 
               return (
                 <li key={project.key || "no-project"} className="thread-list-project">
-                  <div className="thread-list-project-row">
+                  <div
+                    className={[
+                      "thread-list-project-row",
+                      soleProjectActive ? "is-active" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                  >
                     <button
                       type="button"
                       className="thread-list-project-button"
@@ -720,10 +853,7 @@ export function ThreadList({
                       aria-expanded={!projectCollapsed}
                       title={projectTitle}
                     >
-                      <Icon
-                        name={projectCollapsed ? "chevron-right" : "chevron-down"}
-                        size={13}
-                      />
+                      <Icon name="folder" size={15} />
                       <span className="thread-list-project-name">{project.label}</span>
                     </button>
                     {soleWorkspace?.path && onNewChatIn && (
@@ -740,7 +870,13 @@ export function ThreadList({
                   </div>
 
                   {!projectCollapsed && (
-                    <ul className="thread-list-workspaces">
+                    <ul
+                      className={
+                        soleWorkspace
+                          ? "thread-list-workspaces is-sole"
+                          : "thread-list-workspaces"
+                      }
+                    >
                       {project.workspaces.map((workspace) => {
                         const workspaceActive = sameWorkspace(
                           workspace.path,
@@ -947,7 +1083,7 @@ export function ThreadList({
       {wsAnchor && (
         <WorkspaceMenu
           anchor={wsAnchor}
-          trigger={wsReturnRef.current}
+          trigger={wsTrigger}
           workspaces={workspaces}
           activePath={activeWorkspace}
           onPick={pickWorkspace}

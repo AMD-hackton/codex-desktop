@@ -9,6 +9,7 @@ import { reasoningEffortsFor } from "../lib/api/models";
 import type { EngineInfo } from "../store/appStore";
 import { Icon } from "./icons";
 import { ModelPicker } from "./panels/ModelPicker";
+import { AccountPanel } from "./panels/AccountPanel";
 import { PermissionPicker } from "./panels/PermissionPicker";
 import { SettingsTabs } from "./panels/SettingsTabs";
 import type { SettingsTabKey } from "./panels/SettingsTabs";
@@ -31,6 +32,7 @@ export type SettingsDialogProps = {
   provider: EngineProvider | null;
   /** Tab to reveal on open (Help -> About asks for the About panel). */
   initialTab?: SettingsTabKey;
+  tabRequestKey?: number;
 };
 
 function formatValue(value: unknown): string {
@@ -77,6 +79,7 @@ export function SettingsDialog({
   onSelectPermission,
   provider,
   initialTab,
+  tabRequestKey,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [config, setConfig] = useState<ConfigReadResponse | null>(null);
@@ -155,6 +158,7 @@ export function SettingsDialog({
         <div className="settings-body">
           <SettingsTabs
             defaultTab={initialTab}
+            tabRequestKey={tabRequestKey}
             general={
               <div className="settings-section">
                 <h3 className="settings-section-title">Workspace</h3>
@@ -190,9 +194,9 @@ export function SettingsDialog({
                   <>
                     <p className="muted">
                       This build runs against the external provider{" "}
-                      <code>{provider.name || provider.id}</code>. Model and
-                      reasoning effort are pinned at launch, so the OpenAI
-                      catalogue is not offered here.
+                      <code>{provider.name || provider.id}</code>. Pick the
+                      model in the composer; the list comes from the router
+                      itself, not the OpenAI catalogue.
                     </p>
                     <dl className="settings-grid">
                       <Field label="Model">
@@ -257,6 +261,7 @@ export function SettingsDialog({
                 </ul>
               </div>
             }
+            account={<AccountPanel open={open} />}
             config={
               <div className="settings-section">
                 <h3 className="settings-section-title">Effective configuration</h3>

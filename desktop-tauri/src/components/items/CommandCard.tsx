@@ -1,4 +1,6 @@
+import { useMemo } from "react";
 import type { ReactElement, ReactNode } from "react";
+import { stripAnsi } from "../../lib/format/ansi";
 import { formatDurationAlways } from "../../lib/format/duration";
 import { shortenPath } from "../../lib/format/paths";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
@@ -14,6 +16,7 @@ const CWD_DISPLAY_CHARS = 64;
 
 function safeString(value: unknown): string {
   if (typeof value === "string") return value;
+  if (typeof value === "object" && value !== null) return "";
   try {
     return String(value);
   } catch {
@@ -99,8 +102,14 @@ function truncateOutput(output: string): { text: string; truncated: boolean } {
 export function CommandCard({ item }: { item: CommandExecutionItem }): ReactElement {
   const command = commandText(item.command);
   const cwd = typeof item.cwd === "string" ? item.cwd : "";
-  const output = outputText(item.aggregatedOutput);
-  const { text: visibleOutput, truncated } = truncateOutput(output);
+  const output = useMemo(
+    () => stripAnsi(outputText(item.aggregatedOutput)),
+    [item.aggregatedOutput],
+  );
+  const { text: visibleOutput, truncated } = useMemo(
+    () => truncateOutput(output),
+    [output],
+  );
 
   const detail: ReactNode =
     output.length > 0 ? (

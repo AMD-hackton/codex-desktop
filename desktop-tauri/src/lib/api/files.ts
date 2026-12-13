@@ -20,8 +20,16 @@ export function readFile(params: FsReadFileParams): Promise<FsReadFileResponse> 
  * Hands a workspace file to the OS default handler. Used by the split-view
  * file browser, which lists real files but has no editor of its own.
  */
-export function openPath(path: string): Promise<void> {
-  return invoke("open_path", { path });
+export function openPath(path: string, root?: string | null): Promise<void> {
+  const args: Record<string, unknown> = { path };
+  if (typeof root === "string") {
+    const trimmed = root.trim();
+    if (!trimmed) {
+      return Promise.reject(new Error("workspace root cannot be empty"));
+    }
+    args.root = trimmed;
+  }
+  return invoke("open_path", args);
 }
 
 /**

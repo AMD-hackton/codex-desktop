@@ -1,6 +1,8 @@
 import { rpcRequest } from "../rpc";
 import type { ThreadArchiveParams } from "../protocol/v2/ThreadArchiveParams";
 import type { ThreadArchiveResponse } from "../protocol/v2/ThreadArchiveResponse";
+import type { ThreadCompactStartParams } from "../protocol/v2/ThreadCompactStartParams";
+import type { ThreadCompactStartResponse } from "../protocol/v2/ThreadCompactStartResponse";
 import type { ThreadDeleteParams } from "../protocol/v2/ThreadDeleteParams";
 import type { ThreadDeleteResponse } from "../protocol/v2/ThreadDeleteResponse";
 import type { ThreadListParams } from "../protocol/v2/ThreadListParams";
@@ -77,4 +79,9 @@ export function listItems(
   params: ThreadTurnsItemsListParams,
 ): Promise<ThreadTurnsItemsListResponse> {
   return rpcRequest<ThreadTurnsItemsListResponse>("thread/turns/items/list", params);
+}
+
+/** Ask the engine to compact the thread's context (`thread/compact/start`). */
+export function compactThread(params: ThreadCompactStartParams): Promise<ThreadCompactStartResponse> {
+  return rpcRequest<ThreadCompactStartResponse>("thread/compact/start", params);
 }

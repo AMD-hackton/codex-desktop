@@ -24,6 +24,16 @@
   background: var(--danger);
 }
 
+.top-bar__dot--quiet {
+  width: 6px;
+  height: 6px;
+  opacity: 0.45;
+}
+
+.top-bar__dot--quiet[data-connected="false"] {
+  opacity: 1;
+}
+
 .top-bar__title {
   margin: 0;
   min-width: 0;
@@ -114,8 +124,12 @@
   padding: 4px;
   background: var(--bg-overlay);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   box-shadow: var(--shadow-menu);
+}
+
+.top-bar__menu:focus {
+  outline: none;
 }
 
 .top-bar__menu-item {
@@ -138,6 +152,11 @@
 .top-bar__menu-item:focus-visible {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.top-bar__menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .top-bar__menu-item:disabled {

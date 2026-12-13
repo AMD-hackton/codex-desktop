@@ -1,0 +1,1696 @@
+#!/usr/bin/env python3
+"""Control CLI and Playwright/Tauri IPC bridge for verifying Codex Desktop."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import router_bridge  # noqa: E402  (Python twin of the router/provider Tauri commands)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+DESKTOP_DIR = REPO_ROOT / "desktop-tauri"
+DEFAULT_CODEX_BIN = Path(__file__).resolve().parent / "fake-codex-server.py"
+CHROME_PATH = "/usr/bin/google-chrome"
+BLOCKED_OPEN_EXTENSIONS = frozenset({
+    "app", "appimage", "applescript", "application", "appx", "appxbundle", "bash", "bat", "chm",
+    "cmd", "com", "command", "cpl", "csh", "desktop", "diagcab", "dmg", "exe", "gadget", "hta",
+    "img", "inetloc", "inf", "iso", "jar", "js", "jse", "ksh", "library-ms", "lnk", "mpkg", "msc",
+    "msi", "msix", "msixbundle", "msp", "pif", "pkg", "ps1", "psd1", "psm1", "py", "pyw", "reg",
+    "scf", "scpt", "scptd", "scr", "searchconnector-ms", "settingcontent-ms", "sh", "terminal",
+    "tool", "url", "vbe", "vbs", "vhd", "vhdx", "vsto", "webloc", "workflow", "wsf", "wsh", "zsh",
+})
+
+
+def _sanitize_run_id(run_id: str) -> str:
+    stripped = run_id.strip()
+    if not stripped or stripped in (".", ".."):
+        raise ValueError(f"invalid run-id: {run_id!r}")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", stripped)
+    if not safe or safe in (".", ".."):
+        raise ValueError(f"invalid run-id: {run_id!r}")
+    return safe
+
+
+def run_dir_for(run_id: str) -> Path:
+    safe = _sanitize_run_id(run_id)
+    return Path(f"/tmp/codex-desktop-verify-{safe}")
+
+
+def proof_dir_for(run_id: str) -> Path:
+    safe = _sanitize_run_id(run_id)
+    return Path("/tmp/codex-desktop-proofs") / safe
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_http_ok(url: str, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if 200 <= resp.status < 400:
+                    return
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.15)
+    raise RuntimeError(f"timed out waiting for {url}: {last_err}")
+
+
+def git_rev() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def find_git_root(path_str: str) -> str | None:
+    trimmed = path_str.strip()
+    if not trimmed:
+        return None
+    p = Path(trimmed)
+    for ancestor in (p, *p.parents):
+        if str(ancestor) == "":
+            continue
+        if (ancestor / ".git").exists():
+            return str(ancestor)
+    return None
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def kill_pid_safe(pid: int | None, use_pgid: bool = False) -> None:
+    if not is_pid_alive(pid):
+        return
+    assert pid is not None
+    try:
+        if use_pgid:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return
+        time.sleep(0.05)
+
+    try:
+        if use_pgid:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except Exception:
+        pass
+
+
+def load_session(run_id: str) -> dict[str, Any]:
+    session_file = run_dir_for(run_id) / "session.json"
+    if not session_file.exists():
+        raise FileNotFoundError(f"no active session for run-id {run_id!r} ({session_file} missing)")
+    return json.loads(session_file.read_text(encoding="utf-8"))
+
+
+def save_session(session_file: Path, data: dict[str, Any]) -> None:
+    tmp = session_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(session_file)
+
+
+def control_call(run_id: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
+    session = load_session(run_id)
+    url = f"{session['control_url']}{path}"
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="GET" if payload is None else "POST",
+        headers={"Content-Type": "application/json"} if body is not None else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"ok": False, "error": raw or str(exc)}
+        return exc.code, data
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, {"ok": False, "error": str(exc)}
+
+
+TAURI_BRIDGE_INIT_JS = r"""
+(() => {
+  if (window.__TAURI_INTERNALS__) return;
+
+  let nextCallId = 0;
+  let nextCallbackId = 0;
+  const pendingInvokes = new Map();
+  const callbacks = new Map();
+  const eventListeners = new Map();
+
+  window.isTauri = true;
+
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(event, eventId) {
+      eventListeners.delete(eventId);
+    },
+  };
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args = {}, options) {
+      return new Promise((resolve, reject) => {
+        const callId = ++nextCallId;
+        pendingInvokes.set(callId, { resolve, reject });
+        let serializedArgs = "{}";
+        try {
+          serializedArgs = JSON.stringify(args === undefined ? {} : args);
+        } catch (err) {
+          pendingInvokes.delete(callId);
+          reject(err);
+          return;
+        }
+        window.__verifyDispatchInvoke(callId, String(cmd), serializedArgs);
+      });
+    },
+    transformCallback(callback, once = false) {
+      const id = ++nextCallbackId;
+      callbacks.set(id, { cb: callback, once: Boolean(once) });
+      return id;
+    },
+    unregisterCallback(id) {
+      callbacks.delete(id);
+    },
+    convertFileSrc(filePath) {
+      return String(filePath);
+    },
+  };
+
+  window.__VERIFY_BRIDGE__ = {
+    registerEventListener(eventName, handlerId) {
+      eventListeners.set(handlerId, eventName);
+    },
+    unregisterEventListener(handlerId) {
+      eventListeners.delete(handlerId);
+      callbacks.delete(handlerId);
+    },
+    emitEvent(eventName, payload) {
+      for (const [handlerId, subscribed] of Array.from(eventListeners.entries())) {
+        if (subscribed !== eventName) continue;
+        const entry = callbacks.get(handlerId);
+        if (!entry || typeof entry.cb !== "function") continue;
+        if (entry.once) {
+          callbacks.delete(handlerId);
+          eventListeners.delete(handlerId);
+        }
+        try {
+          entry.cb({ event: eventName, id: handlerId, payload });
+        } catch (err) {
+          console.error("event listener failed", err);
+        }
+      }
+    },
+    deliverBatch(items) {
+      for (const item of items) {
+        if (item.kind === "resolve") {
+          const waiter = pendingInvokes.get(item.callId);
+          if (waiter) {
+            pendingInvokes.delete(item.callId);
+            waiter.resolve(item.value);
+          }
+        } else if (item.kind === "reject") {
+          const waiter = pendingInvokes.get(item.callId);
+          if (waiter) {
+            pendingInvokes.delete(item.callId);
+            waiter.reject(item.error);
+          }
+        } else if (item.kind === "channel") {
+          const entry = callbacks.get(item.channelId);
+          if (entry && typeof entry.cb === "function") {
+            entry.cb({ message: item.message, index: item.index });
+          }
+        } else if (item.kind === "channelEnd") {
+          const entry = callbacks.get(item.channelId);
+          if (entry && typeof entry.cb === "function") {
+            entry.cb({ end: true, index: item.index });
+          }
+        }
+      }
+    },
+  };
+})();
+"""
+
+
+class DaemonRuntime:
+    def __init__(
+        self,
+        run_id: str,
+        session_file: Path,
+        vite_url: str,
+        control_port: int,
+        codex_bin: str,
+        workspace_dir: Path,
+        extra_folder: Path,
+        codex_home: Path,
+        chrome_profile: Path,
+        engine_stderr_log: Path,
+        opened_paths_log: Path,
+        extra_workspace_paths: list[str] | None = None,
+        gate: bool = False,
+        router_url: str | None = None,
+    ) -> None:
+        self.run_id = run_id
+        self.session_file = session_file
+        self.vite_url = vite_url
+        self.control_port = control_port
+        self.codex_bin = codex_bin
+        self.workspace_dir = workspace_dir
+        self.extra_folder = extra_folder
+        self.codex_home = codex_home
+        self.chrome_profile = chrome_profile
+        self.engine_stderr_log = engine_stderr_log
+        self.opened_paths_log = opened_paths_log
+        self.extra_workspace_paths = list(extra_workspace_paths or [])
+        self.provider = router_bridge.ProviderBridge(codex_home, gate, router_url)
+
+        self.invoke_queue: queue.Queue[tuple[int, str, dict[str, Any]]] = queue.Queue()
+        self.deliver_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.cmd_queue: queue.Queue[tuple[str, dict[str, Any], threading.Event, dict[str, Any]]] = queue.Queue()
+
+        self.stop_event = threading.Event()
+        self.console_errors: list[str] = []
+        self.page_errors: list[str] = []
+        self.queued_folders: list[str] = []
+
+        self.engine_lock = threading.Lock()
+        self.engine_proc: subprocess.Popen[str] | None = None
+        self.engine_generation = 0
+        self.channel_id: int | None = None
+        self.channel_index = 0
+        self.next_rpc_id = 0
+        self.pending_rpc: dict[int, tuple[str, int | None, threading.Event | None, dict[str, Any] | None]] = {}
+        self.handshake_done = False
+        self.event_listeners: dict[int, str] = {}
+
+    def _update_session_engine_pid(self, pid: int | None) -> None:
+        try:
+            data = json.loads(self.session_file.read_text(encoding="utf-8"))
+            data["engine_pid"] = pid
+            save_session(self.session_file, data)
+        except Exception:
+            pass
+
+    def _stop_engine_locked(self) -> None:
+        self.engine_generation += 1
+        old_proc = self.engine_proc
+        self.engine_proc = None
+        self.handshake_done = False
+
+        if self.channel_id is not None:
+            self.deliver_queue.put(
+                {"kind": "channelEnd", "channelId": self.channel_id, "index": self.channel_index}
+            )
+            self.channel_id = None
+            self.channel_index = 0
+
+        for _, (_, call_id, ev, box) in list(self.pending_rpc.items()):
+            if ev is not None and box is not None:
+                box["error"] = "restarting engine"
+                ev.set()
+            elif call_id is not None:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": "restarting engine"})
+        self.pending_rpc.clear()
+
+        if old_proc is not None:
+            try:
+                if old_proc.stdin:
+                    old_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                old_proc.terminate()
+                old_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    old_proc.kill()
+                except Exception:
+                    pass
+        self._update_session_engine_pid(None)
+
+    def _write_engine_locked(self, payload: dict[str, Any]) -> None:
+        proc = self.engine_proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise RuntimeError("engine is not running")
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        proc.stdin.write(line)
+        proc.stdin.flush()
+
+    def _start_engine(self, call_id: int, channel_id: int) -> None:
+        try:
+            with self.engine_lock:
+                self._stop_engine_locked()
+                env = os.environ.copy()
+                env["CODEX_HOME"] = str(self.codex_home)
+                env["PYTHONUNBUFFERED"] = "1"
+                # Like Rust: the provider key reaches the child through its env only.
+                env.update(self.provider.engine_env())
+                if self.extra_workspace_paths:
+                    env["VERIFY_EXTRA_WORKSPACES"] = json.dumps(self.extra_workspace_paths)
+                stderr_fh = self.engine_stderr_log.open("a", encoding="utf-8")
+                proc = subprocess.Popen(
+                    [self.codex_bin, "app-server"],
+                    cwd=str(self.workspace_dir),
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_fh,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                stderr_fh.close()
+                self.engine_proc = proc
+                gen = self.engine_generation
+                self.channel_id = channel_id
+                self.channel_index = 0
+                self._update_session_engine_pid(proc.pid)
+
+                reader = threading.Thread(
+                    target=self._engine_reader,
+                    args=(proc, gen, channel_id),
+                    daemon=True,
+                )
+                reader.start()
+
+                self.next_rpc_id += 1
+                init_id = self.next_rpc_id
+                ev = threading.Event()
+                box: dict[str, Any] = {}
+                self.pending_rpc[init_id] = ("initialize", None, ev, box)
+                self._write_engine_locked(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": init_id,
+                        "method": "initialize",
+                        "params": {
+                            "clientInfo": {
+                                "name": "codex-desktop",
+                                "title": "Codex Desktop",
+                                "version": "0.1.0",
+                            },
+                            "capabilities": {
+                                "experimentalApi": True,
+                                "requestAttestation": False,
+                            },
+                        },
+                    }
+                )
+
+            if not ev.wait(10.0):
+                with self.engine_lock:
+                    self._stop_engine_locked()
+                self.deliver_queue.put(
+                    {"kind": "reject", "callId": call_id, "error": "handshake timed out after 10s"}
+                )
+                return
+
+            if "error" in box:
+                with self.engine_lock:
+                    self._stop_engine_locked()
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(box["error"])})
+                return
+
+            with self.engine_lock:
+                self._write_engine_locked({"jsonrpc": "2.0", "method": "initialized"})
+                self.handshake_done = True
+
+            self.deliver_queue.put(
+                {
+                    "kind": "resolve",
+                    "callId": call_id,
+                    "value": {
+                        "cwd": str(self.workspace_dir),
+                        "init": box.get("result"),
+                        "provider": self.provider.provider_summary(),
+                    },
+                }
+            )
+        except Exception as exc:
+            with self.engine_lock:
+                self._stop_engine_locked()
+            self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+
+    def _engine_reader(self, proc: subprocess.Popen[str], generation: int, channel_id: int) -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(value, dict):
+                continue
+
+            if "method" not in value and isinstance(value.get("id"), int):
+                req_id = value["id"]
+                with self.engine_lock:
+                    if generation != self.engine_generation:
+                        return
+                    pending = self.pending_rpc.pop(req_id, None)
+                if pending is not None:
+                    _, call_id, ev, box = pending
+                    err = value.get("error")
+                    if err is not None:
+                        msg = (
+                            f"{err.get('message', 'engine error')} (code {err.get('code', 0)})"
+                            if isinstance(err, dict)
+                            else str(err)
+                        )
+                        if ev is not None and box is not None:
+                            box["error"] = msg
+                            ev.set()
+                        elif call_id is not None:
+                            self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": msg})
+                    else:
+                        res = value.get("result")
+                        if ev is not None and box is not None:
+                            box["result"] = res
+                            ev.set()
+                        elif call_id is not None:
+                            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": res})
+                    continue
+
+            with self.engine_lock:
+                if generation != self.engine_generation:
+                    return
+                idx = self.channel_index
+                self.channel_index += 1
+                self.deliver_queue.put(
+                    {
+                        "kind": "channel",
+                        "channelId": channel_id,
+                        "index": idx,
+                        "message": json.dumps(value, separators=(",", ":")),
+                    }
+                )
+
+        # EOF
+        with self.engine_lock:
+            if generation != self.engine_generation:
+                return
+            for _, (_, call_id, ev, box) in list(self.pending_rpc.items()):
+                if ev is not None and box is not None:
+                    box["error"] = "engine exited"
+                    ev.set()
+                elif call_id is not None:
+                    self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": "engine exited"})
+            self.pending_rpc.clear()
+            idx = self.channel_index
+            self.channel_index += 1
+            self.deliver_queue.put(
+                {
+                    "kind": "channel",
+                    "channelId": channel_id,
+                    "index": idx,
+                    "message": '{"jsonrpc":"2.0","method":"__engine/exited"}',
+                }
+            )
+            self.engine_proc = None
+            self.handshake_done = False
+            self._update_session_engine_pid(None)
+
+    def _handle_invoke(self, call_id: int, cmd: str, args: dict[str, Any]) -> None:
+        if cmd == "app_start":
+            raw_chan = str(args.get("channel") or "")
+            if not raw_chan.startswith("__CHANNEL__:"):
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": "missing channel"})
+                return
+            channel_id = int(raw_chan.split(":", 1)[1])
+            threading.Thread(target=self._start_engine, args=(call_id, channel_id), daemon=True).start()
+            return
+
+        if cmd == "rpc_request":
+            method = str(args.get("method") or "")
+            params = args.get("params")
+            rpc_id: int | None = None
+            try:
+                with self.engine_lock:
+                    self.next_rpc_id += 1
+                    rpc_id = self.next_rpc_id
+                    self.pending_rpc[rpc_id] = (method, call_id, None, None)
+                    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+                    if "params" in args and params is not None:
+                        msg["params"] = params
+                    self._write_engine_locked(msg)
+            except Exception as exc:
+                if rpc_id is not None:
+                    with self.engine_lock:
+                        self.pending_rpc.pop(rpc_id, None)
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+            return
+
+        if cmd == "rpc_respond":
+            req_id = args.get("id")
+            result = args.get("result")
+            try:
+                with self.engine_lock:
+                    self._write_engine_locked({"jsonrpc": "2.0", "id": req_id, "result": result})
+                self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": None})
+            except Exception as exc:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+            return
+
+        if cmd == "rpc_respond_error":
+            req_id = args.get("id")
+            code = int(args.get("code", -32601))
+            message = str(args.get("message") or "rejected")
+            try:
+                with self.engine_lock:
+                    self._write_engine_locked(
+                        {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+                    )
+                self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": None})
+            except Exception as exc:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+            return
+
+        if cmd == "workspace_projects":
+            paths = args.get("paths") if isinstance(args.get("paths"), list) else []
+            rows = [{"path": p, "project": find_git_root(str(p))} for p in paths]
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": rows})
+            return
+
+        if cmd == "open_path":
+            raw_path = str(args.get("path") or "").strip()
+            if not raw_path:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": "path cannot be empty"})
+                return
+            raw_root = str(args.get("root") or "").strip()
+            resolved_root: Path | None = None
+            if raw_root:
+                try:
+                    resolved_root = Path(raw_root).resolve(strict=True)
+                except (OSError, ValueError) as exc:
+                    self.deliver_queue.put(
+                        {
+                            "kind": "reject",
+                            "callId": call_id,
+                            "error": f"cannot resolve workspace root {raw_root}: {exc}",
+                        }
+                    )
+                    return
+
+            target = Path(raw_path)
+            if resolved_root is not None and not target.is_absolute():
+                target = resolved_root / target
+
+            try:
+                resolved = target.resolve(strict=True)
+            except FileNotFoundError:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": f"not found: {raw_path}"})
+                return
+            except (OSError, ValueError) as exc:
+                self.deliver_queue.put(
+                    {"kind": "reject", "callId": call_id, "error": f"cannot resolve {raw_path}: {exc}"}
+                )
+                return
+
+            if resolved_root is not None and not resolved.is_relative_to(resolved_root):
+                self.deliver_queue.put(
+                    {"kind": "reject", "callId": call_id, "error": "path is outside the active workspace"}
+                )
+                return
+
+            if not resolved.is_file():
+                self.deliver_queue.put(
+                    {"kind": "reject", "callId": call_id, "error": f"not a regular file: {raw_path}"}
+                )
+                return
+            ext = resolved.suffix.lstrip(".").lower()
+            if ext in BLOCKED_OPEN_EXTENSIONS:
+                self.deliver_queue.put(
+                    {"kind": "reject", "callId": call_id, "error": f"refusing to open executable file type .{ext}"}
+                )
+                return
+            with self.opened_paths_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": time.time(), "path": str(resolved), "root": raw_root or None}) + "\n")
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": None})
+            return
+
+        if cmd == "pick_folder":
+            folder = self.queued_folders.pop(0) if self.queued_folders else str(self.extra_folder)
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": folder})
+            return
+
+        if cmd in ("provider_status", "provider_list_models", "provider_login", "provider_logout"):
+            # Network + curl can take seconds; keep the IPC pump responsive.
+            threading.Thread(target=self._provider_invoke, args=(call_id, cmd, args), daemon=True).start()
+            return
+
+        if cmd == "plugin:event|listen":
+            event_name = str(args.get("event") or "")
+            handler_id = int(args.get("handler") or 0)
+            self.event_listeners[handler_id] = event_name
+            self.deliver_queue.put({"kind": "registerEvent", "event": event_name, "handlerId": handler_id, "callId": call_id})
+            return
+
+        if cmd == "plugin:event|unlisten":
+            handler_id = int(args.get("eventId") or 0)
+            self.event_listeners.pop(handler_id, None)
+            self.deliver_queue.put({"kind": "unregisterEvent", "handlerId": handler_id, "callId": call_id})
+            return
+
+        self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": f"unsupported tauri command: {cmd}"})
+
+    def _provider_invoke(self, call_id: int, cmd: str, args: dict[str, Any]) -> None:
+        try:
+            value = self.provider.handle(cmd, args)
+            if cmd == "provider_logout":
+                with self.engine_lock:
+                    self._stop_engine_locked()
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": value})
+        except router_bridge.BridgeError as exc:
+            self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": exc.as_json()})
+        except Exception as exc:  # never include args: they may hold the key
+            self.deliver_queue.put(
+                {"kind": "reject", "callId": call_id, "error": {"code": "unknown", "message": type(exc).__name__}}
+            )
+
+    def _locator_for(self, page: Any, params: dict[str, Any]) -> Any:
+        role = params.get("role")
+        name = params.get("name")
+        exact = bool(params.get("exact", False))
+        nth = params.get("nth")
+        if role:
+            kwargs: dict[str, Any] = {"exact": exact}
+            if name is not None:
+                kwargs["name"] = name
+            loc = page.get_by_role(role, **kwargs)
+        elif params.get("text") is not None:
+            loc = page.get_by_text(str(params["text"]), exact=exact)
+        else:
+            raise ValueError("either --role or --text is required")
+        if nth is not None:
+            loc = loc.nth(int(nth))
+        return loc
+
+    def _pump_ipc(self, page: Any) -> None:
+        while True:
+            try:
+                call_id, cmd, args = self.invoke_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._handle_invoke(call_id, cmd, args)
+            except Exception as exc:
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+
+        batch: list[dict[str, Any]] = []
+        while True:
+            try:
+                item = self.deliver_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item["kind"] == "registerEvent":
+                page.evaluate(
+                    "([ev, hid]) => window.__VERIFY_BRIDGE__.registerEventListener(ev, hid)",
+                    [item["event"], item["handlerId"]],
+                )
+                batch.append({"kind": "resolve", "callId": item["callId"], "value": item["handlerId"]})
+            elif item["kind"] == "unregisterEvent":
+                page.evaluate(
+                    "(hid) => window.__VERIFY_BRIDGE__.unregisterEventListener(hid)",
+                    item["handlerId"],
+                )
+                batch.append({"kind": "resolve", "callId": item["callId"], "value": None})
+            else:
+                batch.append(item)
+
+        if batch:
+            page.evaluate("(items) => window.__VERIFY_BRIDGE__.deliverBatch(items)", batch)
+
+    def _pump_until_ready(
+        self,
+        page: Any,
+        loc: Any,
+        timeout: int,
+        check_enabled: bool = False,
+    ) -> int:
+        deadline = time.monotonic() + (max(0, timeout) / 1000.0)
+        while True:
+            self._pump_ipc(page)
+            if check_enabled:
+                ready = False
+                if loc.is_visible():
+                    try:
+                        ready = loc.is_enabled(timeout=25)
+                    except Exception as exc:
+                        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+                        if isinstance(exc, PlaywrightTimeoutError):
+                            ready = False
+                        else:
+                            raise
+            else:
+                ready = loc.count() > 0
+
+            if ready:
+                remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+                return max(1, min(timeout, 250), remaining_ms) if timeout > 0 else 1
+
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError(f"timed out after {timeout}ms waiting for element")
+            remaining_ms = max(1, math.ceil((deadline - now) * 1000.0))
+            page.wait_for_timeout(min(25, remaining_ms))
+
+    def _exec_http_cmd(self, page: Any, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        self._pump_ipc(page)
+        raw_timeout = params.get("timeout")
+        timeout = 10000 if raw_timeout is None else int(raw_timeout)
+        if action == "doctor":
+            with self.engine_lock:
+                engine_alive = self.engine_proc is not None and self.engine_proc.poll() is None
+                engine_pid = self.engine_proc.pid if engine_alive and self.engine_proc else None
+                handshake = self.handshake_done
+            connected_visible = page.get_by_role("img", name="Connected", exact=True).is_visible()
+            composer = page.get_by_role("combobox", name="Message input", exact=True)
+            composer_enabled = composer.is_visible() and composer.is_enabled()
+            gate_visible = page.get_by_role("heading", name="Welcome to Codex").is_visible()
+            healthy = (
+                engine_alive
+                and handshake
+                and connected_visible
+                and composer_enabled
+                and len(self.page_errors) == 0
+            ) or (gate_visible and len(self.page_errors) == 0)
+            return {
+                "ok": healthy,
+                "run_id": self.run_id,
+                "vite_url": self.vite_url,
+                "workspace": str(self.workspace_dir),
+                "codex_home": str(self.codex_home),
+                "codex_bin": self.codex_bin,
+                "engine_alive": engine_alive,
+                "engine_pid": engine_pid,
+                "handshake_done": handshake,
+                "connected": connected_visible,
+                "composer_enabled": composer_enabled,
+                "gate_visible": gate_visible,
+                "console_errors": list(self.console_errors),
+                "page_errors": list(self.page_errors),
+                "git_rev": git_rev(),
+            }
+
+        if action == "click":
+            loc = self._locator_for(page, params)
+            action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=True)
+            loc.click(timeout=action_timeout)
+            return {"ok": True}
+
+        if action == "fill":
+            loc = self._locator_for(page, params)
+            action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=True)
+            loc.fill(str(params["value"]), timeout=action_timeout)
+            return {"ok": True}
+
+        if action == "press":
+            if params.get("role") or params.get("text") is not None:
+                loc = self._locator_for(page, params)
+                action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=True)
+                loc.press(str(params["key"]), timeout=action_timeout)
+            else:
+                page.keyboard.press(str(params["key"]))
+            return {"ok": True}
+
+        if action == "wait":
+            if params.get("role") and params.get("text") is not None:
+                raise ValueError("cannot combine --role and --text in wait")
+            state = str(params.get("state", "visible"))
+            if state not in ("visible", "hidden", "detached"):
+                raise ValueError(f"unsupported wait state: {state}")
+            loc = self._locator_for(page, params)
+            unindexed_text = params.get("text") is not None and params.get("nth") is None
+            deadline = time.monotonic() + (max(0, timeout) / 1000.0)
+            while True:
+                self._pump_ipc(page)
+                if state == "detached":
+                    matched = loc.count() == 0
+                elif unindexed_text:
+                    if state == "visible":
+                        matched = loc.first.is_visible()
+                    else:
+                        count = loc.count()
+                        matched = count == 0 or not any(loc.nth(i).is_visible() for i in range(count))
+                else:
+                    if state == "visible":
+                        matched = loc.is_visible()
+                    else:
+                        matched = loc.count() == 0 or not loc.is_visible()
+
+                if matched:
+                    return {"ok": True}
+
+                now = time.monotonic()
+                if now >= deadline:
+                    if params.get("text") is not None:
+                        raise TimeoutError(
+                            f"timed out after {timeout}ms waiting for text {params['text']!r} to be {state}"
+                        )
+                    raise TimeoutError(
+                        f"timed out after {timeout}ms waiting for role={params.get('role')!r} "
+                        f"name={params.get('name')!r} to be {state}"
+                    )
+                remaining_ms = max(1, math.ceil((deadline - now) * 1000.0))
+                page.wait_for_timeout(min(25, remaining_ms))
+
+        if action == "snapshot":
+            out_path = Path(params["path"])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            snap = page.locator("body").aria_snapshot()
+            out_path.write_text(snap + "\n", encoding="utf-8")
+            return {"ok": True, "path": str(out_path), "bytes": len(snap) + 1}
+
+        if action == "screenshot":
+            out_path = Path(params["path"])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(out_path))
+            return {"ok": True, "path": str(out_path), "bytes": out_path.stat().st_size}
+
+        if action == "text":
+            loc = self._locator_for(page, params)
+            action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=False)
+            return {"ok": True, "text": loc.inner_text(timeout=action_timeout)}
+
+        if action == "emit_menu":
+            event_name = str(params["event"])
+            page.evaluate("(ev) => window.__VERIFY_BRIDGE__.emitEvent(ev, null)", event_name)
+            return {"ok": True, "event": event_name}
+
+        if action == "queue_folder":
+            folder = str(params["path"])
+            self.queued_folders.append(folder)
+            return {"ok": True, "queued": folder}
+
+        if action == "layout":
+            data = page.evaluate(
+                """() => {
+                  const selectors = {
+                    window_bar: ".window-bar",
+                    icon_rail: ".icon-rail",
+                    app_sidebar: ".app-sidebar",
+                    top_bar: ".top-bar",
+                    composer: ".composer",
+                    right_panel: ".right-panel",
+                    app_browser: ".app-browser",
+                  };
+                  const boxes = {};
+                  for (const [key, sel] of Object.entries(selectors)) {
+                    const el = document.querySelector(sel);
+                    if (!el) {
+                      boxes[key] = null;
+                      continue;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    boxes[key] = {
+                      visible: rect.width > 0 && rect.height > 0,
+                      width: Math.round(rect.width * 100) / 100,
+                      height: Math.round(rect.height * 100) / 100,
+                      x: Math.round(rect.x * 100) / 100,
+                      y: Math.round(rect.y * 100) / 100,
+                    };
+                  }
+                  return {
+                    viewport: { width: window.innerWidth, height: window.innerHeight },
+                    horizontal_overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                    scroll_width: document.documentElement.scrollWidth,
+                    client_width: document.documentElement.clientWidth,
+                    bg_color: getComputedStyle(document.body).backgroundColor,
+                    elements: boxes,
+                  };
+                }"""
+            )
+            result = {"ok": True, **data}
+            if params.get("path"):
+                out_path = Path(params["path"])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            return result
+
+        if action == "resize":
+            width = int(params["width"])
+            height = int(params["height"])
+            page.set_viewport_size({"width": width, "height": height})
+            for _ in range(2):
+                page.wait_for_timeout(25)
+                self._pump_ipc(page)
+            return {"ok": True, "width": width, "height": height}
+
+        if action == "scroll":
+            selector = str(params["selector"])
+            top = int(params["top"])
+            if top < 0:
+                raise ValueError("top must be >= 0")
+            data = page.evaluate(
+                """([sel, targetTop]) => {
+                  const el = document.querySelector(sel);
+                  if (!el) return { found: false };
+                  const prev = el.scrollTop;
+                  el.scrollTop = targetTop;
+                  if (el.scrollTop === prev) {
+                    el.dispatchEvent(new Event("scroll"));
+                  }
+                  return {
+                    found: true,
+                    scrollTop: el.scrollTop,
+                    scrollHeight: el.scrollHeight,
+                    clientHeight: el.clientHeight,
+                  };
+                }""",
+                [selector, top],
+            )
+            if not data.get("found"):
+                raise ValueError(f"selector not found: {selector}")
+            for _ in range(4):
+                page.wait_for_timeout(25)
+                self._pump_ipc(page)
+            return {"ok": True, **{k: v for k, v in data.items() if k != "found"}}
+
+        if action == "attr":
+            loc = self._locator_for(page, params)
+            action_timeout = self._pump_until_ready(page, loc, timeout, check_enabled=False)
+            value = loc.get_attribute(str(params["attr"]), timeout=action_timeout)
+            return {"ok": True, "value": value}
+
+        if action == "count":
+            loc = self._locator_for(page, params)
+            return {"ok": True, "count": loc.count()}
+
+        if action == "shutdown":
+            self.stop_event.set()
+            return {"ok": True}
+
+        raise ValueError(f"unknown action: {action}")
+
+    def run(self) -> int:
+        from playwright.sync_api import sync_playwright
+
+        runtime = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, data: dict[str, Any]) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path == "/doctor":
+                    self._handle_action("doctor", {})
+                else:
+                    self._send_json(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                try:
+                    params = json.loads(raw) if raw else {}
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"bad json: {exc}"})
+                    return
+                action = self.path.lstrip("/")
+                self._handle_action(action, params)
+
+            def _handle_action(self, action: str, params: dict[str, Any]) -> None:
+                ev = threading.Event()
+                box: dict[str, Any] = {}
+                runtime.cmd_queue.put((action, params, ev, box))
+                timeout_ms = params.get("timeout")
+                wait_secs = 45.0
+                if timeout_ms is not None and not isinstance(timeout_ms, bool):
+                    try:
+                        parsed_ms = float(timeout_ms)
+                        if math.isfinite(parsed_ms) and parsed_ms > 0:
+                            wait_secs = max(45.0, (parsed_ms / 1000.0) + 10.0)
+                    except (TypeError, ValueError):
+                        pass
+                if not ev.wait(wait_secs):
+                    self._send_json(504, {"ok": False, "error": f"timeout waiting for {action}"})
+                    return
+                code = 200 if box.get("ok") else 500
+                if action == "doctor" and "connected" in box:
+                    code = 200 if box.get("ok") else 503
+                self._send_json(code, box)
+
+        server = ThreadingHTTPServer(("127.0.0.1", self.control_port), Handler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        pw = sync_playwright().start()
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=str(self.chrome_profile),
+            executable_path=CHROME_PATH,
+            headless=True,
+            viewport={"width": 1280, "height": 820},
+        )
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.on(
+                "console",
+                lambda msg: self.console_errors.append(msg.text)
+                if msg.type == "error"
+                else None,
+            )
+            page.on("pageerror", lambda err: self.page_errors.append(str(err)))
+
+            def dispatch_invoke(call_id: int, cmd: str, serialized_args: str) -> None:
+                try:
+                    args = json.loads(serialized_args) if serialized_args else {}
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                self.invoke_queue.put((int(call_id), str(cmd), args))
+
+            page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+            page.expose_function("__verifyDispatchInvoke", dispatch_invoke)
+            page.add_init_script(TAURI_BRIDGE_INIT_JS)
+            page.goto(self.vite_url, wait_until="domcontentloaded")
+
+            while not self.stop_event.is_set():
+                # Yield to Playwright event loop
+                page.wait_for_timeout(15)
+                self._pump_ipc(page)
+
+                while True:
+                    try:
+                        action, params, ev, box = self.cmd_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        res = self._exec_http_cmd(page, action, params)
+                        box.update(res)
+                    except Exception as exc:
+                        box["ok"] = False
+                        box["error"] = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        ev.set()
+
+            return 0
+        finally:
+            with self.engine_lock:
+                self._stop_engine_locked()
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+            try:
+                context.close()
+            except Exception:
+                pass
+            try:
+                pw.stop()
+            except Exception:
+                pass
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    if args.extra_workspaces < 0:
+        sys.stderr.write(f"--extra-workspaces must be >= 0, got {args.extra_workspaces}\n")
+        return 1
+
+    run_id = args.run_id if args.run_id is not None else f"{int(time.time())}-{os.getpid()}"
+    try:
+        run_dir = run_dir_for(run_id)
+        proof_dir = proof_dir_for(run_id)
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+
+    if run_dir.exists() and (run_dir / "session.json").exists():
+        sys.stderr.write(f"run-id {run_id!r} already exists at {run_dir}; run cleanup first\n")
+        return 1
+
+    codex_bin = str(Path(args.codex_bin).resolve()) if args.codex_bin else str(DEFAULT_CODEX_BIN)
+    if not Path(codex_bin).exists():
+        sys.stderr.write(f"codex binary not found: {codex_bin}\n")
+        return 1
+
+    vite_port = args.vite_port or pick_free_port()
+    control_port = args.control_port or pick_free_port()
+    vite_url = f"http://127.0.0.1:{vite_port}"
+    control_url = f"http://127.0.0.1:{control_port}"
+
+    workspace_dir = run_dir / "workspace"
+    extra_folder = run_dir / "extra-folder"
+    codex_home = run_dir / "codex-home"
+    chrome_profile = run_dir / "chrome-profile"
+    logs_dir = run_dir / "logs"
+    for d in (workspace_dir / "src", extra_folder, codex_home, chrome_profile, logs_dir, proof_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    extra_paths: list[str] = []
+    if getattr(args, "extra_workspaces", 0) > 0:
+        for i in range(1, args.extra_workspaces + 1):
+            extra_ws = run_dir / "extra-workspaces" / f"project-{i:02d}"
+            extra_ws.mkdir(parents=True, exist_ok=True)
+            extra_paths.append(str(extra_ws))
+
+    (workspace_dir / "README.md").write_text("# Verification Workspace\n", encoding="utf-8")
+    (workspace_dir / "src" / "hello.ts").write_text("export const hello = 'codex';\n", encoding="utf-8")
+
+    session_file = run_dir / "session.json"
+    vite_log = logs_dir / "vite.log"
+    daemon_log = logs_dir / "daemon.log"
+    engine_stderr_log = logs_dir / "engine.stderr.log"
+    opened_paths_log = run_dir / "opened-paths.jsonl"
+
+    vite_js = DESKTOP_DIR / "node_modules" / "vite" / "bin" / "vite.js"
+    if not vite_js.exists():
+        sys.stderr.write(f"missing {vite_js}; run `pnpm install --frozen-lockfile` in {DESKTOP_DIR}\n")
+        do_cleanup(run_id)
+        return 1
+
+    try:
+        subprocess.run(["git", "init", "-q"], cwd=str(workspace_dir), check=True)
+        vite_log_fh = vite_log.open("w", encoding="utf-8")
+        vite_proc = subprocess.Popen(
+            ["node", str(vite_js), "--host", "127.0.0.1", "--port", str(vite_port), "--strictPort"],
+            cwd=str(DESKTOP_DIR),
+            stdout=vite_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        vite_log_fh.close()
+
+        session_data = {
+            "run_id": run_id,
+            "vite_url": vite_url,
+            "vite_port": vite_port,
+            "control_url": control_url,
+            "control_port": control_port,
+            "codex_bin": codex_bin,
+            "workspace": str(workspace_dir),
+            "extra_folder": str(extra_folder),
+            "extra_workspace_paths": extra_paths,
+            "codex_home": str(codex_home),
+            "proof_dir": str(proof_dir),
+            "vite_pid": vite_proc.pid,
+            "daemon_pid": None,
+            "engine_pid": None,
+            "opened_paths_log": str(opened_paths_log),
+        }
+        save_session(session_file, session_data)
+
+        wait_http_ok(vite_url, timeout=20.0)
+
+        daemon_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "_daemon",
+            "--run-id",
+            run_id,
+            "--vite-url",
+            vite_url,
+            "--control-port",
+            str(control_port),
+            "--codex-bin",
+            codex_bin,
+        ]
+        if extra_paths:
+            daemon_cmd.extend(["--extra-workspaces-json", json.dumps(extra_paths)])
+        if getattr(args, "gate", False):
+            daemon_cmd.append("--gate")
+        if getattr(args, "router_url", None):
+            daemon_cmd.extend(["--router-url", args.router_url])
+
+        daemon_log_fh = daemon_log.open("w", encoding="utf-8")
+        daemon_proc = subprocess.Popen(
+            daemon_cmd,
+            cwd=str(DESKTOP_DIR),
+            stdout=daemon_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        daemon_log_fh.close()
+
+        session_data["daemon_pid"] = daemon_proc.pid
+        save_session(session_file, session_data)
+
+        deadline = time.monotonic() + 30.0
+        last_doctor: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if daemon_proc.poll() is not None:
+                raise RuntimeError(f"daemon exited early ({daemon_proc.returncode}); check {daemon_log}")
+            try:
+                status, data = control_call(run_id, "/doctor", None, timeout=3.0)
+                last_doctor = data
+                if status == 200 and data.get("ok"):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "run_id": run_id,
+                                "vite_url": vite_url,
+                                "control_url": control_url,
+                                "workspace": str(workspace_dir),
+                                "codex_home": str(codex_home),
+                                "proof_dir": str(proof_dir),
+                                "session_file": str(session_file),
+                            },
+                            indent=2,
+                        )
+                    )
+                    return 0
+            except Exception as exc:
+                last_doctor = {"error": str(exc)}
+            time.sleep(0.25)
+
+        raise RuntimeError(f"app failed doctor readiness check within 30s: {last_doctor}")
+    except Exception as exc:
+        sys.stderr.write(f"launch failed: {exc}\n")
+        do_cleanup(run_id)
+        return 1
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    run_dir = run_dir_for(args.run_id)
+    raw_extra = json.loads(args.extra_workspaces_json)
+    extra_paths = [str(p) for p in raw_extra] if isinstance(raw_extra, list) else []
+    runtime = DaemonRuntime(
+        run_id=args.run_id,
+        session_file=run_dir / "session.json",
+        vite_url=args.vite_url,
+        control_port=args.control_port,
+        codex_bin=args.codex_bin,
+        workspace_dir=run_dir / "workspace",
+        extra_folder=run_dir / "extra-folder",
+        codex_home=run_dir / "codex-home",
+        chrome_profile=run_dir / "chrome-profile",
+        engine_stderr_log=run_dir / "logs" / "engine.stderr.log",
+        opened_paths_log=run_dir / "opened-paths.jsonl",
+        extra_workspace_paths=extra_paths,
+        gate=args.gate,
+        router_url=args.router_url,
+    )
+    if args.gate and not args.router_url:
+        # CI-style default: a throwaway OpenAI-style router on loopback. Its one
+        # valid key is the public constant router_bridge.FAKE_VALID_KEY.
+        port = pick_free_port()
+        router_bridge.start_fake_router(port, run_dir / "logs" / "fake-router.jsonl")
+        runtime.provider.base_url = f"http://127.0.0.1:{port}/v1"
+    return runtime.run()
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    try:
+        session = load_session(args.run_id)
+        vite_alive = is_pid_alive(session.get("vite_pid"))
+        daemon_alive = is_pid_alive(session.get("daemon_pid"))
+        status, data = control_call(args.run_id, "/doctor", None, timeout=5.0)
+    except (FileNotFoundError, ValueError) as exc:
+        print(json.dumps({"ok": False, "run_id": args.run_id, "error": str(exc)}, indent=2))
+        return 1
+    data["vite_pid"] = session.get("vite_pid")
+    data["vite_alive"] = vite_alive
+    data["daemon_pid"] = session.get("daemon_pid")
+    data["daemon_alive"] = daemon_alive
+    data["ok"] = bool(data.get("ok") and vite_alive and daemon_alive and status == 200)
+    print(json.dumps(data, indent=2))
+    return 0 if data["ok"] else 1
+
+
+def cmd_browser(args: argparse.Namespace) -> int:
+    action = args.browser_action
+    payload: dict[str, Any] = {}
+    if action in ("click", "fill", "press", "wait", "text", "attr", "count"):
+        if getattr(args, "role", None):
+            payload["role"] = args.role
+        if getattr(args, "name", None) is not None:
+            payload["name"] = args.name
+        if getattr(args, "exact", False):
+            payload["exact"] = True
+        if getattr(args, "nth", None) is not None:
+            payload["nth"] = args.nth
+        if getattr(args, "timeout", None) is not None:
+            payload["timeout"] = args.timeout
+    if action == "fill":
+        if getattr(args, "value_file", None):
+            payload["value"] = Path(args.value_file).read_text(encoding="utf-8").strip()
+        else:
+            payload["value"] = args.value
+    elif action == "press":
+        payload["key"] = args.key
+    elif action == "wait":
+        if args.text is not None:
+            payload["text"] = args.text
+        payload["state"] = args.state
+    elif action in ("snapshot", "screenshot"):
+        payload["path"] = str(Path(args.path).resolve())
+    elif action == "emit-menu":
+        action = "emit_menu"
+        payload["event"] = args.event
+    elif action == "queue-folder":
+        action = "queue_folder"
+        payload["path"] = args.path
+    elif action == "layout":
+        if getattr(args, "path", None):
+            payload["path"] = str(Path(args.path).resolve())
+    elif action == "resize":
+        payload["width"] = args.width
+        payload["height"] = args.height
+    elif action == "scroll":
+        payload["selector"] = args.selector
+        payload["top"] = args.top
+    elif action == "attr":
+        payload["attr"] = args.attr
+
+    http_timeout = max(45.0, (float(payload.get("timeout", 10000)) / 1000.0) + 10.0)
+    try:
+        status, data = control_call(args.run_id, f"/{action}", payload, timeout=http_timeout)
+    except (FileNotFoundError, ValueError) as exc:
+        print(json.dumps({"ok": False, "run_id": args.run_id, "error": str(exc)}, indent=2))
+        return 1
+    print(json.dumps(data, indent=2))
+    return 0 if status == 200 and data.get("ok") else 1
+
+
+def cmd_inspect_state(args: argparse.Namespace) -> int:
+    try:
+        session = load_session(args.run_id)
+    except (FileNotFoundError, ValueError) as exc:
+        print(json.dumps({"ok": False, "run_id": args.run_id, "error": str(exc)}, indent=2))
+        return 1
+    codex_home = Path(session["codex_home"])
+    workspace = Path(session["workspace"])
+    state_file = codex_home / "state.json"
+    trace_file = codex_home / "rpc-trace.jsonl"
+    opened_file = Path(session["opened_paths_log"])
+
+    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    trace_tail: list[Any] = []
+    if trace_file.exists():
+        lines = trace_file.read_text(encoding="utf-8").splitlines()[-30:]
+        for line in lines:
+            try:
+                trace_tail.append(json.loads(line))
+            except Exception:
+                trace_tail.append(line)
+
+    opened_paths: list[Any] = []
+    if opened_file.exists():
+        for line in opened_file.read_text(encoding="utf-8").splitlines():
+            try:
+                opened_paths.append(json.loads(line))
+            except Exception:
+                pass
+
+    workspace_files: list[str] = []
+    if workspace.exists():
+        for p in sorted(workspace.rglob("*")):
+            if ".git" in p.parts:
+                continue
+            if p.is_file():
+                workspace_files.append(p.relative_to(workspace).as_posix())
+
+    report = {
+        "run_id": args.run_id,
+        "workspace": str(workspace),
+        "workspace_files": workspace_files,
+        "opened_paths": opened_paths,
+        "state": state,
+        "rpc_trace_tail": trace_tail,
+    }
+    text = json.dumps(report, indent=2)
+    if args.path:
+        out = Path(args.path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+def do_cleanup(run_id: str) -> dict[str, Any]:
+    run_dir = run_dir_for(run_id)
+    proof_dir = proof_dir_for(run_id)
+    session_file = run_dir / "session.json"
+    session: dict[str, Any] = {}
+    if session_file.exists():
+        try:
+            session = json.loads(session_file.read_text(encoding="utf-8"))
+        except Exception:
+            session = {}
+
+    daemon_pid = session.get("daemon_pid")
+    if session.get("control_url"):
+        try:
+            status, _ = control_call(run_id, "/shutdown", {}, timeout=3.0)
+            if status == 200 and isinstance(daemon_pid, int) and daemon_pid > 0:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and is_pid_alive(daemon_pid):
+                    try:
+                        waited_pid, _ = os.waitpid(daemon_pid, os.WNOHANG)
+                        if waited_pid == daemon_pid:
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+        except Exception:
+            pass
+
+    for key, use_pgid in (("engine_pid", True), ("daemon_pid", True), ("vite_pid", True)):
+        kill_pid_safe(session.get(key), use_pgid=use_pgid)
+
+    removed = False
+    if run_dir.exists():
+        shutil.rmtree(run_dir, ignore_errors=True)
+        removed = not run_dir.exists()
+
+    return {
+        "ok": not run_dir.exists(),
+        "run_id": run_id,
+        "run_dir_removed": removed,
+        "proof_dir": str(proof_dir),
+        "proof_dir_preserved": proof_dir.exists(),
+    }
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    try:
+        res = do_cleanup(args.run_id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "run_id": args.run_id, "error": str(exc)}, indent=2))
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="control-desktop")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("--run-id")
+    p_launch.add_argument("--codex-bin")
+    p_launch.add_argument("--vite-port", type=int)
+    p_launch.add_argument("--control-port", type=int)
+    p_launch.add_argument("--extra-workspaces", type=int, default=0)
+    p_launch.add_argument(
+        "--gate",
+        action="store_true",
+        help="start logged out so the sign-in gate shows (default: behave as signed in via env)",
+    )
+    p_launch.add_argument(
+        "--router-url",
+        help="router base URL for --gate runs (default: built-in fake router; valid key "
+        + router_bridge.FAKE_VALID_KEY
+        + ")",
+    )
+
+    p_daemon = sub.add_parser("_daemon")
+    p_daemon.add_argument("--run-id", required=True)
+    p_daemon.add_argument("--vite-url", required=True)
+    p_daemon.add_argument("--control-port", type=int, required=True)
+    p_daemon.add_argument("--codex-bin", required=True)
+    p_daemon.add_argument("--extra-workspaces-json", default="[]")
+    p_daemon.add_argument("--gate", action="store_true")
+    p_daemon.add_argument("--router-url")
+
+    p_doctor = sub.add_parser("doctor")
+    p_doctor.add_argument("--run-id", required=True)
+
+    p_inspect = sub.add_parser("inspect-state")
+    p_inspect.add_argument("--run-id", required=True)
+    p_inspect.add_argument("--path")
+
+    p_clean = sub.add_parser("cleanup")
+    p_clean.add_argument("--run-id", required=True)
+
+    p_browser = sub.add_parser("browser")
+    bsub = p_browser.add_subparsers(dest="browser_action", required=True)
+
+    def add_locator_args(sp: argparse.ArgumentParser, required_role: bool = True) -> None:
+        sp.add_argument("--run-id", required=True)
+        sp.add_argument("--role", required=required_role)
+        sp.add_argument("--name")
+        sp.add_argument("--exact", action="store_true")
+        sp.add_argument("--nth", type=int)
+        sp.add_argument("--timeout", type=int, default=10000)
+
+    b_click = bsub.add_parser("click")
+    add_locator_args(b_click, required_role=True)
+
+    b_fill = bsub.add_parser("fill")
+    add_locator_args(b_fill, required_role=True)
+    b_fill_value = b_fill.add_mutually_exclusive_group(required=True)
+    b_fill_value.add_argument("--value")
+    b_fill_value.add_argument(
+        "--value-file",
+        help="read the value from a file (keeps secrets out of argv and shell history)",
+    )
+
+    b_press = bsub.add_parser("press")
+    add_locator_args(b_press, required_role=False)
+    b_press.add_argument("--key", required=True)
+
+    b_wait = bsub.add_parser("wait")
+    add_locator_args(b_wait, required_role=False)
+    b_wait.add_argument("--text")
+    b_wait.add_argument("--state", choices=["visible", "hidden", "detached"], default="visible")
+
+    b_snap = bsub.add_parser("snapshot")
+    b_snap.add_argument("--run-id", required=True)
+    b_snap.add_argument("--aria", action="store_true", default=True)
+    b_snap.add_argument("--path", required=True)
+
+    b_shot = bsub.add_parser("screenshot")
+    b_shot.add_argument("--run-id", required=True)
+    b_shot.add_argument("--path", required=True)
+
+    b_text = bsub.add_parser("text")
+    add_locator_args(b_text, required_role=True)
+
+    b_menu = bsub.add_parser("emit-menu")
+    b_menu.add_argument("--run-id", required=True)
+    b_menu.add_argument("--event", required=True)
+
+    b_folder = bsub.add_parser("queue-folder")
+    b_folder.add_argument("--run-id", required=True)
+    b_folder.add_argument("--path", required=True)
+
+    b_layout = bsub.add_parser("layout")
+    b_layout.add_argument("--run-id", required=True)
+    b_layout.add_argument("--path")
+
+    b_resize = bsub.add_parser("resize")
+    b_resize.add_argument("--run-id", required=True)
+    b_resize.add_argument("--width", type=int, required=True)
+    b_resize.add_argument("--height", type=int, required=True)
+
+    b_scroll = bsub.add_parser("scroll")
+    b_scroll.add_argument("--run-id", required=True)
+    b_scroll.add_argument("--selector", required=True)
+    b_scroll.add_argument("--top", type=int, required=True)
+
+    b_attr = bsub.add_parser("attr")
+    add_locator_args(b_attr, required_role=True)
+    b_attr.add_argument("--attr", required=True)
+
+    b_count = bsub.add_parser("count")
+    b_count.add_argument("--run-id", required=True)
+    b_count.add_argument("--role", required=True)
+    b_count.add_argument("--name")
+    b_count.add_argument("--exact", action="store_true")
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "launch":
+        return cmd_launch(args)
+    if args.command == "_daemon":
+        return cmd_daemon(args)
+    if args.command == "doctor":
+        return cmd_doctor(args)
+    if args.command == "browser":
+        return cmd_browser(args)
+    if args.command == "inspect-state":
+        return cmd_inspect_state(args)
+    if args.command == "cleanup":
+        return cmd_cleanup(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

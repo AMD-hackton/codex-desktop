@@ -4,19 +4,22 @@
    Flow-laid popover that sits directly above the composer input: same width as
    the composer column, overlay surface, one hairline border and a soft drop
    shadow. Rows are a three-column grid so the description always starts at the
-   same x, whether or not a command carries a category.
+   same x, whether or not a command carries a category. Sits at z-index: 1
+   inside .composer-stack so .project-bar (2) and .composer (3) — and any
+   popovers opened inside them — paint above it.
 --------------------------------------------------------------------------- */
 
 .slash-palette {
+  container-type: inline-size;
   width: min(var(--content-max), 100%);
   margin: 0 auto 6px;
-  padding: 4px;
+  padding: 6px;
   background: var(--bg-overlay);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
   box-shadow: var(--shadow-menu);
   position: relative;
-  z-index: 20;
+  z-index: 1;
   font-family: var(--font-ui);
   color: var(--text);
 }
@@ -34,7 +37,7 @@
 
 .slash-palette-item {
   display: grid;
-  grid-template-columns: 140px 88px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 140px) minmax(0, 88px) minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   height: 32px;
@@ -44,7 +47,10 @@
   user-select: none;
 }
 
-.slash-palette-item:hover,
+.slash-palette-item:hover {
+  background: var(--bg-hover);
+}
+
 .slash-palette-item.is-active {
   background: var(--bg-selected);
 }
@@ -86,4 +92,24 @@
   color: var(--text-muted);
   cursor: default;
   user-select: none;
+}
+
+@container (max-width: 340px) {
+  .slash-palette-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    gap: 2px 8px;
+    height: auto;
+    min-height: 32px;
+    padding: 5px 8px;
+  }
+
+  .slash-palette-category {
+    max-width: 64px;
+    text-align: right;
+  }
+
+  .slash-palette-description {
+    grid-column: 1 / -1;
+  }
 }

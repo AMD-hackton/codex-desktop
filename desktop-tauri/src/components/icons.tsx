@@ -254,6 +254,76 @@ const paths = {
       <path d="M12 12.4v5M9.5 14.9h5" />
     </>
   ),
+  "home-filled": (
+    <path
+      d="M11.1 4.1q.9-.7 1.8 0l6.5 5q.6.5.6 1.3v8a1.6 1.6 0 0 1-1.6 1.6h-3.9v-5a1.4 1.4 0 0 0-1.4-1.4h-2.2A1.4 1.4 0 0 0 9.5 15v5H5.6A1.6 1.6 0 0 1 4 18.4v-8q0-.8.6-1.3z"
+      fill="currentColor"
+      stroke="none"
+    />
+  ),
+  home: (
+    <>
+      <path d="M11.1 4.1q.9-.7 1.8 0l6.5 5q.6.5.6 1.3v8.1a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-8.1q0-.8.6-1.3z" />
+      <path d="M9.6 20v-5.2a1.4 1.4 0 0 1 1.4-1.4h2a1.4 1.4 0 0 1 1.4 1.4V20" />
+    </>
+  ),
+  pages: (
+    <>
+      <rect x="4.5" y="7.5" width="11.5" height="12.5" rx="2" />
+      <path d="M8 7.5V6a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H16" />
+    </>
+  ),
+  "calendar-check": (
+    <>
+      <rect x="4" y="5.5" width="16" height="14.5" rx="2.2" />
+      <path d="M8.5 3.6v3M15.5 3.6v3" />
+      <path d="M4 9.8h16" />
+      <path d="m9 15 2 2 4-4" />
+    </>
+  ),
+  "history-cycle": (
+    <>
+      <path d="M4.2 14.5A8.2 8.2 0 1 0 6.2 6.2" />
+      <path d="M6.2 3.2v3h3" />
+      <circle cx="12" cy="12" r="1.45" fill="currentColor" stroke="none" />
+    </>
+  ),
+  "git-branch": (
+    <>
+      <circle cx="6.5" cy="6" r="2.3" />
+      <circle cx="6.5" cy="18" r="2.3" />
+      <circle cx="17.5" cy="6" r="2.3" />
+      <path d="M6.5 8.3v7.4" />
+      <path d="M6.5 15.7c0-4.1 11-3.3 11-7.4" />
+    </>
+  ),
+  filter: <path d="M4 7h16M7 12h10M10 17h4" />,
+  sparkle: (
+    <path
+      d="M11.6 3Q12 2.2 12.4 3C13 7.6 16.4 11 21 11.6Q21.8 12 21 12.4C16.4 13 13 16.4 12.4 21Q12 21.8 11.6 21C11 16.4 7.6 13 3 12.4Q2.2 12 3 11.6C7.6 11 11 7.6 11.6 3Z"
+      fill="currentColor"
+      stroke="none"
+    />
+  ),
+  "quota-gauge": (
+    <g fill="currentColor" stroke="none">
+      <circle cx="12" cy="3.7" r="1.08" />
+      <circle cx="16.15" cy="4.81" r="1.08" />
+      <circle cx="19.19" cy="7.85" r="1.08" />
+      <circle cx="20.3" cy="12" r="1.08" />
+      <circle cx="19.19" cy="16.15" r="1.08" />
+      <circle cx="16.15" cy="19.19" r="1.08" />
+      <circle cx="12" cy="20.3" r="1.08" />
+      <circle cx="7.85" cy="19.19" r="1.08" />
+      <circle cx="4.81" cy="16.15" r="1.08" />
+      <circle cx="3.7" cy="12" r="1.08" />
+      <circle cx="4.81" cy="7.85" r="1.08" />
+      <circle cx="7.85" cy="4.81" r="1.08" />
+    </g>
+  ),
+  "window-minimize": <path d="M6 12h12" />,
+  "window-maximize": <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
+  "window-close": <path d="M6 6l12 12M18 6 6 18" />,
 } as const;
 
 export type IconName = keyof typeof paths;
@@ -297,8 +367,8 @@ export function Icon({
 }
 
 /**
- * The Codex mark used at the top of the icon rail. It is a knot of four
- * interlocking arcs rather than a single glyph, so it needs its own path.
+ * The Codex mark used in the icon rail and empty transcript state: a 6-lobe
+ * cloud-scallop ring with an inner terminal `>` chevron.
  */
 export function CodexMark({
   size = 22,
@@ -313,7 +383,7 @@ export function CodexMark({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.6}
+      strokeWidth={1.65}
       strokeLinecap="round"
       strokeLinejoin="round"
       className={className}
@@ -322,8 +392,8 @@ export function CodexMark({
       focusable="false"
       {...rest}
     >
-      <path d="M9.1 3.4a4.6 4.6 0 0 1 6.2 2.1l.7 1.5 1.6.4a4.6 4.6 0 0 1 2.4 7.5l-1.1 1.2.2 1.6a4.6 4.6 0 0 1-4.6 5.1l-1.6-.1-1.1 1.2a4.6 4.6 0 0 1-7.5-1.2l-.6-1.5-1.6-.4a4.6 4.6 0 0 1-2.4-7.5l1.1-1.2-.2-1.6A4.6 4.6 0 0 1 7.9 4.4l1.6.1z" />
-      <path d="m8.6 8.6 6.8 6.8M15.4 8.6l-6.8 6.8" opacity="0.55" />
+      <path d="M16.8 3.69C18.79 4.84 18.38 7.75 18.63 8.18S21.6 9.7 21.6 12S18.88 15.39 18.63 15.82S18.79 19.16 16.8 20.31S12.5 19.65 12 19.65S9.19 21.46 7.2 20.31S5.62 16.25 5.37 15.82S2.4 14.3 2.4 12S5.12 8.61 5.37 8.18S5.21 4.84 7.2 3.69S11.5 4.35 12 4.35S14.81 2.54 16.8 3.69Z" />
+      <path d="M9.8 9.2 13 12l-3.2 2.8" />
     </svg>
   );
 }
