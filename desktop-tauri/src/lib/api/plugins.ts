@@ -18,8 +18,13 @@ import type { ListMcpServerStatusParams } from "../protocol/v2/ListMcpServerStat
 import type { ListMcpServerStatusResponse } from "../protocol/v2/ListMcpServerStatusResponse";
 import type { McpServerOauthLoginParams } from "../protocol/v2/McpServerOauthLoginParams";
 import type { McpServerOauthLoginResponse } from "../protocol/v2/McpServerOauthLoginResponse";
+import type { McpServerRefreshResponse } from "../protocol/v2/McpServerRefreshResponse";
 import type { MarketplaceAddParams } from "../protocol/v2/MarketplaceAddParams";
 import type { MarketplaceAddResponse } from "../protocol/v2/MarketplaceAddResponse";
+import type { MarketplaceRemoveParams } from "../protocol/v2/MarketplaceRemoveParams";
+import type { MarketplaceRemoveResponse } from "../protocol/v2/MarketplaceRemoveResponse";
+import type { MarketplaceUpgradeParams } from "../protocol/v2/MarketplaceUpgradeParams";
+import type { MarketplaceUpgradeResponse } from "../protocol/v2/MarketplaceUpgradeResponse";
 
 /** Marketplaces (and their plugins) the engine knows about. */
 export function listPlugins(params: PluginListParams = {}): Promise<PluginListResponse> {
@@ -69,8 +74,24 @@ export function mcpServerOauthLogin(
   return rpcRequest<McpServerOauthLoginResponse>("mcpServer/oauth/login", params);
 }
 
+export function reloadMcpServers(): Promise<McpServerRefreshResponse> {
+  return rpcRequest<McpServerRefreshResponse>("config/mcpServer/reload");
+}
+
 export function addMarketplace(params: MarketplaceAddParams): Promise<MarketplaceAddResponse> {
   return rpcRequest<MarketplaceAddResponse>("marketplace/add", params);
+}
+
+export function removeMarketplace(
+  params: MarketplaceRemoveParams,
+): Promise<MarketplaceRemoveResponse> {
+  return rpcRequest<MarketplaceRemoveResponse>("marketplace/remove", params);
+}
+
+export function upgradeMarketplace(
+  params: MarketplaceUpgradeParams = {},
+): Promise<MarketplaceUpgradeResponse> {
+  return rpcRequest<MarketplaceUpgradeResponse>("marketplace/upgrade", params);
 }
 
 const IMAGE_MIME: Record<string, string> = {

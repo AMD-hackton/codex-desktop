@@ -9,7 +9,10 @@ sys.dont_write_bytecode = True
 
 import copy
 import json
+import math
 import os
+import signal
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -17,10 +20,71 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plugins_fixture import PluginsFixture  # noqa: E402
+from plugins_fixture import (  # noqa: E402
+    PluginsFixture,
+    RpcInvalidRequestError,
+    _config_validation_error,
+    _deep_merge_dicts,
+    _parse_key_path,
+)
 
 # Emulates `-c model=...` from the shell's provider overrides (see router_bridge.py).
 DEFAULT_MODEL = os.environ.get("CODEX_FAKE_DEFAULT_MODEL") or "gpt-5.3-codex"
+_DEFERRED_REPLY = object()
+DEFAULT_COMMAND_EXEC_TIMEOUT_S = 60.0
+
+
+def _decode_output(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _truncate_utf8_bytes(text: str, cap: int | None) -> str:
+    if cap is None:
+        return text
+    if cap <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= cap:
+        return text
+    return raw[:cap].decode("utf-8", errors="ignore")
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 class MethodNotFoundError(Exception):
@@ -36,11 +100,13 @@ class FakeCodexServer:
         self.launch_cwd = launch_cwd
 
         self.io_lock = threading.Lock()
-        self.state_lock = threading.Lock()
+        self.state_lock = threading.RLock()
+        self.exec_lock = threading.Lock()
         self.pending_lock = threading.Lock()
         self.pending_cond = threading.Condition(self.pending_lock)
         self.pending_server_requests: dict[str, dict[str, Any]] = {}
         self.active_turns: dict[str, threading.Event] = {}
+        self.active_exec_procs: set[subprocess.Popen[Any]] = set()
         self.worker_threads: set[threading.Thread] = set()
         self.eof_ev = threading.Event()
         self.req_seq = 0
@@ -50,7 +116,12 @@ class FakeCodexServer:
 
         self.state = self._load_or_seed_state()
         self._seed_sequences_from_state()
-        self.plugins = PluginsFixture(self.codex_home, self.state, self._save_state)
+        self.plugins = PluginsFixture(
+            self.codex_home,
+            self.state,
+            lambda: self._write_state_unlocked(self.state),
+            lock=self.state_lock,
+        )
 
     def _next_num(self, kind: str) -> int:
         with self.state_lock:
@@ -388,8 +459,17 @@ class FakeCodexServer:
     def _reply(self, req_id: Any, result: Any) -> None:
         self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
 
-    def _reply_error(self, req_id: Any, code: int, message: str) -> None:
-        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+    def _reply_error(
+        self,
+        req_id: Any,
+        code: int,
+        message: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        err: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": err})
 
     def _server_request(
         self,
@@ -505,10 +585,13 @@ class FakeCodexServer:
                     continue
 
                 try:
-                    result = self._dispatch(str(method), params)
-                    self._reply(req_id, result)
+                    result = self._dispatch(str(method), params, req_id=req_id)
+                    if result is not _DEFERRED_REPLY:
+                        self._reply(req_id, result)
                 except MethodNotFoundError as exc:
                     self._reply_error(req_id, -32601, f"Method not found: {exc}")
+                except RpcInvalidRequestError as exc:
+                    self._reply_error(req_id, -32600, str(exc), data=exc.data)
                 except KeyError as exc:
                     self._reply_error(req_id, -32602, f"not found: {exc}")
                 except Exception as exc:
@@ -517,6 +600,10 @@ class FakeCodexServer:
             self.eof_ev.set()
             with self.pending_cond:
                 self.pending_cond.notify_all()
+            with self.exec_lock:
+                exec_procs = list(self.active_exec_procs)
+            for proc in exec_procs:
+                _terminate_process_group(proc)
             with self.state_lock:
                 workers = list(self.worker_threads)
             deadline = time.monotonic() + 2.0
@@ -525,8 +612,19 @@ class FakeCodexServer:
                 if remaining <= 0:
                     break
                 worker.join(timeout=remaining)
+            with self.exec_lock:
+                exec_procs = list(self.active_exec_procs)
+            for proc in exec_procs:
+                _kill_process_group(proc)
 
-    def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+    def _dispatch(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        req_id: Any = None,
+    ) -> Any:
+        if not isinstance(params, dict):
+            params = {}
         if method == "initialize":
             return {
                 "userAgent": "fake-codex-app-server/0.142.5-verify",
@@ -738,14 +836,135 @@ class FakeCodexServer:
             }
 
         if method == "config/read":
+            with self.state_lock:
+                overrides = copy.deepcopy(self.state.get("config_overrides", {}))
+                desktop_raw = self.state.get("desktop_config")
+                desktop_val = (
+                    copy.deepcopy(desktop_raw)
+                    if isinstance(desktop_raw, dict)
+                    else None
+                )
+                mcp_servers = self.plugins.mcp_servers_config()
+            config_obj: dict[str, Any] = {
+                "model": DEFAULT_MODEL,
+                "review_model": None,
+                "model_context_window": None,
+                "model_auto_compact_token_limit": None,
+                "model_auto_compact_token_limit_scope": None,
+                "model_provider": None,
+                "approval_policy": "on-request",
+                "approvals_reviewer": None,
+                "sandbox_mode": "workspace-write",
+                "sandbox_workspace_write": None,
+                "forced_chatgpt_workspace_id": None,
+                "forced_login_method": None,
+                "web_search": None,
+                "tools": None,
+                "instructions": None,
+                "developer_instructions": None,
+                "compact_prompt": None,
+                "model_reasoning_effort": None,
+                "model_reasoning_summary": None,
+                "model_verbosity": None,
+                "service_tier": None,
+                "analytics": None,
+                "apps": None,
+                "desktop": desktop_val,
+                "computer_use": None,
+                "browser_use": None,
+                "mcp_servers": mcp_servers,
+            }
+            if isinstance(overrides, dict):
+                config_obj.update(overrides)
             return {
-                "config": {
-                    "model": DEFAULT_MODEL,
-                    "approval_policy": "on-request",
-                    "sandbox_mode": "workspace-write",
-                },
+                "config": config_obj,
                 "origins": {},
                 "layers": None,
+            }
+
+        if method == "configRequirements/read":
+            with self.state_lock:
+                reqs = copy.deepcopy(self.state.get("config_requirements"))
+            return {"requirements": reqs}
+
+        if method == "config/value/write":
+            raw_key_path = params.get("keyPath")
+            key_path = "" if raw_key_path is None else raw_key_path
+            value = params.get("value")
+            raw_strategy = params.get("mergeStrategy")
+            merge_strategy = "upsert" if raw_strategy is None else raw_strategy
+            if merge_strategy not in ("upsert", "replace"):
+                raise RpcInvalidRequestError(
+                    f"invalid mergeStrategy: {merge_strategy}",
+                    data={"config_write_error_code": "configValidationError"},
+                )
+            handled = self.plugins.apply_config_write(
+                key_path, value, merge_strategy=merge_strategy
+            )
+            if not handled:
+                segs = _parse_key_path(key_path)
+                with self.state_lock:
+                    if segs[0] == "desktop":
+                        if len(segs) == 1:
+                            if value is None:
+                                self.state.pop("desktop_config", None)
+                            elif isinstance(value, dict):
+                                existing = self.state.get("desktop_config")
+                                if merge_strategy == "upsert" and isinstance(existing, dict):
+                                    self.state["desktop_config"] = _deep_merge_dicts(
+                                        existing, value
+                                    )
+                                else:
+                                    self.state["desktop_config"] = copy.deepcopy(value)
+                            else:
+                                raise _config_validation_error("desktop must be an object")
+                        else:
+                            subpath = segs[1:]
+                            if value is None:
+                                desktop_cfg = self.state.get("desktop_config")
+                                if isinstance(desktop_cfg, dict):
+                                    cur: Any = desktop_cfg
+                                    for seg in subpath[:-1]:
+                                        nxt = cur.get(seg)
+                                        if not isinstance(nxt, dict):
+                                            cur = None
+                                            break
+                                        cur = nxt
+                                    if isinstance(cur, dict) and subpath[-1] in cur:
+                                        cur.pop(subpath[-1], None)
+                                        if not desktop_cfg:
+                                            self.state.pop("desktop_config", None)
+                            else:
+                                desktop_cfg = self.state.setdefault("desktop_config", {})
+                                if not isinstance(desktop_cfg, dict):
+                                    desktop_cfg = {}
+                                    self.state["desktop_config"] = desktop_cfg
+                                cur = desktop_cfg
+                                for seg in subpath[:-1]:
+                                    if not isinstance(cur.get(seg), dict):
+                                        cur[seg] = {}
+                                    cur = cur[seg]
+                                leaf = subpath[-1]
+                                if (
+                                    merge_strategy == "upsert"
+                                    and isinstance(cur.get(leaf), dict)
+                                    and isinstance(value, dict)
+                                ):
+                                    cur[leaf] = _deep_merge_dicts(cur[leaf], value)
+                                else:
+                                    cur[leaf] = copy.deepcopy(value)
+                    else:
+                        overrides = self.state.setdefault("config_overrides", {})
+                        if value is None:
+                            overrides.pop(key_path, None)
+                        else:
+                            overrides[key_path] = value
+                    self._write_state_unlocked(self.state)
+            return {
+                "status": "ok",
+                "version": "1",
+                "filePath": str(self.codex_home / "config.toml"),
+                "overriddenMetadata": None,
             }
 
         if method == "fuzzyFileSearch":
@@ -810,10 +1029,228 @@ class FakeCodexServer:
                     self.pending_cond.notify_all()
             return {}
 
+        if method == "command/exec":
+            return self._handle_command_exec(params, req_id=req_id)
+
         if self.plugins.handles(method):
             return self.plugins.handle(method, params)
 
         raise MethodNotFoundError(f"unsupported method: {method}")
+
+    def _handle_command_exec(self, params: dict[str, Any], req_id: Any) -> Any:
+        command = params.get("command")
+        if (
+            not isinstance(command, list)
+            or len(command) == 0
+            or not all(isinstance(arg, str) and "\x00" not in arg for arg in command)
+        ):
+            raise RpcInvalidRequestError("command must be a non-empty list of strings")
+
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None and (not isinstance(raw_cwd, str) or "\x00" in raw_cwd):
+            raise RpcInvalidRequestError("cwd must be a string")
+        if isinstance(raw_cwd, str) and raw_cwd:
+            effective_cwd = (
+                raw_cwd
+                if os.path.isabs(raw_cwd)
+                else os.path.join(self.launch_cwd, raw_cwd)
+            )
+        else:
+            effective_cwd = self.launch_cwd
+
+        raw_env = params.get("env")
+        env_overrides: dict[str, str | None] = {}
+        if raw_env is not None:
+            if not isinstance(raw_env, dict):
+                raise RpcInvalidRequestError("env must be an object")
+            for k, v in raw_env.items():
+                if not isinstance(k, str) or not k or "\x00" in k or "=" in k:
+                    raise RpcInvalidRequestError("env keys must be non-empty strings")
+                if v is not None and (not isinstance(v, str) or "\x00" in v):
+                    raise RpcInvalidRequestError(f"env[{k!r}] must be a string or null")
+                env_overrides[k] = v
+
+        disable_timeout = params.get("disableTimeout")
+        if disable_timeout is None:
+            disable_timeout = False
+        elif not isinstance(disable_timeout, bool):
+            raise RpcInvalidRequestError("disableTimeout must be a boolean")
+
+        timeout_ms = params.get("timeoutMs")
+        if timeout_ms is not None:
+            if (
+                isinstance(timeout_ms, bool)
+                or not isinstance(timeout_ms, (int, float))
+                or not math.isfinite(timeout_ms)
+                or timeout_ms < 0
+            ):
+                raise RpcInvalidRequestError("timeoutMs must be a non-negative number")
+
+        if disable_timeout and timeout_ms is not None:
+            raise RpcInvalidRequestError(
+                "disableTimeout cannot be combined with timeoutMs"
+            )
+
+        disable_output_cap = params.get("disableOutputCap")
+        if disable_output_cap is None:
+            disable_output_cap = False
+        elif not isinstance(disable_output_cap, bool):
+            raise RpcInvalidRequestError("disableOutputCap must be a boolean")
+
+        output_bytes_cap = params.get("outputBytesCap")
+        if output_bytes_cap is not None:
+            if (
+                isinstance(output_bytes_cap, bool)
+                or not isinstance(output_bytes_cap, int)
+                or output_bytes_cap < 0
+            ):
+                raise RpcInvalidRequestError(
+                    "outputBytesCap must be a non-negative integer"
+                )
+
+        if disable_output_cap and output_bytes_cap is not None:
+            raise RpcInvalidRequestError(
+                "disableOutputCap cannot be combined with outputBytesCap"
+            )
+
+        sandbox_policy = params.get("sandboxPolicy")
+        if sandbox_policy is not None and not isinstance(sandbox_policy, dict):
+            raise RpcInvalidRequestError("sandboxPolicy must be an object")
+
+        if disable_timeout:
+            timeout_s: float | None = None
+        elif timeout_ms is not None:
+            timeout_s = float(timeout_ms) / 1000.0
+        else:
+            timeout_s = DEFAULT_COMMAND_EXEC_TIMEOUT_S
+
+        cap_bytes: int | None = None if disable_output_cap else output_bytes_cap
+
+        worker = threading.Thread(
+            target=self._run_command_exec,
+            args=(
+                req_id,
+                list(command),
+                effective_cwd,
+                env_overrides,
+                timeout_s,
+                cap_bytes,
+            ),
+            daemon=True,
+        )
+        with self.state_lock:
+            self.worker_threads.add(worker)
+        try:
+            worker.start()
+        except Exception:
+            with self.state_lock:
+                self.worker_threads.discard(worker)
+            raise
+        return _DEFERRED_REPLY
+
+    def _run_command_exec(
+        self,
+        req_id: Any,
+        command: list[str],
+        cwd: str,
+        env_overrides: dict[str, str | None],
+        timeout_s: float | None,
+        cap_bytes: int | None,
+    ) -> None:
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc_env = os.environ.copy()
+            proc_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            for key, val in env_overrides.items():
+                if val is None:
+                    proc_env.pop(key, None)
+                else:
+                    proc_env[key] = val
+
+            try:
+                shutting_down = False
+                with self.exec_lock:
+                    if self.eof_ev.is_set():
+                        shutting_down = True
+                    else:
+                        proc = subprocess.Popen(
+                            command,
+                            cwd=cwd,
+                            env=proc_env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            start_new_session=True,
+                        )
+                        self.active_exec_procs.add(proc)
+                if shutting_down:
+                    result = {
+                        "exitCode": 143,
+                        "stdout": "",
+                        "stderr": _truncate_utf8_bytes(
+                            "Server shutting down", cap_bytes
+                        ),
+                    }
+                else:
+                    assert proc is not None
+                    if self.eof_ev.is_set():
+                        _terminate_process_group(proc)
+                    stdout_text, stderr_text = proc.communicate(timeout=timeout_s)
+                    returncode = proc.returncode if proc.returncode is not None else 1
+                    result = {
+                        "exitCode": returncode,
+                        "stdout": _truncate_utf8_bytes(stdout_text or "", cap_bytes),
+                        "stderr": _truncate_utf8_bytes(stderr_text or "", cap_bytes),
+                    }
+            except subprocess.TimeoutExpired as exc:
+                partial_stdout = _decode_output(exc.stdout)
+                partial_stderr = _decode_output(exc.stderr)
+                if proc is not None:
+                    _kill_process_group(proc)
+                    try:
+                        rem_out, rem_err = proc.communicate(timeout=1.0)
+                        if rem_out:
+                            partial_stdout = rem_out
+                        if rem_err:
+                            partial_stderr = rem_err
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+                result = {
+                    "exitCode": 124,
+                    "stdout": _truncate_utf8_bytes(partial_stdout, cap_bytes),
+                    "stderr": _truncate_utf8_bytes(
+                        partial_stderr or "Command timed out", cap_bytes
+                    ),
+                }
+            except (FileNotFoundError, OSError) as exc:
+                result = {
+                    "exitCode": 127,
+                    "stdout": "",
+                    "stderr": _truncate_utf8_bytes(str(exc), cap_bytes),
+                }
+
+            self._reply(req_id, result)
+        except Exception as exc:
+            self._reply_error(req_id, -32603, str(exc))
+        finally:
+            if proc is not None:
+                with self.exec_lock:
+                    self.active_exec_procs.discard(proc)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+            with self.state_lock:
+                self.worker_threads.discard(threading.current_thread())
 
     def _thread_settings_obj(self, record: dict[str, Any]) -> dict[str, Any]:
         cwd = record["thread"]["cwd"]

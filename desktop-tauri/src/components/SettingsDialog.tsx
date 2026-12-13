@@ -13,6 +13,8 @@ import { AccountPanel } from "./panels/AccountPanel";
 import { PermissionPicker } from "./panels/PermissionPicker";
 import { SettingsTabs } from "./panels/SettingsTabs";
 import type { SettingsTabKey } from "./panels/SettingsTabs";
+import { SettingsPluginsPanel } from "./plugins/SettingsPluginsPanel";
+import { SettingsComputerUsePanel } from "./computer-use/SettingsComputerUsePanel";
 import "./settings.css";
 
 export type SettingsDialogProps = {
@@ -33,6 +35,8 @@ export type SettingsDialogProps = {
   /** Tab to reveal on open (Help -> About asks for the About panel). */
   initialTab?: SettingsTabKey;
   tabRequestKey?: number;
+  onBrowsePlugins?: () => void;
+  onTryPluginPrompt?: (prompt: string) => void;
 };
 
 function formatValue(value: unknown): string {
@@ -80,8 +84,16 @@ export function SettingsDialog({
   provider,
   initialTab,
   tabRequestKey,
+  onBrowsePlugins,
+  onTryPluginPrompt,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab ?? "general");
+  const [prevSync, setPrevSync] = useState({ initialTab, tabRequestKey });
+  if (prevSync.initialTab !== initialTab || prevSync.tabRequestKey !== tabRequestKey) {
+    setPrevSync({ initialTab, tabRequestKey });
+    setActiveTab(initialTab ?? "general");
+  }
   const [config, setConfig] = useState<ConfigReadResponse | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configLoading, setConfigLoading] = useState(false);
@@ -157,8 +169,8 @@ export function SettingsDialog({
 
         <div className="settings-body">
           <SettingsTabs
-            defaultTab={initialTab}
-            tabRequestKey={tabRequestKey}
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
             general={
               <div className="settings-section">
                 <h3 className="settings-section-title">Workspace</h3>
@@ -338,6 +350,25 @@ export function SettingsDialog({
                   </Field>
                 </dl>
               </div>
+            }
+            plugins={
+              <SettingsPluginsPanel
+                open={open}
+                active={activeTab === "plugins"}
+                cwd={cwd}
+                connected={connected}
+                onBrowseDirectory={() => onBrowsePlugins?.()}
+                onTryPrompt={(prompt) => onTryPluginPrompt?.(prompt)}
+              />
+            }
+            computerUse={
+              <SettingsComputerUsePanel
+                open={open}
+                active={activeTab === "computer-use"}
+                connected={connected}
+                codexHome={engine?.codexHome ?? null}
+                platformOs={engine?.platformOs ?? null}
+              />
             }
           />
         </div>

@@ -125,6 +125,27 @@ export function safeExternalUrl(value: string | null | undefined): string | null
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+export const BUILTIN_MARKETPLACES: ReadonlySet<string> = new Set([
+  "openai-api-curated",
+  "openai-curated",
+]);
+
+export function quoteKeySegment(segment: string): string {
+  return `"${segment.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+export function pluginEnabledKeyPath(pluginId: string): string {
+  return `plugins.${quoteKeySegment(pluginId)}.enabled`;
+}
+
+export function mcpEnabledKeyPath(name: string): string {
+  return `mcp_servers.${quoteKeySegment(name)}.enabled`;
+}
+
+export function mcpServerKeyPath(name: string): string {
+  return `mcp_servers.${quoteKeySegment(name)}`;
+}
+
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || String(err);
   if (typeof err === "string") return err;

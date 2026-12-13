@@ -328,6 +328,32 @@ const paths = {
       <circle cx="7.85" cy="4.81" r="1.08" />
     </g>
   ),
+  user: (
+    <>
+      <circle cx="12" cy="8.2" r="3.5" />
+      <path d="M5.2 19.6a6.8 5.6 0 0 1 13.6 0" />
+    </>
+  ),
+  shield: (
+    <path d="M12 3.6 5.2 6.3v5.4c0 4.3 2.9 7.7 6.8 9 3.9-1.3 6.8-4.7 6.8-9V6.3z" />
+  ),
+  flask: (
+    <>
+      <path d="M9 4.2h6" />
+      <path d="M10.2 4.2v4.6L5.4 17.4Q4.4 19.6 6.8 19.6h10.4Q19.6 19.6 18.6 17.4L13.8 8.8V4.2" />
+      <path d="M6.9 14.8h10.2" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <circle cx="12" cy="8.1" r="0.95" fill="currentColor" stroke="none" />
+      <path d="M12 11.4v4.8" />
+    </>
+  ),
+  cursor: (
+    <path d="M5.5 4.8 18.8 10.6a.7.7 0 0 1-.05 1.3l-5.4 1.8-1.8 5.4a.7.7 0 0 1-1.3.05L4.4 5.8a.75.75 0 0 1 1.1-1z" />
+  ),
   "window-minimize": <path d="M6 12h12" />,
   "window-maximize": <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
   "window-close": <path d="M6 6l12 12M18 6 6 18" />,

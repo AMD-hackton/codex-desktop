@@ -1553,6 +1553,18 @@ export default function App() {
         provider={store.provider}
         initialTab={settingsTab}
         tabRequestKey={settingsTabNonce}
+        onBrowsePlugins={() => {
+          settingsOpenRef.current = false;
+          setSettingsOpen(false);
+          setView("plugins");
+        }}
+        onTryPluginPrompt={(prompt) => {
+          settingsOpenRef.current = false;
+          setSettingsOpen(false);
+          store.seedComposer(prompt);
+          setView("chat");
+          focusComposerOrChat();
+        }}
       />
       <CreateProjectDialog
         open={createProjectOpen}

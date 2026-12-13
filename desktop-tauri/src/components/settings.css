@@ -1,5 +1,5 @@
 /* Settings sheet — a native modal <dialog> restyled as a two-column surface.
-   Header owns the title + close; the body is a 168px tab rail plus a scrolling
+   Header owns the title + close; the body is a 192px tab rail plus a scrolling
    content pane. SettingsTabs.tsx renders the rail and one panel per tab, so the
    split is expressed with grid placement rather than extra wrappers. Every
    colour comes from tokens.css. */
@@ -7,8 +7,9 @@
 /* --- Sheet --------------------------------------------------------------- */
 
 .settings-dialog {
-  width: min(720px, calc(100vw - 40px));
-  max-height: min(80vh, 720px);
+  width: min(940px, calc(100vw - 32px));
+  height: min(84vh, 760px);
+  max-height: min(84vh, 760px);
   margin: auto;
   padding: 0;
   border: 1px solid var(--border);
@@ -104,7 +105,7 @@
 .settings-dialog .settings-tabs {
   display: grid;
   flex: 1 1 auto;
-  grid-template-columns: 168px minmax(0, 1fr);
+  grid-template-columns: 192px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
@@ -123,9 +124,29 @@
   overflow-y: auto;
 }
 
+.settings-dialog .settings-tab-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.settings-dialog .settings-tab-group:last-child {
+  margin-bottom: 0;
+}
+
+.settings-dialog .settings-tab-group__label {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
 .settings-dialog .settings-tab {
   display: flex;
   align-items: center;
+  gap: 8px;
   width: 100%;
   height: 30px;
   padding: 0 10px;
@@ -143,6 +164,16 @@
   transition:
     background-color 120ms ease,
     color 120ms ease;
+}
+
+.settings-dialog .settings-tab svg {
+  flex: 0 0 auto;
+}
+
+.settings-dialog .settings-tab span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .settings-dialog .settings-tab:hover {
@@ -384,9 +415,9 @@
 
 /* --- Narrow windows ----------------------------------------------------- */
 
-@media (max-width: 620px) {
+@media (max-width: 700px) {
   .settings-dialog .settings-tabs {
-    grid-template-columns: 128px minmax(0, 1fr);
+    grid-template-columns: 136px minmax(0, 1fr);
   }
 
   .settings-dialog .settings-panel {

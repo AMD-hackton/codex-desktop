@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { addMarketplace } from "../../lib/api/plugins";
 import { errorMessage } from "../../lib/plugins";
+import { store } from "../../store/appStore";
 
 export interface AddMarketplaceDialogProps {
   open: boolean;
@@ -25,36 +26,65 @@ export function AddMarketplaceDialog({
 }: AddMarketplaceDialogProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const mounted = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const busyRef = useRef(false);
+  const attemptRef = useRef(0);
+  const titleId = useId();
   const [source, setSource] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
+      attemptRef.current += 1;
+      busyRef.current = false;
       setSource("");
       setError("");
       setBusy(false);
       dialog.showModal();
       requestAnimationFrame(() => inputRef.current?.focus());
     } else if (!open && dialog.open) {
+      attemptRef.current += 1;
+      busyRef.current = false;
+      setBusy(false);
       dialog.close();
     }
   }, [open]);
 
   const submit = async () => {
     const value = source.trim();
-    if (!value || busy) return;
+    if (!value || busyRef.current) return;
+    const attempt = ++attemptRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const res = await addMarketplace({ source: value });
+      if (!mounted.current || attempt !== attemptRef.current || !openRef.current) return;
       onAdded(res.marketplaceName, res.alreadyAdded);
     } catch (err) {
-      setError(friendlyMarketplaceError(errorMessage(err)));
+      const msg = friendlyMarketplaceError(errorMessage(err));
+      if (mounted.current && attempt === attemptRef.current && openRef.current) {
+        setError(msg);
+      } else {
+        store.pushError(msg);
+      }
     } finally {
-      setBusy(false);
+      if (attempt === attemptRef.current) {
+        busyRef.current = false;
+        if (mounted.current) setBusy(false);
+      }
     }
   };
 
@@ -62,13 +92,27 @@ export function AddMarketplaceDialog({
     <dialog
       ref={dialogRef}
       className="plugins-dialog"
-      aria-labelledby="plugins-add-title"
+      aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        event.stopPropagation();
+        if (!busyRef.current) onClose();
       }}
-      onClose={() => {
-        if (open) onClose();
+      onClose={(event) => {
+        event.stopPropagation();
+        if (open && !busyRef.current) onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === dialogRef.current) {
+          event.stopPropagation();
+          if (!busyRef.current) onClose();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          if (busyRef.current) event.preventDefault();
+        }
       }}
     >
       <form
@@ -79,7 +123,7 @@ export function AddMarketplaceDialog({
           void submit();
         }}
       >
-        <h2 id="plugins-add-title" className="plugins-dialog__title">
+        <h2 id={titleId} className="plugins-dialog__title">
           Add marketplace
         </h2>
         <p className="plugins-muted">Enter a git URL or a local folder that contains a plugin marketplace.</p>
@@ -98,7 +142,14 @@ export function AddMarketplaceDialog({
           </p>
         )}
         <div className="plugins-dialog__actions">
-          <button type="button" className="plugins-button" onClick={onClose}>
+          <button
+            type="button"
+            className="plugins-button"
+            disabled={busy}
+            onClick={() => {
+              if (!busyRef.current) onClose();
+            }}
+          >
             Cancel
           </button>
           <button

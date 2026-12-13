@@ -870,37 +870,46 @@ Search results: path relative to `cwd`, icon `file` `15px`, same row style, clic
 
 ### 18. SettingsDialog
 
-Keep every prop and the `<dialog>` mechanics. Restyle only:
+Keep every prop and the `<dialog>` mechanics (plus optional `onBrowsePlugins?: () => void`
+and `onTryPluginPrompt?: (prompt: string) => void` for the `Integrations > Plugins` panel).
+Restyle and organize:
 
-- `width: min(720px, calc(100vw - 40px))`, `max-height: min(80vh, 720px)`, `bg:
-  var(--bg-elevated)` (`#ffffff`), `border: 1px solid var(--border)`, `radius: 16px`,
-  `box-shadow: var(--shadow-dialog)`, `color: var(--text)`. `::backdrop`:
-  `background: var(--bg-backdrop)` (`rgba(26, 28, 31, 0.28)`) with
+- `width: min(940px, calc(100vw - 32px))`, `height: min(84vh, 760px)`, `max-height:
+  min(84vh, 760px)`, `bg: var(--bg-elevated)` (`#ffffff`), `border: 1px solid
+  var(--border)`, `radius: 16px`, `box-shadow: var(--shadow-dialog)`, `color: var(--text)`.
+  `::backdrop`: `background: var(--bg-backdrop)` (`rgba(26, 28, 31, 0.28)`) with
   `-webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px)`.
 - Header `48px`, `padding: 0 16px`, `border-bottom: 1px solid var(--border)`, title
   `14px 600`, close `28×28` `x` (`16px`) icon button.
-- Body: two columns — left tab rail `168px` (`128px` below `620px`) on warm chrome
+- Body: two columns — left tab rail `192px` (`136px` below `700px`) on warm chrome
   (`background: var(--bg-chrome)` `#fcf8f1`, `border-right: 1px solid var(--border)`,
   `padding: 8px`, `gap: 2px`), right content `padding: 18px 20px`, `overflow-y: auto`.
-  `SettingsTabs` owns the tab buttons; style them through `.settings-dialog` scoped
-  selectors: `30px` rows, `radius: --radius-sm`, `13px`, `--text-secondary`, hover
-  `--bg-hover` + `--text`, active `bg: var(--bg-selected)` + `--text` `500`. Pickers
-  inside `.settings-dialog` override popover placement to open downward (`top: calc(100% +
-  8px); bottom: auto`) so the scrolling pane never clips them.
+  `SettingsTabs` renders three `.settings-tab-group` sections with decorative
+  `.settings-tab-group__label` headers (`aria-hidden="true"`, `11px 600`,
+  `letter-spacing: 0.03em`, `padding: 6px 10px 4px`, `--text-muted`) and the tab buttons
+  inside the vertical `tablist`. Style tabs through `.settings-dialog` scoped selectors:
+  `30px` rows, `gap: 8px`, `15px` leading icon, `radius: --radius-sm`, `13px`,
+  `--text-secondary`, hover `--bg-hover` + `--text`, active `bg: var(--bg-selected)` +
+  `--text` `500`. Pickers inside `.settings-dialog` override popover placement to open
+  downward (`top: calc(100% + 8px); bottom: auto`) so the scrolling pane never clips them.
 - Content typography: section title `13px 600`, body `12.5px` `--text-secondary`, inline
   `code` `12.5px` `--bg-inset`, `.profile-item` `1px solid var(--border)` `--radius-md`
   `--bg`, `.settings-grid`/`.config-table` scoped here. Inputs `30px`, `bg:
   var(--bg-inset)`, `border: 1px solid var(--border-input)`, `radius: --radius-sm`.
 - Keep all class names that `SettingsTabs.tsx` relies on (`settings-tabs`,
-  `settings-tablist`, `settings-tab`, `settings-tab-active`, `settings-panel`,
-  `settings-section`) working.
+  `settings-tablist`, `settings-tab-group`, `settings-tab-group__label`, `settings-tab`,
+  `settings-tab-active`, `settings-panel`, `settings-section`) working.
 - Delete nothing from behaviour: provider rows, read-only model tab, permission list.
-- Tabs (rail order): General, Model, Permissions, **Account**, Config, Experimental, About.
-  **Account** (`panels/AccountPanel.tsx`): `.settings-grid` with API key (masked `sk-…abcd`, never the full key; the router base URL is
-  deliberately not shown), a muted note that the key is stored
-  in plaintext with owner-only permissions, and a **Log out** button (`.settings-danger-button`,
-  `--danger` text, 1px `--border-input`). Log out → `provider_logout` → webview reload → sign-in
-  gate. With an env-supplied key the button is replaced by an explanation.
+- Tabs (9 total, grouped rail order):
+  - **Account**: **Account** (`panels/AccountPanel.tsx`): `.settings-grid` with API key
+    (masked `sk-…abcd`, never the full key; the router base URL is deliberately not shown),
+    a muted note that the key is stored in plaintext with owner-only permissions, and a
+    **Log out** button (`.settings-danger-button`, `--danger` text, 1px `--border-input`).
+    Log out → `provider_logout` → webview reload → sign-in gate. With an env-supplied key
+    the button is replaced by an explanation.
+  - **App**: General, Model, Permissions, Config, Experimental, About.
+  - **Integrations**: **Plugins** (`plugins/SettingsPluginsPanel.tsx`; see §26),
+    **Computer use** (`computer-use/SettingsComputerUsePanel.tsx`; see §27).
 
 ### 18b. LoginGate (`components/LoginGate.tsx`, `login-gate.css`)
 
@@ -1004,25 +1013,64 @@ var(--bg-overlay)`, `border: 1px solid var(--border)`, `radius: 14px`,
 `--text`; category `11px` `--text-muted`; description `12px` `--text-muted`. Empty state
 same `12px`.
 
-### 26. Plugins page (`components/plugins/`)
+### 26. Plugins directory & Settings > Integrations > Plugins (`components/plugins/`)
 
-Full-page view (not a modal) opened from the `Plugins` IconRail button. `App` keeps the chat
-`<main class="app-main">` mounted but `hidden` (so the composer draft survives) and renders a
-second `<main class="app-main app-main--plugins" aria-label="Plugins">` with `PluginsPage`. The
-sidebar `ThreadList` stays visible; picking a thread / `New chat` / `Chats` returns to chat, and
-`Esc` steps detail → list → chat (open menus and dialogs consume their own `Esc`). The store error
-banner is re-rendered at the top of this main so `store.pushError` (install/uninstall/toggle
-failures) stays visible. Styles: `plugins.css`, tokens only; the single dynamic value is
-`--plugin-brand` (validated `#rgb`/`#rrggbb`, inline) feeding `color-mix()` for logos and the hero.
+Plugins live in two places: a full-page **Plugins** directory (`Plugins` in `IconRail`) and an
+in-dialog management view inside **Settings > Integrations > Plugins** (`SettingsPluginsPanel`).
+Both share `usePlugins`, `PluginLogo`, `PluginDetailView`, `SkillsTab`, `AddMarketplaceDialog`,
+`PluginMenu`, and `plugins.css` (tokens only; the single dynamic value is `--plugin-brand`,
+validated `#rgb`/`#rrggbb`, inline, feeding `color-mix()` for logos and the hero). Anything
+requiring a ChatGPT login — connector/app-only plugins, the `Apps` section or tab, and `Manage ↗`
+links — is never rendered in either surface.
 
-Data (`lib/api/plugins.ts`, `lib/plugins.ts`, `usePlugins.ts`): `plugin/list` (+`cwds`),
-`plugin/read` (per plugin, 6 concurrent, cached until Refresh), `plugin/install|uninstall`,
-`skills/list`/`skills/config/write`, `mcpServerStatus/list`, `mcpServer/oauth/login`,
-`marketplace/add`. Marketplace names are never hard-coded.
+- **Standalone full-page directory (`PluginsPage`)**: opened from the `Plugins` IconRail button
+  (or `Browse directory` inside Settings). `App` keeps the chat `<main class="app-main">` mounted
+  but `hidden` (preserving the composer draft) and renders a second `<main class="app-main
+  app-main--plugins" aria-label="Plugins">`. Sidebar `ThreadList` stays visible; picking a
+  thread / `New chat` / `Chats` returns to chat, and `Esc` steps detail → list → chat (open
+  menus and dialogs consume their own `Esc`). `ErrorBanner` is re-rendered at the top of this
+  main so `store.pushError` stays visible.
+- **Settings > Integrations > Plugins (`SettingsPluginsPanel`)**: rendered inside
+  `SettingsDialog` when `Integrations > Plugins` is active (`active` prop gates initial loading).
+  - **Header & sub-tabs**: `Browse directory` (closes Settings and opens the standalone
+    `Plugins` directory) and an `Add` dropdown menu (`Browse plugin directory…`, `Add MCP
+    server…`, `Add marketplace…`) — there is no `Refresh` button in the Settings header. Below
+    it: a `tablist` with four counted sub-tabs — `Plugins <N>`, `MCPs <N>`, `Skills <N>`,
+    `Marketplace <N>` (no `Apps` tab) — paired with a search box (`Search plugins`, `Search MCPs`,
+    `Search skills`, `Search marketplaces`). Sub-tab accessible names include their count so
+    `--role tab --name "Plugins" --exact` continues to target the Settings rail tab.
+  - **`Plugins <N>`**: lists **installed** visible plugins only (with an empty state and
+    `Browse directory` when none are installed). Each row provides row click (opens inline
+    `PluginDetailView`), a warm-orange enable/disable `role="switch"` toggle (`Enable <name>`,
+    `config/value/write` with `keyPath` `plugins."<id>".enabled` and `mergeStrategy: "replace"`),
+    and a `Details for <name>` chevron button (no `Actions for <name>` menu on Settings rows;
+    uninstall lives inside the inline detail view). While inline detail is open inside Settings,
+    `Escape` returns to the sub-tab list without closing `SettingsDialog`. `Try now` / hero
+    prompts close Settings, seed the composer, and switch to chat.
+  - **`MCPs <N>`**: merges `config/read` (`config.mcp_servers`) with `mcpServerStatus/list` so
+    disabled servers remain visible when not running. Rows show server status/tools, warm-orange
+    enable/disable switches (`config/value/write` → `mcp_servers."<name>".enabled` followed by
+    `config/mcpServer/reload`), OAuth sign-in (`mcpServer/oauth/login` + 2s polling), and an
+    `Add MCP server…` dialog opened via the header `Add` menu (or empty-state button,
+    `config/value/write` → `mcp_servers."<name>"` + `config/mcpServer/reload`).
+  - **`Skills <N>`**: reuses `SkillsTab` (scope badge, search filter, `Enable <name>` switches via
+    `skills/config/write`).
+  - **`Marketplace <N>`**: lists marketplaces from `plugin/list` with plugin counts, `Add` →
+    `Add marketplace…` (`marketplace/add`), `Update` (`marketplace/upgrade`), and `Remove`
+    (`marketplace/remove`, omitted for built-in/reserved marketplaces `openai-api-curated` and
+    `openai-curated`).
 
-- **Header**: `h1` Plugins, `searchbox` `Search plugins` (`Search skills` on the Skills tab; the
-  query clears when switching tabs), icon button `Refresh plugins` (re-runs `plugin/list`, drops
-  the detail cache, forces skills `forceReload`), `Add` menu → `Add marketplace…` dialog
+Data (`lib/api/plugins.ts`, `lib/api/config.ts`, `lib/plugins.ts`, `usePlugins.ts`): `plugin/list`
+(+`cwds`), `plugin/read` (per plugin, 6 concurrent, cached until Refresh),
+`plugin/install|uninstall`, `skills/list`/`skills/config/write`, `mcpServerStatus/list`,
+`mcpServer/oauth/login`, `config/mcpServer/reload`, `marketplace/add|remove|upgrade`, `config/read`,
+and `config/value/write` (using `quoteKeySegment` for `plugins."<id>".enabled`,
+`mcp_servers."<name>".enabled`, `mcp_servers."<name>"`). Marketplace names are never hard-coded
+for display.
+
+- **Directory header**: `h1` Plugins, `searchbox` `Search plugins` (`Search skills` on the Skills
+  tab; the query clears when switching tabs), icon button `Refresh plugins` (re-runs `plugin/list`,
+  drops the detail cache, forces skills `forceReload`), `Add` menu → `Add marketplace…` dialog
   (git URL / path → `marketplace/add`; an engine error containing "reserved" is rewritten to a
   friendly message). Under it: `tablist` (`Plugins` | `Skills`) and a `Filter plugins` menu
   (All / Installed / Not installed). There is intentionally no `Manage ↗` link (it points at
@@ -1055,8 +1103,11 @@ Data (`lib/api/plugins.ts`, `lib/plugins.ts`, `usePlugins.ts`): `plugin/list` (+
   absent when there is no `defaultPrompt`. There is no `Settings` button (nothing to configure).
 - **Skills tab**: grid of rows (name, scope badge User/Project/System/Admin, description,
   `role="switch"` `Enable <name>` → `skills/config/write`, reload), search filter, empty state.
-- Accessible-name notes: the breadcrumb button and the IconRail button are both named `Plugins`
-  (use `--nth`); labels deliberately avoid the word `More`, so `More --nth 1` is unaffected.
+- **Accessible-name notes**: in the standalone directory, the breadcrumb button and the IconRail
+  button are both named `Plugins` (use `--nth`). In `SettingsDialog`, the `Integrations > Plugins`
+  rail tab has exact name `Plugins` while sub-tabs include counts (`Plugins <N>`, `MCPs <N>`,
+  `Skills <N>`, `Marketplace <N>`), so `--role tab --name "Plugins" --exact` selects the Settings
+  rail tab. Labels deliberately avoid the word `More`, so `More --nth 1` is unaffected.
 
 ## 24. Rust menu (`src-tauri/src/menu.rs`)
 
@@ -1075,3 +1126,80 @@ Sidebar `CmdOrCtrl+B` → `desktop://toggle-sidebar`, Toggle Panel `CmdOrCtrl+Sh
 PredefinedMenuItem}` and `tauri::Emitter` for events. Keep every id stable and documented
 in a comment. Do not edit `lib.rs` — the integrator wires `build_menu` in `setup` and adds
 the event listeners. Keep the file warning-free under `cargo check` on Windows.
+
+### 27. Settings > Integrations > Computer use (`components/computer-use/`)
+
+Rendered inside `SettingsDialog` when `Integrations > Computer use` (`SettingsTabs` key
+`"computer-use"`, `cursor` icon) is active (`active` prop gates loading; `codexHome` supplies
+the `$CODEX_HOME` root from `initialize`). Styled exclusively with `tokens.css` variables in
+`computer-use.css` scoped under `.computer-use` / `.computer-use-*` / `.computer-use-dialog__*`.
+
+- **Data & host filesystem persistence (`lib/api/config.ts`, `lib/api/files.ts`, `lib/computerUse.ts`)**:
+  - Reads `config/read` (`config.desktop.computerUse`, plus optional read-only merge from engine
+    `config.computer_use`) and `configRequirements/read` (top-level
+    `requirements.allowBrowserAndComputerUse === false` locks Computer use with `"Disabled by
+    managed requirements."`) and persists allowlist/settings updates with `config/value/write`
+    (`keyPath: "desktop.computerUse"`, `mergeStrategy: "replace"`) alongside
+    `$CODEX_HOME/computer-use/policy.json`.
+  - Manages runtime helper, extension, and skill files inside `$CODEX_HOME` via
+    `fs/readFile`, `fs/createDirectory`, `fs/writeFile` (`dataBase64`), `fs/getMetadata`, and
+    `fs/remove` (no paths outside `$CODEX_HOME` are touched), and runs `browser_ctl.py` via
+    `command/exec` for live browser bridge probes:
+    - `$CODEX_HOME/computer-use/policy.json`
+    - `$CODEX_HOME/computer-use/extensions/{chrome,edge}/{manifest.json,background.js,content.js,bridge-token.json,README.md}`
+      (`Codex Browser Bridge` v0.2.0 with MV3 `"alarms"` permission + `chrome.alarms`
+      service-worker keepalive and dedicated localhost bridge ports: `18971` for Google Chrome,
+      `18972` for Microsoft Edge; any existing `v0.1.0` installation is auto-upgraded to `v0.2.0`
+      on load/enable while preserving the existing `token` in `bridge-token.json`).
+    - `$CODEX_HOME/computer-use/bin/{browser_ctl.py,excel_helper.py,word_helper.py,computer_use_helper.py}`
+    - `$CODEX_HOME/skills/{codex-browser-use,codex-excel-control,codex-word-control,codex-computer-use}/SKILL.md`
+      (with YAML frontmatter `name:` / `description:`, so installed skills appear in
+      `skills/list` and **Settings > Plugins > Skills** with `scope: "user"`).
+- **Always-allowed apps section**:
+  - Lists apps configured under `desktop.computerUse` (`None yet` empty state when empty).
+  - Provides an `Add app` control opening `AddAllowedAppDialog` (`"Add allowed app"`, fields
+    `"Application name"` and `"Executable or bundle ID"`, buttons `"Cancel"` and `"Add application"`;
+    rejects empty fields or NUL/newlines). `addAllowedApp` deduplicates and updates existing
+    entries case-insensitively by `identifier`, ensures
+    `$CODEX_HOME/computer-use/bin/computer_use_helper.py` and
+    `$CODEX_HOME/skills/codex-computer-use/SKILL.md`, and persists via `config/value/write`
+    (`desktop.computerUse`) + `policy.json`.
+  - Each row renders `Remove <name>`, persisting removal immediately and disabling
+    `codex-computer-use` (`skills/config/write`) when `anyAppEnabled` is false and no allowed apps
+    remain.
+- **Control section**:
+  - Lists desktop and browser control targets: **Google Chrome** (`Install Google Chrome extension`
+    or `Manage Google Chrome extension` + `Enable Google Chrome`), **Microsoft Edge** (`Install
+    Microsoft Edge extension` or `Manage Microsoft Edge extension` + `Enable Microsoft Edge`),
+    **Microsoft Excel** (`Enable Microsoft Excel`), **Microsoft Word** (`Enable Microsoft Word`),
+    and **Any App** (`Enable Any App`).
+  - Browser extension installation state and manifest version (`v0.1.0` → `v0.2.0` auto-upgrade
+    preserving `bridge-token.json`'s `token`) are read from
+    `$CODEX_HOME/computer-use/extensions/{chrome,edge}/manifest.json` (`fs/getMetadata` /
+    `fs/readFile`), while enablement flags come from `config.desktop.computerUse`. After a live
+    connection check succeeds, the browser row status displays `Browser extension connected · <N>
+    open tabs` (green dot); otherwise it displays `Browser extension installed` or `Browser
+    extension not installed`. Installing/toggling writes the corresponding extension/helper/skill
+    files, persists `desktop.computerUse` + `policy.json`, reloads skills (`skills/list`
+    `forceReload: true`), and updates `skills/config/write`.
+- **`ManageExtensionDialog`**:
+  - Native modal `<dialog>` (`showModal()`, title `"Google Chrome extension"` / `"Microsoft Edge
+    extension"`) opened via `Manage Google Chrome extension` / `Manage Microsoft Edge extension`.
+  - Shows a **Browser connection** status section with a **Test connection** action (invoking
+    `browser_ctl.py` over `command/exec` against localhost port `18971` for Chrome or `18972` for
+    Edge), displaying an amber unloaded/timeout state on `exitCode 3` or green `Connected to
+    <Browser> · <N> open tabs` when connected.
+  - Shows the **Extension folder** path with `Copy path` and `Open guide` (opens `README.md`
+    inside `extensionDir` via `openPath`), **Load unpacked** steps (`chrome://extensions` /
+    `edge://extensions` + `Copy URL`, **Developer mode**, **Load unpacked**), `Uninstall
+    extension`, and `Done`.
+  - Pressing `Escape`, clicking `Done`, or clicking the dialog backdrop remains **non-blocking
+    while testing** (`stopPropagation()`, closing **only** `ManageExtensionDialog` while keeping
+    `SettingsDialog` open and ignoring stale probe results); only **Uninstall extension** blocks
+    dismissal while `fs/remove` runs.
+  - **Uninstall extension** calls `fs/remove` (`recursive: true, force: true`) to delete **only**
+    `$CODEX_HOME/computer-use/extensions/<browser>` and persists `desktop.computerUse` +
+    `policy.json`; `$CODEX_HOME/computer-use/bin/browser_ctl.py` and
+    `$CODEX_HOME/skills/codex-browser-use/SKILL.md` remain on disk, and when neither Chrome nor
+    Edge remains installed+enabled, `skills/config/write` sets `codex-browser-use` `enabled:
+    false` (so it stays listed in **Settings > Plugins > Skills** switched OFF).

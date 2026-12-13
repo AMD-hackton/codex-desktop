@@ -1,4 +1,12 @@
-import { useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 
 export interface PluginMenuItem {
   id: string;
@@ -38,6 +46,7 @@ export function PluginMenu({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
 
   useEffect(() => {
@@ -60,6 +69,31 @@ export function PluginMenu({
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !menu) return undefined;
+    menu.style.transform = "";
+    const rect = menu.getBoundingClientRect();
+    const bounds = (
+      menu.closest(".settings-panel, .plugins-scroll") ?? document.documentElement
+    ).getBoundingClientRect();
+    let dx = 0;
+    if (rect.left < bounds.left + 8) {
+      dx =
+        rect.width >= bounds.width - 16
+          ? bounds.left + 8 - rect.left
+          : Math.min(bounds.left + 8 - rect.left, Math.max(0, bounds.right - 8 - rect.right));
+    } else if (rect.right > bounds.right - 8) {
+      dx = -Math.min(rect.right - (bounds.right - 8), Math.max(0, rect.left - (bounds.left + 8)));
+    }
+    if (dx !== 0) {
+      menu.style.transform = `translateX(${Math.round(dx)}px)`;
+    }
+    return () => {
+      menu.style.transform = "";
+    };
+  }, [open, align]);
 
   useEffect(() => {
     if (!open) return;
@@ -96,6 +130,7 @@ export function PluginMenu({
       </button>
       {open && (
         <div
+          ref={menuRef}
           id={menuId}
           className={`plugins-menu__list plugins-menu__list--${align}`}
           role="menu"

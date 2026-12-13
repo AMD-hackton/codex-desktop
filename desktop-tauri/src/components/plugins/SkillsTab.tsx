@@ -10,6 +10,9 @@ export interface SkillsTabProps {
   cwd: string;
   /** Bumped by the page's Refresh button to force a re-scan from disk. */
   refreshNonce: number;
+  onCountChange?: (total: number) => void;
+  warmSwitch?: boolean;
+  enabled?: boolean;
 }
 
 const SCOPE_LABEL: Record<string, string> = {
@@ -31,25 +34,41 @@ function skillBlurb(skill: SkillMetadata): string {
   );
 }
 
-export function SkillsTab({ query, cwd, refreshNonce }: SkillsTabProps): ReactElement {
+export function SkillsTab({
+  query,
+  cwd,
+  refreshNonce,
+  onCountChange,
+  warmSwitch = false,
+  enabled = true,
+}: SkillsTabProps): ReactElement {
   const [skills, setSkills] = useState<SkillMetadata[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const mounted = useRef(true);
+  const genRef = useRef(0);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const pendingRef = useRef<Set<string>>(new Set());
+  const onCountChangeRef = useRef(onCountChange);
+  onCountChangeRef.current = onCountChange;
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      genRef.current += 1;
     };
   }, []);
 
   const load = useCallback(
     async (forceReload: boolean) => {
+      if (!enabledRef.current) return;
+      const gen = ++genRef.current;
       try {
         const res = await listSkills({ ...(cwd ? { cwds: [cwd] } : {}), forceReload });
-        if (!mounted.current) return;
+        if (!mounted.current || gen !== genRef.current || !enabledRef.current) return;
         const seen = new Set<string>();
         const flat: SkillMetadata[] = [];
         for (const entry of res.data) {
@@ -61,21 +80,31 @@ export function SkillsTab({ query, cwd, refreshNonce }: SkillsTabProps): ReactEl
         }
         flat.sort((a, b) => skillTitle(a).localeCompare(skillTitle(b)));
         setSkills(flat);
+        onCountChangeRef.current?.(flat.length);
         setError("");
       } catch (err) {
-        if (mounted.current) setError(errorMessage(err));
+        if (!mounted.current || gen !== genRef.current || !enabledRef.current) return;
+        setError(errorMessage(err));
       } finally {
-        if (mounted.current) setLoaded(true);
+        if (mounted.current && gen === genRef.current && enabledRef.current) {
+          setLoaded(true);
+        }
       }
     },
     [cwd],
   );
 
   useEffect(() => {
+    if (!enabled) {
+      genRef.current += 1;
+      return;
+    }
     void load(refreshNonce > 0);
-  }, [load, refreshNonce]);
+  }, [enabled, load, refreshNonce]);
 
   const toggle = async (skill: SkillMetadata) => {
+    if (!enabledRef.current || pendingRef.current.has(skill.path)) return;
+    pendingRef.current.add(skill.path);
     setPending((current) => new Set(current).add(skill.path));
     try {
       await writeSkillConfig({ path: skill.path, enabled: !skill.enabled });
@@ -83,6 +112,7 @@ export function SkillsTab({ query, cwd, refreshNonce }: SkillsTabProps): ReactEl
     } catch (err) {
       store.pushError(errorMessage(err));
     } finally {
+      pendingRef.current.delete(skill.path);
       if (mounted.current) {
         setPending((current) => {
           const next = new Set(current);
@@ -103,7 +133,13 @@ export function SkillsTab({ query, cwd, refreshNonce }: SkillsTabProps): ReactEl
     : skills;
 
   if (!loaded) return <p className="plugins-muted plugins-state">Loading skills…</p>;
-  if (error) return <p className="plugins-state plugins-state--error">{error}</p>;
+  if (error) {
+    return (
+      <p className="plugins-state plugins-state--error" role="alert">
+        {error}
+      </p>
+    );
+  }
   if (shown.length === 0) {
     return (
       <div className="plugins-empty">
@@ -136,7 +172,7 @@ export function SkillsTab({ query, cwd, refreshNonce }: SkillsTabProps): ReactEl
             <button
               type="button"
               role="switch"
-              className="plugins-switch"
+              className={`plugins-switch${warmSwitch ? " plugins-switch--warm" : ""}`}
               aria-checked={skill.enabled}
               aria-label={`Enable ${title}`}
               disabled={busy}

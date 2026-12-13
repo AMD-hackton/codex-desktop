@@ -1,0 +1,646 @@
+/* ---------------------------------------------------------------------------
+   Settings > Integrations > Computer use panel and helper dialogs.
+   Uses only tokens.css variables (zero hardcoded color literals).
+   --------------------------------------------------------------------------- */
+
+.computer-use {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+.computer-use__header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 20px;
+}
+
+.computer-use__title {
+  margin: 0;
+  color: var(--text);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.computer-use__subtitle {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.computer-use__notice {
+  margin: 0 0 18px;
+  padding: 9px 12px;
+  border: 1px solid var(--banner-warning-border);
+  border-radius: var(--radius-md);
+  background: var(--banner-warning-bg);
+  color: var(--banner-warning-text);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Sections ---------------------------------------------------------------- */
+
+.computer-use__section + .computer-use__section {
+  margin-top: 26px;
+}
+
+.computer-use__section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  margin-bottom: 10px;
+}
+
+.computer-use__section-header--control {
+  margin-bottom: 4px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.computer-use__section-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.computer-use__add-app {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+}
+
+.computer-use__empty-apps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 92px;
+  padding: 20px 16px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* Rows -------------------------------------------------------------------- */
+
+.computer-use__list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.computer-use__list--apps {
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.computer-use__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 10px 8px;
+  border-radius: var(--radius-md);
+  transition: background-color 0.12s ease;
+}
+
+.computer-use__row + .computer-use__row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 8px;
+  left: 8px;
+  height: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+
+.computer-use__row:hover,
+.computer-use__row:focus-within {
+  background: var(--bg-hover);
+}
+
+.computer-use__row:hover::before,
+.computer-use__row:focus-within::before,
+.computer-use__row:hover + .computer-use__row::before,
+.computer-use__row:focus-within + .computer-use__row::before {
+  opacity: 0;
+}
+
+.computer-use__row-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.computer-use__row-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.computer-use__row-name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-use__row-desc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.computer-use__row-desc-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-use__row-desc--mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.computer-use__status-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+}
+
+.computer-use__status-dot--installed {
+  background: var(--success);
+}
+
+.computer-use__status-dot--missing {
+  background: var(--send);
+}
+
+.computer-use__row-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.computer-use__row-actions .plugins-button {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+/* Icons ------------------------------------------------------------------- */
+
+.computer-use-icon {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+}
+
+.computer-use-icon__svg {
+  display: block;
+  width: 40px;
+  height: 40px;
+}
+
+.computer-use-icon--allowed-app {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+
+/* Dialog helpers ---------------------------------------------------------- */
+
+.computer-use-dialog__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.computer-use-dialog__path-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.computer-use-dialog__path,
+.settings-dialog .computer-use-dialog__path {
+  display: block;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.computer-use-dialog__path-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.computer-use-dialog__inline-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.computer-use-dialog__inline-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--bg-hover);
+}
+
+.computer-use-dialog__inline-btn:disabled,
+.computer-use-dialog__inline-btn[aria-disabled="true"],
+.computer-use-dialog__inline-btn[aria-disabled="true"]:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  cursor: default;
+  opacity: 0.65;
+}
+
+.computer-use-dialog__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.computer-use-dialog__step-url {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.computer-use-dialog__connection-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.computer-use-dialog__test-btn {
+  flex: 0 0 auto;
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.computer-use-dialog__test-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--bg-hover);
+}
+
+.computer-use-dialog__test-btn:disabled,
+.computer-use-dialog__test-btn[aria-disabled="true"],
+.computer-use-dialog__test-btn[aria-disabled="true"]:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  cursor: default;
+  opacity: 0.65;
+}
+
+.computer-use-dialog__connection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+
+.computer-use-dialog__connection--neutral {
+  border-color: var(--border);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+
+.computer-use-dialog__connection--testing {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.computer-use-dialog__connection--connected {
+  border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+  background: color-mix(in srgb, var(--success) 8%, var(--bg));
+  color: var(--text);
+}
+
+.computer-use-dialog__connection--warning {
+  border-color: var(--banner-warning-border);
+  background: var(--banner-warning-bg);
+  color: var(--banner-warning-text);
+}
+
+.computer-use-dialog__connection-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.computer-use-dialog__status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.computer-use-dialog__status-badge--neutral {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.computer-use-dialog__status-badge--testing {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: var(--bg-elevated);
+  color: var(--accent);
+}
+
+.computer-use-dialog__status-badge--connected {
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border));
+  background: var(--bg-elevated);
+  color: var(--success);
+}
+
+.computer-use-dialog__status-badge--warning {
+  border-color: var(--banner-warning-border);
+  background: var(--bg-elevated);
+  color: var(--warning);
+}
+
+.computer-use-dialog__badge-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.computer-use-dialog__status-badge--neutral .computer-use-dialog__badge-dot {
+  background: var(--text-faint);
+}
+
+.computer-use-dialog__spinner {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  border: 1.75px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: var(--radius-pill);
+  animation: computer-use-spin 0.8s linear infinite;
+}
+
+@keyframes computer-use-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.computer-use-dialog__port {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.computer-use-dialog__status-message {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.computer-use-dialog__status-message code,
+.settings-dialog .computer-use-dialog__status-message code {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.computer-use-dialog__active-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--success) 20%, var(--border));
+}
+
+.computer-use-dialog__active-tab-label {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.computer-use-dialog__active-tab-title {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-use-dialog__active-tab-url {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.computer-use-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.computer-use-dialog__uninstall {
+  margin-right: auto;
+}
+
+.computer-use-dialog__danger-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+}
+
+.computer-use-dialog__danger-btn:disabled,
+.computer-use-dialog__danger-btn[aria-disabled="true"],
+.computer-use-dialog__danger-btn[aria-disabled="true"]:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  cursor: default;
+  opacity: 0.65;
+}
+
+/* Responsive -------------------------------------------------------------- */
+
+@container (max-width: 520px) {
+  .computer-use__section-header {
+    flex-wrap: wrap;
+  }
+
+  .computer-use__row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .computer-use__row-main {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+
+  .computer-use__row-desc-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .computer-use__row-actions {
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 680px) {
+  .computer-use__section-header {
+    flex-wrap: wrap;
+  }
+
+  .computer-use__row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .computer-use__row-main {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+
+  .computer-use__row-desc-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .computer-use__row-actions {
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 640px) {
+  .computer-use-dialog__test-btn {
+    max-width: 100%;
+  }
+
+  .computer-use-dialog__actions {
+    justify-content: space-between;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .computer-use__row {
+    transition: none;
+  }
+
+  .computer-use-dialog__spinner {
+    animation: none;
+    border-color: var(--accent);
+    border-style: dotted;
+  }
+}

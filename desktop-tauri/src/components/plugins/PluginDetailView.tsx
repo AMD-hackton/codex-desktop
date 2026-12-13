@@ -20,9 +20,11 @@ import type { DetailState, PluginsData } from "./usePlugins";
 export interface PluginDetailViewProps {
   entry: PluginEntry;
   data: PluginsData;
+  active?: boolean;
   onBack(): void;
   /** Puts a prompt into the chat composer and returns to the chat. */
   onTryPrompt(prompt: string): void;
+  onUninstalled?: () => void;
 }
 
 const MCP_POLL_MS = 2000;
@@ -46,8 +48,10 @@ function authLabel(status: McpAuthStatus | undefined): string {
 export function PluginDetailView({
   entry,
   data,
+  active = true,
   onBack,
   onTryPrompt,
+  onUninstalled,
 }: PluginDetailViewProps): ReactElement {
   const { summary } = entry;
   const title = pluginTitle(summary);
@@ -61,18 +65,36 @@ export function PluginDetailView({
   const [loginUrl, setLoginUrl] = useState<{ server: string; url: string } | null>(null);
   const pollRef = useRef(0);
   const mounted = useRef(true);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const entryKeyRef = useRef(entry.key);
+  entryKeyRef.current = entry.key;
+  const loginAttemptRef = useRef(0);
+  const loginPendingRef = useRef<string | null>(null);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       pollRef.current += 1;
+      loginAttemptRef.current += 1;
+      loginPendingRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
     setDetail(data.details.get(entry.key) ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.key]);
+
+  useEffect(() => {
+    pollRef.current += 1;
+    loginAttemptRef.current += 1;
+    loginPendingRef.current = null;
+    setLoginPending(null);
+    setLoginUrl(null);
+    if (!active) return undefined;
+    let cancelled = false;
     void data.ensureDetail(entry).then((next) => {
       if (!cancelled) setDetail(next);
     });
@@ -80,16 +102,18 @@ export function PluginDetailView({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entry.key]);
+  }, [active, entry.key]);
 
   const mcpServers = detail && detail !== "failed" ? detail.mcpServers : [];
   const skills = detail && detail !== "failed" ? detail.skills : [];
 
   const refreshStatuses = useCallback(async (): Promise<Record<string, McpServerStatus>> => {
+    if (!activeRef.current) return {};
     const res = await listMcpServerStatus({ detail: "toolsAndAuthOnly" });
+    if (!mounted.current || !activeRef.current) return {};
     const map: Record<string, McpServerStatus> = {};
     for (const server of res.data) map[server.name] = server;
-    if (mounted.current) setStatuses(map);
+    setStatuses(map);
     return map;
   }, []);
 
@@ -98,37 +122,82 @@ export function PluginDetailView({
       setStatuses({});
       return;
     }
+    if (!active) return;
     void refreshStatuses().catch(() => undefined);
-  }, [installed, mcpServers.length, refreshStatuses]);
+  }, [active, installed, mcpServers.length, refreshStatuses]);
 
   const signIn = async (server: string) => {
+    if (loginPendingRef.current !== null || !activeRef.current) return;
+    const capturedKey = entryKeyRef.current;
+    const loginAttempt = ++loginAttemptRef.current;
+    loginPendingRef.current = server;
     setLoginPending(server);
     setLoginUrl(null);
     try {
       const res = await mcpServerOauthLogin({ name: server });
-      if (!mounted.current) return;
-      setLoginUrl({ server, url: res.authorizationUrl });
+      if (
+        !mounted.current ||
+        !activeRef.current ||
+        entryKeyRef.current !== capturedKey ||
+        loginAttempt !== loginAttemptRef.current
+      ) {
+        return;
+      }
+      const safeAuthUrl = safeExternalUrl(res.authorizationUrl);
+      if (!safeAuthUrl) {
+        setLoginUrl(null);
+        store.pushError(`Invalid sign-in URL returned for ${server}.`);
+        return;
+      }
+      setLoginUrl({ server, url: safeAuthUrl });
       // Best effort: the desktop shell has no opener command, so the link is
       // also rendered for the user to open or copy.
       try {
-        window.open(res.authorizationUrl, "_blank", "noopener,noreferrer");
+        window.open(safeAuthUrl, "_blank", "noopener,noreferrer");
       } catch {
         // ignore
       }
       const poll = ++pollRef.current;
       for (let attempt = 0; attempt < MCP_POLL_MAX; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, MCP_POLL_MS));
-        if (!mounted.current || poll !== pollRef.current) return;
+        if (
+          !mounted.current ||
+          !activeRef.current ||
+          poll !== pollRef.current ||
+          loginAttempt !== loginAttemptRef.current ||
+          entryKeyRef.current !== capturedKey
+        ) {
+          return;
+        }
         const map = await refreshStatuses().catch(() => null);
+        if (
+          !mounted.current ||
+          !activeRef.current ||
+          poll !== pollRef.current ||
+          loginAttempt !== loginAttemptRef.current ||
+          entryKeyRef.current !== capturedKey
+        ) {
+          return;
+        }
         if (map && map[server] && map[server].authStatus !== "notLoggedIn") {
           setLoginUrl(null);
           break;
         }
       }
     } catch (err) {
-      store.pushError(errorMessage(err));
+      if (
+        mounted.current &&
+        activeRef.current &&
+        entryKeyRef.current === capturedKey &&
+        loginAttempt === loginAttemptRef.current
+      ) {
+        store.pushError(errorMessage(err));
+      }
     } finally {
-      if (mounted.current) setLoginPending(null);
+      if (loginAttempt === loginAttemptRef.current) {
+        loginPendingRef.current = null;
+        if (mounted.current) setLoginPending(null);
+      }
     }
   };
 
@@ -145,6 +214,7 @@ export function PluginDetailView({
     { label: "Privacy Policy", url: safeExternalUrl(ui?.privacyPolicyUrl) },
     { label: "Terms of Service", url: safeExternalUrl(ui?.termsOfServiceUrl) },
   ];
+  const safeLoginHref = loginUrl ? safeExternalUrl(loginUrl.url) : null;
 
   return (
     <section className="plugin-detail" aria-label={`${title} plugin`}>
@@ -170,19 +240,39 @@ export function PluginDetailView({
         </div>
         <div className="plugin-detail__actions">
           {installed && (
-            <PluginMenu
-              label={`Actions for ${title}`}
-              trigger={<Icon name="more" size={16} />}
-              items={[
-                {
-                  id: "uninstall",
-                  label: "Uninstall",
-                  danger: true,
-                  disabled: busy,
-                  onSelect: () => void data.uninstall(entry),
-                },
-              ]}
-            />
+            <>
+              <button
+                type="button"
+                role="switch"
+                className="plugins-switch plugins-switch--warm"
+                aria-checked={summary.enabled}
+                aria-label={`Enable ${title}`}
+                disabled={busy}
+                onClick={() => void data.setEnabled(entry, !summary.enabled)}
+              >
+                <span className="plugins-switch__thumb" />
+              </button>
+              <PluginMenu
+                label={`Actions for ${title}`}
+                trigger={<Icon name="more" size={16} />}
+                items={[
+                  {
+                    id: "uninstall",
+                    label: "Uninstall",
+                    danger: true,
+                    disabled: busy,
+                    onSelect: () => {
+                      const targetKey = entry.key;
+                      void data.uninstall(entry).then((ok) => {
+                        if (ok && mounted.current && entryKeyRef.current === targetKey) {
+                          onUninstalled?.();
+                        }
+                      });
+                    },
+                  },
+                ]}
+              />
+            </>
           )}
           {installed ? (
             prompts.length > 0 && (
@@ -257,7 +347,7 @@ export function PluginDetailView({
                     <button
                       type="button"
                       className="plugins-button"
-                      disabled={loginPending === server}
+                      disabled={loginPending !== null}
                       aria-label={`Sign in to ${server}`}
                       onClick={() => void signIn(server)}
                     >
@@ -271,9 +361,11 @@ export function PluginDetailView({
           {loginUrl && (
             <p className="plugin-detail__login" role="status">
               Finish signing in to {loginUrl.server} in your browser:{" "}
-              <a href={loginUrl.url} target="_blank" rel="noopener noreferrer">
-                Open sign-in page
-              </a>
+              {safeLoginHref && (
+                <a href={safeLoginHref} target="_blank" rel="noopener noreferrer">
+                  Open sign-in page
+                </a>
+              )}
               <button
                 type="button"
                 className="plugins-link-button"

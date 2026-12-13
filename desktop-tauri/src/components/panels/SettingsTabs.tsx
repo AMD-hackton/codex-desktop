@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
+import { Icon } from "../icons";
+import type { IconName } from "../icons";
 
 export interface SettingsTabsProps {
   general: ReactNode;
@@ -9,10 +11,15 @@ export interface SettingsTabsProps {
   config: ReactNode;
   experimental: ReactNode;
   about: ReactNode;
+  plugins: ReactNode;
+  computerUse: ReactNode;
+  /** Controlled active tab; when omitted, internal state follows defaultTab/tabRequestKey. */
+  activeTab?: SettingsTabKey;
   /** Tab to reveal when the dialog opens (e.g. the Help -> About menu item). */
   defaultTab?: SettingsTabKey;
   /** Monotonic counter from the parent so reopening the same default tab still resets active tab. */
   tabRequestKey?: number;
+  onTabChange?: (tab: SettingsTabKey) => void;
 }
 
 export type SettingsTabKey =
@@ -22,17 +29,51 @@ export type SettingsTabKey =
   | "account"
   | "config"
   | "experimental"
-  | "about";
+  | "about"
+  | "plugins"
+  | "computer-use";
 
-const TABS: ReadonlyArray<{ key: SettingsTabKey; label: string }> = [
-  { key: "general", label: "General" },
-  { key: "model", label: "Model" },
-  { key: "permissions", label: "Permissions" },
-  { key: "account", label: "Account" },
-  { key: "config", label: "Config" },
-  { key: "experimental", label: "Experimental" },
-  { key: "about", label: "About" },
+interface TabEntry {
+  key: SettingsTabKey;
+  label: string;
+  icon: IconName;
+}
+
+interface TabGroup {
+  title: string;
+  tabs: ReadonlyArray<TabEntry>;
+}
+
+const TAB_GROUPS: ReadonlyArray<TabGroup> = [
+  {
+    title: "Account",
+    tabs: [{ key: "account", label: "Account", icon: "user" }],
+  },
+  {
+    title: "App",
+    tabs: [
+      { key: "general", label: "General", icon: "sliders" },
+      { key: "model", label: "Model", icon: "sparkle" },
+      { key: "permissions", label: "Permissions", icon: "shield" },
+      { key: "config", label: "Config", icon: "code" },
+      { key: "experimental", label: "Experimental", icon: "flask" },
+      { key: "about", label: "About", icon: "info" },
+    ],
+  },
+  {
+    title: "Integrations",
+    tabs: [
+      { key: "plugins", label: "Plugins", icon: "plug" },
+      { key: "computer-use", label: "Computer use", icon: "cursor" },
+    ],
+  },
 ];
+
+const TABS: ReadonlyArray<TabEntry> = TAB_GROUPS.flatMap((group) => group.tabs);
+
+const TAB_INDEX = new Map<SettingsTabKey, number>(
+  TABS.map((tab, index) => [tab.key, index]),
+);
 
 export function SettingsTabs({
   general,
@@ -42,17 +83,34 @@ export function SettingsTabs({
   config,
   experimental,
   about,
+  plugins,
+  computerUse,
+  activeTab,
   defaultTab = "general",
   tabRequestKey,
+  onTabChange,
 }: SettingsTabsProps) {
-  const [active, setActive] = useState<SettingsTabKey>(defaultTab);
+  const [internalActive, setInternalActive] = useState<SettingsTabKey>(defaultTab);
+  const isControlled = activeTab !== undefined;
+  const active = isControlled ? activeTab : internalActive;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onTabChangeRef = useRef(onTabChange);
+  onTabChangeRef.current = onTabChange;
 
-  // A menu item can ask for a specific tab while the dialog is already open, so
-  // follow the prop instead of only reading it once at mount.
+  const selectTab = (nextTab: SettingsTabKey) => {
+    if (!isControlled) {
+      setInternalActive(nextTab);
+    }
+    onTabChange?.(nextTab);
+  };
+
+  // In uncontrolled mode, a menu item can ask for a specific tab while the
+  // dialog is already open, so follow the prop instead of only reading it once at mount.
   useEffect(() => {
-    setActive(defaultTab);
-  }, [defaultTab, tabRequestKey]);
+    if (isControlled) return;
+    setInternalActive(defaultTab);
+    onTabChangeRef.current?.(defaultTab);
+  }, [isControlled, defaultTab, tabRequestKey]);
 
   const panels: Record<SettingsTabKey, ReactNode> = {
     general,
@@ -62,6 +120,8 @@ export function SettingsTabs({
     config,
     experimental,
     about,
+    plugins,
+    "computer-use": computerUse,
   };
 
   const onKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>) => {
@@ -88,7 +148,7 @@ export function SettingsTabs({
     }
 
     event.preventDefault();
-    setActive(TABS[next].key);
+    selectTab(TABS[next].key);
     tabRefs.current[next]?.focus();
   };
 
@@ -100,28 +160,37 @@ export function SettingsTabs({
         aria-label="Settings"
         aria-orientation="vertical"
       >
-        {TABS.map((tab, index) => {
-          const selected = tab.key === active;
-          return (
-            <button
-              key={tab.key}
-              ref={(node) => {
-                tabRefs.current[index] = node;
-              }}
-              type="button"
-              role="tab"
-              id={`settings-tab-${tab.key}`}
-              aria-selected={selected}
-              aria-controls={`settings-panel-${tab.key}`}
-              tabIndex={selected ? 0 : -1}
-              className={selected ? "settings-tab settings-tab-active" : "settings-tab"}
-              onClick={() => setActive(tab.key)}
-              onKeyDown={(event) => onKeyDown(index, event)}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
+        {TAB_GROUPS.map((group) => (
+          <div key={group.title} role="none" className="settings-tab-group">
+            <div className="settings-tab-group__label" aria-hidden="true">
+              {group.title}
+            </div>
+            {group.tabs.map((tab) => {
+              const index = TAB_INDEX.get(tab.key) ?? 0;
+              const selected = tab.key === active;
+              return (
+                <button
+                  key={tab.key}
+                  ref={(node) => {
+                    tabRefs.current[index] = node;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`settings-tab-${tab.key}`}
+                  aria-selected={selected}
+                  aria-controls={`settings-panel-${tab.key}`}
+                  tabIndex={selected ? 0 : -1}
+                  className={selected ? "settings-tab settings-tab-active" : "settings-tab"}
+                  onClick={() => selectTab(tab.key)}
+                  onKeyDown={(event) => onKeyDown(index, event)}
+                >
+                  <Icon name={tab.icon} size={15} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </div>
 
       {/* Every panel stays mounted so switching tabs does not destroy form

@@ -1,9 +1,35 @@
 import { invoke } from "@tauri-apps/api/core";
 import { rpcRequest } from "../rpc";
+import type { CommandExecParams } from "../protocol/v2/CommandExecParams";
+import type { CommandExecResponse } from "../protocol/v2/CommandExecResponse";
+import type { FsCreateDirectoryParams } from "../protocol/v2/FsCreateDirectoryParams";
+import type { FsCreateDirectoryResponse } from "../protocol/v2/FsCreateDirectoryResponse";
+import type { FsGetMetadataParams } from "../protocol/v2/FsGetMetadataParams";
+import type { FsGetMetadataResponse } from "../protocol/v2/FsGetMetadataResponse";
 import type { FsReadFileParams } from "../protocol/v2/FsReadFileParams";
 import type { FsReadFileResponse } from "../protocol/v2/FsReadFileResponse";
+import type { FsRemoveParams } from "../protocol/v2/FsRemoveParams";
+import type { FsRemoveResponse } from "../protocol/v2/FsRemoveResponse";
+import type { FsWriteFileParams } from "../protocol/v2/FsWriteFileParams";
+import type { FsWriteFileResponse } from "../protocol/v2/FsWriteFileResponse";
 import type { FuzzyFileSearchParams } from "../protocol/FuzzyFileSearchParams";
 import type { FuzzyFileSearchResponse } from "../protocol/FuzzyFileSearchResponse";
+
+const UTF8_CHUNK_SIZE = 0x8000;
+
+/**
+ * Encode a UTF-8 string into standard base64 in 32 KiB byte slices so large
+ * payloads never trigger call-stack overflow or non-ASCII `btoa` errors.
+ */
+export function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += UTF8_CHUNK_SIZE) {
+    const slice = bytes.subarray(offset, offset + UTF8_CHUNK_SIZE);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
 
 /**
  * Read a file from the host filesystem.
@@ -14,6 +40,50 @@ import type { FuzzyFileSearchResponse } from "../protocol/FuzzyFileSearchRespons
  */
 export function readFile(params: FsReadFileParams): Promise<FsReadFileResponse> {
   return rpcRequest<FsReadFileResponse>("fs/readFile", params);
+}
+
+/**
+ * Write raw base64-encoded bytes to an absolute path on the host filesystem.
+ */
+export function writeFile(params: FsWriteFileParams): Promise<FsWriteFileResponse> {
+  return rpcRequest<FsWriteFileResponse>("fs/writeFile", params);
+}
+
+/**
+ * Write a UTF-8 text file to an absolute path on the host filesystem.
+ */
+export function writeTextFile(path: string, content: string): Promise<FsWriteFileResponse> {
+  return writeFile({ path, dataBase64: utf8ToBase64(content) });
+}
+
+/**
+ * Create a directory on the host filesystem (creating parents by default).
+ */
+export function createDirectory(
+  params: FsCreateDirectoryParams,
+): Promise<FsCreateDirectoryResponse> {
+  return rpcRequest<FsCreateDirectoryResponse>("fs/createDirectory", params);
+}
+
+/**
+ * Read filesystem metadata for an absolute path on the host filesystem.
+ */
+export function getMetadata(params: FsGetMetadataParams): Promise<FsGetMetadataResponse> {
+  return rpcRequest<FsGetMetadataResponse>("fs/getMetadata", params);
+}
+
+/**
+ * Remove a file or directory tree from the host filesystem.
+ */
+export function removePath(params: FsRemoveParams): Promise<FsRemoveResponse> {
+  return rpcRequest<FsRemoveResponse>("fs/remove", params);
+}
+
+/**
+ * Execute a standalone command on the host via the `command/exec` RPC.
+ */
+export function execCommand(params: CommandExecParams): Promise<CommandExecResponse> {
+  return rpcRequest<CommandExecResponse>("command/exec", params);
 }
 
 /**

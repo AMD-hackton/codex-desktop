@@ -1,9 +1,12 @@
 """Deterministic plugins/skills/MCP fixture for fake-codex-server.py.
 
-Serves plugin/list, plugin/read, plugin/install, plugin/uninstall, skills/list,
-skills/config/write, mcpServerStatus/list, mcpServer/oauth/login,
-marketplace/add and fs/readFile (logo assets only). State lives in
-`state["plugins"]` so install/uninstall/toggle persist in state.json.
+Serves plugin/list, plugin/installed, plugin/read, plugin/install, plugin/uninstall,
+skills/list, skills/config/write, mcpServerStatus/list, mcpServer/oauth/login,
+marketplace/add, marketplace/remove, marketplace/upgrade, config/mcpServer/reload,
+and fs/{readFile,writeFile,createDirectory,getMetadata,remove} (confined to $CODEX_HOME),
+plus config/value/write and config/read helpers.
+State lives in `state["plugins"]` so install/uninstall/enable/disable/toggle persist
+in state.json.
 
 Fixture contents (marketplace `openai-api-curated`, 13 plugins):
   skills-only : notes-helper, docs-writer, code-review-kit, data-viz (no prompts),
@@ -18,12 +21,134 @@ Fixture contents (marketplace `openai-api-curated`, 13 plugins):
 from __future__ import annotations
 
 import base64
+import binascii
+import copy
+import os
+import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 MARKETPLACE = "openai-api-curated"
 RESERVED_MARKETPLACES = {"openai-curated"}
+
+
+class RpcInvalidRequestError(Exception):
+    """Error mapped to JSON-RPC -32600 (Invalid Request) with optional `data`."""
+
+    def __init__(self, message: str, data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.data = data
+
+
+def _config_validation_error(message: str) -> RpcInvalidRequestError:
+    return RpcInvalidRequestError(
+        message,
+        data={"config_write_error_code": "configValidationError"},
+    )
+
+
+def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, val in overlay.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _parse_key_path(key_path: str) -> list[str]:
+    """Match Rust app-server `parse_key_path` (supports quoted segments & escapes)."""
+    if not isinstance(key_path, str) or not key_path.strip():
+        raise _config_validation_error("keyPath must not be empty")
+
+    segments: list[str] = []
+    segment: list[str] = []
+    quoted = False
+    i = 0
+    n = len(key_path)
+
+    while i < n:
+        ch = key_path[i]
+        i += 1
+        if ch == '"' and not segment and not quoted:
+            quoted = True
+        elif ch == '"' and quoted:
+            quoted = False
+        elif ch == "\\" and quoted:
+            if i >= n:
+                raise _config_validation_error("unterminated escape in keyPath")
+            segment.append(key_path[i])
+            i += 1
+        elif ch == "." and not quoted:
+            if not segment:
+                raise _config_validation_error("keyPath segments must not be empty")
+            segments.append("".join(segment))
+            segment = []
+        elif ch == '"':
+            raise _config_validation_error("invalid quoted keyPath segment")
+        else:
+            segment.append(ch)
+
+    if quoted:
+        raise _config_validation_error("unterminated quoted keyPath segment")
+    if not segment:
+        raise _config_validation_error("keyPath segments must not be empty")
+
+    segments.append("".join(segment))
+    return segments
+
+
+def _parse_skill_frontmatter(text: str, default_name: str) -> tuple[str, str]:
+    """Parse simple YAML frontmatter (`name:`, `description:`) from a SKILL.md file."""
+    name = default_name
+    description = ""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return name, description
+
+    fm_lines: list[str] = []
+    closed = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            closed = True
+            break
+        fm_lines.append(line)
+    if not closed:
+        return name, description
+
+    i = 0
+    while i < len(fm_lines):
+        raw_line = fm_lines[i]
+        stripped = raw_line.strip()
+        i += 1
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        if raw_line[0].isspace():
+            continue
+        key, _, val = stripped.partition(":")
+        key = key.strip()
+        val = val.strip()
+        if val in ("|", ">", "|-", ">-"):
+            block: list[str] = []
+            while i < len(fm_lines) and (not fm_lines[i].strip() or fm_lines[i][0].isspace()):
+                block.append(fm_lines[i].strip())
+                i += 1
+            val = " ".join(part for part in block if part)
+        elif len(val) >= 2 and (
+            (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+        ):
+            quote = val[0]
+            val = val[1:-1]
+            if quote == '"':
+                val = val.replace('\\"', '"').replace("\\\\", "\\")
+        if key == "name" and val:
+            name = val
+        elif key == "description":
+            description = val
+    return name, description
 
 
 def _p(name, display, short, long, category, color, skills=(), mcp=(), apps=(), prompts=(),
@@ -104,16 +229,29 @@ LOGO_SVG = (
 
 
 class PluginsFixture:
-    def __init__(self, codex_home: Path, state: dict[str, Any], save: Callable[[], None]) -> None:
+    _parse_key_path = staticmethod(_parse_key_path)
+
+    def __init__(
+        self,
+        codex_home: Path,
+        state: dict[str, Any],
+        save: Callable[[], None],
+        lock: Any = None,
+    ) -> None:
         self.home = codex_home
         self.state = state
         self.save = save
-        st = state.setdefault("plugins", {})
-        if "installed" not in st:
-            st["installed"] = [f"{n}@{MARKETPLACE}" for n in PREINSTALLED]
-        st.setdefault("skills_off", [])
-        st.setdefault("extra_marketplaces", [])
-        st.setdefault("oauth_done", {})
+        self.lock = lock if lock is not None else threading.RLock()
+        with self.lock:
+            st = state.setdefault("plugins", {})
+            if "installed" not in st:
+                st["installed"] = [f"{n}@{MARKETPLACE}" for n in PREINSTALLED]
+            st.setdefault("skills_off", [])
+            st.setdefault("extra_marketplaces", [])
+            st.setdefault("oauth_done", {})
+            st.setdefault("disabled", [])
+            st.setdefault("mcp_disabled", [])
+            st.setdefault("custom_mcps", {})
         self.root = codex_home / "plugin-fixtures"
         self._write_assets()
 
@@ -141,6 +279,7 @@ class PluginsFixture:
         return self.state["plugins"]["installed"]
 
     def _summary(self, plugin: dict[str, Any], marketplace: str = MARKETPLACE) -> dict[str, Any]:
+        st = self.state["plugins"]
         pid = f"{plugin['name']}@{marketplace}"
         logo = str(self.root / plugin["name"] / "assets" / "logo.svg") if plugin["logo"] else None
         installed = pid in self._installed()
@@ -152,7 +291,7 @@ class PluginsFixture:
             "shareContext": None,
             "source": {"type": "local", "path": str(self.root / plugin["name"])},
             "installed": installed,
-            "enabled": installed,
+            "enabled": installed and (pid not in st["disabled"]),
             "installPolicy": "AVAILABLE",
             "authPolicy": "ON_USE",
             "availability": "AVAILABLE",
@@ -211,133 +350,521 @@ class PluginsFixture:
             if wanted == f"{name}-lint":
                 return _p(wanted, f"{name.title()} Lint", "Added marketplace plugin", "", "Coding",
                           "#0ea5e9", skills=[("lint-fix", "Fix lint errors")]), name
-        raise ValueError(f"plugin `{wanted}` was not found")
+        raise RpcInvalidRequestError(f"plugin `{wanted}` was not found")
 
     def _skill_summaries(self, plugin: dict[str, Any]) -> list[dict[str, Any]]:
         off = set(self.state["plugins"]["skills_off"])
-        return [{
-            "name": skill, "description": desc, "shortDescription": None, "interface": None,
-            "path": self._skill_path(plugin, skill), "enabled": self._skill_path(plugin, skill) not in off,
-        } for skill, desc in plugin["skills"]]
+        off_resolved = {str(Path(p).resolve()) for p in off if isinstance(p, str) and p}
+        out = []
+        for skill, desc in plugin["skills"]:
+            path = self._skill_path(plugin, skill)
+            resolved = str(Path(path).resolve())
+            out.append({
+                "name": skill,
+                "description": desc,
+                "shortDescription": None,
+                "interface": None,
+                "path": path,
+                "enabled": path not in off and resolved not in off_resolved,
+            })
+        return out
+
+    def _resolve_home_path(self, raw: Any) -> Path:
+        if not isinstance(raw, str) or not raw.strip():
+            raise RpcInvalidRequestError("path must be a non-empty string")
+        if "\x00" in raw:
+            raise RpcInvalidRequestError(f"invalid path: {raw}")
+        raw_path = Path(raw)
+        if not raw_path.is_absolute():
+            raise RpcInvalidRequestError(f"path must be absolute: {raw}")
+        home_root = self.home.resolve()
+        try:
+            target = raw_path.resolve()
+        except (ValueError, OSError) as exc:
+            raise RpcInvalidRequestError(f"invalid path: {raw}") from exc
+        if target != home_root and home_root not in target.parents:
+            raise RpcInvalidRequestError(f"path outside CODEX_HOME: {raw}")
+        return target
+
+    # -- config helpers -----------------------------------------------------
+    def apply_config_write(
+        self,
+        key_path: str,
+        value: Any,
+        merge_strategy: str = "upsert",
+    ) -> bool:
+        if merge_strategy not in ("upsert", "replace"):
+            raise _config_validation_error(f"invalid mergeStrategy: {merge_strategy}")
+        segs = _parse_key_path(key_path)
+        with self.lock:
+            st = self.state["plugins"]
+            if len(segs) == 3 and segs[0] == "plugins" and segs[2] == "enabled":
+                pid = segs[1]
+                if value is None:
+                    if pid in st["disabled"]:
+                        st["disabled"].remove(pid)
+                elif isinstance(value, bool):
+                    if value:
+                        if pid in st["disabled"]:
+                            st["disabled"].remove(pid)
+                    elif pid not in st["disabled"]:
+                        st["disabled"].append(pid)
+                else:
+                    raise _config_validation_error("enabled must be a boolean")
+                self.save()
+                return True
+
+            if len(segs) == 3 and segs[0] == "mcp_servers" and segs[2] == "enabled":
+                name = segs[1]
+                if value is None:
+                    if name in st["mcp_disabled"]:
+                        st["mcp_disabled"].remove(name)
+                    if name in st["custom_mcps"] and isinstance(st["custom_mcps"][name], dict):
+                        st["custom_mcps"][name].pop("enabled", None)
+                elif isinstance(value, bool):
+                    if value:
+                        if name in st["mcp_disabled"]:
+                            st["mcp_disabled"].remove(name)
+                    elif name not in st["mcp_disabled"]:
+                        st["mcp_disabled"].append(name)
+                    if name in st["custom_mcps"] and isinstance(st["custom_mcps"][name], dict):
+                        st["custom_mcps"][name]["enabled"] = value
+                else:
+                    raise _config_validation_error("enabled must be a boolean")
+                self.save()
+                return True
+
+            if len(segs) == 2 and segs[0] == "mcp_servers":
+                name = segs[1]
+                if value is None:
+                    st["custom_mcps"].pop(name, None)
+                    if name in st["mcp_disabled"]:
+                        st["mcp_disabled"].remove(name)
+                    self.save()
+                    return True
+                if isinstance(value, dict):
+                    if "enabled" in value and not isinstance(value["enabled"], bool):
+                        raise _config_validation_error("enabled must be a boolean")
+                    if (
+                        merge_strategy == "upsert"
+                        and name in st["custom_mcps"]
+                        and isinstance(st["custom_mcps"][name], dict)
+                    ):
+                        merged = _deep_merge_dicts(st["custom_mcps"][name], value)
+                    else:
+                        merged = copy.deepcopy(value)
+                    st["custom_mcps"][name] = merged
+                    if merged.get("enabled") is False:
+                        if name not in st["mcp_disabled"]:
+                            st["mcp_disabled"].append(name)
+                    elif name in st["mcp_disabled"]:
+                        st["mcp_disabled"].remove(name)
+                    self.save()
+                    return True
+                raise _config_validation_error(f"mcp_servers.{name} must be an object")
+
+            if len(segs) >= 3 and segs[0] == "mcp_servers":
+                name = segs[1]
+                subpath = segs[2:]
+                if value is None:
+                    entry = st["custom_mcps"].get(name)
+                    if isinstance(entry, dict):
+                        cur: Any = entry
+                        for seg in subpath[:-1]:
+                            nxt = cur.get(seg)
+                            if not isinstance(nxt, dict):
+                                cur = None
+                                break
+                            cur = nxt
+                        if isinstance(cur, dict) and subpath[-1] in cur:
+                            cur.pop(subpath[-1], None)
+                            self.save()
+                    return True
+                entry = st["custom_mcps"].get(name)
+                if not isinstance(entry, dict):
+                    entry = {}
+                    st["custom_mcps"][name] = entry
+                cur = entry
+                for seg in subpath[:-1]:
+                    if not isinstance(cur.get(seg), dict):
+                        cur[seg] = {}
+                    cur = cur[seg]
+                leaf = subpath[-1]
+                if (
+                    merge_strategy == "upsert"
+                    and isinstance(cur.get(leaf), dict)
+                    and isinstance(value, dict)
+                ):
+                    cur[leaf] = _deep_merge_dicts(cur[leaf], value)
+                else:
+                    cur[leaf] = copy.deepcopy(value)
+                self.save()
+                return True
+
+            if len(segs) == 1 and segs[0] == "mcp_servers":
+                if value is None:
+                    st["custom_mcps"].clear()
+                    st["mcp_disabled"].clear()
+                    self.save()
+                    return True
+                if isinstance(value, dict):
+                    for srv_name, srv_cfg in value.items():
+                        if not isinstance(srv_cfg, dict):
+                            raise _config_validation_error(
+                                f"mcp_servers.{srv_name} must be an object"
+                            )
+                        if "enabled" in srv_cfg and not isinstance(srv_cfg["enabled"], bool):
+                            raise _config_validation_error("enabled must be a boolean")
+                    if merge_strategy == "replace":
+                        st["custom_mcps"] = {k: copy.deepcopy(v) for k, v in value.items()}
+                        st["mcp_disabled"] = [
+                            k
+                            for k, v in st["custom_mcps"].items()
+                            if v.get("enabled") is False
+                        ]
+                    else:
+                        for k, v in value.items():
+                            if k in st["custom_mcps"] and isinstance(st["custom_mcps"][k], dict):
+                                merged = _deep_merge_dicts(st["custom_mcps"][k], v)
+                            else:
+                                merged = copy.deepcopy(v)
+                            st["custom_mcps"][k] = merged
+                            if merged.get("enabled") is False:
+                                if k not in st["mcp_disabled"]:
+                                    st["mcp_disabled"].append(k)
+                            elif "enabled" in merged and k in st["mcp_disabled"]:
+                                st["mcp_disabled"].remove(k)
+                    self.save()
+                    return True
+                raise _config_validation_error("mcp_servers must be an object")
+
+            return False
+
+    def mcp_servers_config(self) -> dict[str, Any]:
+        with self.lock:
+            st = self.state["plugins"]
+            out: dict[str, Any] = {}
+            for plugin in PLUGINS:
+                pid = self._plugin_id(plugin["name"])
+                if pid not in st["installed"] or pid in st["disabled"]:
+                    continue
+                for name in plugin["mcp"]:
+                    out[name] = {
+                        "type": "stdio",
+                        "enabled": name not in st["mcp_disabled"],
+                    }
+            for name, cfg in st["custom_mcps"].items():
+                entry = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+                entry["enabled"] = name not in st["mcp_disabled"]
+                out[name] = entry
+            return out
 
     # -- dispatch -----------------------------------------------------------
     def handles(self, method: str) -> bool:
         return method in {
             "plugin/list", "plugin/installed", "plugin/read", "plugin/install", "plugin/uninstall",
             "skills/list", "skills/config/write", "mcpServerStatus/list", "mcpServer/oauth/login",
-            "marketplace/add", "fs/readFile",
+            "marketplace/add", "marketplace/remove", "marketplace/upgrade",
+            "config/mcpServer/reload",
+            "fs/readFile", "fs/writeFile", "fs/createDirectory", "fs/getMetadata", "fs/remove",
         }
 
     def handle(self, method: str, params: dict[str, Any]) -> Any:
-        st = self.state["plugins"]
-        if method == "plugin/list":
-            return {"marketplaces": self._marketplaces(), "marketplaceLoadErrors": [],
-                    "featuredPluginIds": [self._plugin_id(n) for n in FEATURED]}
-        if method == "plugin/installed":
-            markets = self._marketplaces()
-            for m in markets:
-                m["plugins"] = [p for p in m["plugins"] if p["installed"]]
-            return {"marketplaces": markets, "marketplaceLoadErrors": []}
-        if method == "plugin/read":
-            plugin, market = self._find(params)
-            return {"plugin": {
-                "marketplaceName": market,
-                "marketplacePath": self._marketplace_path() if market == MARKETPLACE else None,
-                "summary": self._summary(plugin, market),
-                "shareUrl": None,
-                "description": plugin["long"],
-                "skills": self._skill_summaries(plugin),
-                "hooks": [],
-                "apps": [{"id": a, "name": a, "description": None, "installUrl": None, "category": None}
-                         for a in plugin["apps"]],
-                "appTemplates": [],
-                "mcpServers": plugin["mcp"],
-            }}
-        if method == "plugin/install":
-            plugin, market = self._find(params)
-            if plugin["name"] == "terraform-helper":  # deterministic failure for error-toast proof
-                raise ValueError("failed to install terraform-helper: simulated download error")
-            pid = f"{plugin['name']}@{market}"
-            if pid not in st["installed"]:
-                st["installed"].append(pid)
-            self.save()
-            return {"authPolicy": "ON_USE", "appsNeedingAuth": []}
-        if method == "plugin/uninstall":
-            pid = str(params.get("pluginId") or "")
-            if pid in st["installed"]:
-                st["installed"].remove(pid)
-            self.save()
-            return {}
-        if method == "marketplace/add":
-            source = str(params.get("source") or "").strip()
-            name = source.rstrip("/").split("/")[-1]
-            if name.endswith(".git"):
-                name = name[:-4]
-            name = name or "marketplace"
-            if name in RESERVED_MARKETPLACES or source.rstrip("/").endswith("openai/plugins") \
-                    or source.rstrip("/").endswith("openai/plugins.git"):
-                raise ValueError(
-                    "marketplace `openai-curated` is reserved and cannot be added from this source")
-            already = name in st["extra_marketplaces"]
-            if not already:
-                st["extra_marketplaces"].append(name)
+        with self.lock:
+            st = self.state["plugins"]
+            if method == "plugin/list":
+                return {"marketplaces": self._marketplaces(), "marketplaceLoadErrors": [],
+                        "featuredPluginIds": [self._plugin_id(n) for n in FEATURED]}
+            if method == "plugin/installed":
+                markets = self._marketplaces()
+                for m in markets:
+                    m["plugins"] = [p for p in m["plugins"] if p["installed"]]
+                return {"marketplaces": markets, "marketplaceLoadErrors": []}
+            if method == "plugin/read":
+                plugin, market = self._find(params)
+                return {"plugin": {
+                    "marketplaceName": market,
+                    "marketplacePath": self._marketplace_path() if market == MARKETPLACE else None,
+                    "summary": self._summary(plugin, market),
+                    "shareUrl": None,
+                    "description": plugin["long"],
+                    "skills": self._skill_summaries(plugin),
+                    "hooks": [],
+                    "apps": [{"id": a, "name": a, "description": None, "installUrl": None, "category": None}
+                             for a in plugin["apps"]],
+                    "appTemplates": [],
+                    "mcpServers": plugin["mcp"],
+                }}
+            if method == "plugin/install":
+                plugin, market = self._find(params)
+                if plugin["name"] == "terraform-helper":  # deterministic failure for error-toast proof
+                    raise RuntimeError("failed to install terraform-helper: simulated download error")
+                pid = f"{plugin['name']}@{market}"
+                if pid not in st["installed"]:
+                    st["installed"].append(pid)
                 self.save()
-            return {"marketplaceName": name, "installedRoot": str(self.root / name), "alreadyAdded": already}
-        if method == "skills/list":
-            off = set(st["skills_off"])
-            skills = []
-            for name, desc, scope in BASE_SKILLS:
-                path = str(self.root / "_base" / name / "SKILL.md")
-                skills.append({"name": name, "description": desc, "path": path, "scope": scope,
-                               "enabled": path not in off})
-            for plugin in PLUGINS:
-                if self._plugin_id(plugin["name"]) not in st["installed"]:
-                    continue
-                for skill, desc in plugin["skills"]:
-                    path = self._skill_path(plugin, skill)
-                    skills.append({"name": skill, "description": desc, "path": path, "scope": "user",
-                                   "enabled": path not in off})
-            cwd = (params.get("cwds") or [str(self.home)])[0]
-            return {"data": [{"cwd": cwd, "skills": skills, "errors": []}]}
-        if method == "skills/config/write":
-            path = params.get("path")
-            if not path:
-                raise ValueError("path is required")
-            off = st["skills_off"]
-            if params.get("enabled"):
-                if path in off:
-                    off.remove(path)
-            elif path not in off:
-                off.append(path)
-            self.save()
-            return {"effectiveEnabled": bool(params.get("enabled"))}
-        if method == "mcpServerStatus/list":
-            data = []
-            for plugin in PLUGINS:
-                if self._plugin_id(plugin["name"]) not in st["installed"]:
-                    continue
-                for server in plugin["mcp"]:
-                    done = st["oauth_done"].get(server)
-                    if server == "linear":
-                        auth = "oAuth" if done and time.time() - done > 3 else "notLoggedIn"
+                return {"authPolicy": "ON_USE", "appsNeedingAuth": []}
+            if method == "plugin/uninstall":
+                pid = str(params.get("pluginId") or "")
+                if not pid.strip():
+                    raise RpcInvalidRequestError("pluginId is required")
+                if pid in st["installed"]:
+                    st["installed"].remove(pid)
+                self.save()
+                return {}
+            if method == "marketplace/add":
+                source = str(params.get("source") or "").strip()
+                if not source:
+                    raise RpcInvalidRequestError("marketplace source must not be empty")
+                name = source.rstrip("/").split("/")[-1]
+                if name.endswith(".git"):
+                    name = name[:-4]
+                name = name or "marketplace"
+                if name in RESERVED_MARKETPLACES or source.rstrip("/").endswith("openai/plugins") \
+                        or source.rstrip("/").endswith("openai/plugins.git"):
+                    raise RpcInvalidRequestError(
+                        "marketplace `openai-curated` is reserved and cannot be added from this source")
+                already = name in st["extra_marketplaces"]
+                if not already:
+                    st["extra_marketplaces"].append(name)
+                    self.save()
+                return {"marketplaceName": name, "installedRoot": str(self.root / name), "alreadyAdded": already}
+            if method == "marketplace/remove":
+                name = str(params.get("marketplaceName") or "").strip()
+                if name == MARKETPLACE or name in RESERVED_MARKETPLACES:
+                    raise RpcInvalidRequestError(f"marketplace `{name}` cannot be removed")
+                if name not in st["extra_marketplaces"]:
+                    raise RpcInvalidRequestError(f"marketplace `{name}` was not found")
+                st["extra_marketplaces"].remove(name)
+                self.save()
+                return {"marketplaceName": name, "installedRoot": str(self.root / name)}
+            if method == "marketplace/upgrade":
+                known = [MARKETPLACE, *st["extra_marketplaces"]]
+                target = params.get("marketplaceName")
+                if isinstance(target, str) and target:
+                    selected = [target] if target in known else []
+                elif target:
+                    selected = []
+                else:
+                    selected = known
+                return {
+                    "selectedMarketplaces": selected,
+                    "upgradedRoots": [],
+                    "errors": [],
+                }
+            if method == "config/mcpServer/reload":
+                return {}
+            if method == "skills/list":
+                off = set(st["skills_off"])
+                off_resolved = {str(Path(p).resolve()) for p in off if isinstance(p, str) and p}
+                skills = []
+                seen_paths: set[str] = set()
+                for name, desc, scope in BASE_SKILLS:
+                    path = str(self.root / "_base" / name / "SKILL.md")
+                    resolved = str(Path(path).resolve())
+                    seen_paths.add(path)
+                    seen_paths.add(resolved)
+                    skills.append({
+                        "name": name,
+                        "description": desc,
+                        "path": path,
+                        "scope": scope,
+                        "enabled": path not in off and resolved not in off_resolved,
+                    })
+                for plugin in PLUGINS:
+                    if self._plugin_id(plugin["name"]) not in st["installed"]:
+                        continue
+                    for skill, desc in plugin["skills"]:
+                        path = self._skill_path(plugin, skill)
+                        resolved = str(Path(path).resolve())
+                        seen_paths.add(path)
+                        seen_paths.add(resolved)
+                        skills.append({
+                            "name": skill,
+                            "description": desc,
+                            "path": path,
+                            "scope": "user",
+                            "enabled": path not in off and resolved not in off_resolved,
+                        })
+                skills_dir = self.home.resolve() / "skills"
+                if skills_dir.is_dir():
+                    for skill_md in sorted(skills_dir.glob("*/SKILL.md"), key=lambda p: p.parent.name):
+                        try:
+                            resolved_md = self._resolve_home_path(str(skill_md))
+                        except RpcInvalidRequestError:
+                            continue
+                        if not resolved_md.is_file():
+                            continue
+                        path = str(resolved_md)
+                        if path in seen_paths or str(skill_md) in seen_paths:
+                            continue
+                        seen_paths.add(path)
+                        seen_paths.add(str(skill_md))
+                        try:
+                            text = resolved_md.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        name, desc = _parse_skill_frontmatter(text, skill_md.parent.name)
+                        skills.append({
+                            "name": name,
+                            "description": desc,
+                            "path": path,
+                            "scope": "user",
+                            "enabled": path not in off and path not in off_resolved,
+                        })
+                cwd = (params.get("cwds") or [str(self.home)])[0]
+                return {"data": [{"cwd": cwd, "skills": skills, "errors": []}]}
+            if method == "skills/config/write":
+                target = self._resolve_home_path(params.get("path"))
+                path = str(target)
+                enabled = params.get("enabled")
+                if not isinstance(enabled, bool):
+                    raise RpcInvalidRequestError("enabled must be a boolean")
+                off = st["skills_off"]
+                if enabled:
+                    raw_str = str(params.get("path"))
+                    off[:] = [
+                        p for p in off
+                        if p != path and p != raw_str and str(Path(p).resolve()) != path
+                    ]
+                elif path not in off and all(str(Path(p).resolve()) != path for p in off):
+                    off.append(path)
+                self.save()
+                return {"effectiveEnabled": enabled}
+            if method == "mcpServerStatus/list":
+                data = []
+                seen: set[str] = set()
+                for plugin in PLUGINS:
+                    pid = self._plugin_id(plugin["name"])
+                    if pid not in st["installed"] or pid in st["disabled"]:
+                        continue
+                    for server in plugin["mcp"]:
+                        if server in st["custom_mcps"] or server in st["mcp_disabled"] or server in seen:
+                            continue
+                        seen.add(server)
+                        done = st["oauth_done"].get(server)
+                        if server == "linear":
+                            auth = "oAuth" if done and time.time() - done > 3 else "notLoggedIn"
+                        else:
+                            auth = "unsupported"
+                        tools = {} if auth == "notLoggedIn" else {
+                            "search": {"name": "search", "inputSchema": {"type": "object"}},
+                            "get": {"name": "get", "inputSchema": {"type": "object"}},
+                        }
+                        data.append({"name": server, "serverInfo": None, "tools": tools, "resources": [],
+                                     "resourceTemplates": [], "authStatus": auth})
+                for name, cfg in st["custom_mcps"].items():
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    if name in st["mcp_disabled"] or (isinstance(cfg, dict) and cfg.get("enabled") is False):
+                        continue
+                    data.append({
+                        "name": name,
+                        "serverInfo": None,
+                        "tools": {"ping": {"name": "ping", "inputSchema": {"type": "object"}}},
+                        "resources": [],
+                        "resourceTemplates": [],
+                        "authStatus": "unsupported",
+                    })
+                return {"data": data, "nextCursor": None}
+            if method == "mcpServer/oauth/login":
+                name = str(params.get("name") or "")
+                if not name:
+                    raise RpcInvalidRequestError("name is required")
+                st["oauth_done"][name] = time.time()
+                self.save()
+                return {"authorizationUrl": f"http://127.0.0.1:9/fake-oauth/authorize?server={name}"}
+            if method == "fs/readFile":
+                target = self._resolve_home_path(params.get("path"))
+                if not target.is_file():
+                    raise RpcInvalidRequestError(f"cannot read {target}")
+                return {"dataBase64": base64.b64encode(target.read_bytes()).decode("ascii")}
+            if method == "fs/createDirectory":
+                target = self._resolve_home_path(params.get("path"))
+                recursive = params.get("recursive")
+                if recursive is None:
+                    recursive = True
+                elif not isinstance(recursive, bool):
+                    raise RpcInvalidRequestError("recursive must be a boolean")
+                target.mkdir(parents=bool(recursive), exist_ok=True)
+                return {}
+            if method == "fs/writeFile":
+                target = self._resolve_home_path(params.get("path"))
+                if target == self.home.resolve() or target.is_dir():
+                    raise RpcInvalidRequestError(f"cannot write directory: {target}")
+                raw_b64 = params.get("dataBase64")
+                if not isinstance(raw_b64, str):
+                    raise RpcInvalidRequestError("dataBase64 must be a string")
+                try:
+                    data = base64.b64decode(raw_b64, validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise RpcInvalidRequestError(f"invalid base64 dataBase64: {exc}") from exc
+                if not target.parent.is_dir():
+                    raise RpcInvalidRequestError(f"parent directory does not exist: {target.parent}")
+                target.write_bytes(data)
+                return {}
+            if method == "fs/getMetadata":
+                raw = params.get("path")
+                target = self._resolve_home_path(raw)
+                is_sym = Path(str(raw)).is_symlink()
+                if not target.exists():
+                    raise RpcInvalidRequestError(f"not found: {raw}")
+                st_meta = target.stat()
+                return {
+                    "isDirectory": target.is_dir(),
+                    "isFile": target.is_file(),
+                    "isSymlink": is_sym,
+                    "createdAtMs": int(st_meta.st_ctime * 1000),
+                    "modifiedAtMs": int(st_meta.st_mtime * 1000),
+                }
+            if method == "fs/remove":
+                raw = params.get("path")
+                if not isinstance(raw, str) or not raw.strip():
+                    raise RpcInvalidRequestError("path must be a non-empty string")
+                if "\x00" in raw:
+                    raise RpcInvalidRequestError(f"invalid path: {raw}")
+                raw_path = Path(raw)
+                if not raw_path.is_absolute():
+                    raise RpcInvalidRequestError(f"path must be absolute: {raw}")
+                trimmed_raw = raw.rstrip("/")
+                if (
+                    not raw_path.name
+                    or raw_path.name in (".", "..")
+                    or Path(trimmed_raw).name in ("", ".", "..")
+                    or trimmed_raw.endswith("/.")
+                    or trimmed_raw.endswith("/..")
+                ):
+                    raise RpcInvalidRequestError(f"invalid path: {raw}")
+                recursive = params.get("recursive")
+                if recursive is None:
+                    recursive = True
+                elif not isinstance(recursive, bool):
+                    raise RpcInvalidRequestError("recursive must be a boolean")
+                force = params.get("force")
+                if force is None:
+                    force = True
+                elif not isinstance(force, bool):
+                    raise RpcInvalidRequestError("force must be a boolean")
+                parent = self._resolve_home_path(str(raw_path.parent))
+                candidate = parent / raw_path.name
+                home_root = self.home.resolve()
+                if not os.path.lexists(candidate):
+                    if force:
+                        return {}
+                    raise RpcInvalidRequestError(f"not found: {raw}")
+                if candidate.is_symlink():
+                    candidate.unlink()
+                    return {}
+                target = self._resolve_home_path(str(candidate))
+                if target == home_root:
+                    raise RpcInvalidRequestError(f"path outside CODEX_HOME: {raw}")
+                if target.is_dir():
+                    if recursive:
+                        shutil.rmtree(target)
                     else:
-                        auth = "unsupported"
-                    tools = {} if auth == "notLoggedIn" else {
-                        "search": {"name": "search", "inputSchema": {"type": "object"}},
-                        "get": {"name": "get", "inputSchema": {"type": "object"}},
-                    }
-                    data.append({"name": server, "serverInfo": None, "tools": tools, "resources": [],
-                                 "resourceTemplates": [], "authStatus": auth})
-            return {"data": data, "nextCursor": None}
-        if method == "mcpServer/oauth/login":
-            name = str(params.get("name") or "")
-            st["oauth_done"][name] = time.time()
-            self.save()
-            return {"authorizationUrl": f"http://127.0.0.1:9/fake-oauth/authorize?server={name}"}
-        if method == "fs/readFile":
-            target = Path(str(params.get("path") or "")).resolve()
-            root = self.root.resolve()
-            if root not in target.parents or not target.is_file():
-                raise ValueError(f"cannot read {target}")
-            return {"dataBase64": base64.b64encode(target.read_bytes()).decode("ascii")}
-        raise ValueError(f"unhandled {method}")
+                        target.rmdir()
+                else:
+                    target.unlink()
+                return {}
+            raise ValueError(f"unhandled {method}")

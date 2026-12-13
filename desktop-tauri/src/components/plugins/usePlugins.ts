@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { writeConfigValue } from "../../lib/api/config";
 import { installPlugin, listPlugins, readPlugin, uninstallPlugin } from "../../lib/api/plugins";
 import {
   errorMessage,
   flattenMarketplaces,
   isChatGptBound,
+  pluginEnabledKeyPath,
   type PluginEntry,
 } from "../../lib/plugins";
 import type { MarketplaceLoadErrorInfo } from "../../lib/protocol/v2/MarketplaceLoadErrorInfo";
@@ -39,13 +41,16 @@ export interface PluginsData {
   details: ReadonlyMap<string, DetailState>;
   busy: ReadonlySet<string>;
   refresh(): Promise<void>;
+  reloadList(): Promise<void>;
   install(entry: PluginEntry): Promise<boolean>;
   uninstall(entry: PluginEntry): Promise<boolean>;
+  setEnabled(entry: PluginEntry, enabled: boolean): Promise<boolean>;
   ensureDetail(entry: PluginEntry): Promise<DetailState>;
 }
 
-export function usePlugins(cwd: string): PluginsData {
-  const [loading, setLoading] = useState(true);
+export function usePlugins(cwd: string, options?: { enabled?: boolean }): PluginsData {
+  const enabled = options?.enabled ?? true;
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState("");
   const [marketplaces, setMarketplaces] = useState<PluginMarketplaceEntry[]>([]);
   const [loadErrors, setLoadErrors] = useState<MarketplaceLoadErrorInfo[]>([]);
@@ -57,18 +62,83 @@ export function usePlugins(cwd: string): PluginsData {
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const generation = useRef(0);
   const mounted = useRef(true);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const hasLoadedRef = useRef(false);
+  const busyRef = useRef<Set<string>>(new Set());
+  const flushTimerRef = useRef<number | null>(null);
+
+  const clearFlush = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      generation.current += 1;
+      clearFlush();
     };
-  }, []);
+  }, [clearFlush]);
+
+  const classify = useCallback(
+    async (nextMarketplaces: PluginMarketplaceEntry[], gen: number) => {
+      const todo = flattenMarketplaces(nextMarketplaces).filter(
+        (entry) => !detailCache.has(entry.key),
+      );
+      if (todo.length === 0) {
+        if (mounted.current && gen === generation.current && enabledRef.current) {
+          setClassifying(false);
+        }
+        return;
+      }
+      setClassifying(true);
+      let next = 0;
+      const flush = () => {
+        if (flushTimerRef.current !== null) return;
+        flushTimerRef.current = window.setTimeout(() => {
+          flushTimerRef.current = null;
+          if (mounted.current && gen === generation.current && enabledRef.current) {
+            setDetails(new Map(detailCache));
+          }
+        }, 40);
+      };
+      const worker = async () => {
+        while (next < todo.length) {
+          if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+          const entry = todo[next++];
+          if (!entry) return;
+          try {
+            const read = await readPlugin(readParamsFor(entry));
+            if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+            detailCache.set(entry.key, read.plugin);
+          } catch {
+            if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+            detailCache.set(entry.key, "failed");
+          }
+          flush();
+        }
+      };
+      await Promise.all(Array.from({ length: READ_CONCURRENCY }, worker));
+      if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+      clearFlush();
+      setDetails(new Map(detailCache));
+      setClassifying(false);
+    },
+    [clearFlush],
+  );
 
   const load = useCallback(
     async (clearDetails: boolean) => {
+      if (!enabledRef.current) return;
+      clearFlush();
       const gen = ++generation.current;
-      setLoading(true);
+      if (clearDetails || !hasLoadedRef.current) {
+        setLoading(true);
+      }
       setError("");
       if (clearDetails) {
         detailCache.clear();
@@ -76,59 +146,39 @@ export function usePlugins(cwd: string): PluginsData {
       }
       try {
         const res = await listPlugins(cwd ? { cwds: [cwd] } : {});
-        if (!mounted.current || gen !== generation.current) return;
+        if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+        hasLoadedRef.current = true;
         setMarketplaces(res.marketplaces);
         setLoadErrors(res.marketplaceLoadErrors ?? []);
         setFeaturedIds(res.featuredPluginIds ?? []);
-        setLoading(false);
-
-        const todo = flattenMarketplaces(res.marketplaces).filter(
-          (entry) => !detailCache.has(entry.key),
-        );
-        if (todo.length === 0) return;
-        setClassifying(true);
-        let next = 0;
-        let pendingFlush = false;
-        const flush = () => {
-          if (pendingFlush) return;
-          pendingFlush = true;
-          setTimeout(() => {
-            pendingFlush = false;
-            if (mounted.current) setDetails(new Map(detailCache));
-          }, 40);
-        };
-        const worker = async () => {
-          while (next < todo.length) {
-            const entry = todo[next++];
-            if (!entry || gen !== generation.current) return;
-            try {
-              const read = await readPlugin(readParamsFor(entry));
-              detailCache.set(entry.key, read.plugin);
-            } catch {
-              detailCache.set(entry.key, "failed");
-            }
-            flush();
-          }
-        };
-        await Promise.all(Array.from({ length: READ_CONCURRENCY }, worker));
-        if (!mounted.current || gen !== generation.current) return;
         setDetails(new Map(detailCache));
-        setClassifying(false);
+        setLoading(false);
+        await classify(res.marketplaces, gen);
       } catch (err) {
-        if (!mounted.current || gen !== generation.current) return;
+        if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
         setError(errorMessage(err));
         setLoading(false);
         setClassifying(false);
       }
     },
-    [cwd],
+    [classify, clearFlush, cwd],
   );
 
   useEffect(() => {
+    if (!enabled) {
+      generation.current += 1;
+      clearFlush();
+      setLoading(false);
+      setClassifying(false);
+      return;
+    }
     void load(false);
-  }, [load]);
+  }, [clearFlush, enabled, load]);
 
-  const refresh = useCallback(() => load(true), [load]);
+  const refresh = useCallback(
+    () => (enabledRef.current ? load(true) : Promise.resolve()),
+    [load],
+  );
 
   const entries = flattenMarketplaces(marketplaces);
   const visible = entries.filter((entry) => {
@@ -140,6 +190,8 @@ export function usePlugins(cwd: string): PluginsData {
   });
 
   const withBusy = useCallback(async (key: string, run: () => Promise<void>): Promise<boolean> => {
+    if (busyRef.current.has(key)) return false;
+    busyRef.current.add(key);
     setBusy((current) => new Set(current).add(key));
     try {
       await run();
@@ -148,6 +200,7 @@ export function usePlugins(cwd: string): PluginsData {
       store.pushError(errorMessage(err));
       return false;
     } finally {
+      busyRef.current.delete(key);
       if (mounted.current) {
         setBusy((current) => {
           const next = new Set(current);
@@ -159,39 +212,84 @@ export function usePlugins(cwd: string): PluginsData {
   }, []);
 
   const reloadList = useCallback(async () => {
-    const res = await listPlugins(cwd ? { cwds: [cwd] } : {});
-    if (!mounted.current) return;
-    setMarketplaces(res.marketplaces);
-    setLoadErrors(res.marketplaceLoadErrors ?? []);
-    setFeaturedIds(res.featuredPluginIds ?? []);
-  }, [cwd]);
+    if (!enabledRef.current) return;
+    clearFlush();
+    const gen = ++generation.current;
+    try {
+      const res = await listPlugins(cwd ? { cwds: [cwd] } : {});
+      if (!mounted.current || gen !== generation.current || !enabledRef.current) return;
+      hasLoadedRef.current = true;
+      setMarketplaces(res.marketplaces);
+      setLoadErrors(res.marketplaceLoadErrors ?? []);
+      setFeaturedIds(res.featuredPluginIds ?? []);
+      setDetails(new Map(detailCache));
+      setError("");
+      setLoading(false);
+      await classify(res.marketplaces, gen);
+    } catch (err) {
+      if (mounted.current && gen === generation.current && enabledRef.current) {
+        if (!hasLoadedRef.current) {
+          setError(errorMessage(err));
+        }
+        setLoading(false);
+        setClassifying(false);
+      }
+      throw err;
+    }
+  }, [classify, clearFlush, cwd]);
 
   const install = useCallback(
-    (entry: PluginEntry) =>
-      withBusy(entry.key, async () => {
+    (entry: PluginEntry) => {
+      if (!enabledRef.current) return Promise.resolve(false);
+      return withBusy(entry.key, async () => {
         await installPlugin(readParamsFor(entry));
         await reloadList();
-      }),
+      });
+    },
     [reloadList, withBusy],
   );
 
   const uninstall = useCallback(
-    (entry: PluginEntry) =>
-      withBusy(entry.key, async () => {
+    (entry: PluginEntry) => {
+      if (!enabledRef.current) return Promise.resolve(false);
+      return withBusy(entry.key, async () => {
         await uninstallPlugin({ pluginId: entry.summary.id });
         await reloadList();
-      }),
+      });
+    },
+    [reloadList, withBusy],
+  );
+
+  const setEnabled = useCallback(
+    (entry: PluginEntry, nextEnabled: boolean) => {
+      if (!enabledRef.current) return Promise.resolve(false);
+      return withBusy(entry.key, async () => {
+        await writeConfigValue({
+          keyPath: pluginEnabledKeyPath(entry.summary.id),
+          value: nextEnabled,
+          mergeStrategy: "replace",
+        });
+        await reloadList();
+      });
+    },
     [reloadList, withBusy],
   );
 
   const ensureDetail = useCallback(async (entry: PluginEntry): Promise<DetailState> => {
     const cached = detailCache.get(entry.key);
     if (cached) return cached;
+    const gen = generation.current;
     try {
       const read = await readPlugin(readParamsFor(entry));
+      if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+        return read.plugin;
+      }
       detailCache.set(entry.key, read.plugin);
       return read.plugin;
     } catch {
+      if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+        return "failed";
+      }
       detailCache.set(entry.key, "failed");
       return "failed";
     }
@@ -209,8 +307,10 @@ export function usePlugins(cwd: string): PluginsData {
     details,
     busy,
     refresh,
+    reloadList,
     install,
     uninstall,
+    setEnabled,
     ensureDetail,
   };
 }
