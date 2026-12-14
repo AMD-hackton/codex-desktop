@@ -1,0 +1,246 @@
+const STORAGE_KEY = "codex.desktop.automations.v1";
+
+export type ScheduleInterval = "manual" | "15m" | "hourly" | "daily";
+export type ScheduledTaskRunStatus = "idle" | "running" | "succeeded" | "failed";
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  workspace: string | null;
+  schedule: ScheduleInterval;
+  enabled: boolean;
+  createdAt: number;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastThreadId: string | null;
+  lastStatus: ScheduledTaskRunStatus;
+  lastError: string | null;
+}
+
+const VALID_SCHEDULES: ReadonlySet<ScheduleInterval> = new Set([
+  "manual",
+  "15m",
+  "hourly",
+  "daily",
+]);
+
+const VALID_RUN_STATUSES: ReadonlySet<ScheduledTaskRunStatus> = new Set([
+  "idle",
+  "running",
+  "succeeded",
+  "failed",
+]);
+
+function isScheduleInterval(value: unknown): value is ScheduleInterval {
+  return typeof value === "string" && VALID_SCHEDULES.has(value as ScheduleInterval);
+}
+
+function isRunStatus(value: unknown): value is ScheduledTaskRunStatus {
+  return typeof value === "string" && VALID_RUN_STATUSES.has(value as ScheduledTaskRunStatus);
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonEmptyStringOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function newTaskId(nowMs: number): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const random = Math.random().toString(36).slice(2, 10);
+  return `task-${nowMs.toString(36)}-${random}`;
+}
+
+export function intervalMsFor(schedule: ScheduleInterval): number | null {
+  switch (schedule) {
+    case "manual":
+      return null;
+    case "15m":
+      return 15 * 60_000;
+    case "hourly":
+      return 60 * 60_000;
+    case "daily":
+      return 24 * 60 * 60_000;
+  }
+}
+
+export function scheduleLabel(schedule: ScheduleInterval): string {
+  switch (schedule) {
+    case "manual":
+      return "Manual only";
+    case "15m":
+      return "Every 15 minutes";
+    case "hourly":
+      return "Hourly";
+    case "daily":
+      return "Daily";
+  }
+}
+
+export function computeNextRunAt(
+  schedule: ScheduleInterval,
+  enabled: boolean,
+  fromMs?: number,
+): number | null {
+  if (!enabled) return null;
+  const intervalMs = intervalMsFor(schedule);
+  if (intervalMs === null) return null;
+  const base =
+    typeof fromMs === "number" && Number.isFinite(fromMs) ? fromMs : Date.now();
+  return base + intervalMs;
+}
+
+function sanitizeLoadedTask(raw: unknown): ScheduledTask | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  const id = nonEmptyStringOrNull(record.id);
+  const name = nonEmptyStringOrNull(record.name);
+  const prompt = nonEmptyStringOrNull(record.prompt);
+  if (!id || !name || !prompt) {
+    return null;
+  }
+  if (!isScheduleInterval(record.schedule)) {
+    return null;
+  }
+
+  const schedule = record.schedule;
+  const enabled = typeof record.enabled === "boolean" ? record.enabled : true;
+  const createdAt = finiteNumberOrNull(record.createdAt) ?? Date.now();
+  const lastRunAt = finiteNumberOrNull(record.lastRunAt);
+
+  let nextRunAt = finiteNumberOrNull(record.nextRunAt);
+  if (!enabled || schedule === "manual") {
+    nextRunAt = null;
+  } else if (nextRunAt === null) {
+    nextRunAt = computeNextRunAt(schedule, true);
+  }
+
+  let lastStatus: ScheduledTaskRunStatus = isRunStatus(record.lastStatus)
+    ? record.lastStatus
+    : "idle";
+  // Any task left marked "running" when the app closed/restarted is stale.
+  if (lastStatus === "running") {
+    lastStatus = "idle";
+  }
+
+  const workspace = nonEmptyStringOrNull(record.workspace);
+  const lastThreadId = nonEmptyStringOrNull(record.lastThreadId);
+  const lastError =
+    typeof record.lastError === "string" && record.lastError.length > 0
+      ? record.lastError
+      : null;
+
+  return {
+    id,
+    name,
+    prompt,
+    workspace,
+    schedule,
+    enabled,
+    createdAt,
+    lastRunAt,
+    nextRunAt,
+    lastThreadId,
+    lastStatus,
+    lastError,
+  };
+}
+
+export function loadScheduledTasks(): ScheduledTask[] {
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return [];
+  }
+  if (!raw) return [];
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const tasks: ScheduledTask[] = [];
+    for (const entry of parsed) {
+      const task = sanitizeLoadedTask(entry);
+      if (!task || seen.has(task.id)) continue;
+      seen.add(task.id);
+      tasks.push(task);
+    }
+    return tasks;
+  } catch {
+    return [];
+  }
+}
+
+export function saveScheduledTasks(tasks: ReadonlyArray<ScheduledTask>): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
+  } catch {
+    // Storage can be unavailable (privacy mode, sandboxed webview, quota).
+  }
+}
+
+export function createScheduledTask(input: {
+  name: string;
+  prompt: string;
+  workspace: string | null;
+  schedule: ScheduleInterval;
+  enabled?: boolean;
+}): ScheduledTask {
+  const name = input.name.trim();
+  if (!name) {
+    throw new Error("Task name cannot be empty.");
+  }
+  const prompt = input.prompt.trim();
+  if (!prompt) {
+    throw new Error("Task prompt cannot be empty.");
+  }
+  if (!isScheduleInterval(input.schedule)) {
+    throw new Error("Invalid schedule interval.");
+  }
+
+  const now = Date.now();
+  const enabled = input.enabled ?? true;
+  const workspace = nonEmptyStringOrNull(input.workspace);
+
+  return {
+    id: newTaskId(now),
+    name,
+    prompt,
+    workspace,
+    schedule: input.schedule,
+    enabled,
+    createdAt: now,
+    lastRunAt: null,
+    nextRunAt: computeNextRunAt(input.schedule, enabled, now),
+    lastThreadId: null,
+    lastStatus: "idle",
+    lastError: null,
+  };
+}
+
+export function dueScheduledTasks(
+  tasks: ReadonlyArray<ScheduledTask>,
+  nowMs?: number,
+): ScheduledTask[] {
+  const now =
+    typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  return tasks.filter(
+    (task) =>
+      task.enabled &&
+      task.schedule !== "manual" &&
+      task.lastStatus !== "running" &&
+      task.nextRunAt !== null &&
+      Number.isFinite(task.nextRunAt) &&
+      task.nextRunAt <= now,
+  );
+}

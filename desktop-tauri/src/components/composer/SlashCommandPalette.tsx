@@ -65,13 +65,16 @@ export function SlashCommandPalette({
     const handleKeyDown = (event: KeyboardEvent) => {
       // An Enter that commits an IME composition belongs to the textarea.
       if (event.isComposing || event.keyCode === 229) return;
-      // Only own keys that originate inside the composer textarea when no nested
-      // picker popover is open. A global handler that swallows Arrow/Enter/Escape
-      // would hijack dialogs, other inputs, or open Model/Permission pickers.
+      // Only own keys that originate inside the composer textarea targeting this
+      // palette when no nested picker popover is open. A global handler that
+      // swallows Arrow/Enter/Escape would hijack dialogs, other inputs, or
+      // open Model/Permission pickers.
       const target = event.target;
       if (!(target instanceof Element)) return;
       const textarea = target.closest(".composer-textarea");
       if (!textarea) return;
+      const controls = textarea.getAttribute("aria-controls");
+      if (controls !== listId) return;
       const composer = textarea.closest(".composer");
       if (
         composer?.querySelector(
@@ -124,7 +127,7 @@ export function SlashCommandPalette({
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [open, filtered, active, onPick, onClose]);
+  }, [open, filtered, active, onPick, onClose, listId]);
 
   if (!open) return null;
 

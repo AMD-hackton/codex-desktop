@@ -34,6 +34,11 @@
   border-color: var(--border-input);
 }
 
+.composer--dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .composer-textarea {
   width: 100%;
   min-height: 40px;
@@ -105,9 +110,12 @@
   color: var(--text-faint);
 }
 
+.composer-attach[aria-expanded="true"] {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+
 .composer-attach:disabled {
-  /* The reference's `+` reads cleanly at rest while remaining disabled until
-     attachments are wired. */
   color: var(--text-secondary);
   opacity: 0.85;
   cursor: default;
@@ -479,6 +487,339 @@
   cursor: default;
 }
 
+/* ---------------------------------------------------------------------------
+   Attachments strip, Attach popover, and Dictation status bar
+--------------------------------------------------------------------------- */
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-bottom: 8px;
+}
+
+.composer-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.composer-attachment-chip__thumb {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  background: var(--bg-elevated);
+}
+
+.composer-attachment-chip__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.composer-attachment-chip__meta {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.composer-attachment-chip__name {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.composer-attachment-chip__subtitle {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.composer-attachment-chip__remove {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.composer-attachment-chip__remove:hover,
+.composer-attachment-chip__remove:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.composer-attach-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(300px, 100%);
+  max-width: calc(100vw - 32px);
+  max-height: min(340px, calc(100vh - 180px));
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+.composer-attach-popover__action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.composer-attach-popover__action:hover,
+.composer-attach-popover__action:focus-visible {
+  background: var(--bg-hover);
+}
+
+.composer-attach-popover__divider {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--border);
+}
+
+.composer-attach-popover__section-label {
+  padding: 2px 8px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.composer-attach-popover__search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin: 2px 2px 4px;
+}
+
+.composer-attach-popover__search-icon {
+  position: absolute;
+  left: 8px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.composer-attach-popover__search {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px 0 26px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.composer-attach-popover__search::placeholder {
+  color: var(--text-faint);
+}
+
+.composer-attach-popover__search:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.composer-attach-popover__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-height: 192px;
+  overflow-y: auto;
+}
+
+.composer-attach-popover__item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.composer-attach-popover__item:hover,
+.composer-attach-popover__item:focus-visible {
+  background: var(--bg-hover);
+}
+
+.composer-attach-popover__item-icon {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.composer-attach-popover__item-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.composer-attach-popover__item-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.composer-attach-popover__empty {
+  padding: 10px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.composer-mic--recording {
+  background: var(--banner-error-bg);
+  color: var(--danger);
+  animation: composer-dictation-pulse 1.2s ease-in-out infinite;
+}
+
+.composer-mic--recording:hover:not(:disabled),
+.composer-mic--recording:focus-visible {
+  background: var(--banner-fatal-bg);
+  color: var(--danger);
+}
+
+.composer-dictation-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 0 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.composer-dictation-bar--error {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+  color: var(--banner-error-text);
+}
+
+.composer-dictation-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--danger);
+  animation: composer-dictation-pulse 1.2s ease-in-out infinite;
+}
+
+.composer-dictation-bar__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-dictation-bar__interim {
+  margin-left: 6px;
+  color: var(--text-muted);
+}
+
+.composer-dictation-bar__dismiss {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+}
+
+.composer-dictation-bar__dismiss:hover,
+.composer-dictation-bar__dismiss:focus-visible {
+  background: var(--bg-hover);
+}
+
+@keyframes composer-dictation-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
 @container app-chat (max-width: 340px) {
   .composer-toolbar {
     flex-wrap: wrap;
@@ -499,11 +840,18 @@
     bottom: calc(100% + 8px);
     max-height: max(140px, min(360px, calc(100vh - 280px)));
   }
+
+  .composer-attach-popover {
+    max-height: max(140px, min(300px, calc(100vh - 280px)));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .composer,
   .composer-send,
+  .composer-attachment-chip__remove,
+  .composer-attach-popover__action,
+  .composer-attach-popover__item,
   .composer-context--button,
   .composer-context__ring-fill,
   .composer-context-popover__bar-fill,
@@ -511,7 +859,9 @@
     transition: none;
   }
 
-  .composer-context__spinner {
+  .composer-context__spinner,
+  .composer-dictation-dot,
+  .composer-mic--recording {
     animation: none;
   }
 }

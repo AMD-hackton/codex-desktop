@@ -1,17 +1,37 @@
-import type { ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Icon } from "../icons";
+import {
+  RailMoreMenu,
+  type RailMoreActions,
+  type RailMoreMenuAnchor,
+} from "./RailMoreMenu";
 import "./icon-rail.css";
 
+export type RailSectionId =
+  | "chat"
+  | "plugins"
+  | "tasks"
+  | "history"
+  | "worktrees"
+  | "apps";
+
+export type RailView = RailSectionId;
+
 export type IconRailProps = {
-  active?: "chat" | "agent" | "projects" | "plugins" | null;
+  active?: RailSectionId | "agent" | "projects" | null;
   splitOpen?: boolean;
+  tasksBadgeCount?: number;
+  moreMenuActions?: RailMoreActions | null;
+  moreActions?: RailMoreActions | null;
   onNewChat?(): void;
-  onSelect?(id: "chat" | "agent" | "projects" | "plugins"): void;
+  onSelect?(id: RailSectionId): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
   badgeCount?: number;
   initials?: string;
 };
+
+const MORE_MENU_ID = "icon-rail-more-menu";
 
 function normaliseCount(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0;
@@ -26,6 +46,9 @@ function normaliseInitials(value: string | undefined): string {
 export function IconRail({
   active = null,
   splitOpen = false,
+  tasksBadgeCount = 0,
+  moreMenuActions = null,
+  moreActions = null,
   onNewChat,
   onSelect,
   onToggleSplit,
@@ -35,8 +58,40 @@ export function IconRail({
 }: IconRailProps): ReactElement {
   const unread = normaliseCount(badgeCount);
   const badgeText = unread > 99 ? "99+" : String(unread);
+  const runningTasks = normaliseCount(tasksBadgeCount);
+  const tasksBadgeText = runningTasks > 99 ? "99+" : String(runningTasks);
   const avatarText = normaliseInitials(initials);
   const chatSelected = active === "chat";
+
+  const resolvedMoreActions = moreMenuActions ?? moreActions ?? null;
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [moreState, setMoreState] = useState<{
+    anchor: RailMoreMenuAnchor;
+    initialFocus: "first" | "last";
+  } | null>(null);
+
+  useEffect(() => {
+    if (!resolvedMoreActions && moreState !== null) {
+      setMoreState(null);
+    }
+  }, [resolvedMoreActions, moreState]);
+
+  const moreOpen = moreState !== null && resolvedMoreActions !== null;
+
+  const openMoreMenu = (initialFocus: "first" | "last" = "first") => {
+    if (!resolvedMoreActions) return;
+    const rect = moreButtonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setMoreState({
+      anchor: {
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        left: rect.left,
+      },
+      initialFocus,
+    });
+  };
 
   return (
     <nav className="icon-rail" aria-label="Primary">
@@ -85,28 +140,61 @@ export function IconRail({
           type="button"
           className="icon-rail__btn"
           aria-label="Tasks"
-          title="Tasks (coming soon)"
-          disabled
+          title="Tasks"
+          aria-current={active === "tasks" ? "page" : undefined}
+          disabled={!onSelect}
+          onClick={() => onSelect?.("tasks")}
         >
           <Icon name="calendar-check" size={18} />
+          {runningTasks > 0 ? (
+            <span
+              className="icon-rail__badge icon-rail__badge--tasks"
+              aria-hidden="true"
+            >
+              {tasksBadgeText}
+            </span>
+          ) : null}
         </button>
 
         <button
           type="button"
           className="icon-rail__btn"
           aria-label="History"
-          title="History (coming soon)"
-          disabled
+          title="History"
+          aria-current={active === "history" ? "page" : undefined}
+          disabled={!onSelect}
+          onClick={() => onSelect?.("history")}
         >
           <Icon name="history-cycle" size={18} />
         </button>
 
         <button
+          ref={moreButtonRef}
           type="button"
           className="icon-rail__btn"
           aria-label="More"
-          title="More (coming soon)"
-          disabled
+          title="More"
+          aria-haspopup="menu"
+          aria-expanded={moreOpen}
+          aria-controls={moreOpen ? MORE_MENU_ID : undefined}
+          disabled={!resolvedMoreActions}
+          onClick={() => {
+            if (moreOpen) {
+              setMoreState(null);
+            } else {
+              openMoreMenu("first");
+            }
+          }}
+          onKeyDown={(event) => {
+            if (!resolvedMoreActions) return;
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              if (!moreOpen) openMoreMenu("first");
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              if (!moreOpen) openMoreMenu("last");
+            }
+          }}
         >
           <Icon name="more" size={18} />
         </button>
@@ -117,8 +205,10 @@ export function IconRail({
           type="button"
           className="icon-rail__btn"
           aria-label="Worktrees"
-          title="Worktrees (coming soon)"
-          disabled
+          title="Worktrees"
+          aria-current={active === "worktrees" ? "page" : undefined}
+          disabled={!onSelect}
+          onClick={() => onSelect?.("worktrees")}
         >
           <Icon name="git-branch" size={18} />
         </button>
@@ -127,8 +217,10 @@ export function IconRail({
           type="button"
           className="icon-rail__btn"
           aria-label="Apps"
-          title="Apps (coming soon)"
-          disabled
+          title="Apps"
+          aria-current={active === "apps" ? "page" : undefined}
+          disabled={!onSelect}
+          onClick={() => onSelect?.("apps")}
         >
           <Icon name="grid" size={18} />
         </button>
@@ -154,6 +246,22 @@ export function IconRail({
           {avatarText}
         </div>
       </div>
+
+      {moreOpen && moreState && resolvedMoreActions ? (
+        <RailMoreMenu
+          id={MORE_MENU_ID}
+          anchor={moreState.anchor}
+          actions={resolvedMoreActions}
+          trigger={moreButtonRef.current}
+          initialFocus={moreState.initialFocus}
+          onDismiss={(restoreFocus) => {
+            setMoreState(null);
+            if (restoreFocus) {
+              moreButtonRef.current?.focus();
+            }
+          }}
+        />
+      ) : null}
     </nav>
   );
 }

@@ -92,6 +92,11 @@
   pointer-events: none;
 }
 
+.icon-rail__badge--tasks {
+  background: var(--accent);
+  color: var(--text-inverse);
+}
+
 .icon-rail__avatar {
   display: inline-flex;
   align-items: center;
@@ -107,4 +112,10 @@
   font-weight: 700;
   line-height: 1;
   letter-spacing: 0.02em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon-rail__btn {
+    transition: none;
+  }
 }

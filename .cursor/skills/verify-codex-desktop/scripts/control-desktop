@@ -340,6 +340,7 @@ class DaemonRuntime:
         self.console_errors: list[str] = []
         self.page_errors: list[str] = []
         self.queued_folders: list[str] = []
+        self.queued_files: list[list[str]] = []
 
         self.engine_lock = threading.Lock()
         self.engine_proc: subprocess.Popen[str] | None = None
@@ -705,6 +706,11 @@ class DaemonRuntime:
             self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": folder})
             return
 
+        if cmd == "pick_files":
+            files = self.queued_files.pop(0) if self.queued_files else []
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": files})
+            return
+
         if cmd in (
             "provider_status",
             "provider_list_models",
@@ -1011,6 +1017,166 @@ class DaemonRuntime:
             folder = str(params["path"])
             self.queued_folders.append(folder)
             return {"ok": True, "queued": folder}
+
+        if action == "queue_files":
+            raw_paths = params.get("paths")
+            if not isinstance(raw_paths, list) or not raw_paths:
+                raise ValueError("paths must be a non-empty list")
+            paths = [str(p) for p in raw_paths]
+            self.queued_files.append(paths)
+            return {"ok": True, "queued": paths}
+
+        if action == "dictation_mock":
+            mock_action = str(params.get("mock_action") or "")
+            if mock_action == "install":
+                data = page.evaluate(
+                    """() => {
+                      const mock = {
+                        active: null,
+                        startedCount: 0,
+                        stoppedCount: 0,
+                        emitInterim(text) {
+                          const inst = mock.active;
+                          if (!inst || !inst._running) {
+                            return { ok: false, error: "no active dictation session" };
+                          }
+                          const finals = inst._results.filter((r) => r.isFinal);
+                          const item = { isFinal: false, length: 1, 0: { transcript: String(text || ""), confidence: 0.8 } };
+                          inst._results = [...finals, item];
+                          inst._emit("result", { resultIndex: inst._results.length - 1, results: inst._results });
+                          return { ok: true, active: Boolean(mock.active), text: String(text || "") };
+                        },
+                        emitFinal(text) {
+                          const inst = mock.active;
+                          if (!inst || !inst._running) {
+                            return { ok: false, error: "no active dictation session" };
+                          }
+                          const finals = inst._results.filter((r) => r.isFinal);
+                          const item = { isFinal: true, length: 1, 0: { transcript: String(text || ""), confidence: 0.99 } };
+                          inst._results = [...finals, item];
+                          inst._emit("result", { resultIndex: inst._results.length - 1, results: inst._results });
+                          return { ok: true, active: Boolean(mock.active), text: String(text || "") };
+                        },
+                        emitError(code) {
+                          const inst = mock.active;
+                          if (!inst || !inst._running) {
+                            return { ok: false, error: "no active dictation session" };
+                          }
+                          const errCode = String(code || "not-allowed");
+                          inst._emit("error", { error: errCode, message: errCode });
+                          inst._running = false;
+                          if (mock.active === inst) mock.active = null;
+                          inst._emit("end", {});
+                          return { ok: true, active: Boolean(mock.active), error: errCode };
+                        },
+                        emitEnd() {
+                          const inst = mock.active;
+                          if (!inst) {
+                            return { ok: true, active: false };
+                          }
+                          inst._running = false;
+                          if (mock.active === inst) mock.active = null;
+                          inst._emit("end", {});
+                          return { ok: true, active: false };
+                        },
+                      };
+
+                      class MockSpeechRecognition {
+                        constructor() {
+                          this.continuous = false;
+                          this.interimResults = false;
+                          this.lang = "en-US";
+                          this.onstart = null;
+                          this.onresult = null;
+                          this.onerror = null;
+                          this.onend = null;
+                          this._listeners = new Map();
+                          this._running = false;
+                          this._results = [];
+                        }
+                        addEventListener(type, fn) {
+                          if (typeof fn !== "function") return;
+                          let set = this._listeners.get(type);
+                          if (!set) {
+                            set = new Set();
+                            this._listeners.set(type, set);
+                          }
+                          set.add(fn);
+                        }
+                        removeEventListener(type, fn) {
+                          const set = this._listeners.get(type);
+                          if (set) set.delete(fn);
+                        }
+                        _emit(type, ev) {
+                          const handler = this["on" + type];
+                          if (typeof handler === "function") {
+                            try { handler.call(this, ev); } catch (err) { console.error(err); }
+                          }
+                          const set = this._listeners.get(type);
+                          if (set) {
+                            for (const fn of Array.from(set)) {
+                              try { fn.call(this, ev); } catch (err) { console.error(err); }
+                            }
+                          }
+                        }
+                        start() {
+                          this._running = true;
+                          this._results = [];
+                          mock.active = this;
+                          mock.startedCount += 1;
+                          this._emit("start", {});
+                        }
+                        stop() {
+                          mock.stoppedCount += 1;
+                          if (!this._running) return;
+                          this._running = false;
+                          if (mock.active === this) mock.active = null;
+                          this._emit("end", {});
+                        }
+                        abort() {
+                          this.stop();
+                        }
+                      }
+
+                      window.__codexDictationMock = mock;
+                      window.SpeechRecognition = MockSpeechRecognition;
+                      window.webkitSpeechRecognition = MockSpeechRecognition;
+                      return {
+                        ok: true,
+                        action: "install",
+                        active: false,
+                        startedCount: mock.startedCount,
+                        stoppedCount: mock.stoppedCount,
+                      };
+                    }"""
+                )
+                self._pump_ipc(page)
+                return data
+            if mock_action in ("interim", "final", "error", "end"):
+                arg = str(params.get("error") or "not-allowed") if mock_action == "error" else str(params.get("text") or "")
+                data = page.evaluate(
+                    """([act, val]) => {
+                      const mock = window.__codexDictationMock;
+                      if (!mock) {
+                        return { ok: false, error: "dictation mock is not installed; run --action install first" };
+                      }
+                      let res;
+                      if (act === "interim") res = mock.emitInterim(val);
+                      else if (act === "final") res = mock.emitFinal(val);
+                      else if (act === "error") res = mock.emitError(val);
+                      else res = mock.emitEnd();
+                      return {
+                        ...res,
+                        action: act,
+                        startedCount: mock.startedCount,
+                        stoppedCount: mock.stoppedCount,
+                      };
+                    }""",
+                    [mock_action, arg],
+                )
+                self._pump_ipc(page)
+                return data
+            raise ValueError(f"unsupported dictation-mock action: {mock_action!r}")
 
         if action == "layout":
             data = page.evaluate(
@@ -1496,6 +1662,14 @@ def cmd_browser(args: argparse.Namespace) -> int:
     elif action == "queue-folder":
         action = "queue_folder"
         payload["path"] = args.path
+    elif action == "queue-files":
+        action = "queue_files"
+        payload["paths"] = list(args.path)
+    elif action == "dictation-mock":
+        action = "dictation_mock"
+        payload["mock_action"] = args.action
+        payload["text"] = args.text
+        payload["error"] = args.error
     elif action == "frame-text":
         action = "frame_text"
         payload["title"] = args.title
@@ -1737,6 +1911,20 @@ def build_parser() -> argparse.ArgumentParser:
     b_folder = bsub.add_parser("queue-folder")
     b_folder.add_argument("--run-id", required=True)
     b_folder.add_argument("--path", required=True)
+
+    b_files = bsub.add_parser("queue-files")
+    b_files.add_argument("--run-id", required=True)
+    b_files.add_argument("--path", action="append", required=True)
+
+    b_dictation = bsub.add_parser("dictation-mock")
+    b_dictation.add_argument("--run-id", required=True)
+    b_dictation.add_argument(
+        "--action",
+        choices=["install", "interim", "final", "error", "end"],
+        required=True,
+    )
+    b_dictation.add_argument("--text", default="")
+    b_dictation.add_argument("--error", default="not-allowed")
 
     b_layout = bsub.add_parser("layout")
     b_layout.add_argument("--run-id", required=True)

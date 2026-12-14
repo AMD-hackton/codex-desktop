@@ -27,6 +27,7 @@ export interface ThreadListProps {
   loading?: boolean;
   onSelect(id: string): void;
   onNew(): void;
+  onOpenInSideChat?(id: string): void;
   onRename?(id: string, name: string): void;
   onArchive?(id: string): void;
   onDelete?(id: string): void;
@@ -144,6 +145,7 @@ export function ThreadList({
   loading = false,
   onSelect,
   onNew,
+  onOpenInSideChat,
   onRename,
   onArchive,
   onDelete,
@@ -331,10 +333,11 @@ export function ThreadList({
     });
   };
 
+  const canOpenSide = Boolean(onOpenInSideChat);
   const canRename = Boolean(onRename);
   const canArchive = Boolean(onArchive);
   const canDelete = Boolean(onDelete);
-  const hasRowMenu = canRename || canArchive || canDelete;
+  const hasRowMenu = canRename || canArchive || canDelete || canOpenSide;
 
   const menuThread = menu
     ? (threads.find((thread) => thread.id === menu.threadId) ?? null)
@@ -517,7 +520,12 @@ export function ThreadList({
   };
 
   const openRowMenu = (thread: Thread, trigger: HTMLButtonElement) => {
-    const actionCount = (canRename ? 1 : 0) + (canArchive ? 1 : 0) + (canDelete ? 1 : 0);
+    const canOpenThreadInSide = canOpenSide && thread.id !== activeThreadId;
+    const actionCount =
+      (canOpenThreadInSide ? 1 : 0) +
+      (canRename ? 1 : 0) +
+      (canArchive ? 1 : 0) +
+      (canDelete ? 1 : 0);
     if (actionCount === 0) return;
     setWsAnchor(null);
     setSortOpen(false);
@@ -1047,6 +1055,16 @@ export function ThreadList({
           style={{ top: menu.top, left: menu.left }}
           onKeyDown={handleMenuKeyDown}
         >
+          {onOpenInSideChat && menuThread.id !== activeThreadId && (
+            <button
+              type="button"
+              role="menuitem"
+              className="thread-list-menu-item"
+              onClick={() => runMenuAction(() => onOpenInSideChat(menuThread.id))}
+            >
+              Open in side chat
+            </button>
+          )}
           {onRename && (
             <button
               type="button"

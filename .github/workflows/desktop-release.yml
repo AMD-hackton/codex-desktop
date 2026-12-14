@@ -1,0 +1,628 @@
+name: Desktop Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        required: false
+        default: "v0.1.0"
+        description: "Git tag & release version (e.g. v0.1.0)"
+      codex_engine_tag:
+        type: string
+        required: false
+        default: "rust-v0.177.4"
+        description: "Upstream openai/codex release tag for bundled sidecar"
+      bundle_sidecar:
+        type: boolean
+        required: false
+        default: true
+        description: "Bundle prebuilt codex app-server sidecar into installers"
+      prerelease:
+        type: boolean
+        required: false
+        default: false
+        description: "Mark GitHub Release as pre-release"
+
+permissions:
+  contents: read
+
+jobs:
+  build-desktop:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bundles: "deb,rpm,appimage"
+            upstream_asset: codex-x86_64-unknown-linux-musl.tar.gz
+            upstream_member: codex-x86_64-unknown-linux-musl
+            sidecar_dest: codex-x86_64-unknown-linux-gnu
+            run_cargo_test: true
+          - platform: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bundles: "nsis,msi"
+            upstream_asset: codex-x86_64-pc-windows-msvc.exe.tar.gz
+            upstream_member: codex-x86_64-pc-windows-msvc.exe
+            sidecar_dest: codex-x86_64-pc-windows-msvc.exe
+            run_cargo_test: true
+          - platform: macos-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            bundles: "dmg"
+            upstream_asset: codex-aarch64-apple-darwin.tar.gz
+            upstream_member: codex-aarch64-apple-darwin
+            sidecar_dest: codex-aarch64-apple-darwin
+            run_cargo_test: true
+          - platform: macos-x64
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
+            bundles: "dmg"
+            upstream_asset: codex-x86_64-apple-darwin.tar.gz
+            upstream_member: codex-x86_64-apple-darwin
+            sidecar_dest: codex-x86_64-apple-darwin
+            run_cargo_test: false
+    env:
+      INPUT_TAG: ${{ inputs.tag || 'v0.1.0' }}
+      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+      INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
+    steps:
+      - name: Validate inputs
+        id: validate
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || 'v0.1.0' }}
+          INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+          INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_TAG" == *$'\n'* || "$INPUT_TAG" == *$'\r'* ]]; then
+            echo "Error: tag input must be a single line" >&2
+            exit 1
+          fi
+          if [[ "$INPUT_ENGINE_TAG" == *$'\n'* || "$INPUT_ENGINE_TAG" == *$'\r'* ]]; then
+            echo "Error: codex_engine_tag input must be a single line" >&2
+            exit 1
+          fi
+          tag_re='^v?([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$'
+          engine_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          if [[ ! "$INPUT_TAG" =~ $tag_re ]]; then
+            echo "Error: tag '$INPUT_TAG' does not match ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+          app_version="${BASH_REMATCH[1]}"
+          if [[ ! "$INPUT_ENGINE_TAG" =~ $engine_re ]]; then
+            echo "Error: codex_engine_tag '$INPUT_ENGINE_TAG' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
+            exit 1
+          fi
+          case "$INPUT_BUNDLE_SIDECAR" in
+            true|false) ;;
+            *)
+              echo "Error: invalid bundle_sidecar value: $INPUT_BUNDLE_SIDECAR" >&2
+              exit 1
+              ;;
+          esac
+          case "$INPUT_PRERELEASE" in
+            true|false) ;;
+            *)
+              echo "Error: invalid prerelease value: $INPUT_PRERELEASE" >&2
+              exit 1
+              ;;
+          esac
+          echo "app_version=$app_version" >> "$GITHUB_OUTPUT"
+          echo "Validated tag=$INPUT_TAG (app_version=$app_version), codex_engine_tag=$INPUT_ENGINE_TAG, bundle_sidecar=$INPUT_BUNDLE_SIDECAR, prerelease=$INPUT_PRERELEASE"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: desktop-tauri/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop-tauri/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop-tauri/src-tauri -> target"
+          key: ${{ matrix.platform }}
+
+      - name: Install frontend dependencies and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri install --frozen-lockfile
+          pnpm --dir desktop-tauri build
+
+      - name: Run Rust tests
+        if: matrix.run_cargo_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked
+          exe_suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            exe_suffix=".exe"
+          fi
+          standalone_bin="desktop-tauri/src-tauri/target/router_standalone_test${exe_suffix}"
+          rustc --edition 2021 --test --cfg router_standalone \
+            desktop-tauri/src-tauri/src/router.rs \
+            -o "$standalone_bin"
+          "$standalone_bin"
+          rm -f "$standalone_bin"
+
+      - name: Stage and SHA-256 verify upstream codex sidecar
+        if: inputs.bundle_sidecar != false
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+          UPSTREAM_ASSET: ${{ matrix.upstream_asset }}
+          UPSTREAM_MEMBER: ${{ matrix.upstream_member }}
+          SIDECAR_DEST: ${{ matrix.sidecar_dest }}
+        run: |
+          set -euo pipefail
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          stage_dir="${RUNNER_TEMP}/codex-sidecar"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+
+          gh release view "$ENGINE_TAG" --repo openai/codex --json assets > "${stage_dir}/assets.json"
+          gh release download "$ENGINE_TAG" --repo openai/codex \
+            --pattern "$UPSTREAM_ASSET" \
+            --dir "$stage_dir" \
+            --clobber
+
+          "$PY" - "${stage_dir}/assets.json" "${stage_dir}/${UPSTREAM_ASSET}" "$UPSTREAM_ASSET" <<'PY'
+          import hashlib
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          assets_path = Path(sys.argv[1])
+          archive_path = Path(sys.argv[2])
+          asset_name = sys.argv[3]
+
+          data = json.loads(assets_path.read_text(encoding="utf-8"))
+          assets = data.get("assets") or []
+          matched = [a for a in assets if a.get("name") == asset_name]
+          if len(matched) != 1:
+              raise SystemExit(
+                  f"Expected 1 asset named {asset_name!r}, found {len(matched)}"
+              )
+
+          raw_digest = matched[0].get("digest") or ""
+          if not isinstance(raw_digest, str) or not raw_digest.startswith("sha256:"):
+              raise SystemExit(
+                  f"Missing or unsupported sha256 digest for {asset_name!r}: {raw_digest!r}"
+              )
+          expected = raw_digest.split(":", 1)[1].strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", expected):
+              raise SystemExit(f"Malformed sha256 digest for {asset_name!r}: {raw_digest!r}")
+
+          h = hashlib.sha256()
+          with archive_path.open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          actual = h.hexdigest().lower()
+
+          if actual != expected:
+              raise SystemExit(
+                  f"SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}"
+              )
+          print(f"Verified {asset_name} sha256={actual}")
+          PY
+
+          (
+            cd "$stage_dir"
+            tar -xzf "$UPSTREAM_ASSET"
+          )
+
+          if [[ ! -f "${stage_dir}/${UPSTREAM_MEMBER}" ]]; then
+            echo "Error: extracted binary '${UPSTREAM_MEMBER}' not found in ${stage_dir}" >&2
+            ls -la "$stage_dir" >&2
+            exit 1
+          fi
+
+          mkdir -p desktop-tauri/src-tauri/binaries
+          cp "${stage_dir}/${UPSTREAM_MEMBER}" "desktop-tauri/src-tauri/binaries/${SIDECAR_DEST}"
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            chmod +x "desktop-tauri/src-tauri/binaries/${SIDECAR_DEST}"
+          fi
+          ls -lh "desktop-tauri/src-tauri/binaries/${SIDECAR_DEST}"
+
+      - name: Generate CI Tauri config and build installers
+        working-directory: desktop-tauri
+        shell: bash
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          INPUT_TAG: ${{ inputs.tag || 'v0.1.0' }}
+          INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          "$PY" - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          raw_tag = os.environ["INPUT_TAG"]
+          match = re.fullmatch(r"v?([0-9]+\.[0-9]+\.[0-9]+)(?:-[0-9A-Za-z.-]+)?", raw_tag)
+          if not match:
+              raise SystemExit(f"Invalid INPUT_TAG: {raw_tag!r}")
+
+          bundle_sidecar = os.environ["INPUT_BUNDLE_SIDECAR"].strip().lower() == "true"
+          config = {
+              "version": match.group(1),
+              "bundle": {
+                  "externalBin": ["binaries/codex"] if bundle_sidecar else [],
+              },
+          }
+          out_path = Path("src-tauri/tauri.ci.conf.json")
+          out_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {out_path}:\n{out_path.read_text(encoding='utf-8')}")
+          PY
+
+          pnpm tauri build --ci --target "$RUST_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.ci.conf.json
+
+      - name: Stage and normalize installer filenames
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          "$PY" - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          rust_target = os.environ["RUST_TARGET"]
+          bundles = [b.strip() for b in os.environ["BUNDLES"].split(",") if b.strip()]
+          if not bundles:
+              raise SystemExit("BUNDLES must not be empty")
+
+          bundle_root = Path("desktop-tauri/src-tauri/target") / rust_target / "release" / "bundle"
+          patterns = {
+              "nsis": ("nsis", "*.exe"),
+              "msi": ("msi", "*.msi"),
+              "dmg": ("dmg", "*.dmg"),
+              "deb": ("deb", "*.deb"),
+              "rpm": ("rpm", "*.rpm"),
+              "appimage": ("appimage", "*.AppImage"),
+          }
+
+          out_dir = Path("release-assets")
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          staged = []
+          for bundle in bundles:
+              if bundle not in patterns:
+                  raise SystemExit(f"Unsupported bundle type: {bundle!r}")
+              subdir, glob_pat = patterns[bundle]
+              bundle_dir = bundle_root / subdir
+              candidates = sorted(
+                  p
+                  for p in bundle_dir.glob(glob_pat)
+                  if p.is_file() and not (bundle == "dmg" and p.name.startswith("rw."))
+              )
+              if not candidates:
+                  raise SystemExit(
+                      f"Expected at least 1 installer for bundle '{bundle}' in {bundle_dir}"
+                  )
+              for src in candidates:
+                  dest_name = src.name.replace(" ", "-")
+                  dest = out_dir / dest_name
+                  if dest.exists():
+                      raise SystemExit(f"Duplicate staged filename: {dest}")
+                  shutil.copy2(src, dest)
+                  staged.append(dest)
+
+          if len(staged) < len(bundles):
+              raise SystemExit(
+                  f"Expected at least {len(bundles)} staged installers, found {len(staged)}"
+              )
+
+          print(f"Staged {len(staged)} installer(s) into {out_dir}/:")
+          for path in staged:
+              size_bytes = path.stat().st_size
+              size_mib = size_bytes / (1024 * 1024)
+              print(f"  - {path.name} ({size_bytes} bytes / {size_mib:.2f} MiB)")
+          PY
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.platform }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.1.0' }}
+      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+      INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Validate inputs, generate SHA256SUMS.txt and RELEASE_NOTES.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_TAG" == *$'\n'* || "$INPUT_TAG" == *$'\r'* ]]; then
+            echo "Error: tag input must be a single line" >&2
+            exit 1
+          fi
+          if [[ "$INPUT_ENGINE_TAG" == *$'\n'* || "$INPUT_ENGINE_TAG" == *$'\r'* ]]; then
+            echo "Error: codex_engine_tag input must be a single line" >&2
+            exit 1
+          fi
+          tag_re='^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          engine_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          if [[ ! "$INPUT_TAG" =~ $tag_re ]]; then
+            echo "Error: tag '$INPUT_TAG' does not match ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$" >&2
+            exit 1
+          fi
+          if [[ ! "$INPUT_ENGINE_TAG" =~ $engine_re ]]; then
+            echo "Error: codex_engine_tag '$INPUT_ENGINE_TAG' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
+            exit 1
+          fi
+          case "$INPUT_BUNDLE_SIDECAR" in
+            true|false) ;;
+            *)
+              echo "Error: invalid bundle_sidecar value: $INPUT_BUNDLE_SIDECAR" >&2
+              exit 1
+              ;;
+          esac
+          case "$INPUT_PRERELEASE" in
+            true|false) ;;
+            *)
+              echo "Error: invalid prerelease value: $INPUT_PRERELEASE" >&2
+              exit 1
+              ;;
+          esac
+
+          shopt -s nullglob
+          files=(dist-release/*)
+          if (( ${#files[@]} == 0 )); then
+            echo "Error: no installer artifacts found in dist-release/" >&2
+            exit 1
+          fi
+
+          (
+            cd dist-release
+            rm -f SHA256SUMS.txt
+            sha256sum -- * | LC_ALL=C sort -k2 > "${RUNNER_TEMP}/SHA256SUMS.txt"
+            mv "${RUNNER_TEMP}/SHA256SUMS.txt" SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          tag = os.environ["INPUT_TAG"]
+          engine_tag = os.environ["INPUT_ENGINE_TAG"]
+          bundle_sidecar = os.environ["INPUT_BUNDLE_SIDECAR"].strip().lower() == "true"
+
+          dist_dir = Path("dist-release")
+          sums_lines = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+
+          checksums = []
+          for line in sums_lines:
+              if not line.strip():
+                  continue
+              digest, name = line.split(None, 1)
+              name = name.lstrip("* ")
+              size_bytes = (dist_dir / name).stat().st_size
+              checksums.append((name, digest, size_bytes))
+
+          def fmt_size(num: int) -> str:
+              return f"{num / (1024 * 1024):.2f} MiB"
+
+          def classify(name: str) -> tuple[str, str]:
+              lower = name.lower()
+              if lower.endswith(".deb"):
+                  return ("Linux (x64)", "Debian/Ubuntu package (`.deb`)")
+              if lower.endswith(".rpm"):
+                  return ("Linux (x64)", "Fedora/RHEL package (`.rpm`)")
+              if lower.endswith(".appimage"):
+                  return ("Linux (x64)", "AppImage (`.AppImage`)")
+              if lower.endswith("-setup.exe") or lower.endswith(".exe"):
+                  return ("Windows (x64)", "NSIS installer (`.exe`)")
+              if lower.endswith(".msi"):
+                  return ("Windows (x64)", "MSI installer (`.msi`)")
+              if "aarch64" in lower and lower.endswith(".dmg"):
+                  return ("macOS (Apple Silicon / arm64)", "Disk image (`.dmg`)")
+              if ("x64" in lower or "x86_64" in lower) and lower.endswith(".dmg"):
+                  return ("macOS (Intel / x64)", "Disk image (`.dmg`)")
+              if lower.endswith(".dmg"):
+                  return ("macOS", "Disk image (`.dmg`)")
+              return ("Other", "Release artifact")
+
+          grouped = sorted(
+              (*classify(name), name, size_bytes)
+              for name, _digest, size_bytes in checksums
+          )
+          installer_rows = [
+              f"| {os_label} | `{name}` | {kind} | {fmt_size(size_bytes)} |"
+              for os_label, kind, name, size_bytes in grouped
+          ]
+
+          sha_rows = [
+              f"| `{name}` | `{digest}` |"
+              for name, digest, _size_bytes in checksums
+          ]
+
+          if bundle_sidecar:
+              sidecar_summary = (
+                  f"- **Bundled Codex engine sidecar:** Included (`openai/codex` release `{engine_tag}`, "
+                  "SHA-256 verified against upstream release asset digests during CI)."
+              )
+          else:
+              sidecar_summary = (
+                  "- **Bundled Codex engine sidecar:** Not bundled (`bundle_sidecar=false`). "
+                  "Ensure `codex` is available on `PATH` or configure `CODEX_BIN`."
+              )
+
+          notes = "\n".join(
+              [
+                  f"# Codex Desktop {tag}",
+                  "",
+                  sidecar_summary,
+                  "",
+                  "## Installers",
+                  "",
+                  "| Platform | File | Package | Size |",
+                  "| --- | --- | --- | --- |",
+                  *installer_rows,
+                  "",
+                  "## Unsigned Install Instructions",
+                  "",
+                  "These installers are currently **unsigned** (no Apple Developer ID notarization or Windows Authenticode certificate).",
+                  "",
+                  "### macOS (Apple Silicon & Intel)",
+                  "1. Open the `.dmg` for your architecture (`aarch64` for Apple Silicon, `x64` for Intel) and drag **Codex Desktop.app** into **Applications**.",
+                  "2. On first launch, either **Right-click** (or Control-click) **Codex Desktop.app** -> **Open** -> **Open**, or strip the quarantine attribute before launching:",
+                  "   ```bash",
+                  '   xattr -cr "/Applications/Codex Desktop.app"',
+                  "   ```",
+                  "",
+                  "### Windows (x64)",
+                  "1. Download and run either the `-setup.exe` (NSIS) or `.msi` installer.",
+                  "2. If **Windows Defender SmartScreen** warns that the app is unrecognized, click **More info** -> **Run anyway**.",
+                  "",
+                  "### Linux (x64)",
+                  "- **Debian / Ubuntu:** `sudo apt install ./Codex-Desktop_*.deb`",
+                  "- **Fedora / RHEL:** `sudo dnf install ./Codex-Desktop-*.rpm`",
+                  "- **AppImage:** `chmod +x Codex-Desktop_*.AppImage && ./Codex-Desktop_*.AppImage` (install `libfuse2` on Ubuntu 22.04+, or pass `--appimage-extract-and-run`).",
+                  "",
+                  "## SHA-256 Checksums",
+                  "",
+                  "Full checksums are attached in `SHA256SUMS.txt`.",
+                  "",
+                  "| File | SHA-256 |",
+                  "| --- | --- |",
+                  *sha_rows,
+                  "",
+              ]
+          )
+
+          Path("RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          IS_PRERELEASE="$INPUT_PRERELEASE"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Codex Desktop $TAG" \
+              --notes-file RELEASE_NOTES.md \
+              --draft=false \
+              --prerelease="$IS_PRERELEASE"
+          else
+            create_args=(
+              "$TAG"
+              dist-release/*
+              --repo "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "Codex Desktop $TAG"
+              --notes-file RELEASE_NOTES.md
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${create_args[@]}"
+          fi

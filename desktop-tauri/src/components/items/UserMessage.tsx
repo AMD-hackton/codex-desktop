@@ -1,4 +1,5 @@
 import type { ReactElement } from "react";
+import { classifyAttachmentKind } from "../../lib/api/attachments";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
 import { AttachmentCard } from "./AttachmentCard";
 import "./user-message.css";
@@ -70,8 +71,14 @@ function describePart(
       return { id, kind: "doc", name: name || "Skill", subtitle: "Skill" };
     }
     case "mention": {
-      const name = asString(part.name) || basename(asString(part.path));
-      return { id, kind: "doc", name: name || "Mention", subtitle: "Mention" };
+      const path = asString(part.path);
+      const name = asString(part.name) || basename(path);
+      return {
+        id,
+        kind: classifyAttachmentKind(name || path),
+        name: name || "Mention",
+        subtitle: "Mention",
+      };
     }
     default:
       return { id, kind: "other", name: type || "Attachment" };

@@ -11,6 +11,18 @@ export function textInput(text: string): UserInput {
   return { type: "text", text, text_elements: [] };
 }
 
+export function localImageInput(path: string): UserInput {
+  return { type: "localImage", path };
+}
+
+export function imageUrlInput(url: string): UserInput {
+  return { type: "image", url };
+}
+
+export function mentionInput(name: string, path: string): UserInput {
+  return { type: "mention", name, path };
+}
+
 export function startTurn(params: TurnStartParams): Promise<TurnStartResponse> {
   return rpcRequest<TurnStartResponse>("turn/start", params);
 }

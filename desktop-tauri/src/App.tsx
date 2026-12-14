@@ -6,7 +6,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { connect, resetConnection } from "./lib/rpc";
+import { connect, resetConnection, type JsonRpcMessage } from "./lib/rpc";
 import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
 import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig } from "./lib/api/config";
@@ -14,17 +14,21 @@ import { formatTokens, validContextWindow } from "./lib/format/tokens";
 import {
   archiveThread,
   deleteThread,
+  forkThread,
   listThreads,
   readThread,
   renameThread,
   resumeThread,
   startThread,
+  unarchiveThread,
   updateThreadSettings,
 } from "./lib/api/threads";
+import { startTurn, textInput } from "./lib/api/turns";
 import { listModels, reasoningEffortsFor } from "./lib/api/models";
 import { DEFAULT_PERMISSION_ID, listPermissionProfiles } from "./lib/api/permissions";
 import { openPath } from "./lib/api/files";
 import { pickFolder, workspaceProjects } from "./lib/api/workspaces";
+import { normalizePathForEquality } from "./lib/api/worktrees";
 import {
   loadActiveWorkspace,
   loadWorkspaces,
@@ -42,7 +46,17 @@ import {
   saveProjects,
   type UserProject,
 } from "./lib/projects";
+import {
+  computeNextRunAt,
+  createScheduledTask,
+  dueScheduledTasks,
+  loadScheduledTasks,
+  saveScheduledTasks,
+  type ScheduleInterval,
+  type ScheduledTask,
+} from "./lib/scheduledTasks";
 import { store } from "./store/appStore";
+import { sideChatRegistry } from "./store/sideChatStore";
 import type { EngineInfo, ThreadMeta, UiItem } from "./store/appStore";
 import { Transcript } from "./components/Transcript";
 import { Composer } from "./components/Composer";
@@ -51,12 +65,17 @@ import { CreateProjectDialog } from "./components/CreateProjectDialog";
 import { ApprovalStack } from "./components/ApprovalStack";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { PluginsPage } from "./components/plugins/PluginsPage";
+import { TasksPage } from "./components/rail/TasksPage";
+import { HistoryPage } from "./components/rail/HistoryPage";
+import { WorktreesPage } from "./components/rail/WorktreesPage";
+import { AppsPage } from "./components/rail/AppsPage";
 import { ErrorBanner } from "./components/panels/ErrorBanner";
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
 import { PermissionPicker } from "./components/panels/PermissionPicker";
 import { WindowBar } from "./components/chrome/WindowBar";
-import { IconRail } from "./components/chrome/IconRail";
+import { IconRail, type RailSectionId } from "./components/chrome/IconRail";
+import type { RailMoreActions } from "./components/chrome/RailMoreMenu";
 import { TopBar } from "./components/chrome/TopBar";
 import { TabBar } from "./components/chrome/TabBar";
 import { FileBrowser } from "./components/panels/FileBrowser";
@@ -65,6 +84,7 @@ import { UsageLimitCard } from "./components/panels/UsageLimitCard";
 import { FilePreviewPane } from "./components/preview/FilePreviewPane";
 import { BrowserPreviewPane } from "./components/preview/BrowserPreviewPane";
 import { TerminalPane } from "./components/preview/TerminalPane";
+import { SideChatPane } from "./components/preview/SideChatPane";
 import type { PanelEntry } from "./components/panels/RightPanel";
 import type { SettingsTabKey } from "./components/panels/SettingsTabs";
 
@@ -78,7 +98,19 @@ type SplitTab =
       initialUrl?: string;
       htmlPath?: string | null;
     }
-  | { id: string; kind: "terminal"; title: string; cwd: string };
+  | { id: string; kind: "terminal"; title: string; cwd: string }
+  | {
+      id: string;
+      kind: "sideChat";
+      title: string;
+      cwd: string;
+      initialThreadId?: string | null;
+    };
+
+type PendingTurnCompletion = {
+  resolve: (result: { status: string; error?: string | null }) => void;
+  reject: (err: Error) => void;
+};
 
 // Guards the one-time boot against React StrictMode double-invoking effects in
 // dev. Restart increments `bootGeneration` and re-runs `runBoot` directly.
@@ -90,6 +122,48 @@ let contextWindowSyncSeq = 0;
 let modelSelectSeq = 0;
 let activeContextSyncPromise: Promise<void> | null = null;
 let threadsRefreshInFlight = false;
+const automationTurnWaiters = new Map<string, PendingTurnCompletion>();
+
+function rejectAutomationTurnWaiters(reason: string): void {
+  for (const [threadId, waiter] of automationTurnWaiters) {
+    automationTurnWaiters.delete(threadId);
+    waiter.reject(new Error(reason));
+  }
+}
+
+function handleEngineMessage(msg: JsonRpcMessage): void {
+  store.handleMessage(msg);
+  sideChatRegistry.handleMessage(msg);
+  if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
+    rejectAutomationTurnWaiters("Engine disconnected before automation finished.");
+    return;
+  }
+  if (msg.method === "turn/completed") {
+    const params = (msg.params ?? {}) as {
+      threadId?: unknown;
+      turn?: {
+        status?: unknown;
+        error?: { message?: unknown; additionalDetails?: unknown };
+      };
+    };
+    const threadId = typeof params.threadId === "string" ? params.threadId : "";
+    if (!threadId) return;
+    const waiter = automationTurnWaiters.get(threadId);
+    if (!waiter) return;
+    automationTurnWaiters.delete(threadId);
+    const status = typeof params.turn?.status === "string" ? params.turn.status : "completed";
+    const errMsg =
+      typeof params.turn?.error?.message === "string" && params.turn.error.message
+        ? params.turn.error.message
+        : null;
+    const details =
+      typeof params.turn?.error?.additionalDetails === "string" &&
+      params.turn.error.additionalDetails
+        ? ` ${params.turn.error.additionalDetails}`
+        : "";
+    waiter.resolve({ status, error: errMsg ? `${errMsg}${details}` : null });
+  }
+}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -158,6 +232,19 @@ function dirname(path: string): string {
   const normalized = path.replace(/[\\/]+$/, "");
   const index = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
   return index > 0 ? normalized.slice(0, index) : "";
+}
+
+function isSameOrSubpath(
+  candidate: string | null | undefined,
+  root: string,
+): boolean {
+  if (typeof candidate !== "string") return false;
+  const normR = normalizePathForEquality(root);
+  if (!normR) return false;
+  const normC = normalizePathForEquality(candidate);
+  if (!normC) return false;
+  const prefix = normR.endsWith("/") ? normR : `${normR}/`;
+  return normC === normR || normC.startsWith(prefix);
 }
 
 /** Files the agent wrote, newest last, deduplicated by path. */
@@ -360,7 +447,7 @@ async function boot(
   onThreadAttached?: (threadId: string) => void,
   shouldClearSavedWorkspace: () => boolean = () => true,
 ): Promise<string | null> {
-  const { cwd, init, provider } = await connect(store.handleMessage);
+  const { cwd, init, provider } = await connect(handleEngineMessage);
   if (generation !== bootGeneration) return null;
   const engine = engineInfo(init);
   store.setEngine(engine);
@@ -474,8 +561,8 @@ export default function App() {
   // the sidebar, the second pane and the inspector collapse independently.
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // Which page fills the main column; the chat stays mounted (hidden) so the
-  // composer draft and scroll position survive a visit to Plugins.
-  const [view, setView] = useState<"chat" | "plugins">("chat");
+  // composer draft and scroll position survive a visit to rail pages.
+  const [view, setView] = useState<RailSectionId>("chat");
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const splitOpenRef = useRef(splitOpen);
@@ -595,7 +682,8 @@ export default function App() {
     ensureSplitOpen();
   };
 
-  const openTerminalTab = () => {
+  const openTerminalTab = (customCwd?: string) => {
+    const resolvedCwd = typeof customCwd === "string" ? customCwd.trim() : "";
     const currentTabs = splitTabsRef.current;
     const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
     const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
@@ -603,7 +691,65 @@ export default function App() {
       id: nextSplitTabId("terminal"),
       kind: "terminal",
       title: "Terminal",
-      cwd: store.cwd || activeWorkspaceRef.current || "",
+      cwd: resolvedCwd || store.cwd || activeWorkspaceRef.current || "",
+    };
+    if (activeTab?.kind === "launcher") {
+      const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
+      commitSplitState(nextTabs, newTab.id);
+    } else {
+      commitSplitState([...currentTabs, newTab], newTab.id);
+    }
+    ensureSplitOpen();
+  };
+
+  const openSideChatTab = (opts?: {
+    threadId?: string | null;
+    title?: string;
+    cwd?: string;
+  }) => {
+    setView("chat");
+    const targetThreadId = typeof opts?.threadId === "string" ? opts.threadId.trim() : "";
+    const currentTabs = splitTabsRef.current;
+    const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
+    const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
+
+    if (targetThreadId) {
+      if (targetThreadId === store.threadId) {
+        focusComposerOrChat();
+        return;
+      }
+      const existingSessionId = sideChatRegistry.findSessionByThreadId(targetThreadId);
+      const existingTab =
+        (existingSessionId
+          ? currentTabs.find((tab) => tab.kind === "sideChat" && tab.id === existingSessionId)
+          : undefined) ??
+        currentTabs.find(
+          (tab) =>
+            tab.kind === "sideChat" &&
+            tab.initialThreadId === targetThreadId &&
+            !sideChatRegistry.getSession(tab.id)?.threadId,
+        );
+      if (existingTab) {
+        if (activeTab?.kind === "launcher" && activeTab.id !== existingTab.id) {
+          const nextTabs = currentTabs.filter((tab) => tab.id !== activeTab.id);
+          commitSplitState(nextTabs, existingTab.id);
+        } else {
+          selectSplitTab(existingTab.id);
+        }
+        ensureSplitOpen();
+        return;
+      }
+      if (existingSessionId) {
+        sideChatRegistry.destroySession(existingSessionId);
+      }
+    }
+
+    const newTab: SplitTab = {
+      id: nextSplitTabId("sidechat"),
+      kind: "sideChat",
+      title: opts?.title?.trim() || "Side chat",
+      cwd: opts?.cwd?.trim() || store.cwd || activeWorkspaceRef.current || "",
+      initialThreadId: targetThreadId || null,
     };
     if (activeTab?.kind === "launcher") {
       const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
@@ -633,6 +779,9 @@ export default function App() {
     if (closedIndex < 0) return;
 
     const closedTab = currentTabs[closedIndex];
+    if (closedTab.kind === "sideChat") {
+      sideChatRegistry.destroySession(closedTab.id);
+    }
     const remaining = currentTabs.filter((tab) => tab.id !== id);
     if (remaining.length > 0) {
       let nextActiveId = activeSplitTabIdRef.current;
@@ -648,6 +797,99 @@ export default function App() {
     if (closedTab.kind !== "launcher") {
       const launcherId = nextSplitTabId("launcher");
       commitSplitState([{ id: launcherId, kind: "launcher", title: "New tab" }], launcherId);
+      return;
+    }
+
+    commitSplitState([], "");
+    splitOpenRef.current = false;
+    setSplitOpen(false);
+  };
+
+  const closeSideChatTabsForThread = (targetThreadId: string) => {
+    const normalizedId = typeof targetThreadId === "string" ? targetThreadId.trim() : "";
+    if (!normalizedId) return;
+
+    const dupSessionId = sideChatRegistry.findSessionByThreadId(normalizedId);
+    const currentTabs = splitTabsRef.current;
+    const matchingTabIds = new Set<string>();
+    if (dupSessionId) {
+      matchingTabIds.add(dupSessionId);
+    }
+    for (const tab of currentTabs) {
+      if (
+        tab.kind === "sideChat" &&
+        tab.initialThreadId === normalizedId &&
+        !sideChatRegistry.getSession(tab.id)?.threadId
+      ) {
+        matchingTabIds.add(tab.id);
+      }
+    }
+    if (matchingTabIds.size === 0) return;
+
+    for (const dupId of matchingTabIds) {
+      sideChatRegistry.detachSessionThread(dupId);
+      sideChatRegistry.destroySession(dupId);
+    }
+
+    const remaining = currentTabs.filter((tab) => !matchingTabIds.has(tab.id));
+    if (remaining.length === currentTabs.length) return;
+    if (remaining.length > 0) {
+      let nextActiveId = activeSplitTabIdRef.current;
+      if (!remaining.some((tab) => tab.id === nextActiveId)) {
+        const activeIndex = currentTabs.findIndex((tab) => tab.id === nextActiveId);
+        const fallbackIndex = activeIndex >= 0 ? activeIndex : 0;
+        const neighbor =
+          remaining[Math.min(fallbackIndex, remaining.length - 1)] ?? remaining[0];
+        nextActiveId = neighbor.id;
+      }
+      commitSplitState(remaining, nextActiveId);
+      return;
+    }
+
+    commitSplitState([], "");
+    splitOpenRef.current = false;
+    setSplitOpen(false);
+  };
+
+  const promoteSideChatTab = (_tabId: string, threadId: string) => {
+    const resolvedThreadId = typeof threadId === "string" ? threadId.trim() : "";
+    if (!resolvedThreadId) return;
+
+    setView("chat");
+    if (resolvedThreadId === store.threadId) {
+      void selectThread(resolvedThreadId, { preserveSplitIfRemaining: true });
+      focusComposerOrChat();
+      return;
+    }
+
+    void selectThread(resolvedThreadId, { preserveSplitIfRemaining: true });
+  };
+
+  const pruneSplitTabsInPath = (removedPath: string) => {
+    const currentTabs = splitTabsRef.current;
+    if (currentTabs.length === 0) return;
+
+    const remaining = currentTabs.filter((tab) => {
+      if (tab.kind === "terminal") return !isSameOrSubpath(tab.cwd, removedPath);
+      if (tab.kind === "file") return !isSameOrSubpath(tab.path, removedPath);
+      if (tab.kind === "browser" && tab.htmlPath) {
+        return !isSameOrSubpath(tab.htmlPath, removedPath);
+      }
+      return true;
+    });
+
+    if (remaining.length === currentTabs.length) return;
+
+    if (remaining.length > 0) {
+      let nextActiveId = activeSplitTabIdRef.current;
+      if (!remaining.some((tab) => tab.id === nextActiveId)) {
+        const activeIndex = currentTabs.findIndex((tab) => tab.id === nextActiveId);
+        const fallbackIndex = activeIndex >= 0 ? activeIndex : 0;
+        const neighbor =
+          remaining[Math.min(fallbackIndex, remaining.length - 1)] ?? remaining[0];
+        nextActiveId = neighbor.id;
+      }
+      commitSplitState(remaining, nextActiveId);
       return;
     }
 
@@ -895,6 +1137,7 @@ export default function App() {
   }, [revision]);
 
   const restart = () => {
+    rejectAutomationTurnWaiters("Engine restarted before automation finished.");
     commitSplitState([], "");
     switchSeqRef.current += 1;
     startChatSeqRef.current = 0;
@@ -904,6 +1147,7 @@ export default function App() {
     setBootSeq((n) => n + 1);
     clearHistory();
     resetConnection();
+    sideChatRegistry.resetAll();
     store.markStarting();
     runBoot();
   };
@@ -968,8 +1212,13 @@ export default function App() {
       );
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       void refreshThreads(gen);
-      splitOpenRef.current = false;
-      setSplitOpen(false);
+      if (
+        splitTabsRef.current.length === 0 ||
+        !splitTabsRef.current.some((tab) => tab.kind === "sideChat")
+      ) {
+        splitOpenRef.current = false;
+        setSplitOpen(false);
+      }
     } catch (err) {
       if (gen === bootGeneration && seq === switchSeqRef.current) {
         store.pushError(errorMessage(err));
@@ -1051,7 +1300,7 @@ export default function App() {
 
   const selectThread = async (
     id: string,
-    options: { recordHistory?: boolean } = {},
+    options: { recordHistory?: boolean; preserveSplitIfRemaining?: boolean } = {},
   ): Promise<"ok" | "aborted" | "error"> => {
     const recordHistory = options.recordHistory !== false;
     if (store.connection !== "ready") return "aborted";
@@ -1092,6 +1341,10 @@ export default function App() {
       }
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return "aborted";
 
+      closeSideChatTabsForThread(id);
+      if (typeof result?.thread?.id === "string" && result.thread.id && result.thread.id !== id) {
+        closeSideChatTabsForThread(result.thread.id);
+      }
       store.attachThread(result?.thread, result?.cwd ?? store.cwd, metaOf(result));
       if (recordHistory) {
         recordHistoryThread(result?.thread?.id ?? id);
@@ -1102,8 +1355,14 @@ export default function App() {
         rememberWorkspace(result.cwd);
       }
       store.hydrateItems(turns);
-      splitOpenRef.current = false;
-      setSplitOpen(false);
+      const hasSideChat = splitTabsRef.current.some((tab) => tab.kind === "sideChat");
+      const keepSplit =
+        hasSideChat ||
+        (Boolean(options.preserveSplitIfRemaining) && splitTabsRef.current.length > 0);
+      if (!keepSplit) {
+        splitOpenRef.current = false;
+        setSplitOpen(false);
+      }
 
       // A thread resumes with the model it was created under. Under a pinned
       // provider that model may not exist, so carry the provider's model over.
@@ -1211,7 +1470,7 @@ export default function App() {
     }
   };
 
-  const archive = async (id: string) => {
+  const archive = async (id: string, throwOnError = false) => {
     const gen = bootGeneration;
     cancelPendingTarget(id);
     try {
@@ -1220,10 +1479,60 @@ export default function App() {
       store.removeThread(id);
     } catch (err) {
       if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (throwOnError) throw err;
     }
   };
 
-  const remove = async (id: string) => {
+  const unarchive = async (id: string, throwOnError = false) => {
+    const gen = bootGeneration;
+    try {
+      await unarchiveThread({ threadId: id });
+      if (gen !== bootGeneration) return;
+      await refreshThreads(gen);
+    } catch (err) {
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (throwOnError) throw err;
+    }
+  };
+
+  const fork = async (
+    id: string,
+    switchToChat = true,
+    throwOnError = !switchToChat,
+  ) => {
+    const gen = bootGeneration;
+    try {
+      let res;
+      if (!switchToChat) {
+        store.beginBackgroundThreadStart();
+        try {
+          res = await forkThread({ threadId: id });
+        } finally {
+          store.endBackgroundThreadStart();
+        }
+      } else {
+        res = await forkThread({ threadId: id });
+      }
+      if (gen !== bootGeneration) return;
+      if (res?.cwd) {
+        setPickedWorkspaces((prev) => {
+          const next = mergeWorkspaces([res.cwd, ...prev]);
+          saveWorkspaces(next);
+          return next;
+        });
+      }
+      await refreshThreads(gen);
+      if (gen !== bootGeneration) return;
+      if (switchToChat) {
+        await selectThread(res.thread.id);
+      }
+    } catch (err) {
+      if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (throwOnError) throw err;
+    }
+  };
+
+  const remove = async (id: string, throwOnError = false) => {
     const gen = bootGeneration;
     cancelPendingTarget(id);
     try {
@@ -1232,8 +1541,260 @@ export default function App() {
       store.removeThread(id);
     } catch (err) {
       if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (throwOnError) throw err;
     }
   };
+
+  const [automations, setAutomations] = useState<ScheduledTask[]>(loadScheduledTasks);
+  const automationsRef = useRef(automations);
+  useLayoutEffect(() => {
+    automationsRef.current = automations;
+  }, [automations]);
+
+  const updateAutomations = (updater: (prev: ScheduledTask[]) => ScheduledTask[]) => {
+    const next = updater(automationsRef.current);
+    automationsRef.current = next;
+    saveScheduledTasks(next);
+    if (mountedRef.current) setAutomations(next);
+  };
+
+  const [runningTaskIds, setRunningTaskIds] = useState<Set<string>>(() => new Set());
+  const runningTaskIdsRef = useRef(runningTaskIds);
+  useLayoutEffect(() => {
+    runningTaskIdsRef.current = runningTaskIds;
+  }, [runningTaskIds]);
+
+  const setTaskRunning = (id: string, running: boolean) => {
+    const next = new Set(runningTaskIdsRef.current);
+    if (running) next.add(id);
+    else next.delete(id);
+    runningTaskIdsRef.current = next;
+    if (mountedRef.current) setRunningTaskIds(next);
+  };
+
+  const createAutomation = (input: {
+    name: string;
+    prompt: string;
+    workspace: string | null;
+    schedule: ScheduleInterval;
+    enabled: boolean;
+  }) => {
+    try {
+      const task = createScheduledTask(input);
+      updateAutomations((prev) => [task, ...prev]);
+    } catch (err) {
+      store.pushError(errorMessage(err));
+    }
+  };
+
+  const toggleAutomation = (id: string, enabled: boolean) => {
+    const now = Date.now();
+    updateAutomations((prev) =>
+      prev.map((task) =>
+        task.id === id
+          ? {
+              ...task,
+              enabled,
+              nextRunAt: computeNextRunAt(task.schedule, enabled, now),
+            }
+          : task,
+      ),
+    );
+  };
+
+  const deleteAutomation = (id: string) => {
+    updateAutomations((prev) => prev.filter((task) => task.id !== id));
+  };
+
+  const runAutomationTask = async (id: string) => {
+    if (store.connection !== "ready") return;
+    if (runningTaskIdsRef.current.has(id)) return;
+    const task = automationsRef.current.find((entry) => entry.id === id);
+    if (!task || task.lastStatus === "running") return;
+
+    const gen = bootGeneration;
+    let createdThreadId: string | null = null;
+    const resetAbortedByRestart = () => {
+      updateAutomations((prev) =>
+        prev.map((entry) =>
+          entry.id === id && entry.lastStatus === "running"
+            ? { ...entry, lastStatus: "idle", lastError: null }
+            : entry,
+        ),
+      );
+    };
+
+    setTaskRunning(id, true);
+    updateAutomations((prev) =>
+      prev.map((entry) =>
+        entry.id === id
+          ? { ...entry, lastStatus: "running", lastError: null }
+          : entry,
+      ),
+    );
+
+    try {
+      while (activeContextSyncPromise) {
+        await activeContextSyncPromise;
+        if (gen !== bootGeneration) {
+          resetAbortedByRestart();
+          return;
+        }
+      }
+
+      const targetCwd =
+        task.workspace || activeWorkspaceRef.current || store.cwd || undefined;
+      store.beginBackgroundThreadStart();
+      let started;
+      try {
+        started = await startThread({
+          cwd: targetCwd,
+          ephemeral: false,
+          model: store.provider?.model ?? undefined,
+        });
+      } finally {
+        store.endBackgroundThreadStart();
+      }
+      const newThreadId = started?.thread?.id;
+      if (!newThreadId) {
+        if (gen !== bootGeneration) {
+          resetAbortedByRestart();
+          return;
+        }
+        throw new Error("Engine did not return a thread id for automation run.");
+      }
+      createdThreadId = newThreadId;
+      store.registerBackgroundThread(newThreadId);
+      if (gen !== bootGeneration) {
+        resetAbortedByRestart();
+        return;
+      }
+
+      await applyDefaultPermission(newThreadId, () => gen === bootGeneration);
+      if (gen !== bootGeneration) {
+        resetAbortedByRestart();
+        return;
+      }
+
+      const taskTitle = `[Task] ${task.name}`;
+      await renameThread({ threadId: newThreadId, name: taskTitle }).catch(() => undefined);
+      if (gen !== bootGeneration) {
+        resetAbortedByRestart();
+        return;
+      }
+      store.setThreadName(newThreadId, taskTitle);
+
+      const turnCompletion = new Promise<{ status: string; error?: string | null }>(
+        (resolve, reject) => {
+          automationTurnWaiters.set(newThreadId, { resolve, reject });
+        },
+      );
+      try {
+        await startTurn({
+          threadId: newThreadId,
+          input: [textInput(task.prompt)],
+        });
+      } catch (err) {
+        automationTurnWaiters.delete(newThreadId);
+        if (gen !== bootGeneration) {
+          resetAbortedByRestart();
+          return;
+        }
+        throw err;
+      }
+
+      if (gen !== bootGeneration) {
+        automationTurnWaiters.delete(newThreadId);
+        resetAbortedByRestart();
+        return;
+      }
+
+      const completion = await turnCompletion;
+      if (gen !== bootGeneration) {
+        resetAbortedByRestart();
+        return;
+      }
+
+      const finishedAt = Date.now();
+      const failed =
+        completion.status === "failed" || completion.status === "interrupted";
+      const failureMessage = failed
+        ? completion.error ||
+          (completion.status === "interrupted"
+            ? "Automation run was interrupted."
+            : "Automation turn failed.")
+        : null;
+
+      updateAutomations((prev) =>
+        prev.map((entry) =>
+          entry.id === id
+            ? {
+                ...entry,
+                lastRunAt: finishedAt,
+                nextRunAt: computeNextRunAt(entry.schedule, entry.enabled, finishedAt),
+                lastThreadId: newThreadId,
+                lastStatus: failed ? "failed" : "succeeded",
+                lastError: failureMessage,
+              }
+            : entry,
+        ),
+      );
+      void refreshThreads(gen);
+    } catch (err) {
+      if (createdThreadId) {
+        automationTurnWaiters.delete(createdThreadId);
+      }
+      if (gen !== bootGeneration) {
+        resetAbortedByRestart();
+        return;
+      }
+      const failedAt = Date.now();
+      const message = errorMessage(err);
+      updateAutomations((prev) =>
+        prev.map((entry) =>
+          entry.id === id
+            ? {
+                ...entry,
+                lastRunAt: failedAt,
+                nextRunAt: computeNextRunAt(entry.schedule, entry.enabled, failedAt),
+                ...(createdThreadId ? { lastThreadId: createdThreadId } : {}),
+                lastStatus: "failed",
+                lastError: message,
+              }
+            : entry,
+        ),
+      );
+      if (createdThreadId) {
+        void refreshThreads(gen);
+      }
+    } finally {
+      if (createdThreadId) {
+        store.unregisterBackgroundThread(createdThreadId);
+      }
+      setTaskRunning(id, false);
+    }
+  };
+
+  const runAutomationTaskRef = useRef(runAutomationTask);
+  useLayoutEffect(() => {
+    runAutomationTaskRef.current = runAutomationTask;
+  });
+
+  useEffect(() => {
+    if (!connected) return undefined;
+    const checkDue = () => {
+      if (store.connection !== "ready") return;
+      const due = dueScheduledTasks(automationsRef.current, Date.now());
+      for (const task of due) {
+        if (!runningTaskIdsRef.current.has(task.id)) {
+          void runAutomationTaskRef.current(task.id);
+        }
+      }
+    };
+    checkDue();
+    const timer = window.setInterval(checkDue, 15_000);
+    return () => window.clearInterval(timer);
+  }, [connected]);
 
   const selectModel = async (id: string) => {
     const gen = bootGeneration;
@@ -1316,6 +1877,7 @@ export default function App() {
   };
 
   const handleThreadRemoved = (id: string, wasActive: boolean) => {
+    closeSideChatTabsForThread(id);
     const cancelledPendingSwitch = pendingThreadIdRef.current === id;
     pruneHistoryThread(id);
     // Removing the open thread (or the only pending switch after the active
@@ -1331,10 +1893,15 @@ export default function App() {
     }
   };
 
+  const openNewChat = () => {
+    setView("chat");
+    return newThread();
+  };
+
   // Native menu events (see src-tauri/src/menu.rs). The listener is optional:
   // in a plain browser the import fails and the app keeps working.
   const actions = useRef({
-    newThread,
+    newThread: openNewChat,
     openSettings: (tab?: SettingsTabKey) => openSettings(tab),
     toggleSidebar: () => setSidebarOpen((open) => !open),
     togglePanel: () => setRightPanelOpen((open) => !open),
@@ -1343,7 +1910,7 @@ export default function App() {
   const onThreadRemovedRef = useRef(handleThreadRemoved);
   useLayoutEffect(() => {
     actions.current = {
-      newThread,
+      newThread: openNewChat,
       openSettings: (tab?: SettingsTabKey) => openSettings(tab),
       toggleSidebar: () => setSidebarOpen((open) => !open),
       togglePanel: () => setRightPanelOpen((open) => !open),
@@ -1603,6 +2170,64 @@ export default function App() {
     />
   );
 
+  const selectRailSection = (id: RailSectionId) => {
+    if (id === "chat") {
+      setView("chat");
+      setSidebarOpen(true);
+      return;
+    }
+    setView((current) => (current === id ? "chat" : id));
+  };
+
+  const tryPromptInChat = (prompt: string) => {
+    store.seedComposer(prompt);
+    setView("chat");
+    focusComposerOrChat();
+  };
+
+  const moreMenuActions: RailMoreActions = {
+    onNewChat: () => {
+      setView("chat");
+      void newThread();
+    },
+    onNewProject: openNewProject,
+    onBrowseWorkspace: () => void browseWorkspace(),
+    onOpenSideChat: () => openSideChatTab(),
+    onOpenTerminal: () => {
+      setView("chat");
+      openTerminalTab();
+    },
+    onOpenBrowser: () => {
+      setView("chat");
+      openBrowserPreviewTab();
+    },
+    onToggleRightPanel: () => {
+      setView("chat");
+      setRightPanelOpen((open) => !open);
+    },
+    onOpenSettings: (tab) => openSettings(tab),
+    onRestart: restart,
+  };
+
+  const dismissError = () => {
+    const shouldRestoreFocus = Boolean(
+      view === "chat" &&
+        document.activeElement &&
+        errorBannerRef.current?.contains(document.activeElement),
+    );
+    setBootError(null);
+    store.clearError();
+    if (shouldRestoreFocus) focusComposerOrChat();
+  };
+
+  const railPageLabel: Record<Exclude<RailSectionId, "chat">, string> = {
+    plugins: "Plugins",
+    tasks: "Tasks",
+    history: "History",
+    worktrees: "Worktrees",
+    apps: "Apps",
+  };
+
   return (
     <div className="app-shell">
       <WindowBar
@@ -1630,18 +2255,13 @@ export default function App() {
         <IconRail
           active={view}
           splitOpen={splitOpen}
+          tasksBadgeCount={runningTaskIds.size}
+          moreMenuActions={moreMenuActions}
           onNewChat={() => {
             setView("chat");
             void newThread();
           }}
-          onSelect={(id) => {
-            if (id === "plugins") {
-              setView((current) => (current === "plugins" ? "chat" : "plugins"));
-              return;
-            }
-            setView("chat");
-            setSidebarOpen(true);
-          }}
+          onSelect={selectRailSection}
           onToggleSplit={toggleSplit}
           onOpenSettings={() => openSettings()}
         />
@@ -1660,6 +2280,14 @@ export default function App() {
                 setView("chat");
                 void newThread();
               }}
+              onOpenInSideChat={(id) => {
+                const entry = store.threads.find((t) => t.id === id);
+                openSideChatTab({
+                  threadId: id,
+                  title: entry?.name?.trim() || entry?.preview?.trim() || "Side chat",
+                  cwd: entry?.cwd,
+                });
+              }}
               onRename={(id, name) => void rename(id, name)}
               onArchive={(id) => void archive(id)}
               onDelete={(id) => void remove(id)}
@@ -1674,32 +2302,160 @@ export default function App() {
           </aside>
         )}
 
-        {view === "plugins" && (
-          <main className="app-main app-main--plugins" aria-label="Plugins">
+        {view !== "chat" && (
+          <main
+            className={`app-main app-main--${view}`}
+            aria-label={railPageLabel[view]}
+          >
             {error && (
               <ErrorBanner
                 message={error}
                 severity={isDead ? "fatal" : "error"}
-                onDismiss={
-                  isDead
-                    ? undefined
-                    : () => {
-                        setBootError(null);
-                        store.clearError();
-                      }
-                }
+                onDismiss={isDead ? undefined : dismissError}
                 onRestart={isDead ? restart : undefined}
               />
             )}
-            <PluginsPage
-              cwd={store.cwd}
-              onExit={() => setView("chat")}
-              onTryPrompt={(prompt) => {
-                store.seedComposer(prompt);
-                setView("chat");
-                focusComposerOrChat();
-              }}
-            />
+            {view === "plugins" ? (
+              <PluginsPage
+                cwd={store.cwd}
+                onExit={() => setView("chat")}
+                onTryPrompt={tryPromptInChat}
+              />
+            ) : view === "tasks" ? (
+              <TasksPage
+                connected={connected}
+                cwd={store.cwd}
+                activeThreadId={store.threadId}
+                threads={store.threads}
+                workspaces={workspaces}
+                automations={automations}
+                runningTaskIds={runningTaskIds}
+                onCreateAutomation={createAutomation}
+                onToggleAutomation={toggleAutomation}
+                onRunAutomation={(id) => void runAutomationTask(id)}
+                onDeleteAutomation={deleteAutomation}
+                onOpenThread={(threadId) => {
+                  setView("chat");
+                  void selectThread(threadId);
+                }}
+                onExit={() => setView("chat")}
+              />
+            ) : view === "history" ? (
+              <HistoryPage
+                connected={connected}
+                activeThreadId={store.threadId}
+                workspaces={workspaces}
+                onOpenThread={async (threadId) => {
+                  const outcome = await selectThread(threadId);
+                  if (outcome === "ok") setView("chat");
+                }}
+                onOpenInSideChat={(id) => {
+                  const entry = store.threads.find((t) => t.id === id);
+                  openSideChatTab({
+                    threadId: id,
+                    title: entry?.name?.trim() || entry?.preview?.trim() || "Side chat",
+                    cwd: entry?.cwd,
+                  });
+                }}
+                onArchiveThread={(id) => archive(id, true)}
+                onUnarchiveThread={(id) => unarchive(id, true)}
+                onForkThread={(id) => fork(id, false)}
+                onDeleteThread={(id) => remove(id, true)}
+                onExit={() => setView("chat")}
+              />
+            ) : view === "worktrees" ? (
+              <WorktreesPage
+                connected={connected}
+                cwd={store.cwd}
+                activeWorkspace={activeWorkspace}
+                workspaces={workspaces}
+                threads={store.threads}
+                onActivateWorkspace={chooseWorkspace}
+                onRemovedWorkspace={(removedPath, fallbackPath) => {
+                  const wasActive = isSameOrSubpath(activeWorkspaceRef.current, removedPath);
+                  setPickedWorkspaces((prev) => {
+                    const filtered = prev.filter((p) => !isSameOrSubpath(p, removedPath));
+                    const next =
+                      wasActive && fallbackPath
+                        ? mergeWorkspaces([fallbackPath, ...filtered])
+                        : filtered;
+                    saveWorkspaces(next);
+                    return next;
+                  });
+                  if (wasActive) {
+                    workspaceSeqRef.current += 1;
+                    activeWorkspaceRef.current = fallbackPath;
+                    setActiveWorkspace(fallbackPath);
+                    saveActiveWorkspace(fallbackPath);
+                  }
+                  if (isSameOrSubpath(store.cwd, removedPath) && fallbackPath) {
+                    store.setCwd(fallbackPath);
+                  }
+                  sideChatRegistry.updateCwdForRemovedPath(
+                    removedPath,
+                    fallbackPath,
+                    isSameOrSubpath,
+                  );
+                  if (fallbackPath) {
+                    const currentTabs = splitTabsRef.current;
+                    let sideChatCwdChanged = false;
+                    const updatedTabs = currentTabs.map((tab) => {
+                      if (
+                        tab.kind === "sideChat" &&
+                        isSameOrSubpath(tab.cwd, removedPath) &&
+                        tab.cwd !== fallbackPath
+                      ) {
+                        sideChatCwdChanged = true;
+                        return { ...tab, cwd: fallbackPath };
+                      }
+                      return tab;
+                    });
+                    if (sideChatCwdChanged) {
+                      splitTabsRef.current = updatedTabs;
+                      setSplitTabs(updatedTabs);
+                    }
+                  }
+                  pruneSplitTabsInPath(removedPath);
+                }}
+                onNewChatIn={(path) => {
+                  setView("chat");
+                  newChatIn(path);
+                }}
+                onOpenTerminalIn={(path) => {
+                  setView("chat");
+                  openTerminalTab(path);
+                }}
+                onBrowseWorkspace={() => void browseWorkspace()}
+                onPickFolder={pickFolder}
+                onOpenThread={(threadId) => {
+                  setView("chat");
+                  void selectThread(threadId);
+                }}
+                onExit={() => setView("chat")}
+              />
+            ) : (
+              <AppsPage
+                connected={connected}
+                codexHome={store.engine?.codexHome?.trim() ?? ""}
+                hasProvider={Boolean(store.provider)}
+                onTryPrompt={tryPromptInChat}
+                onOpenSettings={(tab) => openSettings(tab)}
+                onLaunchSideChat={() => openSideChatTab()}
+                onLaunchTerminal={() => {
+                  setView("chat");
+                  openTerminalTab();
+                }}
+                onLaunchBrowser={() => {
+                  setView("chat");
+                  openBrowserPreviewTab();
+                }}
+                onLaunchFiles={() => {
+                  setView("chat");
+                  openLauncherTab();
+                }}
+                onExit={() => setView("chat")}
+              />
+            )}
           </main>
         )}
 
@@ -1728,19 +2484,7 @@ export default function App() {
                 severity={isDead ? "fatal" : "error"}
                 // A fatal banner must not leave the app in a dead, unexplainable
                 // state, so dismissal is only offered for recoverable errors.
-                onDismiss={
-                  isDead
-                    ? undefined
-                    : () => {
-                        const shouldRestoreFocus = Boolean(
-                          document.activeElement &&
-                            errorBannerRef.current?.contains(document.activeElement),
-                        );
-                        setBootError(null);
-                        store.clearError();
-                        if (shouldRestoreFocus) focusComposerOrChat();
-                      }
-                }
+                onDismiss={isDead ? undefined : dismissError}
                 onRestart={isDead ? restart : undefined}
               />
             </div>
@@ -1819,7 +2563,8 @@ export default function App() {
                               kind: entry.kind === "image" ? "image" : "file",
                             }))}
                             onOpenFile={(path) => openFilePreviewTab(path)}
-                            onOpenTerminal={openTerminalTab}
+                            onOpenSideChat={() => openSideChatTab()}
+                            onOpenTerminal={() => openTerminalTab()}
                             onOpenBrowser={() => openBrowserPreviewTab()}
                           />
                         ) : tab.kind === "file" ? (
@@ -1852,6 +2597,19 @@ export default function App() {
                                 store.pushError(errorMessage(err)),
                               );
                             }}
+                          />
+                        ) : tab.kind === "sideChat" ? (
+                          <SideChatPane
+                            sessionId={tab.id}
+                            initialThreadId={tab.initialThreadId}
+                            initialCwd={tab.cwd || store.cwd}
+                            active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                            connected={connected}
+                            onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
+                            onPromoteToMain={(promotedThreadId) =>
+                              promoteSideChatTab(tab.id, promotedThreadId)
+                            }
+                            onOpenSettings={(settingsTarget) => openSettings(settingsTarget)}
                           />
                         ) : (
                           <TerminalPane
@@ -1921,9 +2679,7 @@ export default function App() {
         onTryPluginPrompt={(prompt) => {
           settingsOpenRef.current = false;
           setSettingsOpen(false);
-          store.seedComposer(prompt);
-          setView("chat");
-          focusComposerOrChat();
+          tryPromptInChat(prompt);
         }}
       />
       <CreateProjectDialog

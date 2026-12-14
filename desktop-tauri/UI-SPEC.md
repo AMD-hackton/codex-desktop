@@ -320,15 +320,28 @@ export type WindowBarProps = {
 Props:
 
 ```ts
+export type RailSectionId =
+  | "chat"
+  | "plugins"
+  | "tasks"
+  | "history"
+  | "worktrees"
+  | "apps";
+
+export type RailView = RailSectionId;
+
 export type IconRailProps = {
-  active?: "chat" | "agent" | "projects" | "plugins" | null;
+  active?: RailSectionId | "agent" | "projects" | null;
   splitOpen?: boolean;
+  tasksBadgeCount?: number;             // badge on the Tasks item, hidden when 0 (caps at "99+")
+  moreMenuActions?: RailMoreActions | null;
+  moreActions?: RailMoreActions | null; // fallback alias for moreMenuActions
   onNewChat?(): void;
-  onSelect?(id: "chat" | "agent" | "projects" | "plugins"): void;
+  onSelect?(id: RailSectionId): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
-  badgeCount?: number;   // badge on the Chats item, hidden when 0 (caps at "99+")
-  initials?: string;     // default "AS"
+  badgeCount?: number;                  // badge on the Chats item, hidden when 0 (caps at "99+")
+  initials?: string;                    // default "AS"
 };
 ```
 
@@ -341,17 +354,30 @@ active (`aria-current="page"` or `aria-pressed="true"`) `--bg-selected` + `--tex
 `opacity: 0.72` `cursor: default`:
 
 - Top group (`.icon-rail__group`):
-  - **Chats**: `home-filled` when `active === "chat"`, else `home`; optional `14px` pill
-    badge (`background: var(--accent-hover)`, `--text-inverse`, `10px 600`, `2px`
-    `--bg-rail` ring); invokes `onSelect("chat")` or falls back to `onNewChat?.()`.
+  - **Chats**: `home-filled` when `active === "chat"`, else `home` (`aria-label` `"Chats"` or
+    `"Chats, <unread> unread"` when `badgeCount > 0`); optional `14px` pill badge
+    (`background: var(--accent-hover)`, `--text-inverse`, `10px 600`, `2px` `--bg-rail` ring);
+    invokes `onSelect("chat")` or falls back to `onNewChat?.()`.
   - **Workspace files**: `pages`, `aria-pressed={Boolean(splitOpen)}` when `onToggleSplit`
     is provided, toggles split view (`disabled={!onToggleSplit}`).
-  - **Plugins** (`plug`): `aria-current="page"` while the Plugins page is shown; toggles
-    between the Plugins page and the chat (`onSelect("plugins")`).
-  - **Tasks** (`calendar-check`), **History** (`history-cycle`), **More** (`more`): disabled
-    placeholders with `(coming soon)` titles.
+  - **Plugins** (`plug`): `aria-current="page"` while `active === "plugins"`; toggles
+    between `PluginsPage` and the chat (`onSelect("plugins")`).
+  - **Tasks** (`calendar-check`): `aria-current="page"` while `active === "tasks"`; toggles
+    between `TasksPage` (§30) and the chat (`onSelect("tasks")`); when `tasksBadgeCount > 0`,
+    renders a `14px` pill badge (`.icon-rail__badge--tasks`, `background: var(--accent)`,
+    `--text-inverse`, `10px 600`, `2px` `--bg-rail` ring, caps at `"99+"`, `aria-hidden="true"`).
+  - **History** (`history-cycle`): `aria-current="page"` while `active === "history"`;
+    toggles between `HistoryPage` (§30) and the chat (`onSelect("history")`).
+  - **More** (`more`): active menu trigger (`aria-haspopup="menu"`,
+    `aria-expanded={moreOpen}`, `aria-controls="icon-rail-more-menu"` present only when
+    `moreOpen` is `true`) toggling `RailMoreMenu` (§30) anchored to the right of the button
+    (also opens via `ArrowDown` / `ArrowUp`, disabled only when both `moreMenuActions` and
+    `moreActions` are `null` or omitted).
 - Middle group (`.icon-rail__group--mid`, `margin-top: 14px`):
-  - **Worktrees** (`git-branch`), **Apps** (`grid`): disabled placeholders.
+  - **Worktrees** (`git-branch`): `aria-current="page"` while `active === "worktrees"`;
+    toggles between `WorktreesPage` (§30) and the chat (`onSelect("worktrees")`).
+  - **Apps** (`grid`): `aria-current="page"` while `active === "apps"`; toggles between
+    `AppsPage` (§30) and the chat (`onSelect("apps")`).
 - Bottom group (`.icon-rail__group--bottom`, `margin-top: auto`):
   - **Settings** (`help`, calls `onOpenSettings`).
   - **Avatar**: `26×26` circle (`margin-top: 4px`, `background: var(--avatar-bg)` `#b85a00`,
@@ -368,6 +394,7 @@ export interface ThreadListProps {
   loading?: boolean;
   onSelect(id: string): void;
   onNew(): void;
+  onOpenInSideChat?(id: string): void;
   onRename?(id: string, name: string): void;
   onArchive?(id: string): void;
   onDelete?(id: string): void;
@@ -441,7 +468,8 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
   `gap: 6px`. Hover/focus `--bg-hover` + `--text`; active `--bg-selected` + `--text`. At
   rest, long titles fade-clip with an `82%→100%` horizontal mask; hover/focus/active/
   menu-open apply `padding-right: 38px` and reveal a trailing `24×24` `more` (`16px`)
-  button for Rename / Archive / Delete.
+  button for `Open in side chat` (when `onOpenInSideChat` is provided and
+  `thread.id !== activeThreadId`) / `Rename` / `Archive` / `Delete`.
 - Row menu: fixed `160px` popover, `--bg-overlay`, `border: 1px solid var(--border)`,
   `radius: 12px`, `--shadow-menu`, `padding: 4px`, items `30px 13px`, `.is-danger`
   `--danger` for Delete. Escape/outside-click/scroll/resize close; focus returns to trigger.
@@ -660,12 +688,18 @@ grace + Enter/Shift+Enter logic and ARIA `popup` wiring. (`ComposerInput` defaul
 `placeholder` to `"Work with Codex"`; `Composer` passes `"Do anything"` or `"Waiting for
 engine…"` when disabled.)
 
+Pending attachment strip (rendered above `.composer-textarea` when ≥1 attachment is queued): wraps compact removable attachment chips (image thumbnails or file-type icons, truncated filename, and `×` remove button `aria-label="Remove <name>"`). The composer card also accepts drag-and-drop files (with a subtle drop highlight) and pasted images from the clipboard.
+
 Bottom toolbar (`.composer-toolbar`, `height: 34px`, `margin-top: 2px`, `gap: 8px`,
 `align-items: center`):
 
 - Attach: `28×28` pill (`--radius-pill`), borderless transparent, `Icon name="plus"` `17px`,
-  `--text-secondary` (disabled `opacity: 0.85`). `aria-label="Attach"`; disabled with a
-  title saying attachments are not wired yet.
+  `--text-secondary` (hover `--bg-hover` + `--text`, open `--bg-selected`, disabled
+  `opacity: 0.85`). `aria-label="Attach"`; opens the upward-anchored `AttachPopover`
+  (`--bg-overlay`, `border: 1px solid var(--border)`, `radius: 14px`, `--shadow-menu`)
+  offering **Attach from computer…** (invoking native multi-file `pick_files`) and an
+  inline workspace file search (`fuzzyFileSearch`) to attach workspace files as `mention`
+  or `localImage` parts. `Escape` or outside click closes the popover and returns focus.
 - `PermissionPicker` mount point: render `{permissionSlot}`; when absent, render the
   disabled `.composer-permission` ghost button (`height: 26px`, `13px`, `--text-faint`)
   reading `Approve for me`.
@@ -674,15 +708,23 @@ Bottom toolbar (`.composer-toolbar`, `height: 34px`, `margin-top: 2px`, `gap: 8p
 - Model trigger slot `{modelSlot}` (`.composer-toolbar > .model-picker { flex: 0 1 auto;
   min-width: 0 }` so the model label ellipsizes before fixed buttons overflow in narrow
   split views). When absent, render nothing.
-- Mic: `28×28` pill, `Icon name="mic"` `15px`, `--text-secondary` (disabled `opacity: 0.85`),
-  `aria-label="Dictate"`, disabled.
+- Mic: `28×28` pill, `Icon name="mic"` `15px`, `--text-secondary` (hover `--bg-hover` +
+  `--text`, active listening state highlighted with `--danger` / subtle pulse, disabled
+  `opacity: 0.85` when the composer is disabled or busy). The button stays clickable when
+  the composer is enabled; clicking when the Web Speech API is unavailable shows the
+  inline `"Speech dictation is not supported in this browser."` alert (`role="alert"`).
+  `aria-label="Dictate"` at rest and `"Stop dictation"` (`aria-pressed="true"`) while
+  recording; uses Web Speech `SpeechRecognition` (`interimResults: true`) to preview
+  interim speech and append final transcripts into `Message input`, surfacing permission
+  or recognition errors (e.g. `not-allowed`) cleanly without losing the draft.
 - Send / Stop (`.composer-send`): `32×32` circle (`--radius-pill`); when
   `running && onStop` → `.composer-send-stop` (`stop` `13px` icon, `background:
   var(--bg-selected)`, `color: var(--text)`, hover `--bg-active`); otherwise `arrow-up`
   `16px` on `var(--send)` (`#e07640`, hover `--send-hover` `#cf6530`), `color:
-  var(--text-inverse)`. Enabled only when `!disabled && !busy && !running && text.trim()`;
-  disabled `background: var(--send-disabled)` (`#f6bd9b`), `color: var(--text-inverse)`,
-  `opacity: 1`. `aria-label="Send message"` / `"Stop generating"`.
+  var(--text-inverse)`. Enabled when `!disabled && !busy && !running && (text.trim() ||
+  attachments.length > 0)`; disabled `background: var(--send-disabled)` (`#f6bd9b`),
+  `color: var(--text-inverse)`, `opacity: 1`. `aria-label="Send message"` /
+  `"Stop generating"`.
 
 ### 12b. ProjectBar + ProjectPicker (`components/composer/`)
 
@@ -862,13 +904,13 @@ onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
   hover/focus-within/active (`--bg-selected` on hover) whenever `onClose` is provided.
   New tab: `28×28` icon button (`radius: --radius-sm`) rendering text `+` (`13px`
   `--text-muted`, hover `--bg-hover` + `--text`), `aria-label="New tab"`, appending a
-  `"New tab"` launcher tab (opening a file, browser, or terminal replaces the active
+  `"New tab"` launcher tab (opening a file, browser, terminal, or side chat replaces the active
   launcher tab or appends otherwise; closing the last content tab resets to `"New tab"`,
   and closing the last `"New tab"` closes the split pane).
 
 `FileBrowser` props: `{ cwd: string; suggested: { id: string; name: string; path: string;
 kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void;
-onOpenTerminal?(): void; onOpenBrowser?(): void }`. It performs fuzzy search
+onOpenTerminal?(): void; onOpenSideChat?(): void; onOpenBrowser?(): void }`. It performs fuzzy search
 (`fuzzyFileSearch`) and directory browsing (`fs/readDirectory`) over `cwd`:
 
 ```ts
@@ -886,9 +928,11 @@ column, `gap: 18px`, `background: var(--bg)` (`#ffffff`), overflow auto. Search 
 (`Open`, `Results`, `Workspace files`, `Suggested`). Open tiles: row `gap: 10px`;
 tile `108×76`, `border: 1px solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`,
 icon `20px` (`terminal` **Terminal**, `chat` **Side chat**, `globe` **Page**), label
-`13px`; **Terminal** (`onOpenTerminal`) and **Page** (`onOpenBrowser`) open split-view
-Terminal and Browser preview tabs (§29) when wired, while **Side chat** stays
-`disabled` (`--text-faint`) with a `title` explaining it is not wired yet. Directory rows
+`13px`; **Terminal** (`onOpenTerminal`), **Side chat** (`onOpenSideChat`, enabled when
+wired with `title="Open a parallel conversation in this workspace"` and disabled with
+`title="Side chat is not wired to this tab yet."` when omitted), and **Page**
+(`onOpenBrowser`) open split-view Terminal, Side chat (§31), and Browser preview tabs (§29)
+when wired. Directory rows
 (`fs/readDirectory`, expandable folders with `aria-expanded` and file rows with
 `aria-label={relative}` plus extension badge) allow navigating workspace folders and opening
 files alongside **Suggested** (`38px`, `radius: --radius-sm`, hover `--bg-hover`, icon
@@ -1311,16 +1355,16 @@ variables (light shell surfaces `--bg`, `--bg-chrome`, `--bg-inset`, `--border`,
   - Toggling `Workspace files` (`IconRail` `pages`) or `Split view` (`TopBar` `split`) opens
     `.app-browser` (`min-width: 320px`, `260px` at `<=860px`; below `1280px`, opening split
     view closes `RightPanel`).
-  - `TabBar` switches between `New tab` launcher tabs and opened preview, browser, or terminal
-    tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a file/browser/terminal
-    replaces an active launcher tab or appends otherwise, and every tab exposes
-    `Close <title>` (closing the last content tab resets to `"New tab"`, and closing the
-    last `"New tab"` closes the split pane).
+  - `TabBar` switches between `New tab` launcher tabs and opened preview, browser, terminal, or
+    side chat tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a
+    file/browser/terminal/side chat replaces an active launcher tab or appends otherwise, and
+    every tab exposes `Close <title>` (closing the last content tab resets to `"New tab"`, and
+    closing the last `"New tab"` closes the split pane).
   - `FileBrowser` combines fuzzy search (`fuzzyFileSearch`), live directory browsing
     (`Workspace files` via `fs/readDirectory`, expandable folders with `aria-expanded` and
     file rows with `aria-label={relative}`), **Suggested** recent files, and the **Open**
-    launch tiles (**Terminal** → `Terminal` tab, **Page** → `Browser` tab; **Side chat**
-    stays `disabled`).
+    launch tiles (**Terminal** → `Terminal` tab, **Side chat** → `Side chat` tab (§31), **Page**
+    → `Browser` tab).
   - Clicking a file row in `FileBrowser` opens an in-app preview tab resolved by file
     extension; in `RightPanel`, clicking a file row under `Outputs` still invokes `open_path`
     directly, while its sibling `Preview <title>` button opens the file inside the split-view
@@ -1400,4 +1444,128 @@ variables (light shell surfaces `--bg`, `--bg-chrome`, `--bg-inset`, `--border`,
     `command/exec/resize`, and invokes `command/exec/terminate` when killed, restarted, or
     when the terminal tab closes.
 
+### 30. IconRail Pages & More Menu (`TasksPage`, `HistoryPage`, `WorktreesPage`, `AppsPage`, `RailMoreMenu`)
 
+The four full-page views under `components/rail/` share `rail-pages.css` (`.rail-page`,
+`.rail-scroll` `max-width: 920px`, `tokens.css` variables only) and render inside
+`<main className="app-main app-main--<view>">` while the chat `<main>` stays mounted with
+`hidden={view !== "chat"}` (preserving composer drafts). `ErrorBanner` stays visible above the
+page, `ThreadList` remains accessible in the sidebar, and `Escape` steps open `<dialog>` →
+non-empty search box → `onExit()` back to chat.
+
+- **`TasksPage` (`components/rail/TasksPage.tsx`, `lib/scheduledTasks.ts`, `lib/api/tasks.ts`)**:
+  - Header `h1` `"Tasks"`, `searchbox` `"Search tasks"`, and `"New automation"` button opening the
+    `"New automation"` `<dialog>` (`Automation name`, `Prompt`, `Workspace`, `Schedule`:
+    `manual` / `15m` / `hourly` / `daily`, `Enabled`).
+  - Three tabs under `tablist` `"Tasks sections"`:
+    - **Automations**: localStorage-persisted (`codex.desktop.automations.v1`) scheduled prompts
+      with `Enable <name>` switches, `Run <name> now`, `Open last run`, and `Delete <name>`.
+    - **Thread goals**: reads, creates/updates, pauses/resumes, and clears thread goals via
+      `thread/goal/get`, `thread/goal/set`, and `thread/goal/clear` (degrading gracefully on
+      JSON-RPC `-32601`), with `Target thread`, `Goal status` (`active` / `paused` /
+      `complete`), `Goal objective`, `Token budget`, `Pause`/`Resume`, `Clear goal for <title>`,
+      and `Open chat`.
+    - **Background processes**: queries running background terminals across recent threads via
+      `thread/backgroundTerminals/list`, exposing `Refresh processes`, `Clean finished`
+      (`thread/backgroundTerminals/clean`), `Open chat`, and `Terminate`
+      (`thread/backgroundTerminals/terminate`).
+- **`HistoryPage` (`components/rail/HistoryPage.tsx`, `lib/api/threads.ts`)**:
+  - Header `h1` `"History"`, `searchbox` `"Search conversation history"`, `"Filter by workspace"`
+    select, `"Refresh history"`, and counted status tabs (`All <N>`, `Active <N>`,
+    `Archived <N>`).
+  - Loads active and archived threads (`thread/list`) into recency buckets (`Today`, `Yesterday`,
+    `Previous 7 days`, `Older`), and debounces (150ms) full-text queries to `thread/search`
+    (with substring fallback on `-32601`), rendering matched `snippet`s.
+  - Card actions: `Open <title>` (unarchiving archived threads first), `Side chat`
+    (`Open <title> in side chat`, when `onOpenInSideChat` is provided and
+    `entry.thread.id !== activeThreadId`, unarchiving archived threads first), `Fork <title>`
+    (`thread/fork`), `Archive <title>` (`thread/archive`), `Restore <title>`
+    (`thread/unarchive`), and `Delete <title>` (`thread/delete`).
+- **`WorktreesPage` (`components/rail/WorktreesPage.tsx`, `lib/api/worktrees.ts`)**:
+  - Header `h1` `"Worktrees"`, `searchbox` `"Filter worktrees"`, `"Refresh worktrees"`,
+    `"Prune stale"`, `"New worktree"`, plus `"Repository workspace"` select and `"Open folder…"`.
+  - Inspects Git repository state via `command/exec` (`git rev-parse --show-toplevel`,
+    `git worktree list --porcelain`, `git for-each-ref`, `git status --porcelain`), displaying
+    `Main`, `Active`, `Clean` / `<N> changed` / `Missing on disk`, `Locked` badges, and
+    linked thread pills.
+  - `"Create worktree"` `<dialog>` validates branch names and target paths, suggests sibling
+    paths, supports `New branch` / `Existing branch`, `Browse…`, `Base branch or commit`, and
+    `Start a new chat in this worktree`; `"Remove worktree <folderName>"` removes clean
+    worktrees immediately or opens `"Confirm worktree removal"` (`Force remove`) when dirty or
+    locked.
+- **`AppsPage` (`components/rail/AppsPage.tsx`)**:
+  - Header `h1` `"Apps"`, `searchbox` `"Search apps"`, `"Refresh apps"`, and counted category
+    tabs (`All`, `Desktop & Browser`, `Web & Router`, `MCP Servers`, `Workspace Tools`).
+  - Aggregates local `Desktop & Browser` bridges (`Google Chrome`, `Microsoft Edge`, `Microsoft
+    Excel`, `Microsoft Word`, `Desktop App Control` via `lib/computerUse.ts`), `Web & Router`
+    switches (`9Router Web Search`, `9Router Web Fetch` via `lib/webTools.ts`), local `MCP
+    Servers` (`mcpServerStatus/list` + `mcpServer/oauth/login`, filtering out ChatGPT cloud
+    connectors), and split-view `Workspace Tools` (optional `Side Chat` [`Parallel chat`] when
+    `onLaunchSideChat` is wired, `Integrated Terminal`, `Browser Preview`, `Document & Code
+    Viewer`), offering `Configure`, `Manage MCP`, `Launch`, and `Try in chat`.
+- **`RailMoreMenu` (`components/chrome/RailMoreMenu.tsx`, `components/chrome/rail-more-menu.css`)**:
+  - Fixed `role="menu"` (`aria-label="More actions"`, `min-width: 224px`, `--bg-overlay`,
+    `--border`, `--radius-lg`, `--shadow-menu`) positioned right of the `IconRail` `More`
+    trigger (`top: anchor.top`, `left: anchor.right + 8`, clamped to viewport).
+  - Supports `ArrowUp`/`ArrowDown`/`Home`/`End` roving focus, outside pointer / scroll / resize
+    dismissal, and `Escape`/`Tab` focus return; items: `New chat`, `New project…`, `Open
+    folder…`, separator, optional `Open side chat` (when `onOpenSideChat` is provided),
+    `Open terminal`, `Open browser preview`, `Outputs and sources`, separator, `Web tools`,
+    `Computer use`, and optional `Restart engine`.
+
+### 31. SideChatPane (`SideChatPane`)
+
+Parallel split-view conversation pane hosted inside `.app-browser` (`min-width: 320px`, `260px`
+at `<=860px`) under a `Side chat` tab in `TabBar`, allowing two independent threads to stream,
+attach workspace/local files, and run turns simultaneously with zero transcript cross-talk.
+Styled exclusively with `tokens.css` variables (`--bg`, `--bg-chrome`, `--bg-inset`,
+`--bg-elevated`, `--border`, `--text`, `--text-secondary`, `--text-muted`, `--send`, `--accent`).
+
+- **Entry points & lifecycle**:
+  - Launched via `FileBrowser` (`Side chat` tile via `onOpenSideChat`), `RailMoreMenu`
+    (`Open side chat`), `AppsPage` (`Side Chat` in `Workspace Tools`), `ThreadList` row options
+    (`Open in side chat`, omitted on `activeThreadId`), and `HistoryPage` (`Side chat` /
+    `Open <title> in side chat`, omitted on `activeThreadId`).
+  - Tab title in `TabBar` defaults to `Side chat` (updating to the loaded/derived thread title
+    when active); closing uses `Close <title>` in `TabBar`.
+  - Switching or creating a thread in Main Chat (`ThreadList` or `New chat`) hides Split View
+    (`setSplitOpen(false)`) when **no** `Side chat` tab is open; when at least one `Side chat`
+    tab is open, Split View remains open (preserving active split tabs and the `Side chat`
+    conversation) across Main Chat thread switches and `New chat`.
+- **Root region & header bar**:
+  - Root container: `<section className="side-chat" aria-label="Side chat">` (role `region`),
+    full-height flex column on `var(--bg)` (`#ffffff`) with `container-type: inline-size`.
+  - Compact header (`background: var(--bg-chrome)`, `border-bottom: 1px solid var(--border)`)
+    displays a `<select aria-label="Side chat conversation">` switcher (role `combobox`),
+    optional workspace pill when set, **`New side chat`** button (`new-chat` `14px` icon,
+    `aria-label="New side chat"`, `title="Start a new side chat"`), and **`Open in main chat`**
+    button (`external` `14px` icon, `aria-label="Open in main chat"`, `title="Open in main
+    chat"`, promoting the side thread into the main conversation pane without duplicating the
+    thread across both panes).
+- **Transcript isolation**:
+  - Renders its own isolated scrollable `TranscriptView` (`compact`, empty hero `"Ask anything
+    in side chat"`, `UserMessage`, `AgentMessage`, `ActivityGroup`, `ToolRow`, `AttachmentCard`,
+    `MessageActions`) bound strictly to the side session's `threadId`, turns, and items —
+    concurrent turns in Main (`Conversation`) and Side (`Side chat`) never leak messages,
+    reasoning, or turn state across panes.
+- **Side chat composer & exact accessible labels**:
+  - Pending attachment chip strip above the textarea: `role="list"` with
+    `aria-label="Side chat attached files"`, rendering removable chips (`Remove <name>`).
+  - `SlashCommandPalette` (`/new`, `/compact`, `/model`, `/approvals`, `/status`) paired with
+    `ComposerInput` (`rows={1}`, auto-resizing up to `200px`, `Enter` submits, `Shift+Enter`
+    inserts newline, 60ms IME grace): `aria-label="Side chat message input"` (`role="combobox"`,
+    placeholder `"Ask in side chat"` or `"Waiting for side chat…"` when disabled).
+  - Toolbar controls (`PermissionPicker`, `ContextWindowMeter`, `ModelPicker`):
+    - **`Attach to side chat`** (`+` button, `aria-label="Attach to side chat"`,
+      `aria-haspopup="dialog"`): opens `AttachPopover` for workspace fuzzy file search
+      (`Search workspace files`) and `Attach from computer…`.
+    - **`Dictate in side chat`** / **`Stop side chat dictation`** (`mic` button,
+      `aria-label="Dictate in side chat"` at rest, `"Stop side chat dictation"` with
+      `aria-pressed="true"` while recording).
+    - **`Send side chat message`** / **`Stop side chat`** (circular send/stop button:
+      `aria-label="Send side chat message"` on `--send` `#e07640`, swapping to
+      `aria-label="Stop side chat"` on `--bg-selected` while the side turn is streaming).
+- **Responsive fit**:
+  - Shares `.app-panes` beside `.app-chat` cleanly at `1024×760` with `horizontal_overflow:
+    false` (opening Split view / Side chat below `1280px` hides `RightPanel` automatically, and
+    `@container (max-width: 440px)` wraps the header/toolbar cleanly inside `.app-browser`).

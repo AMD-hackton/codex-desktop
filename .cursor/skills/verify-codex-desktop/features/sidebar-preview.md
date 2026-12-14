@@ -1,6 +1,6 @@
 # Sidebar preview
 
-Sidebar preview extends the right-hand split-view pane (`Workspace preview`) into an interactive workspace workbench with directory browsing (`Workspace files`), rich in-app previews for `DOCX`, `PDF`, `PPTX`, `XLSX` (and CSV/TSV), `Markdown`, `Code`, and `Image` files, a `Preview <title>` shortcut in `Outputs and sources`, an embedded `Browser preview`, and a live PTY-backed `Terminal`.
+Sidebar preview extends the right-hand split-view pane (`Workspace preview`) into an interactive workspace workbench with directory browsing (`Workspace files`), rich in-app previews for `DOCX`, `PDF`, `PPTX`, `XLSX` (and CSV/TSV), `Markdown`, `Code`, and `Image` files, a `Preview <title>` shortcut in `Outputs and sources`, an embedded `Browser preview`, a live PTY-backed `Terminal`, and the parallel `Side chat` launcher tile (see [Side chat](./side-chat.md)).
 
 ## Sub-features
 
@@ -16,7 +16,7 @@ Sidebar preview extends the right-hand split-view pane (`Workspace preview`) int
 - Browse folders in the `Workspace files` tree or search in `Search files in this workspace`, click a file row to open its preview tab (`basename(path)`), or click `Preview <title>` next to a file under `Outputs` in `Outputs and sources`.
 - Switch between `Preview` and `Source` on Markdown files, navigate `Previous page` / `Next page` / zoom on PDFs, step through `Previous slide` / `Next slide` or `Slide selector` on PPTX decks, filter or switch `Workbook sheets` on XLSX workbooks, click `Open externally` to launch the OS opener, or click `Close <title>` in `Open tabs`.
 - Click the `Page` tile in a `New tab` launcher (or `Preview in Browser` in an HTML `FilePreviewPane`) to open `Browser preview`, enter an external `http://` or `https://` URL in `Page URL`, and press Enter or click `Navigate` (`Go`).
-- Click the `Terminal` tile in a `New tab` launcher to open `Terminal`, type shell commands into the focused xterm viewport, and use `Clear terminal`, `Restart terminal`, or `Kill terminal` in the toolbar.
+- Click the `Terminal` tile in a `New tab` launcher to open `Terminal`, type shell commands into the focused xterm viewport, and use `Clear terminal`, `Restart terminal`, or `Kill terminal` in the toolbar; or click the `Side chat` tile alongside `Terminal` and `Page` to start a parallel conversation (covered in [Side chat](./side-chat.md)).
 
 ## Driving it with control-desktop
 
@@ -38,7 +38,7 @@ Preconditions:
 
 ## Gotchas
 
-- **TabBar launcher lifecycle**: Opening Split view starts with a `"New tab"` launcher tab (`FileBrowser`). Opening a file, browser, or terminal replaces the active `"New tab"` launcher (or appends a new tab if another preview is active); `FilePreviewPane` has no internal close button — close tabs with `Close <title>` in `Open tabs`.
+- **TabBar launcher lifecycle**: Opening Split view starts with a `"New tab"` launcher tab (`FileBrowser`). Opening a file, browser, terminal, or side chat replaces the active `"New tab"` launcher (or appends a new tab if another preview or side chat is active); `FilePreviewPane` has no internal close button — close tabs with `Close <title>` in `Open tabs`.
 - **xterm.js helper textarea & screenReaderMode**: `TerminalPane` enables `screenReaderMode: true` so rendered lines appear in the accessible tree for `browser wait --text`, while xterm's `.xterm-helper-textarea` (`aria-label="Terminal input"`) is styled `0×0` off-screen and considered non-visible by Playwright. Always focus `region` `"Terminal"` with `browser click` and send keystrokes with `browser type --value "..."` (omitting `--role`/`--text`) + `browser press --key Enter` instead of `browser fill`.
 - **Browser preview origin/scheme rules**: `BrowserPreviewPane` blocks `javascript:`, `data:`, `file:`, malformed URLs, and same-origin Vite dev URLs (`window.location.origin`), showing `"Only external http:// and https:// URLs can be previewed."`. Always target a distinct `127.0.0.1:<PORT>` fixture server (or HTML file via `Preview in Browser`) when testing live iframe content.
 - **Sidecar path sandboxing**: `fake-codex-server.py` passes `[launch_cwd, launch_cwd.parent]` to `PluginsFixture` as `allowed_read_roots` so `fs/readDirectory`, `fs/readFile`, and `fs/getMetadata` can read seeded `workspace/` and `extra-workspaces` files while `fs/writeFile`, `fs/createDirectory`, `fs/remove`, and `skills/config/write` remain strictly locked inside `$CODEX_HOME`.

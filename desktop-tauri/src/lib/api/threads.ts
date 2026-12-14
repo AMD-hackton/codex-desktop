@@ -5,12 +5,16 @@ import type { ThreadCompactStartParams } from "../protocol/v2/ThreadCompactStart
 import type { ThreadCompactStartResponse } from "../protocol/v2/ThreadCompactStartResponse";
 import type { ThreadDeleteParams } from "../protocol/v2/ThreadDeleteParams";
 import type { ThreadDeleteResponse } from "../protocol/v2/ThreadDeleteResponse";
+import type { ThreadForkParams } from "../protocol/v2/ThreadForkParams";
+import type { ThreadForkResponse } from "../protocol/v2/ThreadForkResponse";
 import type { ThreadListParams } from "../protocol/v2/ThreadListParams";
 import type { ThreadListResponse } from "../protocol/v2/ThreadListResponse";
 import type { ThreadReadParams } from "../protocol/v2/ThreadReadParams";
 import type { ThreadReadResponse } from "../protocol/v2/ThreadReadResponse";
 import type { ThreadResumeParams } from "../protocol/v2/ThreadResumeParams";
 import type { ThreadResumeResponse } from "../protocol/v2/ThreadResumeResponse";
+import type { ThreadSearchParams } from "../protocol/v2/ThreadSearchParams";
+import type { ThreadSearchResponse } from "../protocol/v2/ThreadSearchResponse";
 import type { ThreadSetNameParams } from "../protocol/v2/ThreadSetNameParams";
 import type { ThreadSetNameResponse } from "../protocol/v2/ThreadSetNameResponse";
 import type { ThreadSettingsUpdateParams } from "../protocol/v2/ThreadSettingsUpdateParams";
@@ -21,6 +25,8 @@ import type { ThreadTurnsListParams } from "../protocol/v2/ThreadTurnsListParams
 import type { ThreadTurnsListResponse } from "../protocol/v2/ThreadTurnsListResponse";
 import type { ThreadTurnsItemsListParams } from "../protocol/v2/ThreadTurnsItemsListParams";
 import type { ThreadTurnsItemsListResponse } from "../protocol/v2/ThreadTurnsItemsListResponse";
+import type { ThreadUnarchiveParams } from "../protocol/v2/ThreadUnarchiveParams";
+import type { ThreadUnarchiveResponse } from "../protocol/v2/ThreadUnarchiveResponse";
 
 /** List threads. Omit params to let the engine apply its own default page size. */
 export function listThreads(
@@ -62,6 +68,23 @@ export function updateThreadSettings(
 /** Archive a thread. */
 export function archiveThread(params: ThreadArchiveParams): Promise<ThreadArchiveResponse> {
   return rpcRequest<ThreadArchiveResponse>("thread/archive", params);
+}
+
+/** Unarchive a previously archived thread. */
+export function unarchiveThread(
+  params: ThreadUnarchiveParams,
+): Promise<ThreadUnarchiveResponse> {
+  return rpcRequest<ThreadUnarchiveResponse>("thread/unarchive", params);
+}
+
+/** Fork an existing thread into a new thread. */
+export function forkThread(params: ThreadForkParams): Promise<ThreadForkResponse> {
+  return rpcRequest<ThreadForkResponse>("thread/fork", params);
+}
+
+/** Search threads by text query. */
+export function searchThreads(params: ThreadSearchParams): Promise<ThreadSearchResponse> {
+  return rpcRequest<ThreadSearchResponse>("thread/search", params);
 }
 
 /** Permanently delete a thread. */

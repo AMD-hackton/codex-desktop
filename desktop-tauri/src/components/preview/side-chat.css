@@ -1,0 +1,394 @@
+/* ---------------------------------------------------------------------------
+   Side Chat pane styles.
+   Every colour, radius, font, and shadow comes strictly from src/styles/tokens.css.
+   No hardcoded hex, rgb, rgba, or hsl colours anywhere in this file.
+   --------------------------------------------------------------------------- */
+
+.side-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+/* Header ------------------------------------------------------------------- */
+
+.side-chat__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border);
+}
+
+.side-chat__identity {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 7px;
+}
+
+.side-chat__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.side-chat__icon svg {
+  display: block;
+}
+
+.side-chat__select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.side-chat__select:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.side-chat__select:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.side-chat__select:disabled {
+  opacity: 0.6;
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.side-chat__controls {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-width: 0;
+  gap: 4px;
+}
+
+.side-chat__workspace {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.side-chat__workspace svg {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.side-chat__workspace-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-chat__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.side-chat__btn svg {
+  display: block;
+}
+
+.side-chat__btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.side-chat__btn:focus-visible {
+  background: var(--bg-hover);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.side-chat__btn:disabled {
+  opacity: 0.45;
+  color: var(--text-faint);
+}
+
+/* Inline dismissible error banner ------------------------------------------ */
+
+.side-chat__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--banner-error-border);
+  border-radius: var(--radius-sm);
+  background: var(--banner-error-bg);
+  color: var(--banner-error-text);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.side-chat__error-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.side-chat__error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+.side-chat__error-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  transition: background-color 0.12s ease;
+}
+
+.side-chat__error-dismiss:hover,
+.side-chat__error-dismiss:focus-visible {
+  background: var(--banner-fatal-bg);
+}
+
+/* Transcript container ----------------------------------------------------- */
+
+.side-chat__transcript {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.side-chat .transcript--compact {
+  padding: 14px 14px 8px;
+  gap: 14px;
+}
+
+.side-chat .transcript--compact.transcript--empty {
+  padding-bottom: 24px;
+}
+
+.side-chat .transcript--compact .transcript-empty {
+  padding: 16px 12px;
+  gap: 10px;
+}
+
+.side-chat .transcript--compact .transcript-empty__heading {
+  font-size: 20px;
+}
+
+.side-chat__status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  pointer-events: none;
+}
+
+.side-chat__status-spinner {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 1.75px solid var(--border-strong);
+  border-top-color: var(--text-secondary);
+  border-radius: var(--radius-pill);
+  animation: side-chat-spin 0.8s linear infinite;
+}
+
+@keyframes side-chat-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Composer footer ---------------------------------------------------------- */
+
+.side-chat__composer-slot {
+  display: flex;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 4px 12px 12px;
+  background: linear-gradient(to bottom, transparent 0%, var(--bg) 55%);
+}
+
+.side-chat .composer {
+  padding: 10px 10px 8px 12px;
+  border-radius: var(--radius-xl);
+}
+
+.side-chat .composer-textarea {
+  min-height: 36px;
+  font-size: 14px;
+}
+
+/* Narrow split pane adjustments -------------------------------------------- */
+
+@container (max-width: 440px) {
+  .side-chat__header {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .side-chat__identity {
+    flex: 1 1 180px;
+  }
+
+  .side-chat__controls {
+    margin-left: auto;
+  }
+
+  .side-chat__workspace {
+    max-width: 112px;
+  }
+
+  .side-chat__error {
+    margin: 8px 10px 0;
+  }
+
+  .side-chat .transcript--compact {
+    padding: 12px 10px 6px;
+  }
+
+  .side-chat__composer-slot {
+    padding: 4px 10px 10px;
+  }
+
+  .side-chat .composer-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 34px;
+    gap: 4px 6px;
+  }
+
+  .side-chat .composer-spacer {
+    display: none;
+  }
+
+  .side-chat .composer-mic {
+    margin-left: auto;
+  }
+
+  .side-chat .model-picker,
+  .side-chat .permission-picker {
+    position: static;
+  }
+
+  .side-chat .model-picker__panel {
+    right: 0;
+    bottom: calc(100% + 8px);
+    width: min(280px, 100%);
+    max-width: min(280px, 100%);
+    max-height: min(360px, calc(100vh - 240px));
+  }
+
+  .side-chat .permission-picker__popover {
+    left: 0;
+    bottom: calc(100% + 8px);
+    width: min(280px, 100%);
+    max-width: min(280px, 100%);
+  }
+
+  .side-chat .permission-picker__list {
+    max-height: min(260px, calc(100vh - 260px));
+  }
+
+  .side-chat .composer-context-popover {
+    bottom: calc(100% + 8px);
+    max-height: max(140px, min(340px, calc(100vh - 260px)));
+  }
+
+  .side-chat .composer-attach-popover {
+    max-height: max(140px, min(300px, calc(100vh - 260px)));
+  }
+}
+
+/* Reduced motion ----------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .side-chat__select,
+  .side-chat__btn,
+  .side-chat__error-dismiss {
+    transition: none;
+  }
+
+  .side-chat__status-spinner {
+    animation: none;
+  }
+}

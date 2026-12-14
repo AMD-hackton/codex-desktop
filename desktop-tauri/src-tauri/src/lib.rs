@@ -12,17 +12,74 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::Manager;
 
+const SIDECAR_BIN_NAME: &str = if cfg!(windows) { "codex.exe" } else { "codex" };
+
+fn resolve_codex_bin_with(env_bin: Option<&str>, current_exe: Option<&std::path::Path>) -> String {
+    if let Some(explicit) = env_bin.map(str::trim).filter(|value| !value.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(exe_dir) = current_exe.and_then(std::path::Path::parent) {
+        let bundled = exe_dir.join(SIDECAR_BIN_NAME);
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
+    }
+    "codex".to_string()
+}
+
+fn resolve_codex_bin() -> String {
+    let env_bin = std::env::var("CODEX_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    resolve_codex_bin_with(env_bin.as_deref(), current_exe.as_deref())
+}
+
+fn resolve_default_cwd_with(
+    env_cwd: Option<&str>,
+    current_dir: Option<&std::path::Path>,
+    home_dir: Option<&str>,
+) -> String {
+    if let Some(explicit) = env_cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(dir) = current_dir {
+        if dir == std::path::Path::new("/") {
+            if let Some(home) = home_dir
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && std::path::Path::new(value).is_dir())
+            {
+                return home.to_string();
+            }
+        }
+        return dir.to_string_lossy().into_owned();
+    }
+    ".".to_string()
+}
+
+fn resolve_default_cwd() -> String {
+    let env_cwd = std::env::var("CODEX_CWD").ok();
+    let current_dir = std::env::current_dir().ok();
+    let home_dir = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+    resolve_default_cwd_with(
+        env_cwd.as_deref(),
+        current_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
 #[tauri::command]
 async fn app_start(
     state: tauri::State<'_, Arc<Hub>>,
     channel: Channel<String>,
 ) -> Result<Value, String> {
-    let bin = std::env::var("CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
-    let cwd = std::env::var("CODEX_CWD").unwrap_or_else(|_| {
-        std::env::current_dir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| ".".to_string())
-    });
+    let bin = resolve_codex_bin();
+    let cwd = resolve_default_cwd();
     // A configured router/provider is applied as CLI overrides at spawn time;
     // the webview learns about it so it can stop offering the OpenAI catalog.
     let provider = ProviderConfig::load();
@@ -178,6 +235,22 @@ async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     });
     rx.await
         .map_err(|_| "folder picker closed without a result".to_string())
+}
+
+/// Opens the OS multi-file picker so the user can attach files to a composer
+/// turn. Resolves to an empty list when the dialog is dismissed.
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |files| {
+        let paths = files
+            .map(|entries| entries.into_iter().map(|entry| entry.to_string()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(paths);
+    });
+    rx.await
+        .map_err(|_| "file picker closed without a result".to_string())
 }
 
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
@@ -454,7 +527,7 @@ fn open_path(path: String, root: Option<String>) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        return open_resolved_windows(&resolved);
+        open_resolved_windows(&resolved)
     }
 
     #[cfg(target_os = "macos")]
@@ -503,6 +576,7 @@ pub fn run() {
             rpc_respond_error,
             open_path,
             pick_folder,
+            pick_files,
             projects::workspace_projects,
             provider_status,
             provider_list_models,
@@ -763,5 +837,104 @@ mod tests {
             let err = provider_select_model(bad.to_string(), Some(128_000)).unwrap_err();
             assert_eq!(err.code, "invalid_input", "for {bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn resolve_codex_bin_prefers_non_empty_env_override() {
+        let root = scratch_dir("codex-bin-override");
+        let exe = root.join("codex-desktop");
+        let sibling = root.join(SIDECAR_BIN_NAME);
+        fs::write(&sibling, "").unwrap();
+
+        assert_eq!(
+            resolve_codex_bin_with(Some("/custom/codex"), Some(&exe)),
+            "/custom/codex"
+        );
+        assert_eq!(
+            resolve_codex_bin_with(Some("  /custom/codex  "), Some(&exe)),
+            "/custom/codex"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_codex_bin_uses_sibling_sidecar_when_env_missing_or_blank() {
+        let root = scratch_dir("codex-bin-sibling");
+        let exe = root.join("codex-desktop");
+        let sibling = root.join(SIDECAR_BIN_NAME);
+        fs::write(&sibling, "").unwrap();
+        let expected = sibling.to_string_lossy().into_owned();
+
+        for env_bin in [None, Some(""), Some("   \t\n")] {
+            assert_eq!(
+                resolve_codex_bin_with(env_bin, Some(&exe)),
+                expected,
+                "for env_bin={env_bin:?}"
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_codex_bin_falls_back_to_path_when_sibling_missing() {
+        let root = scratch_dir("codex-bin-missing");
+        let exe = root.join("codex-desktop");
+
+        assert_eq!(resolve_codex_bin_with(None, Some(&exe)), "codex");
+        assert_eq!(resolve_codex_bin_with(Some("  "), Some(&exe)), "codex");
+        assert_eq!(resolve_codex_bin_with(None, None), "codex");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_default_cwd_prefers_override_preserves_dir_and_falls_back_from_root() {
+        let home = scratch_dir("default-cwd-home");
+        let work = scratch_dir("default-cwd-work");
+        let home_str = home.to_str().unwrap();
+        let missing_home = home.join("missing");
+
+        assert_eq!(
+            resolve_default_cwd_with(
+                Some("  /custom/workspace  "),
+                Some(std::path::Path::new("/")),
+                Some(home_str),
+            ),
+            "/custom/workspace"
+        );
+
+        for empty_env in [None, Some(""), Some("  \t\n")] {
+            assert_eq!(
+                resolve_default_cwd_with(empty_env, Some(&work), Some(home_str)),
+                work.to_string_lossy().into_owned()
+            );
+        }
+
+        assert_eq!(
+            resolve_default_cwd_with(None, Some(std::path::Path::new("/")), Some(home_str)),
+            home_str
+        );
+        assert_eq!(
+            resolve_default_cwd_with(
+                None,
+                Some(std::path::Path::new("/")),
+                Some(missing_home.to_str().unwrap()),
+            ),
+            "/"
+        );
+        assert_eq!(
+            resolve_default_cwd_with(None, Some(std::path::Path::new("/")), Some("   ")),
+            "/"
+        );
+        assert_eq!(
+            resolve_default_cwd_with(None, Some(std::path::Path::new("/")), None),
+            "/"
+        );
+        assert_eq!(resolve_default_cwd_with(None, None, Some(home_str)), ".");
+
+        fs::remove_dir_all(&home).unwrap();
+        fs::remove_dir_all(&work).unwrap();
     }
 }

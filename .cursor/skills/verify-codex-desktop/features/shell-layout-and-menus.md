@@ -32,7 +32,7 @@ Preconditions:
 
 ## Gotchas
 
-- Two buttons carry the exact accessible name `More`: index `0` is the disabled `More` icon in `IconRail` and index `1` is the active `More` menu button in `TopBar`. Pass `--nth 1` when targeting the TopBar menu.
+- Two buttons carry the exact accessible name `More`: index `0` is the active `IconRail` `More` menu button (`RailMoreMenu`) and index `1` is the active `TopBar` `More` menu button. Pass `--nth 0` for the `IconRail` menu and `--nth 1` when targeting the `TopBar` menu.
 - `TopBar` → `More` → `About Codex` is enabled and opens the Settings dialog on the `About` tab (matching `desktop://about`).
 - `TopBar` → `More` → `Restart` remains enabled whenever `onRestart` is provided (including when `connected` is `false` / engine dead), alongside `ErrorBanner` `Restart engine`.
 - If `Split view` was already open while `RightPanel` was closed and you resize back above `1280px`, `RightPanel` stays closed until toggled explicitly.

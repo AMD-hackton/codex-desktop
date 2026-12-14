@@ -78,15 +78,20 @@ installing this app never re-resolves the engine's dependency graph.
 The engine binary is resolved in this order:
 
 1. `CODEX_BIN` environment variable (an absolute path is recommended).
-2. `codex` on `PATH`.
+2. A bundled sibling sidecar next to the app executable (`codex` / `codex.exe` when packaged
+   with `src-tauri/tauri.release.conf.json`).
+3. `codex` on `PATH`.
 
 The working directory passed to `thread/start` is resolved in this order:
 
 1. `CODEX_CWD` environment variable.
-2. The directory the app was launched from.
+2. The directory the app was launched from; GUI launches from `/` fall back to the user home
+   directory (`USERPROFILE` or `HOME`) unless `CODEX_CWD` is set.
 
-> In dev mode the sidecar is **not bundled**. `bundle.externalBin` is intentionally empty until
-> M1; packaging will copy `codex-<target-triple>.exe` into `src-tauri/binaries/`.
+> In dev mode the sidecar is **not bundled** (`bundle.externalBin` is `[]` in
+> `src-tauri/tauri.conf.json`). Release packaging merges `src-tauri/tauri.release.conf.json` so
+> Tauri bundles `codex-<target-triple>[.exe]` from `src-tauri/binaries/`. Manual cross-platform
+> GitHub Release builds can be run via `.github/workflows/desktop-release.yml` (`workflow_dispatch`).
 
 ## Custom provider (router)
 
@@ -134,9 +139,11 @@ that. The router base URL is fixed (`https://router.mesosfer.cloud/v1`, override
 
 | Tauri command | Behaviour |
 |---|---|
-| `provider_status` | `{ baseUrl, loggedIn, source: none\|file\|environment, keyMasked, model, name, keyFile }` |
+| `provider_status` | `{ baseUrl, loggedIn, source: none\|file\|environment, keyMasked, model, contextLength, contextFromEnv, name, keyFile }` |
 | `provider_list_models(baseUrl?, apiKey?)` | `GET {base}/models` via the system `curl` (no new crate); defaults to the stored key. Errors are `{ code, message }` with `code` ∈ `invalid_input`, `invalid_key` (401/403), `network`, `bad_response` |
+| `provider_list_web_models(baseUrl?, apiKey?)` | `GET {base}/models/web` via the system `curl`; returns enabled `webSearch` / `webFetch` router models |
 | `provider_login(apiKey)` | validates the key with the call above, stores it, defaults the model to the first one listed (e.g. `auto`) |
+| `provider_select_model(model, contextLength?)` | persists the chosen model and context length in `desktop-provider.json` when key storage is file-backed |
 | `provider_logout` | removes `apiKey`/`model` from the file, stops the engine; the webview reloads into the gate |
 
 Why `curl`: the router answers CORS preflights with 401, so the webview cannot fetch `/models`, and
@@ -168,9 +175,11 @@ desktop-tauri/
 │   │                        allowed to style bare elements)
 │   └── components/          shell chrome, transcript items, composer, panels
 └── src-tauri/               Rust hub
+    ├── tauri.release.conf.json  release config override adding `binaries/codex`
     ├── src/rpc.rs           NDJSON transport, request table, reader task
     ├── src/menu.rs          native File / Edit / View / Help menu
-    ├── lib.rs               `app_start`, `rpc_*`, `open_path`, `pick_folder`
+    ├── src/lib.rs           `app_start`, `rpc_*`, `open_path`, `pick_folder`, `pick_files`
+    ├── src/projects.rs      workspace git-root grouping (`workspace_projects`)
     ├── src/provider.rs      custom-provider `-c` overrides + stored login
     └── src/router.rs        router `/models` discovery over curl
 ```

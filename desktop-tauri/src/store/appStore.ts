@@ -253,11 +253,29 @@ class AppStore {
   private byId = new Map<string, UiItem>();
   private fileChangesByItem = new Map<string, { threadId: string | null; changes: any[] }>();
   private truncatedItems = new Set<string>();
+  private backgroundThreadIds = new Set<string>();
+  private suppressAutoClaimCount = 0;
   private listeners = new Set<Listener>();
   private threadRemovedListeners = new Set<ThreadRemovedListener>();
   private revision = 0;
   private notifiedRevision = -1;
   private notifyScheduled = false;
+
+  beginBackgroundThreadStart(): void {
+    this.suppressAutoClaimCount += 1;
+  }
+
+  endBackgroundThreadStart(): void {
+    this.suppressAutoClaimCount = Math.max(0, this.suppressAutoClaimCount - 1);
+  }
+
+  registerBackgroundThread(id: string): void {
+    if (id) this.backgroundThreadIds.add(id);
+  }
+
+  unregisterBackgroundThread(id: string): void {
+    if (id) this.backgroundThreadIds.delete(id);
+  }
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -439,6 +457,13 @@ class AppStore {
     this.applyMeta(meta);
     this.connection = "ready";
     this.errorText = "";
+    this.bump();
+  }
+
+  setCwd(nextCwd: string): void {
+    const trimmed = typeof nextCwd === "string" ? nextCwd.trim() : "";
+    if (!trimmed || trimmed === this.cwd) return;
+    this.cwd = trimmed;
     this.bump();
   }
 
@@ -656,6 +681,7 @@ class AppStore {
     this.rateLimitResetAt = null;
     this.serverRequests = [];
     this.fileChangesByItem.clear();
+    this.backgroundThreadIds.clear();
     this.routerModels = [];
     this.models = [];
     this.provider = null;
@@ -895,8 +921,13 @@ class AppStore {
           // Sub-agent threads are not sidebar entries and must never claim the view.
           if (isTopLevel) {
             this.upsertThread(thread);
-            // Only the open thread (or the very first one) may claim the view.
-            if (this.threadId === null || this.threadId === threadId) {
+            // Only the open thread (or the very first one, when not starting a background thread) may claim the view.
+            const isBackground = this.backgroundThreadIds.has(threadId);
+            if (
+              !isBackground &&
+              ((this.threadId === null && this.suppressAutoClaimCount === 0) ||
+                this.threadId === threadId)
+            ) {
               if (this.threadId !== threadId) this.resetTranscript();
               this.threadId = threadId;
             }

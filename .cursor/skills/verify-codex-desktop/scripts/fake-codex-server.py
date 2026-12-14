@@ -23,6 +23,7 @@ import subprocess
 import termios
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1026,6 +1027,46 @@ class FakeCodexServer:
             self._notify("thread/archived", {"threadId": thread_id})
             return {}
 
+        if method == "thread/unarchive":
+            thread_id = str(params.get("threadId") or "")
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                now = int(time.time())
+                record["archived"] = False
+                record["thread"]["updatedAt"] = now
+                record["thread"]["recencyAt"] = now
+                thread_copy = copy.deepcopy(record["thread"])
+                thread_copy["turns"] = []
+                self._write_state_unlocked(self.state)
+            self._notify("thread/unarchived", {"threadId": thread_id})
+            return {"thread": thread_copy}
+
+        if method == "thread/fork":
+            return self._handle_thread_fork(params)
+
+        if method == "thread/search":
+            return self._handle_thread_search(params)
+
+        if method == "thread/goal/get":
+            return self._handle_thread_goal_get(params)
+
+        if method == "thread/goal/set":
+            return self._handle_thread_goal_set(params)
+
+        if method == "thread/goal/clear":
+            return self._handle_thread_goal_clear(params)
+
+        if method == "thread/backgroundTerminals/list":
+            return self._handle_background_terminals_list(params)
+
+        if method == "thread/backgroundTerminals/terminate":
+            return self._handle_background_terminals_terminate(params)
+
+        if method == "thread/backgroundTerminals/clean":
+            return self._handle_background_terminals_clean(params)
+
         if method == "thread/delete":
             thread_id = str(params.get("threadId") or "")
             with self.state_lock:
@@ -1479,6 +1520,8 @@ class FakeCodexServer:
         if process_id is not None:
             session = {
                 "process_id": process_id,
+                "command": " ".join(command),
+                "cwd": effective_cwd,
                 "tty": tty,
                 "stream_stdin": effective_stream_stdin,
                 "stream_output": effective_stream_output,
@@ -2171,7 +2214,13 @@ class FakeCodexServer:
             "cwd": cwd,
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
-            "sandboxPolicy": {"type": "workspaceWrite"},
+            "sandboxPolicy": {
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": False,
+                "excludeTmpdirEnvVar": False,
+                "excludeSlashTmp": False,
+            },
             "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
             "model": record.get("model") or DEFAULT_MODEL,
             "modelProvider": "openai",
@@ -2197,7 +2246,13 @@ class FakeCodexServer:
             "instructionSources": [],
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
-            "sandbox": {"type": "workspaceWrite"},
+            "sandbox": {
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": False,
+                "excludeTmpdirEnvVar": False,
+                "excludeSlashTmp": False,
+            },
             "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
             "reasoningEffort": record.get("effort"),
             "multiAgentMode": "explicitRequestOnly",
@@ -2236,6 +2291,398 @@ class FakeCodexServer:
         results.sort(key=lambda r: (-r["score"], r["path"]))
         return {"files": results[:40]}
 
+    def _require_thread_id(self, params: dict[str, Any]) -> str:
+        raw_tid = params.get("threadId")
+        if not isinstance(raw_tid, str) or not raw_tid.strip():
+            raise RpcInvalidRequestError("threadId must be a non-empty string")
+        return raw_tid.strip()
+
+    def _handle_thread_fork(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = str(params.get("threadId") or "")
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            now = int(time.time())
+            self.thread_seq += 1
+            new_id = f"t-fork-{now}-{self.thread_seq}"
+            while new_id in self.state["threads"]:
+                self.thread_seq += 1
+                new_id = f"t-fork-{now}-{self.thread_seq}"
+
+            src_thread = record["thread"]
+            raw_name = src_thread.get("name")
+            raw_preview = src_thread.get("preview")
+            base_name = (
+                raw_name.strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else raw_preview.strip()
+                if isinstance(raw_preview, str) and raw_preview.strip()
+                else thread_id
+            )
+
+            raw_cwd = params.get("cwd")
+            fork_cwd = (
+                raw_cwd.strip()
+                if isinstance(raw_cwd, str) and raw_cwd.strip()
+                else str(src_thread.get("cwd") or self.launch_cwd)
+            )
+            raw_model = params.get("model")
+            fork_model = (
+                raw_model.strip()
+                if isinstance(raw_model, str) and raw_model.strip()
+                else str(record.get("model") or DEFAULT_MODEL)
+            )
+            raw_perms = params.get("permissions")
+            fork_perms = (
+                raw_perms
+                if isinstance(raw_perms, str) and raw_perms
+                else record.get("permissionProfile") or ":read-only"
+            )
+
+            new_thread = copy.deepcopy(src_thread)
+            new_thread["id"] = new_id
+            new_thread["sessionId"] = f"sess-{new_id}"
+            new_thread["forkedFromId"] = thread_id
+            new_thread["cwd"] = fork_cwd
+            new_thread["createdAt"] = now
+            new_thread["updatedAt"] = now
+            new_thread["recencyAt"] = now
+            new_thread["status"] = {"type": "idle"}
+            new_thread["path"] = str(self.codex_home / f"{new_id}.jsonl")
+            new_thread["name"] = f"{base_name} (Fork)"
+            new_thread["turns"] = []
+            if isinstance(params.get("ephemeral"), bool):
+                new_thread["ephemeral"] = params["ephemeral"]
+
+            new_record: dict[str, Any] = {
+                "thread": new_thread,
+                "model": fork_model,
+                "effort": record.get("effort"),
+                "permissionProfile": fork_perms,
+                "archived": False,
+                "turns": copy.deepcopy(record.get("turns", [])),
+            }
+            self.state["threads"][new_id] = new_record
+            self._write_state_unlocked(self.state)
+            started_thread = copy.deepcopy(new_thread)
+            started_thread["turns"] = []
+            payload = self._thread_session_payload(new_record)
+            if not params.get("excludeTurns"):
+                payload["thread"]["turns"] = copy.deepcopy(new_record["turns"])
+
+        self._notify("thread/started", {"thread": started_thread})
+        return payload
+
+    def _handle_thread_search(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_term = params.get("searchTerm")
+        search_term = raw_term.strip() if isinstance(raw_term, str) else ""
+        if not search_term:
+            return {"data": [], "nextCursor": None, "backwardsCursor": None}
+        needle = search_term.lower()
+
+        want_archived = bool(params.get("archived", False))
+        filter_sources = params.get("sourceKinds")
+
+        matches: list[dict[str, Any]] = []
+        with self.state_lock:
+            for record in self.state["threads"].values():
+                if bool(record.get("archived", False)) != want_archived:
+                    continue
+                t = record["thread"]
+                if isinstance(filter_sources, list) and len(filter_sources) > 0:
+                    if t.get("source") not in filter_sources:
+                        continue
+
+                name_val = t.get("name")
+                name_str = name_val if isinstance(name_val, str) else ""
+                preview_val = t.get("preview")
+                preview_str = preview_val if isinstance(preview_val, str) else ""
+                cwd_val = t.get("cwd")
+                cwd_str = cwd_val if isinstance(cwd_val, str) else ""
+
+                turn_texts: list[str] = []
+                for turn in record.get("turns", []):
+                    if not isinstance(turn, dict):
+                        continue
+                    for item in turn.get("items", []):
+                        if not isinstance(item, dict):
+                            continue
+                        itype = item.get("type")
+                        if itype == "userMessage":
+                            content = item.get("content")
+                            if isinstance(content, list):
+                                for part in content:
+                                    if (
+                                        isinstance(part, dict)
+                                        and part.get("type") == "text"
+                                        and isinstance(part.get("text"), str)
+                                    ):
+                                        turn_texts.append(part["text"])
+                        elif itype == "agentMessage":
+                            text_val = item.get("text")
+                            if isinstance(text_val, str):
+                                turn_texts.append(text_val)
+
+                matched_snippet: str | None = None
+                for candidate in (name_str, preview_str, *turn_texts, cwd_str):
+                    if candidate and needle in candidate.lower():
+                        matched_snippet = _build_search_snippet(candidate, needle)
+                        break
+                if matched_snippet is None:
+                    continue
+                if not matched_snippet:
+                    matched_snippet = preview_str or name_str or ""
+
+                thread_copy = copy.deepcopy(t)
+                thread_copy["turns"] = []
+                matches.append({"thread": thread_copy, "snippet": matched_snippet})
+
+        sort_key_param = params.get("sortKey")
+        sort_field = (
+            "updatedAt"
+            if sort_key_param == "updated_at"
+            else "recencyAt"
+            if sort_key_param == "recency_at"
+            else "createdAt"
+        )
+        reverse = params.get("sortDirection") != "asc"
+        matches.sort(
+            key=lambda item: item["thread"].get(sort_field)
+            or item["thread"].get("updatedAt", 0),
+            reverse=reverse,
+        )
+        limit = _parse_positive_int(params.get("limit"))
+        if limit is not None:
+            matches = matches[:limit]
+        return {"data": matches, "nextCursor": None, "backwardsCursor": None}
+
+    def _handle_thread_goal_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            goal = copy.deepcopy(record.get("goal"))
+        return {"goal": goal}
+
+    def _handle_thread_goal_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        valid_statuses = {
+            "active",
+            "paused",
+            "blocked",
+            "usageLimited",
+            "budgetLimited",
+            "complete",
+        }
+        raw_status = params.get("status")
+        if raw_status is not None and (
+            not isinstance(raw_status, str) or raw_status not in valid_statuses
+        ):
+            raise RpcInvalidRequestError(f"invalid goal status: {raw_status!r}")
+        raw_objective = params.get("objective")
+        if raw_objective is not None and not isinstance(raw_objective, str):
+            raise RpcInvalidRequestError("objective must be a string")
+        raw_budget = params.get("tokenBudget")
+        if raw_budget is not None and (
+            isinstance(raw_budget, bool)
+            or not isinstance(raw_budget, int)
+            or raw_budget <= 0
+        ):
+            raise RpcInvalidRequestError("tokenBudget must be a positive integer or null")
+
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            existing = record.get("goal")
+            existing_dict = existing if isinstance(existing, dict) else None
+            if raw_objective is not None:
+                objective = raw_objective.strip()
+                if not objective:
+                    raise RpcInvalidRequestError("objective must not be empty")
+            elif existing_dict is not None and isinstance(existing_dict.get("objective"), str):
+                objective = existing_dict["objective"]
+            else:
+                raise RpcInvalidRequestError("objective must not be empty")
+
+            status = (
+                raw_status
+                if raw_status is not None
+                else (
+                    existing_dict.get("status")
+                    if existing_dict and isinstance(existing_dict.get("status"), str)
+                    else "active"
+                )
+            )
+            if raw_budget is not None:
+                token_budget: int | None = raw_budget
+            else:
+                token_budget = existing_dict.get("tokenBudget") if existing_dict else None
+
+            now = int(time.time())
+            created_at = (
+                int(existing_dict["createdAt"])
+                if existing_dict and isinstance(existing_dict.get("createdAt"), int)
+                else now
+            )
+            tokens_used = (
+                int(existing_dict["tokensUsed"])
+                if existing_dict and isinstance(existing_dict.get("tokensUsed"), int)
+                else 0
+            )
+            time_used = (
+                int(existing_dict["timeUsedSeconds"])
+                if existing_dict and isinstance(existing_dict.get("timeUsedSeconds"), int)
+                else 0
+            )
+            goal = {
+                "threadId": thread_id,
+                "objective": objective,
+                "status": status,
+                "tokenBudget": token_budget,
+                "tokensUsed": tokens_used,
+                "timeUsedSeconds": time_used,
+                "createdAt": created_at,
+                "updatedAt": now,
+            }
+            record["goal"] = goal
+            self._write_state_unlocked(self.state)
+            goal_copy = copy.deepcopy(goal)
+
+        self._notify(
+            "thread/goal/updated",
+            {"threadId": thread_id, "turnId": None, "goal": copy.deepcopy(goal_copy)},
+        )
+        return {"goal": goal_copy}
+
+    def _handle_thread_goal_clear(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            cleared = record.get("goal") is not None
+            record["goal"] = None
+            self._write_state_unlocked(self.state)
+        if cleared:
+            self._notify("thread/goal/cleared", {"threadId": thread_id})
+        return {"cleared": cleared}
+
+    def _handle_background_terminals_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        rows: list[dict[str, Any]] = []
+        seen_pids: set[str] = set()
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            thread_cwd = str(record["thread"].get("cwd") or "")
+            bg_list = record.get("background_terminals")
+            if isinstance(bg_list, list):
+                for entry in bg_list:
+                    if not isinstance(entry, dict) or entry.get("terminated"):
+                        continue
+                    pid_str = str(entry.get("processId") or "")
+                    if not pid_str or pid_str in seen_pids:
+                        continue
+                    seen_pids.add(pid_str)
+                    rows.append(
+                        {
+                            "itemId": str(entry.get("itemId") or f"item-{pid_str}"),
+                            "processId": pid_str,
+                            "command": str(entry.get("command") or ""),
+                            "cwd": str(entry.get("cwd") or thread_cwd),
+                            "osPid": entry.get("osPid"),
+                            "cpuPercent": entry.get("cpuPercent"),
+                            "rssKb": entry.get("rssKb"),
+                        }
+                    )
+
+        real_thread_cwd = os.path.realpath(thread_cwd) if thread_cwd else ""
+        with self.exec_lock:
+            for pid_str, session in self.exec_sessions.items():
+                if pid_str in seen_pids or session.get("terminated") or session.get("closed"):
+                    continue
+                proc = session.get("proc")
+                if proc is None or proc.poll() is not None:
+                    continue
+                sess_cwd = str(session.get("cwd") or "")
+                if real_thread_cwd and os.path.realpath(sess_cwd) != real_thread_cwd:
+                    continue
+                seen_pids.add(pid_str)
+                rows.append(
+                    {
+                        "itemId": f"exec-{pid_str}",
+                        "processId": pid_str,
+                        "command": str(session.get("command") or ""),
+                        "cwd": sess_cwd or thread_cwd,
+                        "osPid": proc.pid,
+                        "cpuPercent": None,
+                        "rssKb": None,
+                    }
+                )
+
+        limit = _parse_positive_int(params.get("limit"))
+        if limit is not None:
+            rows = rows[:limit]
+        return {"data": rows, "nextCursor": None}
+
+    def _handle_background_terminals_terminate(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        raw_pid = params.get("processId")
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            raise RpcInvalidRequestError("processId must be a non-empty string")
+        process_id = raw_pid.strip()
+
+        terminated = False
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            bg_list = record.get("background_terminals")
+            if isinstance(bg_list, list):
+                for entry in bg_list:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("processId") == process_id
+                        and not entry.get("terminated")
+                    ):
+                        entry["terminated"] = True
+                        terminated = True
+            self._write_state_unlocked(self.state)
+
+        proc_to_kill: subprocess.Popen[Any] | None = None
+        with self.exec_lock:
+            session = self.exec_sessions.get(process_id)
+            if session is not None and not session.get("terminated"):
+                session["terminated"] = True
+                proc_to_kill = session.get("proc")
+                terminated = True
+
+        if proc_to_kill is not None:
+            _terminate_process_group(proc_to_kill)
+            deadline = time.monotonic() + 0.05
+            while proc_to_kill.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if proc_to_kill.poll() is None:
+                _kill_process_group(proc_to_kill)
+
+        return {"terminated": terminated}
+
+    def _handle_background_terminals_clean(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            record["background_terminals"] = []
+            self._write_state_unlocked(self.state)
+        return {}
+
     def _run_turn(
         self,
         thread_id: str,
@@ -2266,21 +2713,32 @@ class FakeCodexServer:
         content_items: list[dict[str, Any]] = []
         for part in inputs:
             if isinstance(part, dict):
-                content_items.append(part)
+                content_items.append(copy.deepcopy(part))
                 if part.get("type") == "text" and isinstance(part.get("text"), str):
                     prompt_parts.append(part["text"])
         prompt = "\n".join(prompt_parts).strip()
+        attachment_parts = [p for p in content_items if p.get("type") != "text"]
 
-        if prompt:
-            with self.state_lock:
-                record = self.state["threads"].get(thread_id)
-                if record is not None:
-                    if not record["thread"].get("preview"):
-                        record["thread"]["preview"] = prompt
-                    now_sec = int(time.time())
-                    record["thread"]["updatedAt"] = now_sec
-                    record["thread"]["recencyAt"] = now_sec
-                    self._write_state_unlocked(self.state)
+        preview_text = prompt
+        if not preview_text and attachment_parts:
+            first = attachment_parts[0]
+            first_label = (
+                first.get("name")
+                or (Path(str(first["path"])).name if isinstance(first.get("path"), str) else None)
+                or f"{len(attachment_parts)} attachment(s)"
+            )
+            preview_text = str(first_label)
+
+        with self.state_lock:
+            self.state["last_turn_input"] = copy.deepcopy(content_items)
+            record = self.state["threads"].get(thread_id)
+            if record is not None:
+                if preview_text and not record["thread"].get("preview"):
+                    record["thread"]["preview"] = preview_text
+                now_sec = int(time.time())
+                record["thread"]["updatedAt"] = now_sec
+                record["thread"]["recencyAt"] = now_sec
+            self._write_state_unlocked(self.state)
 
         turn_started_payload = {
             "id": turn_id,
@@ -2725,6 +3183,38 @@ class FakeCodexServer:
                 "additionalDetails": "Try again after the reset window.",
             }
 
+        elif low_prompt.startswith("bg-task ") or low_prompt == "bg-task" or " bg-task " in low_prompt:
+            idx = low_prompt.find("bg-task")
+            cmd_text = prompt[idx + len("bg-task") :].strip() or "sleep 60"
+            item_id = f"item-{turn_id}-bg{self._next_num('item')}"
+            process_id = f"bg-{uuid.uuid4().hex[:8]}"
+            bg_entry = {
+                "itemId": item_id,
+                "processId": process_id,
+                "command": cmd_text,
+                "cwd": cwd,
+                "osPid": 42420,
+                "cpuPercent": 1.5,
+                "rssKb": 16384,
+                "terminated": False,
+            }
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    bg_list = record.setdefault("background_terminals", [])
+                    if not isinstance(bg_list, list):
+                        bg_list = []
+                        record["background_terminals"] = bg_list
+                    bg_list.append(bg_entry)
+                    self._write_state_unlocked(self.state)
+            reply_text = f"Started background process: {cmd_text}"
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
         else:
             reason_id = f"item-{turn_id}-r{self._next_num('item')}"
             reason_item = {"type": "reasoning", "id": reason_id, "summary": [], "content": []}
@@ -2755,7 +3245,14 @@ class FakeCodexServer:
                 if interrupt_ev.is_set():
                     final_status = "interrupted"
                 else:
-                    reply_text = "pong" if "pong" in low_prompt else f"Verified response for: {prompt}"
+                    if "pong" in low_prompt:
+                        reply_text = "pong"
+                    elif prompt:
+                        reply_text = f"Verified response for: {prompt}"
+                    elif attachment_parts:
+                        reply_text = f"Received {len(attachment_parts)} attachment(s)."
+                    else:
+                        reply_text = "Verified response."
                     agent_item = self._stream_agent_message(
                         thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
                     )
@@ -2904,6 +3401,25 @@ def _subsequence_match(needle: str, haystack: str) -> bool:
         if idx < len(needle) and ch == needle[idx]:
             idx += 1
     return idx == len(needle)
+
+
+def _build_search_snippet(text: str, needle_low: str, max_len: int = 120) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    if not needle_low:
+        return cleaned[:max_len] + ("…" if len(cleaned) > max_len else "")
+    idx = cleaned.lower().find(needle_low)
+    if idx == -1 or len(cleaned) <= max_len:
+        return cleaned[:max_len] + ("…" if len(cleaned) > max_len else "")
+    start = max(0, idx - 36)
+    end = min(len(cleaned), idx + len(needle_low) + 64)
+    snippet = cleaned[start:end]
+    if start > 0:
+        snippet = f"…{snippet}"
+    if end < len(cleaned):
+        snippet = f"{snippet}…"
+    return snippet
 
 
 def main() -> int:

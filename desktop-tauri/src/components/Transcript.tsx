@@ -100,37 +100,57 @@ function lastAgentMessageIds(items: UiItem[]): Set<string> {
   return new Set([...lastByTurn.values()].map((item) => item.id));
 }
 
-export function Transcript({
-  workspaceName = null,
-}: {
+export interface TranscriptViewProps {
+  threadId: string | null;
+  items: UiItem[];
+  turnStatus: "idle" | "inProgress";
+  activeTurnId: string | null;
+  turnStartedAt: number | null;
+  turnDurations: Record<string, number>;
+  ready: boolean;
+  revision?: number;
   workspaceName?: string | null;
-} = {}) {
-  // The revision changes on every streamed chunk, so the layout effect below
-  // follows text appended to an existing item, not just new items.
-  const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  emptyHeading?: string | null;
+  compact?: boolean;
+}
+
+export function TranscriptView({
+  threadId,
+  items,
+  turnStatus,
+  activeTurnId,
+  turnStartedAt,
+  turnDurations,
+  ready,
+  revision,
+  workspaceName = null,
+  emptyHeading = null,
+  compact = false,
+}: TranscriptViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
-  const segments = useMemo(() => segmentItems(store.items), [revision]);
+  const segments = useMemo(() => segmentItems(items), [items, revision]);
   const activityTails = useMemo(() => lastActivityKeys(segments), [segments]);
-  const actionTargets = useMemo(() => lastAgentMessageIds(store.items), [revision]);
+  const actionTargets = useMemo(() => lastAgentMessageIds(items), [items, revision]);
 
   // Switching threads must jump to the newest message even if the user had
   // scrolled up in the previous one.
-  const previousThread = useRef(store.threadId);
-  if (previousThread.current !== store.threadId) {
-    previousThread.current = store.threadId;
+  const previousThread = useRef(threadId);
+  if (previousThread.current !== threadId) {
+    previousThread.current = threadId;
     stickToBottom.current = true;
   }
 
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [revision]);
+  }, [revision, threadId, items.length]);
 
-  const running = store.turnStatus === "inProgress";
-  const isEmpty = store.items.length === 0 && store.connection === "ready";
+  const running = turnStatus === "inProgress";
+  const isEmpty = items.length === 0 && ready;
   const projectLabel = workspaceName?.trim() || null;
+  const customEmptyHeading = emptyHeading && emptyHeading.trim().length > 0 ? emptyHeading : null;
 
   // The "Worked for …" header counts up while a turn is in flight, but streamed
   // deltas can pause for seconds; a 1s tick keeps the label honest without
@@ -142,23 +162,36 @@ export function Transcript({
     return () => window.clearInterval(id);
   }, [running]);
 
+  const scrollClassName = compact
+    ? "transcript-scroll transcript-scroll--compact"
+    : "transcript-scroll";
+  const transcriptClassName = [
+    "transcript",
+    isEmpty ? "transcript--empty" : "",
+    compact ? "transcript--compact" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <div
-      className="transcript-scroll"
+      className={scrollClassName}
       ref={containerRef}
       onScroll={(event) => {
         const el = event.currentTarget;
         stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
       }}
     >
-      <div className={isEmpty ? "transcript transcript--empty" : "transcript"}>
+      <div className={transcriptClassName}>
         {isEmpty && (
           <div className="transcript-empty">
             <div className="transcript-empty__mark" aria-hidden="true">
-              <CodexMark size={48} />
+              <CodexMark size={compact ? 38 : 48} />
             </div>
             <h2 className="transcript-empty__heading">
-              {projectLabel ? (
+              {customEmptyHeading ? (
+                customEmptyHeading
+              ) : projectLabel ? (
                 <>
                   What should we work on in{" "}
                   <span className="transcript-empty__project">{projectLabel}</span>?
@@ -175,15 +208,15 @@ export function Transcript({
             const isTail = activityTails.has(segment.key);
             const duration =
               isTail && segment.turnId !== null
-                ? store.turnDurations[segment.turnId]
+                ? turnDurations[segment.turnId]
                 : undefined;
             const live =
               isTail &&
               running &&
               segment.turnId !== null &&
-              segment.turnId === store.activeTurnId &&
-              store.turnStartedAt !== null
-                ? Math.max(0, Date.now() - store.turnStartedAt)
+              segment.turnId === activeTurnId &&
+              turnStartedAt !== null
+                ? Math.max(0, Date.now() - turnStartedAt)
                 : null;
             return (
               <ActivityGroup
@@ -204,7 +237,7 @@ export function Transcript({
             <div className="transcript-entry" key={segment.key} data-item-type={item.type}>
               <ThreadItemView
                 item={item.raw}
-                streaming={!item.completed && store.turnStatus === "inProgress"}
+                streaming={!item.completed && running}
               />
               {isLastAgentMessage && !running ? (
                 <MessageActions text={item.agentText} />
@@ -214,5 +247,29 @@ export function Transcript({
         })}
       </div>
     </div>
+  );
+}
+
+export function Transcript({
+  workspaceName = null,
+}: {
+  workspaceName?: string | null;
+} = {}) {
+  // The revision changes on every streamed chunk, so the layout effect below
+  // follows text appended to an existing item, not just new items.
+  const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+
+  return (
+    <TranscriptView
+      threadId={store.threadId}
+      items={store.items}
+      turnStatus={store.turnStatus}
+      activeTurnId={store.activeTurnId}
+      turnStartedAt={store.turnStartedAt}
+      turnDurations={store.turnDurations}
+      ready={store.connection === "ready"}
+      revision={revision}
+      workspaceName={workspaceName}
+    />
   );
 }

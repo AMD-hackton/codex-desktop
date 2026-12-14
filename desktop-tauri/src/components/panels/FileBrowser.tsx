@@ -21,6 +21,7 @@ export type FileBrowserProps = {
   suggested: FileBrowserSuggestion[];
   onOpenFile?(path: string): void;
   onOpenTerminal?(): void;
+  onOpenSideChat?(): void;
   onOpenBrowser?(): void;
 };
 
@@ -177,6 +178,7 @@ export function FileBrowser({
   suggested,
   onOpenFile,
   onOpenTerminal,
+  onOpenSideChat,
   onOpenBrowser,
 }: FileBrowserProps): ReactElement {
   const instanceId = useId();
@@ -467,8 +469,13 @@ export function FileBrowser({
           <button
             type="button"
             className="file-browser__tile"
-            title="Side chat is not wired to this tab yet."
-            disabled
+            title={
+              onOpenSideChat
+                ? "Open a parallel conversation in this workspace"
+                : "Side chat is not wired to this tab yet."
+            }
+            disabled={!onOpenSideChat}
+            onClick={onOpenSideChat}
           >
             <Icon name="chat" size={20} />
             <span className="file-browser__tile-label">Side chat</span>

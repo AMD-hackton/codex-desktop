@@ -5,7 +5,7 @@ Workspace panels let a user open the Outputs & Sources right inspector to view s
 ## Sub-features
 
 - `right-panel-outputs-sources` toggles `Outputs and sources`, displays web searches and modified files produced during the conversation, triggers `open_path` directly when a file `Outputs` row is clicked, and offers a `Preview <title>` button to open the file in the split-view preview.
-- `split-view-tabbar` opens the split-view pane alongside the conversation column and renders the `Open tabs` strip (`New tab` launcher plus opened preview/browser/terminal tabs).
+- `split-view-tabbar` opens the split-view pane alongside the conversation column and renders the `Open tabs` strip (`New tab` launcher plus opened preview/browser/terminal/side chat tabs).
 - `file-browser-fuzzy-open` searches workspace files via `fuzzyFileSearch`, opens the in-app file preview tab when a result row is clicked, and invokes `open_path` from the preview's `Open externally` button.
 
 ## How to get to it (user POV)
@@ -30,5 +30,5 @@ Preconditions:
 
 - `FileBrowser` ignores queries shorter than 2 characters (`MIN_QUERY_LENGTH = 2`) and debounces for 180 ms; always wait for the result button rather than clicking immediately.
 - At viewport widths `< 1280px`, opening `Split view` automatically closes `RightPanel` (`App.tsx` width threshold); the harness launches at `1280×820` so both panels can coexist.
-- `Side chat` inside `FileBrowser` remains `disabled`, whereas `Terminal` and `Page` launch the Integrated Terminal and Browser preview tabs; clicking a file row in `FileBrowser` opens the in-app preview (`fs/readFile`) and `Open externally` calls `open_path`, while in `RightPanel` clicking a file `Outputs` row still triggers `open_path` directly (its trailing `Preview <title>` button opens the in-app preview, and `Sources` web-search rows stay non-clickable without a file `path`).
-- Starting a new thread or switching threads automatically closes `Split view` (`setSplitOpen(false)`).
+- `Terminal`, `Side chat`, and `Page` in `FileBrowser` launch the Integrated Terminal, Side chat ([Side chat](./side-chat.md)), and Browser preview tabs when wired (`Side chat` is only `disabled` if `onOpenSideChat` is omitted); clicking a file row in `FileBrowser` opens the in-app preview (`fs/readFile`) and `Open externally` calls `open_path`, while in `RightPanel` clicking a file `Outputs` row still triggers `open_path` directly (its trailing `Preview <title>` button opens the in-app preview, and `Sources` web-search rows stay non-clickable without a file `path`).
+- Switching or creating a thread in Main Chat (`ThreadList` or `New chat`) hides Split View (`setSplitOpen(false)`) when **no** `Side chat` tab is open; when at least one `Side chat` tab is open, Split View remains open (preserving active split tabs and the `Side chat` conversation) across Main Chat thread switches and `New chat`.
