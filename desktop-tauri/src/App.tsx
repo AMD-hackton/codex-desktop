@@ -198,6 +198,16 @@ function findClosestHistoryIndex(
   return bestIndex;
 }
 
+function normalizeHostPath(raw: string): string {
+  if (/^\\\\\?\\unc\\/i.test(raw)) {
+    return `\\\\${raw.slice(8)}`;
+  }
+  if (/^\\\\\?\\[A-Za-z]:\\/.test(raw)) {
+    return raw.slice(4);
+  }
+  return raw;
+}
+
 function engineInfo(init: unknown): EngineInfo | null {
   if (!init || typeof init !== "object") return null;
   const record = init as Record<string, unknown>;
@@ -205,7 +215,7 @@ function engineInfo(init: unknown): EngineInfo | null {
     typeof value === "string" && value ? value : "unknown";
   return {
     userAgent: text(record.userAgent),
-    codexHome: text(record.codexHome),
+    codexHome: normalizeHostPath(text(record.codexHome)),
     platformOs: text(record.platformOs),
     platformFamily: text(record.platformFamily),
   };

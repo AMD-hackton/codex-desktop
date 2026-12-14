@@ -99,6 +99,9 @@ impl Hub {
         self.teardown("restarting engine").await;
 
         let mut command = Command::new(bin);
+        if let Some(codex_home) = crate::provider::resolve_engine_codex_home() {
+            command.env("CODEX_HOME", codex_home);
+        }
         // `-c` globals must precede the subcommand; `app-server` then runs with
         // the selected provider for every thread it manages.
         if let Some(provider) = provider.as_ref() {

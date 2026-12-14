@@ -23,8 +23,13 @@
 
 use crate::router::{mask_key, positive_context_window, DEFAULT_BASE_URL};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
+
+const APP_IDENTIFIER: &str = "com.codex.desktop";
+const FALLBACK_HOME_DIRNAME: &str = "codex-home";
+const PROVIDER_FILENAME: &str = "desktop-provider.json";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +44,7 @@ pub struct ProviderConfig {
     pub api_key: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProviderFile {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,8 +266,19 @@ fn env_nonempty(name: &str) -> bool {
     std::env::var(name).ok().and_then(trim_non_empty).is_some()
 }
 
+fn load_config_with_path() -> (Option<PathBuf>, Option<ProviderConfig>) {
+    let (active_path, file) = match read_active_entry() {
+        Some((path, file)) => (Some(path), file),
+        None => (None, ProviderFile::default()),
+    };
+    (
+        active_path,
+        ProviderConfig::load_from(file, ProviderEnv::from_process()),
+    )
+}
+
 pub fn status() -> ProviderStatus {
-    let config = ProviderConfig::load();
+    let (active_path, config) = load_config_with_path();
     let key_from_env_name = config
         .as_ref()
         .and_then(|c| c.env_key.as_ref())
@@ -292,7 +308,7 @@ pub fn status() -> ProviderStatus {
         context_from_env: config.as_ref().is_some_and(|c| c.context_from_env),
         name: config.as_ref().map(|c| c.name.clone()),
         key_file: (source == "file")
-            .then(config_path)
+            .then_some(active_path)
             .flatten()
             .map(|p| p.to_string_lossy().into_owned()),
     }
@@ -304,7 +320,8 @@ pub fn stored_api_key() -> Option<String> {
     ProviderConfig::load().and_then(|c| c.api_key)
 }
 
-/// Persists a successful login to `<CODEX_HOME>/desktop-provider.json`,
+/// Persists a successful login to `<CODEX_HOME>/desktop-provider.json` (or an
+/// app-data fallback directory when the primary home is not writable),
 /// preserving unrelated fields a user may have written by hand.
 pub fn save_login(
     base_url: &str,
@@ -312,10 +329,76 @@ pub fn save_login(
     model: &str,
     context_length: Option<u64>,
 ) -> Result<(), String> {
-    let path = config_path().ok_or("cannot locate CODEX_HOME or the home directory")?;
-    save_login_at(&path, base_url, api_key, model, context_length)
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    save_login_in(
+        &candidates,
+        explicit_override,
+        base_url,
+        api_key,
+        model,
+        context_length,
+    )
+    .map(|_| ())
 }
 
+fn save_login_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    context_length: Option<u64>,
+) -> Result<PathBuf, String> {
+    let mut file = select_active_read_path_in(candidates, explicit_override)
+        .map(|(_, file)| file)
+        .unwrap_or_default();
+    file.base_url = Some(base_url.to_string());
+    file.api_key = Some(api_key.to_string());
+    file.env_key = None;
+    file.model = Some(model.to_string());
+    file.context_length = positive_context_window(context_length);
+    file.provider.get_or_insert_with(|| "router".to_string());
+    file.name
+        .get_or_insert_with(|| "Mesosfer Router".to_string());
+
+    if explicit_override {
+        let dir = candidates
+            .first()
+            .ok_or("cannot locate CODEX_HOME or the home directory")?;
+        let target = dir.join(PROVIDER_FILENAME);
+        write_private(&target, &file)?;
+        return Ok(target);
+    }
+
+    let mut errors = Vec::new();
+    for (idx, dir) in candidates.iter().enumerate() {
+        let target = dir.join(PROVIDER_FILENAME);
+        match write_private(&target, &file) {
+            Ok(()) => {
+                for (j, other) in candidates.iter().enumerate() {
+                    if j == idx {
+                        continue;
+                    }
+                    let stale = other.join(PROVIDER_FILENAME);
+                    if stale.is_file() {
+                        let _ = std::fs::remove_file(stale);
+                    }
+                }
+                return Ok(target);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if errors.is_empty() {
+        Err("cannot locate CODEX_HOME or the home directory".to_string())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
 fn save_login_at(
     path: &std::path::Path,
     base_url: &str,
@@ -360,17 +443,74 @@ fn has_blocking_env_override() -> bool {
 /// Updates the selected model and context length in `<CODEX_HOME>/desktop-provider.json`
 /// when that file already exists and has a stored key (no-op for env overrides or logged-out files).
 pub fn save_selected_model(model: &str, context_length: Option<u64>) -> Result<(), String> {
-    save_selected_model_at(config_path().as_deref(), model, context_length)
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    save_selected_model_in(
+        &candidates,
+        explicit_override,
+        model,
+        context_length,
+        has_blocking_env_override(),
+    )
 }
 
-fn save_selected_model_at(
-    path: Option<&std::path::Path>,
+fn save_selected_model_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
     model: &str,
     context_length: Option<u64>,
+    env_override: bool,
 ) -> Result<(), String> {
-    save_selected_model_at_with_env(path, model, context_length, has_blocking_env_override())
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err("model cannot be empty".to_string());
+    }
+    if model.contains('\0') {
+        return Err("model contains a NUL byte".to_string());
+    }
+    if env_override {
+        return Ok(());
+    }
+    let Some((active_path, mut file)) = select_active_read_path_in(candidates, explicit_override)
+    else {
+        return Ok(());
+    };
+    if file
+        .api_key
+        .as_deref()
+        .is_none_or(|key| key.trim().is_empty())
+    {
+        return Ok(());
+    }
+    file.model = Some(trimmed.to_string());
+    file.context_length = positive_context_window(context_length);
+
+    let mut errors = Vec::new();
+    match write_private(&active_path, &file) {
+        Ok(()) => return Ok(()),
+        Err(err) => {
+            if explicit_override {
+                return Err(err);
+            }
+            errors.push(err);
+        }
+    }
+
+    for dir in candidates.iter().skip(1) {
+        let target = dir.join(PROVIDER_FILENAME);
+        if target == active_path {
+            continue;
+        }
+        match write_private(&target, &file) {
+            Ok(()) => return Ok(()),
+            Err(err) => errors.push(err),
+        }
+    }
+
+    Err(errors.join("; "))
 }
 
+#[cfg(test)]
 fn save_selected_model_at_with_env(
     path: Option<&std::path::Path>,
     model: &str,
@@ -411,14 +551,89 @@ fn save_selected_model_at_with_env(
 
 /// Forgets the stored key, model, and context length (everything else in the file stays).
 pub fn clear_login() -> Result<(), String> {
-    let Some(path) = config_path() else {
-        return Ok(());
-    };
-    clear_login_at(&path)
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    clear_login_in(&candidates, explicit_override)
 }
 
-fn clear_login_at(path: &std::path::Path) -> Result<(), String> {
-    let _guard = lock_file();
+fn clear_login_in(candidates: &[PathBuf], explicit_override: bool) -> Result<(), String> {
+    if explicit_override {
+        if let Some(dir) = candidates.first() {
+            return clear_login_at_unlocked(&dir.join(PROVIDER_FILENAME));
+        }
+        return Ok(());
+    }
+
+    let Some(primary) = candidates.first() else {
+        return Ok(());
+    };
+    let primary_path = primary.join(PROVIDER_FILENAME);
+    let primary_file = if primary_path.exists() {
+        read_file_at(&primary_path)
+    } else {
+        None
+    };
+    let primary_had_active_key = primary_file
+        .as_ref()
+        .and_then(|file| file.api_key.as_deref())
+        .is_some_and(|key| !key.trim().is_empty());
+
+    let mut errors = Vec::new();
+    let mut primary_clear_failed = false;
+    let mut fallback_cleared = false;
+
+    for (idx, dir) in candidates.iter().enumerate() {
+        let path = dir.join(PROVIDER_FILENAME);
+        if !path.exists() {
+            continue;
+        }
+        match clear_login_at_unlocked(&path) {
+            Ok(()) => {
+                if idx > 0 {
+                    fallback_cleared = true;
+                }
+            }
+            Err(err) => {
+                if idx == 0 {
+                    primary_clear_failed = true;
+                }
+                errors.push(err);
+            }
+        }
+    }
+
+    if primary_had_active_key && primary_clear_failed && !fallback_cleared {
+        let mut marker = primary_file.unwrap_or_default();
+        marker.api_key = None;
+        marker.model = None;
+        marker.context_length = None;
+        for dir in candidates.iter().skip(1) {
+            let path = dir.join(PROVIDER_FILENAME);
+            match write_private(&path, &marker) {
+                Ok(()) => {
+                    break;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        return Ok(());
+    }
+
+    let active_key_remains = select_active_read_path_in(candidates, false)
+        .and_then(|(_, file)| file.api_key)
+        .is_some_and(|key| !key.trim().is_empty());
+
+    if active_key_remains {
+        Err(errors.join("; "))
+    } else {
+        Ok(())
+    }
+}
+
+fn clear_login_at_unlocked(path: &std::path::Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
@@ -429,6 +644,129 @@ fn clear_login_at(path: &std::path::Path) -> Result<(), String> {
     write_private(path, &file)
 }
 
+#[cfg(test)]
+fn clear_login_at(path: &std::path::Path) -> Result<(), String> {
+    let _guard = lock_file();
+    clear_login_at_unlocked(path)
+}
+
+/// Returns an alternate `CODEX_HOME` directory for the spawned `codex app-server`
+/// when the default `~/.codex` home is not writable or a fallback `CODEX_HOME`
+/// already holds `desktop-provider.json`. Returns `None` when `CODEX_HOME` is
+/// explicitly set or the default `~/.codex` should be used as-is.
+pub fn resolve_engine_codex_home() -> Option<PathBuf> {
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    resolve_engine_codex_home_in(&candidates, explicit_override)
+}
+
+fn resolve_engine_codex_home_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
+) -> Option<PathBuf> {
+    if explicit_override || candidates.is_empty() {
+        return None;
+    }
+
+    if read_file_at(&candidates[0].join(PROVIDER_FILENAME)).is_some()
+        && is_existing_dir_writable(&candidates[0])
+    {
+        return None;
+    }
+
+    let mut has_fallback_file = false;
+    let mut active_fallback = None;
+    for dir in candidates.iter().skip(1) {
+        if read_file_at(&dir.join(PROVIDER_FILENAME)).is_some() {
+            has_fallback_file = true;
+            if active_fallback.is_none() && ensure_dir_writable(dir).is_ok() {
+                active_fallback = Some(dir.clone());
+            }
+        }
+    }
+
+    if !has_fallback_file && ensure_dir_writable(&candidates[0]).is_ok() {
+        return None;
+    }
+
+    if active_fallback.is_some() {
+        return active_fallback;
+    }
+
+    candidates
+        .iter()
+        .skip(1)
+        .find(|dir| ensure_dir_writable(dir).is_ok())
+        .cloned()
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_temp(parent: &Path, prefix: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{prefix}.{pid}.{seq}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(handle) => return Ok((tmp, handle)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("cannot write {}: {err}", tmp.display())),
+        }
+    }
+    Err(format!(
+        "cannot write unique temporary file in {}",
+        parent.display()
+    ))
+}
+
+fn probe_dir_writable(dir: &Path) -> Result<(), String> {
+    let (tmp, handle) = create_unique_temp(dir, "codex-probe")?;
+    drop(handle);
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}
+
+fn is_existing_dir_writable(dir: &Path) -> bool {
+    dir.is_dir() && probe_dir_writable(dir).is_ok()
+}
+
+fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    probe_dir_writable(dir)
+}
+
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut backoffs = [15_u64, 30, 60].into_iter();
+        loop {
+            match std::fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if let Some(delay_ms) = backoffs.next() {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, path)
+    }
+}
+
 /// Atomically writes the file with owner-only permissions (0600 on unix; on
 /// Windows the user profile's ACL applies). The key is **not encrypted**.
 fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), String> {
@@ -437,31 +775,30 @@ fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), Stri
     std::fs::create_dir_all(parent)
         .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     let text = serde_json::to_string_pretty(file).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut handle = options
-        .open(&tmp)
-        .map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        // A pre-existing temp file keeps its old mode; force 0600 regardless.
-        use std::os::unix::fs::PermissionsExt;
-        handle
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|err| err.to_string())?;
-    }
-    handle
+    let (tmp, mut handle) = create_unique_temp(parent, "desktop-provider")?;
+    if let Err(err) = handle
         .write_all(text.as_bytes())
         .and_then(|_| handle.sync_all())
-        .map_err(|err| format!("cannot write {}: {err}", tmp.display()))?;
+    {
+        drop(handle);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", tmp.display()));
+    }
     drop(handle);
-    std::fs::rename(&tmp, path).map_err(|err| format!("cannot replace {}: {err}", path.display()))
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    if let Err(err) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 fn trim_non_empty(value: String) -> Option<String> {
@@ -511,14 +848,78 @@ fn lock_file() -> std::sync::MutexGuard<'static, ()> {
     FILE_LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn read_file() -> Option<ProviderFile> {
+fn read_active_entry() -> Option<(PathBuf, ProviderFile)> {
     let _guard = lock_file();
-    let path = config_path()?;
-    read_file_at(&path)
+    let (candidates, explicit_override) = candidate_codex_homes();
+    select_active_read_path_in(&candidates, explicit_override)
+}
+
+fn select_active_read_path_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
+) -> Option<(PathBuf, ProviderFile)> {
+    if explicit_override {
+        let dir = candidates.first()?;
+        let path = dir.join(PROVIDER_FILENAME);
+        return read_file_at(&path).map(|file| (path, file));
+    }
+
+    let primary = candidates.first()?;
+    let primary_path = primary.join(PROVIDER_FILENAME);
+    let primary_file = read_file_at(&primary_path);
+    if let Some(file) = primary_file {
+        if is_existing_dir_writable(primary) {
+            return Some((primary_path, file));
+        }
+        for dir in candidates.iter().skip(1) {
+            let path = dir.join(PROVIDER_FILENAME);
+            if let Some(fallback_file) = read_file_at(&path) {
+                return Some((path, fallback_file));
+            }
+        }
+        return Some((primary_path, file));
+    }
+
+    for dir in candidates.iter().skip(1) {
+        let path = dir.join(PROVIDER_FILENAME);
+        if let Some(fallback_file) = read_file_at(&path) {
+            return Some((path, fallback_file));
+        }
+    }
+
+    None
+}
+
+fn read_file() -> Option<ProviderFile> {
+    read_active_entry().map(|(_, file)| file)
+}
+
+fn read_to_string_resilient(path: &std::path::Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        let mut backoffs = [10_u64, 20, 40].into_iter();
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(text) => return Ok(text),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if let Some(delay_ms) = backoffs.next() {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string(path)
+    }
 }
 
 fn read_file_at(path: &std::path::Path) -> Option<ProviderFile> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_to_string_resilient(path).ok()?;
     match serde_json::from_str::<ProviderFile>(&text) {
         Ok(file) => Some(file),
         Err(err) => {
@@ -528,21 +929,131 @@ fn read_file_at(path: &std::path::Path) -> Option<ProviderFile> {
     }
 }
 
-/// `<CODEX_HOME>/desktop-provider.json`, next to the engine's own `config.toml`.
-fn config_path() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("CODEX_HOME") {
-        if !home.trim().is_empty() {
-            return Some(PathBuf::from(home).join("desktop-provider.json"));
+#[derive(Clone, Copy)]
+enum HostOs {
+    Windows,
+    Macos,
+    Unix,
+}
+
+impl HostOs {
+    const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Unix
         }
     }
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    Some(
-        PathBuf::from(home)
-            .join(".codex")
-            .join("desktop-provider.json"),
-    )
+}
+
+fn env_val<F>(get_env: &mut F, name: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get_env(name).and_then(trim_non_empty)
+}
+
+fn push_unique(candidates: &mut Vec<PathBuf>, path: PathBuf, case_insensitive: bool) {
+    let already = if case_insensitive {
+        let needle = path.to_string_lossy().to_ascii_lowercase();
+        candidates
+            .iter()
+            .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == needle)
+    } else {
+        candidates.iter().any(|existing| existing == &path)
+    };
+    if !already {
+        candidates.push(path);
+    }
+}
+
+fn candidate_codex_homes_for_os<F>(os: HostOs, mut get_env: F) -> (Vec<PathBuf>, bool)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(codex_home) = env_val(&mut get_env, "CODEX_HOME") {
+        return (vec![PathBuf::from(codex_home)], true);
+    }
+
+    let case_insensitive = matches!(os, HostOs::Windows);
+    let mut candidates = Vec::new();
+    let home = env_val(&mut get_env, "USERPROFILE").or_else(|| env_val(&mut get_env, "HOME"));
+
+    // 1. Primary: `<home>/.codex`.
+    if let Some(home) = home.as_deref() {
+        push_unique(
+            &mut candidates,
+            PathBuf::from(home).join(".codex"),
+            case_insensitive,
+        );
+    }
+
+    // 2. OS App Config fallback.
+    let app_config_base = match os {
+        HostOs::Windows => env_val(&mut get_env, "APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.as_deref()
+                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+            }),
+        HostOs::Macos => home.as_deref().map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        }),
+        HostOs::Unix => env_val(&mut get_env, "XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.as_deref()
+                    .map(|home| PathBuf::from(home).join(".config"))
+            }),
+    };
+    if let Some(base) = app_config_base {
+        push_unique(
+            &mut candidates,
+            base.join(APP_IDENTIFIER).join(FALLBACK_HOME_DIRNAME),
+            case_insensitive,
+        );
+    }
+
+    // 3. OS Local AppData fallback.
+    let local_data_base = match os {
+        HostOs::Windows => env_val(&mut get_env, "LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.as_deref()
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            }),
+        HostOs::Macos => None,
+        HostOs::Unix => env_val(&mut get_env, "XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.as_deref()
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            }),
+    };
+    if let Some(base) = local_data_base {
+        push_unique(
+            &mut candidates,
+            base.join(APP_IDENTIFIER).join(FALLBACK_HOME_DIRNAME),
+            case_insensitive,
+        );
+    }
+
+    (candidates, false)
+}
+
+fn candidate_codex_homes_with<F>(get_env: F) -> (Vec<PathBuf>, bool)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    candidate_codex_homes_for_os(HostOs::current(), get_env)
+}
+
+fn candidate_codex_homes() -> (Vec<PathBuf>, bool) {
+    candidate_codex_homes_with(|name| std::env::var(name).ok())
 }
 
 fn is_valid_http_base_url(url: &str) -> bool {
@@ -1332,5 +1843,522 @@ mod tests {
             Some("https://router.example/v1")
         );
         assert!(!envs.contains_key("CODEX_PROVIDER_API_KEY_ENV"));
+    }
+
+    #[test]
+    fn resolves_candidate_codex_homes_with_priority_and_deduplication() {
+        fn env_from<'a>(pairs: &[(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<String> + 'a {
+            let map: std::collections::HashMap<&'a str, &'a str> = pairs.iter().copied().collect();
+            move |name: &str| map.get(name).map(|value| (*value).to_string())
+        }
+
+        // Explicit CODEX_HOME wins over everything and marks explicit_override = true.
+        let (explicit, is_explicit) = candidate_codex_homes_with(env_from(&[
+            ("CODEX_HOME", "  /custom/codex-home  "),
+            ("USERPROFILE", "/users/alice"),
+            ("HOME", "/home/alice"),
+            ("APPDATA", "/appdata"),
+        ]));
+        assert!(is_explicit);
+        assert_eq!(explicit, vec![PathBuf::from("/custom/codex-home")]);
+
+        // Whitespace-only CODEX_HOME is ignored across platforms.
+        let (blank_override, is_explicit) = candidate_codex_homes_for_os(
+            HostOs::Unix,
+            env_from(&[
+                ("CODEX_HOME", "   \t "),
+                ("HOME", "/home/alice"),
+                ("XDG_CONFIG_HOME", "/home/alice/.xdg-cfg"),
+                ("XDG_DATA_HOME", "/home/alice/.xdg-data"),
+            ]),
+        );
+        assert!(!is_explicit);
+        assert_eq!(
+            blank_override,
+            vec![
+                PathBuf::from("/home/alice").join(".codex"),
+                PathBuf::from("/home/alice/.xdg-cfg")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+                PathBuf::from("/home/alice/.xdg-data")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        let (blank_win, is_explicit) = candidate_codex_homes_with(env_from(&[
+            ("CODEX_HOME", "   \t "),
+            ("USERPROFILE", "/home/alice"),
+        ]));
+        assert!(!is_explicit);
+        assert_eq!(
+            blank_win.first(),
+            Some(&PathBuf::from("/home/alice").join(".codex"))
+        );
+
+        // Windows explicit env vars (USERPROFILE + APPDATA + LOCALAPPDATA).
+        let (win_env, is_explicit) = candidate_codex_homes_for_os(
+            HostOs::Windows,
+            env_from(&[
+                ("USERPROFILE", r"C:\Users\Alice"),
+                ("APPDATA", r"C:\Users\Alice\AppData\Roaming"),
+                ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
+            ]),
+        );
+        assert!(!is_explicit);
+        assert_eq!(
+            win_env,
+            vec![
+                PathBuf::from(r"C:\Users\Alice").join(".codex"),
+                PathBuf::from(r"C:\Users\Alice\AppData\Roaming")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+                PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        // Windows defaults when APPDATA/LOCALAPPDATA are unset.
+        let (win_default, is_explicit) = candidate_codex_homes_for_os(
+            HostOs::Windows,
+            env_from(&[("USERPROFILE", r"C:\Users\Alice")]),
+        );
+        assert!(!is_explicit);
+        assert_eq!(
+            win_default,
+            vec![
+                PathBuf::from(r"C:\Users\Alice").join(".codex"),
+                PathBuf::from(r"C:\Users\Alice")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+                PathBuf::from(r"C:\Users\Alice")
+                    .join("AppData")
+                    .join("Local")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        // Unix defaults when XDG_* are unset.
+        let (unix_default, is_explicit) =
+            candidate_codex_homes_for_os(HostOs::Unix, env_from(&[("HOME", "/home/alice")]));
+        assert!(!is_explicit);
+        assert_eq!(
+            unix_default,
+            vec![
+                PathBuf::from("/home/alice").join(".codex"),
+                PathBuf::from("/home/alice")
+                    .join(".config")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+                PathBuf::from("/home/alice")
+                    .join(".local")
+                    .join("share")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        // macOS defaults (no .local/share fallback).
+        let (macos_default, is_explicit) =
+            candidate_codex_homes_for_os(HostOs::Macos, env_from(&[("HOME", "/Users/alice")]));
+        assert!(!is_explicit);
+        assert_eq!(
+            macos_default,
+            vec![
+                PathBuf::from("/Users/alice").join(".codex"),
+                PathBuf::from("/Users/alice")
+                    .join("Library")
+                    .join("Application Support")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        // Deduplication when XDG_CONFIG_HOME == XDG_DATA_HOME, and Windows case-insensitive dedup.
+        let (unix_dedup, _) = candidate_codex_homes_for_os(
+            HostOs::Unix,
+            env_from(&[
+                ("HOME", "/home/alice"),
+                ("XDG_CONFIG_HOME", "/shared/app-data"),
+                ("XDG_DATA_HOME", "/shared/app-data"),
+            ]),
+        );
+        assert_eq!(
+            unix_dedup,
+            vec![
+                PathBuf::from("/home/alice").join(".codex"),
+                PathBuf::from("/shared/app-data")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        let (win_dedup, _) = candidate_codex_homes_for_os(
+            HostOs::Windows,
+            env_from(&[
+                ("USERPROFILE", r"C:\Users\Alice"),
+                ("APPDATA", r"C:\Users\Alice\SharedData"),
+                ("LOCALAPPDATA", r"c:\users\alice\shareddata"),
+            ]),
+        );
+        assert_eq!(
+            win_dedup,
+            vec![
+                PathBuf::from(r"C:\Users\Alice").join(".codex"),
+                PathBuf::from(r"C:\Users\Alice\SharedData")
+                    .join(APP_IDENTIFIER)
+                    .join(FALLBACK_HOME_DIRNAME),
+            ]
+        );
+
+        let (empty, is_explicit) = candidate_codex_homes_with(env_from(&[]));
+        assert!(!is_explicit);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_writable_candidate_when_primary_is_blocked() {
+        let root = std::env::temp_dir().join(format!(
+            "codex-provider-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A regular file at `primary` blocks create_dir_all/file creation cross-platform.
+        let primary = root.join("primary-blocked");
+        std::fs::write(&primary, "blocked").unwrap();
+        let fallback1 = root.join("fallback-1");
+        let fallback2 = root.join("fallback-2");
+        let candidates = vec![primary.clone(), fallback1.clone(), fallback2.clone()];
+
+        assert_eq!(select_active_read_path_in(&candidates, false), None);
+        assert_eq!(
+            resolve_engine_codex_home_in(&candidates, false),
+            Some(fallback1.clone())
+        );
+
+        let written = save_login_in(
+            &candidates,
+            false,
+            "https://router.example/v1",
+            "sk-fallback-secret",
+            "auto",
+            Some(128_000),
+        )
+        .unwrap();
+        assert_eq!(written, fallback1.join(PROVIDER_FILENAME));
+
+        let (active_path, active_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(active_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(active_file.api_key.as_deref(), Some("sk-fallback-secret"));
+        assert_eq!(active_file.model.as_deref(), Some("auto"));
+        assert_eq!(active_file.context_length, Some(128_000));
+
+        save_selected_model_in(&candidates, false, "gpt-5", Some(200_000), false).unwrap();
+        let (updated_path, updated_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(updated_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(updated_file.model.as_deref(), Some("gpt-5"));
+        assert_eq!(updated_file.context_length, Some(200_000));
+        assert_eq!(updated_file.api_key.as_deref(), Some("sk-fallback-secret"));
+
+        assert_eq!(
+            resolve_engine_codex_home_in(&candidates, false),
+            Some(fallback1.clone())
+        );
+
+        clear_login_in(&candidates, false).unwrap();
+        let (cleared_path, cleared_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(cleared_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(cleared_file.api_key, None);
+        assert_eq!(cleared_file.model, None);
+        assert_eq!(cleared_file.context_length, None);
+        assert_eq!(
+            cleared_file.base_url.as_deref(),
+            Some("https://router.example/v1")
+        );
+
+        // When primary becomes writable again, login writes to primary and cleans stale fallback.
+        let primary_writable = root.join("primary-writable");
+        let writable_candidates = vec![primary_writable.clone(), fallback1.clone(), fallback2];
+        let rewritten = save_login_in(
+            &writable_candidates,
+            false,
+            "https://router.example/v1",
+            "sk-primary-restored",
+            "auto",
+            Some(64_000),
+        )
+        .unwrap();
+        assert_eq!(rewritten, primary_writable.join(PROVIDER_FILENAME));
+        assert!(!fallback1.join(PROVIDER_FILENAME).exists());
+        assert_eq!(
+            resolve_engine_codex_home_in(&writable_candidates, false),
+            None
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handles_readonly_unix_primary_with_preexisting_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "codex-provider-unix-ro-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let primary = root.join("primary");
+        let fallback1 = root.join("fallback-1");
+        let fallback2 = root.join("fallback-2");
+        std::fs::create_dir_all(&primary).unwrap();
+
+        let primary_file = primary.join(PROVIDER_FILENAME);
+        save_login_at(
+            &primary_file,
+            "https://router.example/v1",
+            "sk-preseeded-key",
+            "auto",
+            Some(64_000),
+        )
+        .unwrap();
+
+        let mut ro_perms = std::fs::metadata(&primary).unwrap().permissions();
+        ro_perms.set_mode(0o555);
+        std::fs::set_permissions(&primary, ro_perms).unwrap();
+
+        // Root ignores 0555 directory permissions; guard so tests never fail spuriously as root.
+        if probe_dir_writable(&primary).is_ok() {
+            let mut rw_perms = std::fs::metadata(&primary).unwrap().permissions();
+            rw_perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&primary, rw_perms);
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let candidates = vec![primary.clone(), fallback1.clone(), fallback2.clone()];
+
+        // Step 3: pre-seeded read-only primary is readable when no fallback file exists yet.
+        let (initial_path, initial_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(initial_path, primary_file);
+        assert_eq!(initial_file.api_key.as_deref(), Some("sk-preseeded-key"));
+
+        // Model persistence spills over into fallback1 when primary is read-only.
+        save_selected_model_in(&candidates, false, "claude-sonnet-4", Some(200_000), false)
+            .unwrap();
+        let (spilled_path, spilled_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(spilled_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(spilled_file.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(spilled_file.context_length, Some(200_000));
+        assert_eq!(spilled_file.api_key.as_deref(), Some("sk-preseeded-key"));
+
+        // Removing fallback1 and clearing login writes a logged-out marker to fallback1 so
+        // the read-only primary key is no longer active.
+        std::fs::remove_file(fallback1.join(PROVIDER_FILENAME)).unwrap();
+        clear_login_in(&candidates, false).unwrap();
+        let (logged_out_path, logged_out_file) =
+            select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(logged_out_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(logged_out_file.api_key, None);
+        assert_eq!(logged_out_file.model, None);
+        assert_eq!(logged_out_file.context_length, None);
+        assert_eq!(
+            logged_out_file.base_url.as_deref(),
+            Some("https://router.example/v1")
+        );
+        assert_eq!(
+            resolve_engine_codex_home_in(&candidates, false),
+            Some(fallback1.clone())
+        );
+
+        // Fresh login when primary is read-only writes to fallback1 and resolves engine home there.
+        std::fs::remove_file(fallback1.join(PROVIDER_FILENAME)).unwrap();
+        let saved_path = save_login_in(
+            &candidates,
+            false,
+            "https://router.example/v1",
+            "sk-new-fallback",
+            "gpt-5",
+            Some(128_000),
+        )
+        .unwrap();
+        assert_eq!(saved_path, fallback1.join(PROVIDER_FILENAME));
+        let (read_path, read_file) = select_active_read_path_in(&candidates, false).unwrap();
+        assert_eq!(read_path, fallback1.join(PROVIDER_FILENAME));
+        assert_eq!(read_file.api_key.as_deref(), Some("sk-new-fallback"));
+        assert_eq!(
+            resolve_engine_codex_home_in(&candidates, false),
+            Some(fallback1.clone())
+        );
+
+        // If every candidate is unwritable while primary still holds an active key, clear_login_in
+        // fails honestly instead of falsely reporting logout.
+        std::fs::remove_file(fallback1.join(PROVIDER_FILENAME)).unwrap();
+        let mut ro_fb1 = std::fs::metadata(&fallback1).unwrap().permissions();
+        ro_fb1.set_mode(0o555);
+        std::fs::set_permissions(&fallback1, ro_fb1).unwrap();
+        std::fs::write(&fallback2, "blocked").unwrap();
+        assert!(clear_login_in(&candidates, false).is_err());
+
+        for dir in [&primary, &fallback1] {
+            if let Ok(meta) = std::fs::metadata(dir) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(dir, perms);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn explicit_codex_home_never_silently_falls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "codex-provider-explicit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let blocked_explicit = root.join("explicit-blocked");
+        std::fs::write(&blocked_explicit, "not a directory").unwrap();
+        let fallback = root.join("fallback-writable");
+        let candidates = vec![blocked_explicit, fallback.clone()];
+
+        assert!(save_login_in(
+            &candidates,
+            true,
+            "https://router.example/v1",
+            "sk-explicit",
+            "auto",
+            Some(128_000),
+        )
+        .is_err());
+        assert!(!fallback.join(PROVIDER_FILENAME).exists());
+        assert_eq!(resolve_engine_codex_home_in(&candidates, true), None);
+
+        // Even if a fallback directory holds a provider file, explicit CODEX_HOME ignores it.
+        save_login_at(
+            &fallback.join(PROVIDER_FILENAME),
+            "https://router.example/v1",
+            "sk-fallback-only",
+            "auto",
+            None,
+        )
+        .unwrap();
+        assert_eq!(select_active_read_path_in(&candidates, true), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let explicit_ro = root.join("explicit-ro");
+            std::fs::create_dir_all(&explicit_ro).unwrap();
+            save_login_at(
+                &explicit_ro.join(PROVIDER_FILENAME),
+                "https://router.example/v1",
+                "sk-explicit-ro",
+                "auto",
+                Some(64_000),
+            )
+            .unwrap();
+            let mut ro_perms = std::fs::metadata(&explicit_ro).unwrap().permissions();
+            ro_perms.set_mode(0o555);
+            std::fs::set_permissions(&explicit_ro, ro_perms).unwrap();
+
+            if probe_dir_writable(&explicit_ro).is_err() {
+                let ro_candidates = vec![explicit_ro.clone(), fallback.clone()];
+                assert!(save_selected_model_in(
+                    &ro_candidates,
+                    true,
+                    "gpt-5",
+                    Some(200_000),
+                    false
+                )
+                .is_err());
+                assert!(clear_login_in(&ro_candidates, true).is_err());
+                assert_eq!(
+                    read_file_at(&fallback.join(PROVIDER_FILENAME))
+                        .unwrap()
+                        .api_key
+                        .as_deref(),
+                    Some("sk-fallback-only")
+                );
+            }
+
+            let mut rw_perms = std::fs::metadata(&explicit_ro).unwrap().permissions();
+            rw_perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&explicit_ro, rw_perms);
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn write_private_replaces_readonly_target_and_leaves_no_unique_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-readonly-target-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join(PROVIDER_FILENAME);
+        std::fs::write(&target, "{}").unwrap();
+        let mut target_perms = std::fs::metadata(&target).unwrap().permissions();
+        target_perms.set_readonly(true);
+        std::fs::set_permissions(&target, target_perms).unwrap();
+
+        let stale_tmp = dir.join("desktop-provider.json.tmp");
+        std::fs::write(&stale_tmp, "stale").unwrap();
+        let mut stale_perms = std::fs::metadata(&stale_tmp).unwrap().permissions();
+        stale_perms.set_readonly(true);
+        std::fs::set_permissions(&stale_tmp, stale_perms).unwrap();
+
+        let file = ProviderFile {
+            provider: Some("router".to_string()),
+            name: Some("Mesosfer Router".to_string()),
+            base_url: Some("https://router.example/v1".to_string()),
+            model: Some("gpt-5".to_string()),
+            context_length: Some(200_000),
+            env_key: None,
+            api_key: Some("sk-replaced".to_string()),
+        };
+        write_private(&target, &file).unwrap();
+
+        let parsed = read_file_at(&target).unwrap();
+        assert_eq!(parsed.api_key.as_deref(), Some("sk-replaced"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5"));
+        assert_eq!(parsed.context_length, Some(200_000));
+        assert_eq!(std::fs::read_to_string(&stale_tmp).unwrap(), "stale");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !(name.starts_with(".desktop-provider.") && name.ends_with(".tmp")),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rw = std::fs::metadata(&stale_tmp).unwrap().permissions();
+            rw.set_readonly(false);
+            let _ = std::fs::set_permissions(&stale_tmp, rw);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

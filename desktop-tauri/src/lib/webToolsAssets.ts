@@ -108,12 +108,82 @@ def _validate_target_url(raw: str) -> str:
 
 def _load_provider_json() -> dict[str, Any]:
     candidates: list[Path] = []
+
+    def _add_candidate(cand: Path) -> None:
+        if cand not in candidates:
+            candidates.append(cand)
+
     codex_home = (os.environ.get("CODEX_HOME") or "").strip()
     if codex_home:
-        candidates.append(Path(codex_home) / "desktop-provider.json")
-    default_home = Path.home() / ".codex" / "desktop-provider.json"
-    if default_home not in candidates:
-        candidates.append(default_home)
+        _add_candidate(Path(codex_home) / "desktop-provider.json")
+
+    try:
+        resolved_self = Path(__file__).resolve()
+        if len(resolved_self.parents) > 2:
+            _add_candidate(resolved_self.parents[2] / "desktop-provider.json")
+    except OSError:
+        pass
+
+    try:
+        home_dir = Path.home()
+    except Exception:
+        home_dir = None
+
+    if home_dir is not None:
+        _add_candidate(home_dir / ".codex" / "desktop-provider.json")
+
+    appdata = (os.environ.get("APPDATA") or "").strip()
+    if appdata:
+        _add_candidate(
+            Path(appdata) / "com.codex.desktop" / "codex-home" / "desktop-provider.json"
+        )
+
+    localappdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if localappdata:
+        _add_candidate(
+            Path(localappdata)
+            / "com.codex.desktop"
+            / "codex-home"
+            / "desktop-provider.json"
+        )
+
+    if sys.platform == "darwin":
+        if home_dir is not None:
+            _add_candidate(
+                home_dir
+                / "Library"
+                / "Application Support"
+                / "com.codex.desktop"
+                / "codex-home"
+                / "desktop-provider.json"
+            )
+    elif os.name != "nt":
+        xdg_config = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+        config_base = (
+            Path(xdg_config)
+            if xdg_config
+            else (home_dir / ".config" if home_dir is not None else None)
+        )
+        if config_base is not None:
+            _add_candidate(
+                config_base
+                / "com.codex.desktop"
+                / "codex-home"
+                / "desktop-provider.json"
+            )
+        xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+        data_base = (
+            Path(xdg_data)
+            if xdg_data
+            else (home_dir / ".local" / "share" if home_dir is not None else None)
+        )
+        if data_base is not None:
+            _add_candidate(
+                data_base
+                / "com.codex.desktop"
+                / "codex-home"
+                / "desktop-provider.json"
+            )
 
     for path in candidates:
         try:

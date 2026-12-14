@@ -152,10 +152,14 @@ URL and `Authorization` header are fed to `curl -K -` on stdin (`~/.curlrc` is i
 Only `https://` base URLs are accepted (plain `http://` only for `localhost`/`127.0.0.1`/`[::1]`).
 
 **Where the key lives:** `<CODEX_HOME>/desktop-provider.json` (`apiKey`), **in plaintext**, written
-atomically with mode `0600` on unix (on Windows the profile's ACL applies). It is not encrypted and
-not in the OS keychain; the gate and Settings > Account say so. A key from the environment is never
-written to disk and cannot be cleared by *Log out*. Once signed in, the model picker lists what the
-router reports and the thread uses the first model by default.
+atomically with mode `0600` on unix (on Windows the profile's ACL applies). When `CODEX_HOME` is
+not explicitly set and `~/.codex` is not writable (e.g., restricted Windows ACLs or Controlled
+Folder Access), Codex Desktop automatically falls back to the OS user app-data folder
+(`%APPDATA%\com.codex.desktop\codex-home` on Windows) for both `desktop-provider.json` and
+`codex app-server`'s `CODEX_HOME`. It is not encrypted and not in the OS keychain; the gate and
+Settings > Account say so. A key from the environment is never written to disk and cannot be
+cleared by *Log out*. Once signed in, the model picker lists what the router reports and the
+thread uses the first model by default.
 
 Rust is **not compiled in the verification VM** (no WebKitGTK). `src-tauri/src/router.rs` has a
 dependency-free half that is unit-tested with
