@@ -1,6 +1,6 @@
 [package]
 name = "codex-desktop"
-version = "0.1.1"
+version = "0.2.0"
 description = "Codex Desktop — native shell around the Codex app-server"
 edition = "2021"
 

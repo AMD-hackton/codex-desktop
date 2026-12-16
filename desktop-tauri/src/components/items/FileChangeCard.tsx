@@ -1,4 +1,5 @@
-import type { ReactElement } from "react";
+import { useMemo, type ReactElement } from "react";
+import { parseUnifiedDiff, type DiffLineKind } from "../../lib/preview/diffParser";
 import type { FileUpdateChange } from "../../lib/protocol/v2/FileUpdateChange";
 import type { PatchApplyStatus } from "../../lib/protocol/v2/PatchApplyStatus";
 import type { PatchChangeKind } from "../../lib/protocol/v2/PatchChangeKind";
@@ -58,6 +59,7 @@ function collect(changes: ReadonlyArray<FileUpdateChange>): Map<string, Entry> {
     const existing = byPath.get(change.path);
     const diff = typeof change.diff === "string" ? change.diff : "";
     if (existing) {
+      existing.kind = change.kind;
       if (diff) existing.diffs.push(diff);
       continue;
     }
@@ -97,6 +99,25 @@ function countLabel(count: number): string {
   return `${count} ${count === 1 ? "file" : "files"}`;
 }
 
+function diffSign(kind: DiffLineKind): string {
+  switch (kind) {
+    case "add":
+      return "+";
+    case "del":
+      return "-";
+    case "meta":
+      return "\\";
+    default:
+      return " ";
+  }
+}
+
+function openInEditor(path: string): void {
+  window.dispatchEvent(
+    new CustomEvent("codex:open-file", { detail: { path, edit: true } }),
+  );
+}
+
 function DiffDetail({
   path,
   diffs,
@@ -104,19 +125,117 @@ function DiffDetail({
   path: string;
   diffs: ReadonlyArray<string>;
 }): ReactElement {
+  const parsedEntries = useMemo(
+    () => diffs.map((raw) => ({ raw, parsed: parseUnifiedDiff(raw, path) })),
+    [diffs, path],
+  );
+
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  let hasStructured = false;
+
+  for (const entry of parsedEntries) {
+    totalAdditions += entry.parsed.totalAdditions;
+    totalDeletions += entry.parsed.totalDeletions;
+    if (entry.parsed.files.some((file) => file.hunks.some((hunk) => hunk.lines.length > 0))) {
+      hasStructured = true;
+    }
+  }
+
   return (
     <details className="file-change__diff">
-      <summary>diff · {path}</summary>
-      {diffs.map((diff, index) => (
-        <pre
-          // Diffs are immutable strings from the protocol; index is stable.
-          key={index}
-          className="file-change__pre"
-        >
-          {diff}
-        </pre>
-      ))}
+      <summary className="file-change__summary">
+        <span className="file-change__summary-label">diff · {path}</span>
+        {hasStructured ? (
+          <span className="file-change__stats">
+            <span className="file-change__stat file-change__stat--add">+{totalAdditions}</span>
+            <span className="file-change__stat file-change__stat--del">-{totalDeletions}</span>
+          </span>
+        ) : null}
+      </summary>
+      {parsedEntries.map(({ raw, parsed }, index) => {
+        const structuredFiles = parsed.files.filter((file) =>
+          file.hunks.some((hunk) => hunk.lines.length > 0),
+        );
+        if (structuredFiles.length === 0) {
+          return (
+            <pre
+              // Diffs are immutable strings from the protocol; index is stable.
+              key={index}
+              className="file-change__pre"
+            >
+              {raw}
+            </pre>
+          );
+        }
+
+        return (
+          <div key={index} className="file-change__diff-wrap">
+            <table className="file-change__diff-table">
+              <tbody>
+                {structuredFiles.map((file) =>
+                  file.hunks.map((hunk, hunkIdx) => (
+                    <FragmentBlock
+                      key={`${file.key}:${hunkIdx}`}
+                      header={hunk.header}
+                      lines={hunk.lines}
+                    />
+                  )),
+                )}
+              </tbody>
+            </table>
+            {parsed.truncated ? (
+              <div className="file-change__diff-note">
+                Diff preview truncated at 25,000 lines.
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </details>
+  );
+}
+
+function FragmentBlock({
+  header,
+  lines,
+}: {
+  header: string;
+  lines: ReadonlyArray<{
+    kind: DiffLineKind;
+    content: string;
+    oldLine: number | null;
+    newLine: number | null;
+  }>;
+}): ReactElement {
+  return (
+    <>
+      {header ? (
+        <tr className="file-change__diff-hunk">
+          <td className="file-change__diff-gutter" colSpan={2} aria-hidden="true">
+            …
+          </td>
+          <td className="file-change__diff-sign" aria-hidden="true" />
+          <td className="file-change__diff-code file-change__diff-hunk-header">{header}</td>
+        </tr>
+      ) : null}
+      {lines.map((line, lineIdx) => (
+        <tr key={lineIdx} className="file-change__diff-line" data-kind={line.kind}>
+          <td className="file-change__diff-gutter" aria-hidden="true">
+            {line.oldLine ?? ""}
+          </td>
+          <td className="file-change__diff-gutter" aria-hidden="true">
+            {line.newLine ?? ""}
+          </td>
+          <td className="file-change__diff-sign" aria-hidden="true">
+            {diffSign(line.kind)}
+          </td>
+          <td className="file-change__diff-code">
+            <span className="file-change__diff-text">{line.content}</span>
+          </td>
+        </tr>
+      ))}
+    </>
   );
 }
 
@@ -132,13 +251,29 @@ export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement
   const detail =
     paths.length === 0 ? undefined : (
       <div>
-        <div>
+        <div className="file-change__paths">
           {paths.map((path) => {
             const entry = byPath.get(path);
+            const isDeleted = entry?.kind?.type === "delete";
+            const movedTo =
+              entry?.kind?.type === "update" ? entry.kind.move_path?.trim() : "";
+            const openTargetPath = movedTo || path;
             return (
-              <div key={path} className="file-change__path" data-kind={kindFor(entry?.kind)}>
-                {symbolFor(entry?.kind)} {path}
-                {moveSuffix(entry?.kind)}
+              <div key={path} className="file-change__entry">
+                <span className="file-change__path" data-kind={kindFor(entry?.kind)}>
+                  {symbolFor(entry?.kind)} {path}
+                  {moveSuffix(entry?.kind)}
+                </span>
+                {!isDeleted ? (
+                  <button
+                    type="button"
+                    className="file-change__open-btn"
+                    aria-label={`Open ${openTargetPath} in editor`}
+                    onClick={() => openInEditor(openTargetPath)}
+                  >
+                    Open in editor
+                  </button>
+                ) : null}
               </div>
             );
           })}

@@ -3,6 +3,7 @@ import type { CommandExecutionApprovalDecision } from "../protocol/v2/CommandExe
 import type { CommandExecutionRequestApprovalResponse } from "../protocol/v2/CommandExecutionRequestApprovalResponse";
 import type { FileChangeApprovalDecision } from "../protocol/v2/FileChangeApprovalDecision";
 import type { FileChangeRequestApprovalResponse } from "../protocol/v2/FileChangeRequestApprovalResponse";
+import type { McpServerElicitationRequestResponse } from "../protocol/v2/McpServerElicitationRequestResponse";
 import type { PermissionsRequestApprovalResponse } from "../protocol/v2/PermissionsRequestApprovalResponse";
 import type { ToolRequestUserInputResponse } from "../protocol/v2/ToolRequestUserInputResponse";
 
@@ -56,6 +57,19 @@ export function respondPermissions(
 export function respondUserInput(
   id: RpcId,
   response: ToolRequestUserInputResponse,
+): Promise<void> {
+  return rpcRespond(id, response);
+}
+
+/**
+ * Replies to `mcpServer/elicitation/request`.
+ *
+ * Sends the `McpServerElicitationRequestResponse` object (`action`,
+ * `content`, and `_meta`).
+ */
+export function respondMcpElicitation(
+  id: RpcId,
+  response: McpServerElicitationRequestResponse,
 ): Promise<void> {
   return rpcRespond(id, response);
 }

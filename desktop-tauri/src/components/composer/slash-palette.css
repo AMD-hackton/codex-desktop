@@ -113,3 +113,180 @@
     grid-column: 1 / -1;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Inline @file / $skill mention palette.
+
+   Shares surface, border, radius, and shadow tokens with .slash-palette so
+   both composer autocomplete popovers look and behave as one cohesive control.
+   --------------------------------------------------------------------------- */
+
+.mention-palette {
+  container-type: inline-size;
+  width: min(var(--content-max), 100%);
+  margin: 0 auto 6px;
+  padding: 6px;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-ui);
+  color: var(--text);
+}
+
+.mention-palette-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+
+.mention-palette-hint {
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.mention-palette-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 312px;
+  overflow-y: auto;
+}
+
+.mention-palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mention-palette-item:hover {
+  background: var(--bg-hover);
+}
+
+.mention-palette-item.is-active {
+  background: var(--bg-selected);
+}
+
+.mention-palette-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.mention-palette-item--skill .mention-palette-icon {
+  color: var(--accent);
+}
+
+.mention-palette-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.mention-palette-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.mention-palette-description {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.mention-palette-empty {
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  cursor: default;
+  user-select: none;
+}
+
+.mention-palette-footer {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.mention-palette-footer-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mention-palette-footer-btn:hover,
+.mention-palette-footer-btn:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+@container (max-width: 340px) {
+  .mention-palette-hint {
+    display: none;
+  }
+
+  .mention-palette-item {
+    flex-wrap: wrap;
+    gap: 2px 8px;
+  }
+
+  .mention-palette-dir,
+  .mention-palette-description {
+    flex: 1 0 100%;
+    text-align: left;
+    padding-left: 22px;
+  }
+}

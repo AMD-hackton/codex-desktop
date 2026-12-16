@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -9,7 +11,16 @@ import {
 import { connect, resetConnection, type JsonRpcMessage } from "./lib/rpc";
 import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
 import { ensureWebToolsInstalled } from "./lib/webTools";
-import { batchWriteConfig } from "./lib/api/config";
+import { batchWriteConfig, readConfig, readConfigRequirements } from "./lib/api/config";
+import { listMcpServerStatus } from "./lib/api/plugins";
+import {
+  getAppearanceSnapshot,
+  getResolvedTheme,
+  stepFontScale,
+  subscribeAppearance,
+  syncAppearanceFromDesktopConfig,
+  updateAppearance,
+} from "./lib/appearance";
 import { formatTokens, validContextWindow } from "./lib/format/tokens";
 import {
   archiveThread,
@@ -27,6 +38,7 @@ import { startTurn, textInput } from "./lib/api/turns";
 import { listModels, reasoningEffortsFor } from "./lib/api/models";
 import { DEFAULT_PERMISSION_ID, listPermissionProfiles } from "./lib/api/permissions";
 import { openPath } from "./lib/api/files";
+import { resolveRepoFilePath, type GitDiffScope } from "./lib/api/git";
 import { pickFolder, workspaceProjects } from "./lib/api/workspaces";
 import { normalizePathForEquality } from "./lib/api/worktrees";
 import {
@@ -59,20 +71,16 @@ import { store } from "./store/appStore";
 import { sideChatRegistry } from "./store/sideChatStore";
 import type { EngineInfo, ThreadMeta, UiItem } from "./store/appStore";
 import { Transcript } from "./components/Transcript";
-import { Composer } from "./components/Composer";
+import { Composer, type ComposerDraftSignal } from "./components/Composer";
 import { ProjectBar } from "./components/composer/ProjectBar";
 import { CreateProjectDialog } from "./components/CreateProjectDialog";
 import { ApprovalStack } from "./components/ApprovalStack";
-import { SettingsDialog } from "./components/SettingsDialog";
-import { PluginsPage } from "./components/plugins/PluginsPage";
-import { TasksPage } from "./components/rail/TasksPage";
-import { HistoryPage } from "./components/rail/HistoryPage";
-import { WorktreesPage } from "./components/rail/WorktreesPage";
-import { AppsPage } from "./components/rail/AppsPage";
 import { ErrorBanner } from "./components/panels/ErrorBanner";
+import { GuardianReviewBanner } from "./components/panels/GuardianReviewBanner";
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
 import { PermissionPicker } from "./components/panels/PermissionPicker";
+import { CommandPalette, type CommandPaletteItem } from "./components/panels/CommandPalette";
 import { WindowBar } from "./components/chrome/WindowBar";
 import { IconRail, type RailSectionId } from "./components/chrome/IconRail";
 import type { RailMoreActions } from "./components/chrome/RailMoreMenu";
@@ -83,14 +91,82 @@ import { RightPanel } from "./components/panels/RightPanel";
 import { UsageLimitCard } from "./components/panels/UsageLimitCard";
 import { FilePreviewPane } from "./components/preview/FilePreviewPane";
 import { BrowserPreviewPane } from "./components/preview/BrowserPreviewPane";
-import { TerminalPane } from "./components/preview/TerminalPane";
-import { SideChatPane } from "./components/preview/SideChatPane";
+import { ReviewDialog } from "./components/panels/ReviewDialog";
+import { HooksDialog } from "./components/panels/HooksDialog";
+import { MemoriesDialog } from "./components/panels/MemoriesDialog";
 import type { PanelEntry } from "./components/panels/RightPanel";
 import type { SettingsTabKey } from "./components/panels/SettingsTabs";
+import type { CollaborationMode } from "./lib/protocol/CollaborationMode";
+import type { ModeKind } from "./lib/protocol/ModeKind";
+import type { ReasoningEffort } from "./lib/protocol/ReasoningEffort";
+import type { CollaborationModeMask } from "./lib/protocol/v2/CollaborationModeMask";
+import type { McpServerStatus } from "./lib/protocol/v2/McpServerStatus";
+import type { ReviewDelivery } from "./lib/protocol/v2/ReviewDelivery";
+import type { ReviewStartResponse } from "./lib/protocol/v2/ReviewStartResponse";
+import type { Thread } from "./lib/protocol/v2/Thread";
+
+const SettingsDialog = lazy(() =>
+  import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
+);
+const ShareConversationDialog = lazy(() =>
+  import("./components/panels/ShareConversationDialog").then((m) => ({
+    default: m.ShareConversationDialog,
+  })),
+);
+const RemoteControlDialog = lazy(() =>
+  import("./components/panels/RemoteControlDialog").then((m) => ({
+    default: m.RemoteControlDialog,
+  })),
+);
+const McpInspectorDialog = lazy(() =>
+  import("./components/panels/McpInspectorDialog").then((m) => ({
+    default: m.McpInspectorDialog,
+  })),
+);
+const PluginsPage = lazy(() =>
+  import("./components/plugins/PluginsPage").then((m) => ({ default: m.PluginsPage })),
+);
+const TasksPage = lazy(() =>
+  import("./components/rail/TasksPage").then((m) => ({ default: m.TasksPage })),
+);
+const HistoryPage = lazy(() =>
+  import("./components/rail/HistoryPage").then((m) => ({ default: m.HistoryPage })),
+);
+const WorktreesPage = lazy(() =>
+  import("./components/rail/WorktreesPage").then((m) => ({ default: m.WorktreesPage })),
+);
+const AppsPage = lazy(() =>
+  import("./components/rail/AppsPage").then((m) => ({ default: m.AppsPage })),
+);
+const GitDiffPane = lazy(() =>
+  import("./components/preview/GitDiffPane").then((m) => ({ default: m.GitDiffPane })),
+);
+const TerminalPane = lazy(() =>
+  import("./components/preview/TerminalPane").then((m) => ({ default: m.TerminalPane })),
+);
+const SideChatPane = lazy(() =>
+  import("./components/preview/SideChatPane").then((m) => ({ default: m.SideChatPane })),
+);
 
 type SplitTab =
   | { id: string; kind: "launcher"; title: string }
-  | { id: string; kind: "file"; title: string; path: string }
+  | {
+      id: string;
+      kind: "file";
+      title: string;
+      path: string;
+      initialEditMode?: boolean;
+      editRequestNonce?: number;
+    }
+  | {
+      id: string;
+      kind: "gitDiff";
+      title: string;
+      cwd: string;
+      threadId?: string | null;
+      initialScope?: GitDiffScope;
+      scopeRequestNonce?: number;
+    }
   | {
       id: string;
       kind: "browser";
@@ -198,6 +274,9 @@ function findClosestHistoryIndex(
   return bestIndex;
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
 function normalizeHostPath(raw: string): string {
   if (/^\\\\\?\\unc\\/i.test(raw)) {
     return `\\\\${raw.slice(8)}`;
@@ -255,6 +334,46 @@ function isSameOrSubpath(
   if (!normC) return false;
   const prefix = normR.endsWith("/") ? normR : `${normR}/`;
   return normC === normR || normC.startsWith(prefix);
+}
+
+function rebaseFilePath(candidate: string, oldPath: string, newPath: string): string | null {
+  const normOld = normalizePathForEquality(oldPath);
+  const normCandidate = normalizePathForEquality(candidate);
+  if (!normOld || !normCandidate) return null;
+  if (normCandidate === normOld) return newPath;
+  const prefix = normOld.endsWith("/") ? normOld : `${normOld}/`;
+  if (!normCandidate.startsWith(prefix)) return null;
+
+  const trimmedOld = oldPath.replace(/[\\/]+$/, "");
+  const trimmedNew = newPath.replace(/[\\/]+$/, "");
+  const sep = trimmedNew.includes("\\") && !trimmedNew.includes("/") ? "\\" : "/";
+  const cleanCandidate = candidate.replace(/[\\/]+$/, "");
+  const oldSlash = trimmedOld.replace(/\\/g, "/");
+  const candSlash = cleanCandidate.replace(/\\/g, "/");
+  const rel = candSlash.toLowerCase().startsWith(`${oldSlash.toLowerCase()}/`)
+    ? cleanCandidate.slice(trimmedOld.length + 1)
+    : normCandidate.slice(prefix.length);
+  if (!rel) return trimmedNew;
+  const normalizedRel = sep === "\\" ? rel.replace(/\//g, "\\") : rel.replace(/\\/g, "/");
+  return `${trimmedNew}${sep}${normalizedRel}`;
+}
+
+function buildRetryCollaborationMode(
+  mode: ModeKind,
+  modes: readonly CollaborationModeMask[],
+  activeModelId: string | null,
+  effort: string | null,
+  fallbackModel: string | null = null,
+): CollaborationMode {
+  const mask = modes.find((entry) => entry.mode === mode) ?? null;
+  return {
+    mode,
+    settings: {
+      model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
+      reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
+      developer_instructions: null,
+    },
+  };
 }
 
 /** Files the agent wrote, newest last, deduplicated by path. */
@@ -451,6 +570,21 @@ async function applyDefaultPermission(
   }
 }
 
+async function syncDesktopAppearanceFromConfig(
+  cwd: string | null | undefined,
+  generation: number = bootGeneration,
+): Promise<void> {
+  if (generation !== bootGeneration) return;
+  try {
+    const cfg = await readConfig({ cwd: cwd || null, includeLayers: false });
+    if (generation !== bootGeneration) return;
+    syncAppearanceFromDesktopConfig(cfg?.config?.desktop);
+  } catch (err) {
+    if (generation !== bootGeneration) return;
+    console.warn("config/read appearance sync failed:", err);
+  }
+}
+
 async function boot(
   workspace: string | null,
   generation: number,
@@ -525,6 +659,7 @@ async function boot(
   // Catalogue calls are independent of the chat surface: a failure here must
   // never fail the boot.
   void refreshThreads(generation);
+  void syncDesktopAppearanceFromConfig(used, generation);
   // With a pinned provider the engine still reports the OpenAI catalogue,
   // which that backend does not serve; the picker is locked instead.
   if (!provider) void refreshModels(generation);
@@ -534,19 +669,53 @@ async function boot(
 
 export default function App() {
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const appearance = useSyncExternalStore(subscribeAppearance, getAppearanceSnapshot);
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootSeq, setBootSeq] = useState(0);
+  const [settingsMounted, setSettingsMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsOpenRef = useRef(settingsOpen);
   useLayoutEffect(() => {
     settingsOpenRef.current = settingsOpen;
   }, [settingsOpen]);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const commandPaletteOpenRef = useRef(commandPaletteOpen);
+  useLayoutEffect(() => {
+    commandPaletteOpenRef.current = commandPaletteOpen;
+  }, [commandPaletteOpen]);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
   const [settingsTabNonce, setSettingsTabNonce] = useState(0);
   const [switching, setSwitching] = useState(false);
   const switchSeqRef = useRef(0);
   const startChatSeqRef = useRef(0);
   const workspaceSeqRef = useRef(0);
+  const forkInFlightRef = useRef(false);
+  const [forkBusy, setForkBusy] = useState(false);
+  const [transcriptActionBusy, setTranscriptActionBusy] = useState(false);
+  const transcriptActionBusyRef = useRef(false);
+  const isStoreDead = () => store.connection === "dead";
+  const draftSeqRef = useRef(0);
+  const [composerDraftSignal, setComposerDraftSignal] = useState<ComposerDraftSignal | null>(null);
+  const [dirtyTabFiles, setDirtyTabFiles] = useState<Record<string, boolean>>({});
+  const dirtyTabFilesRef = useRef(dirtyTabFiles);
+  useLayoutEffect(() => {
+    dirtyTabFilesRef.current = dirtyTabFiles;
+  }, [dirtyTabFiles]);
+  const setTabDirty = (tabId: string, dirty: boolean) => {
+    setDirtyTabFiles((prev) => {
+      if (Boolean(prev[tabId]) === dirty) return prev;
+      if (!dirty) {
+        const next = { ...prev };
+        delete next[tabId];
+        dirtyTabFilesRef.current = next;
+        return next;
+      }
+      const next = { ...prev, [tabId]: true };
+      dirtyTabFilesRef.current = next;
+      return next;
+    });
+  };
+  const reviewOriginSwitchSeqRef = useRef(0);
   const pendingThreadIdRef = useRef<string | null>(null);
   const chatSectionRef = useRef<HTMLElement | null>(null);
   const usageCardRef = useRef<HTMLDivElement | null>(null);
@@ -581,6 +750,8 @@ export default function App() {
   }, [splitOpen]);
 
   const splitTabSeqRef = useRef(0);
+  const editRequestSeqRef = useRef(0);
+  const diffScopeRequestSeqRef = useRef(0);
   const nextSplitTabId = (prefix: string) => {
     splitTabSeqRef.current += 1;
     return `${prefix}-${splitTabSeqRef.current}`;
@@ -632,17 +803,34 @@ export default function App() {
     ensureSplitOpen();
   };
 
-  const openFilePreviewTab = (rawPath: string) => {
+  const openFilePreviewTab = (rawPath: string, opts?: { edit?: boolean }) => {
     const path = typeof rawPath === "string" ? rawPath.trim() : "";
     if (!path) return;
+    setView("chat");
+    const wantEdit = Boolean(opts?.edit);
     const currentTabs = splitTabsRef.current;
     const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
     const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
     const existing = currentTabs.find((tab) => tab.kind === "file" && tab.path === path);
 
-    if (existing) {
+    if (existing && existing.kind === "file") {
+      let nextTabs = currentTabs;
+      if (wantEdit || Boolean(existing.initialEditMode) !== wantEdit) {
+        const nextNonce = wantEdit ? ++editRequestSeqRef.current : existing.editRequestNonce;
+        nextTabs = nextTabs.map((tab) =>
+          tab.id === existing.id && tab.kind === "file"
+            ? {
+                ...tab,
+                initialEditMode: wantEdit,
+                ...(nextNonce !== undefined ? { editRequestNonce: nextNonce } : {}),
+              }
+            : tab,
+        );
+      }
       if (activeTab?.kind === "launcher" && activeTab.id !== existing.id) {
-        const nextTabs = currentTabs.filter((tab) => tab.id !== activeTab.id);
+        nextTabs = nextTabs.filter((tab) => tab.id !== activeTab.id);
+      }
+      if (nextTabs !== currentTabs) {
         commitSplitState(nextTabs, existing.id);
       } else {
         selectSplitTab(existing.id);
@@ -656,6 +844,83 @@ export default function App() {
       kind: "file",
       title: basename(path) || path,
       path,
+      initialEditMode: wantEdit,
+      ...(wantEdit ? { editRequestNonce: ++editRequestSeqRef.current } : {}),
+    };
+    if (activeTab?.kind === "launcher") {
+      const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
+      commitSplitState(nextTabs, newTab.id);
+    } else {
+      commitSplitState([...currentTabs, newTab], newTab.id);
+    }
+    ensureSplitOpen();
+  };
+
+  const openGitDiffTab = (opts?: {
+    cwd?: string;
+    scope?: GitDiffScope;
+    threadId?: string | null;
+  }) => {
+    setView("chat");
+    const resolvedCwd =
+      (typeof opts?.cwd === "string" ? opts.cwd.trim() : "") ||
+      store.cwd ||
+      activeWorkspaceRef.current ||
+      "";
+    const hasExplicitThreadId = Boolean(opts && Object.hasOwn(opts, "threadId"));
+    const nextThreadId = hasExplicitThreadId ? (opts?.threadId ?? null) : undefined;
+    const currentTabs = splitTabsRef.current;
+    const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
+    const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
+    const existing = currentTabs.find(
+      (tab) =>
+        tab.kind === "gitDiff" &&
+        ((resolvedCwd && sameWorkspace(tab.cwd, resolvedCwd)) || (!resolvedCwd && !tab.cwd)),
+    );
+
+    if (existing && existing.kind === "gitDiff") {
+      let nextTabs = currentTabs;
+      const scopeChanged = Boolean(opts?.scope);
+      const threadChanged = existing.threadId !== nextThreadId;
+      if (scopeChanged || threadChanged) {
+        const nextScopeNonce = opts?.scope
+          ? ++diffScopeRequestSeqRef.current
+          : existing.scopeRequestNonce;
+        nextTabs = nextTabs.map((tab) =>
+          tab.id === existing.id && tab.kind === "gitDiff"
+            ? {
+                ...tab,
+                threadId: nextThreadId,
+                ...(opts?.scope ? { initialScope: opts.scope } : {}),
+                ...(nextScopeNonce !== undefined ? { scopeRequestNonce: nextScopeNonce } : {}),
+              }
+            : tab,
+        );
+      }
+      if (activeTab?.kind === "launcher" && activeTab.id !== existing.id) {
+        nextTabs = nextTabs.filter((tab) => tab.id !== activeTab.id);
+      }
+      if (nextTabs !== currentTabs) {
+        commitSplitState(nextTabs, existing.id);
+      } else {
+        selectSplitTab(existing.id);
+      }
+      ensureSplitOpen();
+      return;
+    }
+
+    const newTab: SplitTab = {
+      id: nextSplitTabId("gitdiff"),
+      kind: "gitDiff",
+      title: "Git diff",
+      cwd: resolvedCwd,
+      ...(hasExplicitThreadId ? { threadId: nextThreadId } : {}),
+      ...(opts?.scope
+        ? {
+            initialScope: opts.scope,
+            scopeRequestNonce: ++diffScopeRequestSeqRef.current,
+          }
+        : {}),
     };
     if (activeTab?.kind === "launcher") {
       const nextTabs = currentTabs.map((tab, index) => (index === activeIndex ? newTab : tab));
@@ -792,6 +1057,7 @@ export default function App() {
     if (closedTab.kind === "sideChat") {
       sideChatRegistry.destroySession(closedTab.id);
     }
+    setTabDirty(id, false);
     const remaining = currentTabs.filter((tab) => tab.id !== id);
     if (remaining.length > 0) {
       let nextActiveId = activeSplitTabIdRef.current;
@@ -875,20 +1141,105 @@ export default function App() {
     void selectThread(resolvedThreadId, { preserveSplitIfRemaining: true });
   };
 
+  const handleFileBrowserPathRenamed = (oldPath: string, newPath: string) => {
+    const cleanOld = typeof oldPath === "string" ? oldPath.trim() : "";
+    const cleanNew = typeof newPath === "string" ? newPath.trim() : "";
+    if (!cleanOld || !cleanNew) return;
+    const currentTabs = splitTabsRef.current;
+    if (currentTabs.length === 0) return;
+
+    let changed = false;
+    const rebasedTabIds: string[] = [];
+    const nextTabs = currentTabs.map((tab) => {
+      if (tab.kind === "file") {
+        const rebased = rebaseFilePath(tab.path, cleanOld, cleanNew);
+        if (!rebased || rebased === tab.path) return tab;
+        changed = true;
+        rebasedTabIds.push(tab.id);
+        return {
+          ...tab,
+          path: rebased,
+          title: basename(rebased) || rebased,
+        };
+      }
+      if (tab.kind === "gitDiff" || tab.kind === "terminal" || tab.kind === "sideChat") {
+        const rebasedCwd = tab.cwd ? rebaseFilePath(tab.cwd, cleanOld, cleanNew) : null;
+        if (!rebasedCwd || rebasedCwd === tab.cwd) return tab;
+        changed = true;
+        return { ...tab, cwd: rebasedCwd };
+      }
+      if (tab.kind === "browser" && tab.htmlPath) {
+        const rebasedHtml = rebaseFilePath(tab.htmlPath, cleanOld, cleanNew);
+        if (!rebasedHtml || rebasedHtml === tab.htmlPath) return tab;
+        changed = true;
+        return {
+          ...tab,
+          htmlPath: rebasedHtml,
+          title: basename(rebasedHtml) || tab.title,
+        };
+      }
+      return tab;
+    });
+
+    if (rebasedTabIds.length > 0) {
+      setDirtyTabFiles((prev) => {
+        let nextDirty: Record<string, boolean> | null = null;
+        for (const tabId of rebasedTabIds) {
+          if (tabId in prev) {
+            if (!nextDirty) nextDirty = { ...prev };
+            nextDirty[tabId] = prev[tabId];
+          }
+        }
+        if (nextDirty) {
+          dirtyTabFilesRef.current = nextDirty;
+          return nextDirty;
+        }
+        return prev;
+      });
+    }
+
+    if (changed) {
+      commitSplitState(nextTabs, activeSplitTabIdRef.current);
+    }
+  };
+
   const pruneSplitTabsInPath = (removedPath: string) => {
     const currentTabs = splitTabsRef.current;
     if (currentTabs.length === 0) return;
 
+    const removedIds: string[] = [];
     const remaining = currentTabs.filter((tab) => {
-      if (tab.kind === "terminal") return !isSameOrSubpath(tab.cwd, removedPath);
-      if (tab.kind === "file") return !isSameOrSubpath(tab.path, removedPath);
-      if (tab.kind === "browser" && tab.htmlPath) {
-        return !isSameOrSubpath(tab.htmlPath, removedPath);
+      let keep = true;
+      if (tab.kind === "terminal" || tab.kind === "gitDiff") {
+        keep = !isSameOrSubpath(tab.cwd, removedPath);
+      } else if (tab.kind === "file") {
+        keep = !isSameOrSubpath(tab.path, removedPath);
+      } else if (tab.kind === "browser" && tab.htmlPath) {
+        keep = !isSameOrSubpath(tab.htmlPath, removedPath);
       }
-      return true;
+      if (!keep) removedIds.push(tab.id);
+      return keep;
     });
 
     if (remaining.length === currentTabs.length) return;
+
+    if (removedIds.length > 0) {
+      setDirtyTabFiles((prev) => {
+        let dirtyChanged = false;
+        const next = { ...prev };
+        for (const tabId of removedIds) {
+          if (tabId in next) {
+            delete next[tabId];
+            dirtyChanged = true;
+          }
+        }
+        if (dirtyChanged) {
+          dirtyTabFilesRef.current = next;
+          return next;
+        }
+        return prev;
+      });
+    }
 
     if (remaining.length > 0) {
       let nextActiveId = activeSplitTabIdRef.current;
@@ -1083,6 +1434,49 @@ export default function App() {
     createProjectOpenRef.current = createProjectOpen;
   }, [createProjectOpen]);
 
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const reviewOpenRef = useRef(reviewOpen);
+  useLayoutEffect(() => {
+    reviewOpenRef.current = reviewOpen;
+  }, [reviewOpen]);
+
+  const [hooksOpen, setHooksOpen] = useState(false);
+  const hooksOpenRef = useRef(hooksOpen);
+  useLayoutEffect(() => {
+    hooksOpenRef.current = hooksOpen;
+  }, [hooksOpen]);
+
+  const [memoriesOpen, setMemoriesOpen] = useState(false);
+  const memoriesOpenRef = useRef(memoriesOpen);
+  useLayoutEffect(() => {
+    memoriesOpenRef.current = memoriesOpen;
+  }, [memoriesOpen]);
+
+  const [shareMounted, setShareMounted] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const shareOpenRef = useRef(shareOpen);
+  useLayoutEffect(() => {
+    shareOpenRef.current = shareOpen;
+  }, [shareOpen]);
+  const [shareTargetThreadId, setShareTargetThreadId] = useState<string | null>(null);
+
+  const [remoteControlMounted, setRemoteControlMounted] = useState(false);
+  const [remoteControlOpen, setRemoteControlOpen] = useState(false);
+  const remoteControlOpenRef = useRef(remoteControlOpen);
+  useLayoutEffect(() => {
+    remoteControlOpenRef.current = remoteControlOpen;
+  }, [remoteControlOpen]);
+
+  const [mcpInspectorMounted, setMcpInspectorMounted] = useState(false);
+  const [mcpInspectorOpen, setMcpInspectorOpen] = useState(false);
+  const mcpInspectorOpenRef = useRef(mcpInspectorOpen);
+  useLayoutEffect(() => {
+    mcpInspectorOpenRef.current = mcpInspectorOpen;
+  }, [mcpInspectorOpen]);
+  const [mcpInspectorServer, setMcpInspectorServer] = useState<string | null>(null);
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const mcpLoadSeqRef = useRef(0);
+
   const runBoot = () => {
     bootStarted = true;
     const generation = ++bootGeneration;
@@ -1149,8 +1543,16 @@ export default function App() {
   const restart = () => {
     rejectAutomationTurnWaiters("Engine restarted before automation finished.");
     commitSplitState([], "");
+    dirtyTabFilesRef.current = {};
+    setDirtyTabFiles({});
+    setComposerDraftSignal(null);
     switchSeqRef.current += 1;
     startChatSeqRef.current = 0;
+    forkInFlightRef.current = false;
+    setForkBusy(false);
+    transcriptActionBusyRef.current = false;
+    setTranscriptActionBusy(false);
+    reviewOriginSwitchSeqRef.current = switchSeqRef.current;
     pendingThreadIdRef.current = null;
     setSwitching(false);
     setBootError(null);
@@ -1187,6 +1589,62 @@ export default function App() {
       cancelled = true;
     };
   }, [connected, currentCwd, bootSeq]);
+
+  const refreshMcpServers = async () => {
+    if (store.connection !== "ready") return;
+    const seq = ++mcpLoadSeqRef.current;
+    try {
+      const collected: McpServerStatus[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+      for (let page = 0; page < 20; page += 1) {
+        const response = await listMcpServerStatus({
+          detail: "full",
+          ...(cursor ? { cursor } : {}),
+        });
+        if (!mountedRef.current || seq !== mcpLoadSeqRef.current) return;
+        if (Array.isArray(response?.data)) {
+          collected.push(...response.data);
+        }
+        const nextCursor =
+          typeof response?.nextCursor === "string" && response.nextCursor.length > 0
+            ? response.nextCursor
+            : null;
+        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      if (mountedRef.current && seq === mcpLoadSeqRef.current) {
+        setMcpServers(collected);
+      }
+    } catch {
+      // Optional MCP inventory call; preserve existing list if unsupported.
+    }
+  };
+
+  useEffect(() => {
+    if (!connected) {
+      store.setConfigRequirements(null);
+      setMcpServers([]);
+      return undefined;
+    }
+    let cancelled = false;
+    void readConfigRequirements()
+      .then((res) => {
+        if (!cancelled) {
+          store.setConfigRequirements(res?.requirements ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          store.setConfigRequirements(null);
+        }
+      });
+    void refreshMcpServers();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, bootSeq]);
 
   /** Starts a thread in `folder` (or the engine's folder) and makes it active. */
   const startChatIn = async (
@@ -1510,7 +1968,35 @@ export default function App() {
     switchToChat = true,
     throwOnError = !switchToChat,
   ) => {
+    if (switchToChat && (forkInFlightRef.current || transcriptActionBusyRef.current || switching)) {
+      return;
+    }
+    if (store.connection !== "ready") {
+      if (throwOnError) {
+        throw new Error("Engine is not connected.");
+      }
+      return;
+    }
+    if (
+      store.isThreadRunning(id) ||
+      store.isTurnDispatchPending(id) ||
+      store.isRollbackInFlight(id)
+    ) {
+      const msg = store.isRollbackInFlight(id)
+        ? "Wait for the current rollback to finish before forking."
+        : "Finish or stop the active turn before forking.";
+      if (throwOnError) {
+        throw new Error(msg);
+      }
+      store.pushError(msg);
+      return;
+    }
     const gen = bootGeneration;
+    const switchSeq = switchSeqRef.current;
+    if (switchToChat) {
+      forkInFlightRef.current = true;
+      setForkBusy(true);
+    }
     try {
       let res;
       if (!switchToChat) {
@@ -1532,13 +2018,29 @@ export default function App() {
         });
       }
       await refreshThreads(gen);
-      if (gen !== bootGeneration) return;
+      if (
+        gen !== bootGeneration ||
+        (switchToChat &&
+          (switchSeq !== switchSeqRef.current || transcriptActionBusyRef.current))
+      ) {
+        return;
+      }
       if (switchToChat) {
+        if (!res?.thread?.id) {
+          throw new Error("Engine did not return a forked thread id.");
+        }
         await selectThread(res.thread.id);
       }
     } catch (err) {
-      if (gen === bootGeneration) store.pushError(errorMessage(err));
+      if (gen === bootGeneration && !isStoreDead()) {
+        store.pushError(errorMessage(err));
+      }
       if (throwOnError) throw err;
+    } finally {
+      if (switchToChat && gen === bootGeneration) {
+        forkInFlightRef.current = false;
+        setForkBusy(false);
+      }
     }
   };
 
@@ -1864,17 +2366,358 @@ export default function App() {
   // Opens the settings sheet on a specific tab. The Help -> About item and the
   // rail's gear both land here, so the About panel is reachable.
   const openSettings = (tab: SettingsTabKey = "general") => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
     settingsOpenRef.current = true;
+    setSettingsMounted(true);
     setSettingsTab(tab);
     setSettingsTabNonce((n) => n + 1);
     setSettingsOpen(true);
   };
 
+  const handleToggleDarkMode = () => {
+    updateAppearance({
+      theme: getResolvedTheme() === "dark" ? "light" : "dark",
+    });
+  };
+
+  const closeCommandPalette = () => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
+  };
+
+  const openCommandPalette = () => {
+    if (store.serverRequests.length > 0) return;
+    settingsOpenRef.current = false;
+    setSettingsOpen(false);
+    createProjectOpenRef.current = false;
+    setCreateProjectOpen(false);
+    reviewOpenRef.current = false;
+    setReviewOpen(false);
+    hooksOpenRef.current = false;
+    setHooksOpen(false);
+    memoriesOpenRef.current = false;
+    setMemoriesOpen(false);
+    shareOpenRef.current = false;
+    setShareOpen(false);
+    remoteControlOpenRef.current = false;
+    setRemoteControlOpen(false);
+    mcpInspectorOpenRef.current = false;
+    setMcpInspectorOpen(false);
+    commandPaletteOpenRef.current = true;
+    setCommandPaletteOpen(true);
+  };
+
+  const openReviewDialog = () => {
+    reviewOriginSwitchSeqRef.current = switchSeqRef.current;
+    reviewOpenRef.current = true;
+    setReviewOpen(true);
+  };
+
+  const openHooksDialog = () => {
+    hooksOpenRef.current = true;
+    setHooksOpen(true);
+  };
+
+  const openMemoriesDialog = () => {
+    memoriesOpenRef.current = true;
+    setMemoriesOpen(true);
+  };
+
+  const openShareDialog = (explicitThreadId?: string | null) => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
+    setShareTargetThreadId(explicitThreadId ?? null);
+    shareOpenRef.current = true;
+    setShareMounted(true);
+    setShareOpen(true);
+  };
+
+  const openRemoteControlDialog = () => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
+    remoteControlOpenRef.current = true;
+    setRemoteControlMounted(true);
+    setRemoteControlOpen(true);
+  };
+
+  const openMcpInspectorDialog = (serverName?: string | null) => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
+    setMcpInspectorServer(serverName ?? null);
+    mcpInspectorOpenRef.current = true;
+    setMcpInspectorMounted(true);
+    setMcpInspectorOpen(true);
+    void refreshMcpServers();
+  };
+
+  const forkCurrentThread = () => {
+    if (forkInFlightRef.current || transcriptActionBusyRef.current) return undefined;
+    if (store.connection !== "ready" || switching || !store.threadId) return undefined;
+    if (store.isRollbackInFlight(store.threadId)) {
+      store.pushError("Wait for the current rollback to finish before forking.");
+      return undefined;
+    }
+    if (store.isThreadRunning(store.threadId) || store.isTurnDispatchPending(store.threadId)) {
+      store.pushError("Finish or stop the active turn before forking.");
+      return undefined;
+    }
+    return fork(store.threadId, true);
+  };
+
+  const populateComposerDraft = (text: string, focus = true) => {
+    draftSeqRef.current += 1;
+    setView("chat");
+    setComposerDraftSignal({ id: draftSeqRef.current, text, focus });
+    if (focus) focusComposerOrChat();
+  };
+
+  const handleRollbackTurn = async ({
+    turnsFromEnd,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+  }) => {
+    if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
+    const targetThreadId = store.threadId;
+    if (!targetThreadId || store.connection !== "ready") return;
+    if (store.isRollbackInFlight(targetThreadId)) {
+      store.pushError("A rollback is already in progress for this thread.");
+      return;
+    }
+    if (store.isThreadRunning(targetThreadId) || store.isTurnDispatchPending(targetThreadId)) {
+      store.pushError("Finish or stop the active turn before rolling back.");
+      return;
+    }
+    const gen = bootGeneration;
+    const switchSeq = switchSeqRef.current;
+
+    transcriptActionBusyRef.current = true;
+    setTranscriptActionBusy(true);
+    try {
+      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
+      void refreshThreads(gen);
+    } catch (err) {
+      if (gen === bootGeneration && !isStoreDead()) {
+        store.pushError(errorMessage(err));
+      }
+    } finally {
+      if (gen === bootGeneration) {
+        transcriptActionBusyRef.current = false;
+        setTranscriptActionBusy(false);
+      }
+    }
+  };
+
+  const handleEditTurn = async ({
+    turnsFromEnd,
+    promptText,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+  }) => {
+    if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
+    const targetThreadId = store.threadId;
+    if (!targetThreadId || store.connection !== "ready") return;
+    if (store.isRollbackInFlight(targetThreadId)) {
+      store.pushError("A rollback is already in progress for this thread.");
+      return;
+    }
+    if (store.isThreadRunning(targetThreadId) || store.isTurnDispatchPending(targetThreadId)) {
+      store.pushError("Finish or stop the active turn before editing a message.");
+      return;
+    }
+    const gen = bootGeneration;
+    const switchSeq = switchSeqRef.current;
+
+    transcriptActionBusyRef.current = true;
+    setTranscriptActionBusy(true);
+    try {
+      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
+      if (store.threadId !== targetThreadId) return;
+      void refreshThreads(gen);
+      transcriptActionBusyRef.current = false;
+      setTranscriptActionBusy(false);
+      populateComposerDraft(promptText, true);
+    } catch (err) {
+      if (gen === bootGeneration && !isStoreDead()) {
+        store.pushError(errorMessage(err));
+      }
+    } finally {
+      if (gen === bootGeneration) {
+        transcriptActionBusyRef.current = false;
+        setTranscriptActionBusy(false);
+      }
+    }
+  };
+
+  const handleRetryTurn = async ({
+    turnsFromEnd,
+    promptText,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+  }) => {
+    const trimmed = promptText.trim();
+    if (!trimmed) return;
+    if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
+    const targetThreadId = store.threadId;
+    if (!targetThreadId || store.connection !== "ready") return;
+    if (store.isRollbackInFlight(targetThreadId)) {
+      store.pushError("A rollback is already in progress for this thread.");
+      return;
+    }
+    if (store.isThreadRunning(targetThreadId) || store.isTurnDispatchPending(targetThreadId)) {
+      store.pushError("Finish or stop the active turn before retrying.");
+      return;
+    }
+    const gen = bootGeneration;
+    const switchSeq = switchSeqRef.current;
+
+    transcriptActionBusyRef.current = true;
+    setTranscriptActionBusy(true);
+    let rollbackSucceeded = false;
+    let dispatchPendingSet = false;
+    try {
+      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      rollbackSucceeded = true;
+      if (
+        gen !== bootGeneration ||
+        switchSeq !== switchSeqRef.current ||
+        store.threadId !== targetThreadId ||
+        store.connection !== "ready"
+      ) {
+        return;
+      }
+
+      const sendingMode: ModeKind = store.collaborationMode;
+      const needExplicitMode =
+        sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+      const effectiveModelId = store.model ?? store.provider?.model ?? null;
+      const fallbackModelId = store.provider
+        ? (store.routerModels[0]?.id ?? null)
+        : (store.models.find((entry) => entry.isDefault)?.id ?? store.models[0]?.id ?? null);
+      const collaborationModePayload = needExplicitMode
+        ? buildRetryCollaborationMode(
+            sendingMode,
+            store.collaborationModes,
+            effectiveModelId,
+            store.effort,
+            fallbackModelId,
+          )
+        : undefined;
+
+      const completionSeqAtStart = store.getThreadCompletionSeq(targetThreadId);
+      store.setTurnDispatchPending(targetThreadId, true);
+      dispatchPendingSet = true;
+
+      await startTurn({
+        threadId: targetThreadId,
+        input: [textInput(trimmed)],
+        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      });
+      if (
+        needExplicitMode &&
+        gen === bootGeneration &&
+        (store.threadId === targetThreadId ||
+          store.threads.some((entry) => entry.id === targetThreadId))
+      ) {
+        store.markCollaborationModeSent(targetThreadId, sendingMode);
+      }
+
+      const alreadyCompleted =
+        store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
+      if (alreadyCompleted || store.isThreadRunning(targetThreadId)) {
+        store.setTurnDispatchPending(targetThreadId, false);
+        dispatchPendingSet = false;
+      } else if (gen === bootGeneration) {
+        window.setTimeout(() => {
+          if (
+            gen === bootGeneration &&
+            !store.isThreadRunning(targetThreadId) &&
+            store.getThreadCompletionSeq(targetThreadId) === completionSeqAtStart
+          ) {
+            store.setTurnDispatchPending(targetThreadId, false);
+          }
+        }, 600);
+      }
+
+      if (gen === bootGeneration && switchSeq === switchSeqRef.current) {
+        void refreshThreads(gen);
+      }
+    } catch (err) {
+      if (dispatchPendingSet && gen === bootGeneration) {
+        store.setTurnDispatchPending(targetThreadId, false);
+      }
+      if (gen === bootGeneration) {
+        if (rollbackSucceeded && store.threadId === targetThreadId) {
+          transcriptActionBusyRef.current = false;
+          setTranscriptActionBusy(false);
+          populateComposerDraft(promptText, true);
+        }
+        if (!isStoreDead()) {
+          store.pushError(errorMessage(err));
+        }
+      }
+    } finally {
+      if (gen === bootGeneration) {
+        transcriptActionBusyRef.current = false;
+        setTranscriptActionBusy(false);
+      }
+    }
+  };
+
+  const handleOpenFileEvent = (
+    rawPath: unknown,
+    options?: { edit?: unknown; cwd?: unknown },
+  ) => {
+    if (typeof rawPath !== "string") return;
+    if (rawPath.includes("\0") || CONTROL_CHARS_RE.test(rawPath)) {
+      store.pushError("File path cannot contain NUL bytes or control characters.");
+      return;
+    }
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    try {
+      const isAbsolute =
+        trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(trimmed);
+      let resolvedPath = trimmed;
+      if (isAbsolute) {
+        if (trimmed.split(/[\\/]/).includes("..")) {
+          throw new Error("Refusing to open file path with '..' traversal segments.");
+        }
+      } else {
+        const detailCwd =
+          typeof options?.cwd === "string" ? options.cwd.trim() : "";
+        const root =
+          detailCwd || store.cwd.trim() || activeWorkspaceRef.current?.trim() || "";
+        if (!root) {
+          throw new Error("Open a workspace before opening relative file paths.");
+        }
+        resolvedPath = resolveRepoFilePath(root, trimmed);
+      }
+      openFilePreviewTab(resolvedPath, { edit: options?.edit === true });
+    } catch (err) {
+      store.pushError(errorMessage(err));
+    }
+  };
+
   const isModalOpen = () =>
     settingsOpenRef.current ||
+    commandPaletteOpenRef.current ||
     createProjectOpenRef.current ||
+    reviewOpenRef.current ||
+    hooksOpenRef.current ||
+    memoriesOpenRef.current ||
+    shareOpenRef.current ||
+    remoteControlOpenRef.current ||
+    mcpInspectorOpenRef.current ||
     store.serverRequests.length > 0 ||
-    document.querySelector("dialog[open], [aria-modal='true']") !== null;
+    document.querySelector("dialog[open], :not(dialog)[aria-modal='true']") !== null;
 
   const isInlineRenameFocused = (target?: EventTarget | null) => {
     const renameSelector = ".thread-list-rename-input, .thread-list__rename-input";
@@ -1913,20 +2756,44 @@ export default function App() {
   const actions = useRef({
     newThread: openNewChat,
     openSettings: (tab?: SettingsTabKey) => openSettings(tab),
+    openReview: openReviewDialog,
+    openDiff: () => openGitDiffTab({ scope: "head" }),
+    openHooks: openHooksDialog,
+    openMemories: openMemoriesDialog,
+    openShare: openShareDialog,
+    openRemoteControl: openRemoteControlDialog,
+    openMcpInspector: openMcpInspectorDialog,
+    openCommandPalette,
+    closeCommandPalette,
+    toggleDarkMode: handleToggleDarkMode,
+    forkCurrentThread,
     toggleSidebar: () => setSidebarOpen((open) => !open),
     togglePanel: () => setRightPanelOpen((open) => !open),
     reload: () => window.location.reload(),
   });
   const onThreadRemovedRef = useRef(handleThreadRemoved);
+  const openExternalFileEventRef = useRef(handleOpenFileEvent);
   useLayoutEffect(() => {
     actions.current = {
       newThread: openNewChat,
       openSettings: (tab?: SettingsTabKey) => openSettings(tab),
+      openReview: openReviewDialog,
+      openDiff: () => openGitDiffTab({ scope: "head" }),
+      openHooks: openHooksDialog,
+      openMemories: openMemoriesDialog,
+      openShare: openShareDialog,
+      openRemoteControl: openRemoteControlDialog,
+      openMcpInspector: openMcpInspectorDialog,
+      openCommandPalette,
+      closeCommandPalette,
+      toggleDarkMode: handleToggleDarkMode,
+      forkCurrentThread,
       toggleSidebar: () => setSidebarOpen((open) => !open),
       togglePanel: () => setRightPanelOpen((open) => !open),
       reload: () => window.location.reload(),
     };
     onThreadRemovedRef.current = handleThreadRemoved;
+    openExternalFileEventRef.current = handleOpenFileEvent;
   });
 
   useEffect(
@@ -1946,14 +2813,56 @@ export default function App() {
         case "new":
           void actions.current.newThread();
           break;
+        case "fork":
+          actions.current.forkCurrentThread();
+          break;
+        case "review":
+          actions.current.openReview();
+          break;
+        case "diff":
+          actions.current.openDiff();
+          break;
+        case "memories":
+          actions.current.openMemories();
+          break;
+        case "hooks":
+          actions.current.openHooks();
+          break;
+        case "share":
+          actions.current.openShare();
+          break;
+        case "remote":
+          actions.current.openRemoteControl();
+          break;
+        case "mcp":
+          actions.current.openMcpInspector();
+          break;
+        case "skills-settings":
+          // Dispatched by InlineMentionPalette's "Browse all skills…" action.
+          actions.current.openSettings("plugins");
+          break;
         case "model":
           actions.current.openSettings("model");
           break;
         case "approvals":
+        case "security":
           actions.current.openSettings("permissions");
           break;
         case "status":
+        case "settings":
           actions.current.openSettings("general");
+          break;
+        case "config":
+          actions.current.openSettings("config");
+          break;
+        case "experimental":
+          actions.current.openSettings("experimental");
+          break;
+        case "theme":
+          actions.current.toggleDarkMode();
+          break;
+        case "command-palette":
+          actions.current.openCommandPalette();
           break;
         default:
           break;
@@ -1961,6 +2870,20 @@ export default function App() {
     };
     window.addEventListener("codex:command", onCommand);
     return () => window.removeEventListener("codex:command", onCommand);
+  }, []);
+
+  useEffect(() => {
+    const onOpenFile = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ path?: unknown; edit?: unknown; cwd?: unknown } | null>
+      ).detail;
+      openExternalFileEventRef.current(detail?.path, {
+        edit: detail?.edit,
+        cwd: detail?.cwd,
+      });
+    };
+    window.addEventListener("codex:open-file", onOpenFile);
+    return () => window.removeEventListener("codex:open-file", onOpenFile);
   }, []);
 
   useEffect(() => {
@@ -2014,16 +2937,41 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
-      if (isModalOpen()) return;
+      const key = event.key.toLowerCase();
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        !event.repeat &&
+        key === "e"
+      ) {
+        if (isModalOpen()) return;
+        event.preventDefault();
+        actions.current.openShare();
+        return;
+      }
       const isMac = isMacPlatform();
       const cmdOrCtrl = isMac
         ? event.metaKey && !event.ctrlKey
         : event.ctrlKey && !event.metaKey;
       if (!cmdOrCtrl || event.altKey || event.repeat) return;
+      if (key === "k" && !event.shiftKey) {
+        if (commandPaletteOpenRef.current) {
+          if (store.serverRequests.length > 0) return;
+          event.preventDefault();
+          actions.current.closeCommandPalette();
+          return;
+        }
+        if (isModalOpen()) return;
+        event.preventDefault();
+        actions.current.openCommandPalette();
+        return;
+      }
+
+      if (isModalOpen()) return;
 
       const inThreadRenameInput = isInlineRenameFocused(event.target);
 
-      const key = event.key.toLowerCase();
       if (key === "n" && !event.shiftKey) {
         event.preventDefault();
         void actions.current.newThread();
@@ -2034,6 +2982,18 @@ export default function App() {
         if (inThreadRenameInput) return;
         event.preventDefault();
         actions.current.toggleSidebar();
+      } else if (key === "d" && event.shiftKey) {
+        event.preventDefault();
+        actions.current.toggleDarkMode();
+      } else if ((event.key === "=" && !event.shiftKey) || event.key === "+") {
+        event.preventDefault();
+        stepFontScale(1);
+      } else if (event.key === "-" && !event.shiftKey) {
+        event.preventDefault();
+        stepFontScale(-1);
+      } else if (event.key === "0" && !event.shiftKey) {
+        event.preventDefault();
+        stepFontScale(0);
       } else if (event.key === "," && !event.shiftKey) {
         event.preventDefault();
         actions.current.openSettings();
@@ -2203,6 +3163,7 @@ export default function App() {
     onNewProject: openNewProject,
     onBrowseWorkspace: () => void browseWorkspace(),
     onOpenSideChat: () => openSideChatTab(),
+    onOpenGitDiff: () => openGitDiffTab({ scope: "head" }),
     onOpenTerminal: () => {
       setView("chat");
       openTerminalTab();
@@ -2238,6 +3199,327 @@ export default function App() {
     apps: "Apps",
   };
 
+  const effectiveShareThreadId = shareTargetThreadId ?? store.threadId;
+  const shareThread: Thread | null = useMemo(() => {
+    if (!effectiveShareThreadId) return null;
+    const fromList =
+      store.threads.find((entry) => entry.id === effectiveShareThreadId) ?? null;
+    if (fromList) return fromList;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      id: effectiveShareThreadId,
+      sessionId: effectiveShareThreadId,
+      forkedFromId: null,
+      parentThreadId: null,
+      preview: "",
+      ephemeral: false,
+      modelProvider: store.provider?.id ?? "",
+      createdAt: nowSec,
+      updatedAt: nowSec,
+      recencyAt: null,
+      status: { type: "idle" },
+      path: null,
+      cwd: store.cwd,
+      cliVersion: "",
+      source: "appServer",
+      threadSource: null,
+      agentNickname: null,
+      agentRole: null,
+      gitInfo: null,
+      name:
+        effectiveShareThreadId === activeThread?.id && title !== "New chat"
+          ? title
+          : null,
+      turns: [],
+    };
+  }, [
+    effectiveShareThreadId,
+    activeThread?.id,
+    store.threads,
+    store.provider?.id,
+    store.cwd,
+    title,
+  ]);
+
+  const shortcutMod = isMacPlatform() ? "Cmd" : "Ctrl";
+  const commandPaletteItems: CommandPaletteItem[] = [
+    {
+      id: "new-chat",
+      label: "New chat",
+      category: "Workspace",
+      description: "Start a new conversation in the active workspace",
+      shortcut: `${shortcutMod}+N`,
+      keywords: ["thread", "conversation", "create"],
+      disabled: !connected,
+      onSelect: () => {
+        void openNewChat();
+      },
+    },
+    {
+      id: "toggle-sidebar",
+      label: "Toggle sidebar",
+      category: "Workspace",
+      description: sidebarOpen ? "Hide the thread sidebar" : "Show the thread sidebar",
+      shortcut: `${shortcutMod}+B`,
+      keywords: ["threads", "panel", "nav"],
+      active: sidebarOpen,
+      onSelect: () => setSidebarOpen((open) => !open),
+    },
+    {
+      id: "toggle-right-panel",
+      label: "Toggle Outputs & sources",
+      category: "Workspace",
+      description: rightPanelOpen
+        ? "Hide Outputs & sources inspector"
+        : "Show Outputs & sources inspector",
+      shortcut: `${shortcutMod}+Shift+B`,
+      keywords: ["inspector", "right panel", "outputs", "sources"],
+      active: rightPanelOpen,
+      onSelect: () => {
+        setView("chat");
+        setRightPanelOpen((open) => !open);
+      },
+    },
+    {
+      id: "toggle-split",
+      label: "Toggle split view",
+      category: "Workspace",
+      description: splitOpen ? "Close the split workspace pane" : "Open the split workspace pane",
+      keywords: ["pane", "split", "tabs"],
+      active: splitOpen,
+      onSelect: () => {
+        setView("chat");
+        toggleSplit();
+      },
+    },
+    {
+      id: "open-git-diff",
+      label: "Open Git diff",
+      category: "Workspace",
+      description: "Inspect repository changes in split view",
+      keywords: ["diff", "git", "changes", "review"],
+      onSelect: () => openGitDiffTab({ scope: "head" }),
+    },
+    {
+      id: "open-side-chat",
+      label: "Open Side chat",
+      category: "Workspace",
+      description: "Open a parallel side conversation in split view",
+      keywords: ["sidechat", "split", "chat"],
+      onSelect: () => openSideChatTab(),
+    },
+    {
+      id: "open-terminal",
+      label: "Open Terminal",
+      category: "Workspace",
+      description: "Open an interactive terminal tab in split view",
+      keywords: ["shell", "bash", "pty", "console"],
+      onSelect: () => {
+        setView("chat");
+        openTerminalTab();
+      },
+    },
+    {
+      id: "open-browser",
+      label: "Open Browser preview",
+      category: "Workspace",
+      description: "Open the built-in browser preview pane",
+      keywords: ["web", "preview", "url"],
+      onSelect: () => {
+        setView("chat");
+        openBrowserPreviewTab();
+      },
+    },
+    {
+      id: "settings-general",
+      label: "Open Settings",
+      category: "Settings",
+      description: "Open application settings",
+      shortcut: `${shortcutMod}+,`,
+      keywords: ["preferences", "general", "appearance"],
+      onSelect: () => openSettings("general"),
+    },
+    {
+      id: "settings-model",
+      label: "Settings: Model",
+      category: "Settings",
+      description: "Select model and reasoning effort",
+      keywords: ["llm", "reasoning", "effort"],
+      onSelect: () => openSettings("model"),
+    },
+    {
+      id: "settings-permissions",
+      label: "Settings: Permissions",
+      category: "Settings",
+      description: "Manage approval and sandbox permission profiles",
+      keywords: ["approvals", "sandbox", "security"],
+      onSelect: () => openSettings("permissions"),
+    },
+    {
+      id: "settings-config",
+      label: "Settings: Config",
+      category: "Settings",
+      description: "Inspect effective config layers and config.toml",
+      keywords: ["toml", "configuration", "layers"],
+      onSelect: () => openSettings("config"),
+    },
+    {
+      id: "settings-experimental",
+      label: "Settings: Experimental",
+      category: "Settings",
+      description: "Toggle experimental engine feature flags",
+      keywords: ["flags", "beta", "features"],
+      onSelect: () => openSettings("experimental"),
+    },
+    {
+      id: "settings-plugins",
+      label: "Settings: Plugins",
+      category: "Settings",
+      description: "Manage plugins, MCP servers, skills, and marketplaces",
+      keywords: ["mcp", "skills", "extensions"],
+      onSelect: () => openSettings("plugins"),
+    },
+    {
+      id: "settings-web-tools",
+      label: "Settings: Web tools",
+      category: "Settings",
+      description: "Configure web search and web fetch tools",
+      keywords: ["search", "fetch", "browser"],
+      onSelect: () => openSettings("web-tools"),
+    },
+    {
+      id: "settings-computer-use",
+      label: "Settings: Computer use",
+      category: "Settings",
+      description: "Configure allowed apps and browser extension",
+      keywords: ["desktop", "automation", "chrome", "edge"],
+      onSelect: () => openSettings("computer-use"),
+    },
+    {
+      id: "settings-about",
+      label: "Settings: About",
+      category: "Settings",
+      description: "Build info, engine version, and session diagnostics",
+      keywords: ["version", "diagnostics", "info"],
+      onSelect: () => openSettings("about"),
+    },
+    {
+      id: "toggle-theme",
+      label:
+        appearance.resolvedTheme === "dark"
+          ? "Switch to Light mode"
+          : "Switch to Dark mode",
+      category: "Appearance",
+      description: `Current theme: ${appearance.theme} (${appearance.resolvedTheme})`,
+      shortcut: `${shortcutMod}+Shift+D`,
+      keywords: ["theme", "dark", "light", "color"],
+      onSelect: handleToggleDarkMode,
+    },
+    {
+      id: "font-zoom-in",
+      label: "Font size: Zoom in",
+      category: "Appearance",
+      description: "Increase UI and transcript text size",
+      shortcut: `${shortcutMod}+=`,
+      keywords: ["text", "scale", "larger", "zoom"],
+      onSelect: () => {
+        stepFontScale(1);
+      },
+    },
+    {
+      id: "font-zoom-out",
+      label: "Font size: Zoom out",
+      category: "Appearance",
+      description: "Decrease UI and transcript text size",
+      shortcut: `${shortcutMod}+-`,
+      keywords: ["text", "scale", "smaller", "zoom"],
+      onSelect: () => {
+        stepFontScale(-1);
+      },
+    },
+    {
+      id: "font-zoom-reset",
+      label: "Font size: Reset default",
+      category: "Appearance",
+      description: "Reset text size to default",
+      shortcut: `${shortcutMod}+0`,
+      keywords: ["text", "scale", "reset", "default", "zoom"],
+      active: appearance.fontScale === "md",
+      onSelect: () => {
+        stepFontScale(0);
+      },
+    },
+    {
+      id: "start-review",
+      label: "Start code review",
+      category: "Tools",
+      description: "Run a structured code review on workspace or commit changes",
+      keywords: ["review", "git", "pr"],
+      disabled: !connected || !store.threadId,
+      onSelect: openReviewDialog,
+    },
+    {
+      id: "workspace-hooks",
+      label: "Workspace hooks",
+      category: "Tools",
+      description: "Inspect configured lifecycle hooks",
+      keywords: ["hooks", "events", "lifecycle"],
+      disabled: !connected,
+      onSelect: openHooksDialog,
+    },
+    {
+      id: "thread-memories",
+      label: "Thread memories",
+      category: "Tools",
+      description: "Manage thread memory mode or reset memories",
+      keywords: ["memory", "memories", "context"],
+      disabled: !connected || !store.threadId,
+      onSelect: openMemoriesDialog,
+    },
+    {
+      id: "share-conversation",
+      label: "Share / Export Conversation",
+      category: "Workspace",
+      description: "Export or share the current conversation as Markdown, JSON, or HTML",
+      shortcut: `${shortcutMod}+Shift+E`,
+      keywords: ["share", "export", "markdown", "json", "html", "download"],
+      disabled: !store.threadId,
+      onSelect: () => openShareDialog(),
+    },
+    {
+      id: "remote-control",
+      label: "Remote Control",
+      category: "Tools",
+      description: "Configure and pair remote Codex environments",
+      keywords: ["remote", "control", "pair", "environment"],
+      onSelect: openRemoteControlDialog,
+    },
+    {
+      id: "mcp-inspector",
+      label: "MCP Inspector",
+      category: "Tools",
+      description: "Inspect MCP server tools, resources, and templates",
+      keywords: ["mcp", "inspector", "tools", "resources", "servers"],
+      onSelect: () => openMcpInspectorDialog(),
+    },
+    {
+      id: "security-sandbox-settings",
+      label: "Security & Sandbox Settings",
+      category: "Settings",
+      description: "Review Guardian approvals, Windows Sandbox readiness, and managed requirements",
+      keywords: ["security", "guardian", "sandbox", "permissions", "requirements"],
+      onSelect: () => openSettings("permissions"),
+    },
+    {
+      id: "restart-engine",
+      label: "Restart engine",
+      category: "Tools",
+      description: "Restart the Codex engine sidecar process",
+      keywords: ["restart", "reconnect", "sidecar", "engine"],
+      onSelect: restart,
+    },
+  ];
+
   return (
     <div className="app-shell">
       <WindowBar
@@ -2246,6 +3528,7 @@ export default function App() {
         canGoForward={canGoForward}
         rightPanelOpen={rightPanelOpen}
         splitOpen={splitOpen}
+        darkMode={appearance.resolvedTheme === "dark"}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onGoBack={() => void goBack()}
         onGoForward={() => void goForward()}
@@ -2253,12 +3536,19 @@ export default function App() {
           setView("chat");
           void newThread();
         }}
+        onExportConversation={() => openShareDialog()}
+        canExportConversation={Boolean(store.threadId)}
         onOpenSettings={() => openSettings()}
         onOpenAbout={() => openSettings("about")}
         onRestart={restart}
         onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
         onToggleSplit={toggleSplit}
         onReload={() => window.location.reload()}
+        onOpenCommandPalette={openCommandPalette}
+        onToggleDarkMode={handleToggleDarkMode}
+        onZoomIn={() => stepFontScale(1)}
+        onZoomOut={() => stepFontScale(-1)}
+        onResetZoom={() => stepFontScale(0)}
       />
 
       <div className="app-body">
@@ -2325,147 +3615,151 @@ export default function App() {
                 onRestart={isDead ? restart : undefined}
               />
             )}
-            {view === "plugins" ? (
-              <PluginsPage
-                cwd={store.cwd}
-                onExit={() => setView("chat")}
-                onTryPrompt={tryPromptInChat}
-              />
-            ) : view === "tasks" ? (
-              <TasksPage
-                connected={connected}
-                cwd={store.cwd}
-                activeThreadId={store.threadId}
-                threads={store.threads}
-                workspaces={workspaces}
-                automations={automations}
-                runningTaskIds={runningTaskIds}
-                onCreateAutomation={createAutomation}
-                onToggleAutomation={toggleAutomation}
-                onRunAutomation={(id) => void runAutomationTask(id)}
-                onDeleteAutomation={deleteAutomation}
-                onOpenThread={(threadId) => {
-                  setView("chat");
-                  void selectThread(threadId);
-                }}
-                onExit={() => setView("chat")}
-              />
-            ) : view === "history" ? (
-              <HistoryPage
-                connected={connected}
-                activeThreadId={store.threadId}
-                workspaces={workspaces}
-                onOpenThread={async (threadId) => {
-                  const outcome = await selectThread(threadId);
-                  if (outcome === "ok") setView("chat");
-                }}
-                onOpenInSideChat={(id) => {
-                  const entry = store.threads.find((t) => t.id === id);
-                  openSideChatTab({
-                    threadId: id,
-                    title: entry?.name?.trim() || entry?.preview?.trim() || "Side chat",
-                    cwd: entry?.cwd,
-                  });
-                }}
-                onArchiveThread={(id) => archive(id, true)}
-                onUnarchiveThread={(id) => unarchive(id, true)}
-                onForkThread={(id) => fork(id, false)}
-                onDeleteThread={(id) => remove(id, true)}
-                onExit={() => setView("chat")}
-              />
-            ) : view === "worktrees" ? (
-              <WorktreesPage
-                connected={connected}
-                cwd={store.cwd}
-                activeWorkspace={activeWorkspace}
-                workspaces={workspaces}
-                threads={store.threads}
-                onActivateWorkspace={chooseWorkspace}
-                onRemovedWorkspace={(removedPath, fallbackPath) => {
-                  const wasActive = isSameOrSubpath(activeWorkspaceRef.current, removedPath);
-                  setPickedWorkspaces((prev) => {
-                    const filtered = prev.filter((p) => !isSameOrSubpath(p, removedPath));
-                    const next =
-                      wasActive && fallbackPath
-                        ? mergeWorkspaces([fallbackPath, ...filtered])
-                        : filtered;
-                    saveWorkspaces(next);
-                    return next;
-                  });
-                  if (wasActive) {
-                    workspaceSeqRef.current += 1;
-                    activeWorkspaceRef.current = fallbackPath;
-                    setActiveWorkspace(fallbackPath);
-                    saveActiveWorkspace(fallbackPath);
-                  }
-                  if (isSameOrSubpath(store.cwd, removedPath) && fallbackPath) {
-                    store.setCwd(fallbackPath);
-                  }
-                  sideChatRegistry.updateCwdForRemovedPath(
-                    removedPath,
-                    fallbackPath,
-                    isSameOrSubpath,
-                  );
-                  if (fallbackPath) {
-                    const currentTabs = splitTabsRef.current;
-                    let sideChatCwdChanged = false;
-                    const updatedTabs = currentTabs.map((tab) => {
-                      if (
-                        tab.kind === "sideChat" &&
-                        isSameOrSubpath(tab.cwd, removedPath) &&
-                        tab.cwd !== fallbackPath
-                      ) {
-                        sideChatCwdChanged = true;
-                        return { ...tab, cwd: fallbackPath };
-                      }
-                      return tab;
+            <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+              {view === "plugins" ? (
+                <PluginsPage
+                  cwd={store.cwd}
+                  onExit={() => setView("chat")}
+                  onTryPrompt={tryPromptInChat}
+                />
+              ) : view === "tasks" ? (
+                <TasksPage
+                  connected={connected}
+                  cwd={store.cwd}
+                  activeThreadId={store.threadId}
+                  threads={store.threads}
+                  workspaces={workspaces}
+                  automations={automations}
+                  runningTaskIds={runningTaskIds}
+                  onCreateAutomation={createAutomation}
+                  onToggleAutomation={toggleAutomation}
+                  onRunAutomation={(id) => void runAutomationTask(id)}
+                  onDeleteAutomation={deleteAutomation}
+                  onOpenThread={(threadId) => {
+                    setView("chat");
+                    void selectThread(threadId);
+                  }}
+                  onExit={() => setView("chat")}
+                />
+              ) : view === "history" ? (
+                <HistoryPage
+                  connected={connected}
+                  activeThreadId={store.threadId}
+                  workspaces={workspaces}
+                  onOpenThread={async (threadId) => {
+                    const outcome = await selectThread(threadId);
+                    if (outcome === "ok") setView("chat");
+                  }}
+                  onOpenInSideChat={(id) => {
+                    const entry = store.threads.find((t) => t.id === id);
+                    openSideChatTab({
+                      threadId: id,
+                      title: entry?.name?.trim() || entry?.preview?.trim() || "Side chat",
+                      cwd: entry?.cwd,
                     });
-                    if (sideChatCwdChanged) {
-                      splitTabsRef.current = updatedTabs;
-                      setSplitTabs(updatedTabs);
+                  }}
+                  onArchiveThread={(id) => archive(id, true)}
+                  onUnarchiveThread={(id) => unarchive(id, true)}
+                  onForkThread={(id) => fork(id, false)}
+                  onDeleteThread={(id) => remove(id, true)}
+                  onExit={() => setView("chat")}
+                />
+              ) : view === "worktrees" ? (
+                <WorktreesPage
+                  connected={connected}
+                  cwd={store.cwd}
+                  activeWorkspace={activeWorkspace}
+                  workspaces={workspaces}
+                  threads={store.threads}
+                  onActivateWorkspace={chooseWorkspace}
+                  onRemovedWorkspace={(removedPath, fallbackPath) => {
+                    const wasActive = isSameOrSubpath(activeWorkspaceRef.current, removedPath);
+                    setPickedWorkspaces((prev) => {
+                      const filtered = prev.filter((p) => !isSameOrSubpath(p, removedPath));
+                      const next =
+                        wasActive && fallbackPath
+                          ? mergeWorkspaces([fallbackPath, ...filtered])
+                          : filtered;
+                      saveWorkspaces(next);
+                      return next;
+                    });
+                    if (wasActive) {
+                      workspaceSeqRef.current += 1;
+                      activeWorkspaceRef.current = fallbackPath;
+                      setActiveWorkspace(fallbackPath);
+                      saveActiveWorkspace(fallbackPath);
                     }
-                  }
-                  pruneSplitTabsInPath(removedPath);
-                }}
-                onNewChatIn={(path) => {
-                  setView("chat");
-                  newChatIn(path);
-                }}
-                onOpenTerminalIn={(path) => {
-                  setView("chat");
-                  openTerminalTab(path);
-                }}
-                onBrowseWorkspace={() => void browseWorkspace()}
-                onPickFolder={pickFolder}
-                onOpenThread={(threadId) => {
-                  setView("chat");
-                  void selectThread(threadId);
-                }}
-                onExit={() => setView("chat")}
-              />
-            ) : (
-              <AppsPage
-                connected={connected}
-                codexHome={store.engine?.codexHome?.trim() ?? ""}
-                hasProvider={Boolean(store.provider)}
-                onTryPrompt={tryPromptInChat}
-                onOpenSettings={(tab) => openSettings(tab)}
-                onLaunchSideChat={() => openSideChatTab()}
-                onLaunchTerminal={() => {
-                  setView("chat");
-                  openTerminalTab();
-                }}
-                onLaunchBrowser={() => {
-                  setView("chat");
-                  openBrowserPreviewTab();
-                }}
-                onLaunchFiles={() => {
-                  setView("chat");
-                  openLauncherTab();
-                }}
-                onExit={() => setView("chat")}
-              />
-            )}
+                    if (isSameOrSubpath(store.cwd, removedPath) && fallbackPath) {
+                      store.setCwd(fallbackPath);
+                    }
+                    sideChatRegistry.updateCwdForRemovedPath(
+                      removedPath,
+                      fallbackPath,
+                      isSameOrSubpath,
+                    );
+                    if (fallbackPath) {
+                      const currentTabs = splitTabsRef.current;
+                      let sideChatCwdChanged = false;
+                      const updatedTabs = currentTabs.map((tab) => {
+                        if (
+                          tab.kind === "sideChat" &&
+                          isSameOrSubpath(tab.cwd, removedPath) &&
+                          tab.cwd !== fallbackPath
+                        ) {
+                          sideChatCwdChanged = true;
+                          return { ...tab, cwd: fallbackPath };
+                        }
+                        return tab;
+                      });
+                      if (sideChatCwdChanged) {
+                        splitTabsRef.current = updatedTabs;
+                        setSplitTabs(updatedTabs);
+                      }
+                    }
+                    pruneSplitTabsInPath(removedPath);
+                  }}
+                  onNewChatIn={(path) => {
+                    setView("chat");
+                    newChatIn(path);
+                  }}
+                  onOpenTerminalIn={(path) => {
+                    setView("chat");
+                    openTerminalTab(path);
+                  }}
+                  onBrowseWorkspace={() => void browseWorkspace()}
+                  onPickFolder={pickFolder}
+                  onOpenThread={(threadId) => {
+                    setView("chat");
+                    void selectThread(threadId);
+                  }}
+                  onExit={() => setView("chat")}
+                />
+              ) : (
+                <AppsPage
+                  connected={connected}
+                  codexHome={store.engine?.codexHome?.trim() ?? ""}
+                  hasProvider={Boolean(store.provider)}
+                  onTryPrompt={tryPromptInChat}
+                  onOpenSettings={(tab) => openSettings(tab)}
+                  onLaunchSideChat={() => openSideChatTab()}
+                  onLaunchGitDiff={() => openGitDiffTab({ scope: "head" })}
+                  onOpenRemoteControl={openRemoteControlDialog}
+                  onLaunchTerminal={() => {
+                    setView("chat");
+                    openTerminalTab();
+                  }}
+                  onLaunchBrowser={() => {
+                    setView("chat");
+                    openBrowserPreviewTab();
+                  }}
+                  onLaunchFiles={() => {
+                    setView("chat");
+                    openLauncherTab();
+                  }}
+                  onExit={() => setView("chat")}
+                />
+              )}
+            </Suspense>
           </main>
         )}
 
@@ -2482,9 +3776,7 @@ export default function App() {
             onOpenSettings={() => openSettings()}
             onOpenAbout={() => openSettings("about")}
             onRestart={restart}
-            onShare={() => {
-              void navigator.clipboard?.writeText(title).catch(() => undefined);
-            }}
+            onShare={() => openShareDialog()}
           />
 
           {error && view === "chat" && (
@@ -2504,7 +3796,13 @@ export default function App() {
             <div className="app-center">
               {splitOpen && (
                 <TabBar
-                  tabs={splitTabs.map((tab) => ({ id: tab.id, title: tab.title }))}
+                  tabs={splitTabs.map((tab) => ({
+                    id: tab.id,
+                    title:
+                      tab.kind === "file" && dirtyTabFiles[tab.id]
+                        ? `* ${tab.title}`
+                        : tab.title,
+                  }))}
                   activeTabId={activeSplitTabId}
                   onSelect={selectSplitTab}
                   onClose={closeSplitTab}
@@ -2519,7 +3817,37 @@ export default function App() {
                   tabIndex={-1}
                   ref={chatSectionRef}
                 >
-                  <Transcript workspaceName={activeWorkspace ? workspaceName(activeWorkspace) : null} />
+                  <Transcript
+                    active={view === "chat"}
+                    workspaceName={activeWorkspace ? workspaceName(activeWorkspace) : null}
+                    actionBusy={
+                      !connected ||
+                      !store.threadId ||
+                      switching ||
+                      transcriptActionBusy ||
+                      forkBusy ||
+                      store.isTurnDispatchPending(store.threadId) ||
+                      store.isRollbackInFlight(store.threadId)
+                    }
+                    onRetryTurn={(info) => handleRetryTurn(info)}
+                    onEditTurn={(info) => handleEditTurn(info)}
+                    onRollbackTurn={(info) => handleRollbackTurn(info)}
+                    onReusePrompt={(promptText) => {
+                      if (
+                        !connected ||
+                        !store.threadId ||
+                        switching ||
+                        transcriptActionBusyRef.current ||
+                        forkInFlightRef.current ||
+                        store.isTurnDispatchPending(store.threadId) ||
+                        store.isRollbackInFlight(store.threadId)
+                      ) {
+                        return;
+                      }
+                      populateComposerDraft(promptText, true);
+                    }}
+                    onForkThread={() => forkCurrentThread()}
+                  />
                   {store.quotaExhausted && (
                     <div className="app-usage" ref={usageCardRef}>
                       <UsageLimitCard
@@ -2536,6 +3864,34 @@ export default function App() {
                       />
                     </div>
                   )}
+                  <GuardianReviewBanner
+                    threadId={store.threadId}
+                    reviews={
+                      store.threadId
+                        ? (store.guardianReviewsByThread[store.threadId] ?? [])
+                        : []
+                    }
+                    warnings={
+                      store.threadId
+                        ? (store.guardianWarningsByThread[store.threadId] ?? [])
+                        : []
+                    }
+                    onApproveDenied={async (record) => {
+                      const targetThreadId = record.threadId || store.threadId;
+                      if (!targetThreadId) return;
+                      await store.approveGuardianReview(targetThreadId, record);
+                    }}
+                    onDismissWarning={(id) => {
+                      if (store.threadId) {
+                        store.dismissGuardianWarning(store.threadId, id);
+                      }
+                    }}
+                    onDismissReview={(reviewId) => {
+                      if (store.threadId) {
+                        store.dismissGuardianReview(store.threadId, reviewId);
+                      }
+                    }}
+                  />
                   <div className="app-composer-slot" ref={composerSlotRef}>
                     <Composer
                       permissionSlot={permissionPicker}
@@ -2550,7 +3906,26 @@ export default function App() {
                           onNewProject={openNewProject}
                         />
                       }
-                      busy={switching}
+                      busy={
+                        switching ||
+                        transcriptActionBusy ||
+                        forkBusy ||
+                        store.isRollbackInFlight(store.threadId)
+                      }
+                      draftLocked={
+                        transcriptActionBusy || store.isRollbackInFlight(store.threadId)
+                      }
+                      onOpenDiff={() => openGitDiffTab({ scope: "head" })}
+                      onOpenShare={() => openShareDialog()}
+                      onOpenRemoteControl={openRemoteControlDialog}
+                      onOpenMcpInspector={() => openMcpInspectorDialog()}
+                      onOpenSecuritySettings={() => openSettings("permissions")}
+                      draftSignal={composerDraftSignal}
+                      onDraftApplied={(id) => {
+                        setComposerDraftSignal((prev) =>
+                          prev && prev.id === id ? null : prev,
+                        );
+                      }}
                     />
                   </div>
                 </section>
@@ -2572,15 +3947,34 @@ export default function App() {
                               path: entry.path ?? "",
                               kind: entry.kind === "image" ? "image" : "file",
                             }))}
-                            onOpenFile={(path) => openFilePreviewTab(path)}
+                            isPathDirty={(checkPath) =>
+                              Object.entries(dirtyTabFilesRef.current).some(([tabId, isDirty]) => {
+                                if (!isDirty) return false;
+                                const matchTab = splitTabsRef.current.find(
+                                  (entry) => entry.id === tabId,
+                                );
+                                return (
+                                  matchTab?.kind === "file" &&
+                                  isSameOrSubpath(matchTab.path, checkPath)
+                                );
+                              })
+                            }
+                            onOpenFile={(path, opts) => openFilePreviewTab(path, opts)}
                             onOpenSideChat={() => openSideChatTab()}
                             onOpenTerminal={() => openTerminalTab()}
                             onOpenBrowser={() => openBrowserPreviewTab()}
+                            onOpenGitDiff={() => openGitDiffTab({ scope: "head" })}
+                            onPathRenamed={handleFileBrowserPathRenamed}
+                            onPathRemoved={pruneSplitTabsInPath}
                           />
                         ) : tab.kind === "file" ? (
                           <FilePreviewPane
                             path={tab.path}
                             cwd={store.cwd}
+                            connected={connected}
+                            initialEditMode={tab.initialEditMode}
+                            editRequestNonce={tab.editRequestNonce}
+                            onDirtyChange={(dirty) => setTabDirty(tab.id, dirty)}
                             onOpenExternal={(path) => {
                               void openPath(path, store.cwd).catch((err) =>
                                 store.pushError(errorMessage(err)),
@@ -2590,6 +3984,34 @@ export default function App() {
                               openBrowserPreviewTab({ title: htmlTitle, htmlPath })
                             }
                           />
+                        ) : tab.kind === "gitDiff" ? (
+                          (() => {
+                            const latestTurnDiff =
+                              tab.threadId !== undefined
+                                ? tab.threadId
+                                  ? (store.lastTurnDiffByThread[tab.threadId]?.diff ??
+                                    sideChatRegistry.getThreadDiff(tab.threadId) ??
+                                    undefined)
+                                  : undefined
+                                : store.threadId &&
+                                    normalizePathForEquality(store.cwd) ===
+                                      normalizePathForEquality(tab.cwd)
+                                  ? store.lastTurnDiffByThread[store.threadId]?.diff
+                                  : undefined;
+                            return (
+                              <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+                                <GitDiffPane
+                                  cwd={tab.cwd || store.cwd}
+                                  connected={connected}
+                                  initialScope={tab.initialScope}
+                                  scopeRequestNonce={tab.scopeRequestNonce}
+                                  latestTurnDiff={latestTurnDiff}
+                                  onOpenFile={(absPath, opts) => openFilePreviewTab(absPath, opts)}
+                                  onReviewChanges={openReviewDialog}
+                                />
+                              </Suspense>
+                            );
+                          })()
                         ) : tab.kind === "browser" ? (
                           <BrowserPreviewPane
                             initialUrl={tab.initialUrl}
@@ -2609,26 +4031,40 @@ export default function App() {
                             }}
                           />
                         ) : tab.kind === "sideChat" ? (
-                          <SideChatPane
-                            sessionId={tab.id}
-                            initialThreadId={tab.initialThreadId}
-                            initialCwd={tab.cwd || store.cwd}
-                            active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
-                            connected={connected}
-                            onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
-                            onPromoteToMain={(promotedThreadId) =>
-                              promoteSideChatTab(tab.id, promotedThreadId)
-                            }
-                            onOpenSettings={(settingsTarget) => openSettings(settingsTarget)}
-                          />
+                          <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+                            <SideChatPane
+                              sessionId={tab.id}
+                              initialThreadId={tab.initialThreadId}
+                              initialCwd={tab.cwd || store.cwd}
+                              active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                              connected={connected}
+                              onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
+                              onPromoteToMain={(promotedThreadId) =>
+                                promoteSideChatTab(tab.id, promotedThreadId)
+                              }
+                              onOpenSettings={(settingsTarget) => openSettings(settingsTarget)}
+                              onOpenDiff={(diffCwd, sideThreadId) =>
+                                openGitDiffTab({ cwd: diffCwd, threadId: sideThreadId, scope: "head" })
+                              }
+                              onForkToThread={(sourceThreadId) => {
+                                setView("chat");
+                                return fork(sourceThreadId, true);
+                              }}
+                              onOpenShare={(sideThreadId) => openShareDialog(sideThreadId)}
+                              onOpenRemoteControl={openRemoteControlDialog}
+                              onOpenMcpInspector={() => openMcpInspectorDialog()}
+                            />
+                          </Suspense>
                         ) : (
-                          <TerminalPane
-                            sessionKey={tab.id}
-                            active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
-                            connected={connected}
-                            cwd={tab.cwd || store.cwd}
-                            platformOs={store.engine?.platformOs ?? null}
-                          />
+                          <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+                            <TerminalPane
+                              sessionKey={tab.id}
+                              active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                              connected={connected}
+                              cwd={tab.cwd || store.cwd}
+                              platformOs={store.engine?.platformOs ?? null}
+                            />
+                          </Suspense>
                         )}
                       </div>
                     ))}
@@ -2658,39 +4094,72 @@ export default function App() {
       </div>
 
       <ApprovalStack />
-      <SettingsDialog
-        // A modal dialog lives in the browser's top layer, which would hide the
-        // approval card and make every control behind it inert. Step aside while
-        // a request is waiting for an answer.
-        open={settingsOpen && store.serverRequests.length === 0}
-        onClose={() => {
-          settingsOpenRef.current = false;
-          setSettingsOpen(false);
-        }}
-        connected={connected}
-        cwd={store.cwd}
-        engine={store.engine}
-        models={store.models}
-        model={store.model}
-        effort={store.effort}
-        onSelectModel={(id) => void selectModel(id)}
-        onSelectEffort={(next) => void selectEffort(next)}
-        profiles={store.permissionProfiles}
-        permissionProfile={store.permissionProfile}
-        onSelectPermission={(id) => void selectPermission(id)}
-        provider={store.provider}
-        initialTab={settingsTab}
-        tabRequestKey={settingsTabNonce}
-        onBrowsePlugins={() => {
-          settingsOpenRef.current = false;
-          setSettingsOpen(false);
-          setView("plugins");
-        }}
-        onTryPluginPrompt={(prompt) => {
-          settingsOpenRef.current = false;
-          setSettingsOpen(false);
-          tryPromptInChat(prompt);
-        }}
+      {settingsMounted ? (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            // A modal dialog lives in the browser's top layer, which would hide the
+            // approval card and make every control behind it inert. Step aside while
+            // a request is waiting for an answer.
+            open={settingsOpen && store.serverRequests.length === 0}
+            onClose={() => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+            }}
+            connected={connected}
+            cwd={store.cwd}
+            engine={store.engine}
+            models={store.models}
+            model={store.model}
+            effort={store.effort}
+            onSelectModel={(id) => void selectModel(id)}
+            onSelectEffort={(next) => void selectEffort(next)}
+            profiles={store.permissionProfiles}
+            permissionProfile={store.permissionProfile}
+            onSelectPermission={(id) => void selectPermission(id)}
+            provider={store.provider}
+            initialTab={settingsTab}
+            tabRequestKey={settingsTabNonce}
+            onBrowsePlugins={() => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+              setView("plugins");
+            }}
+            onTryPluginPrompt={(prompt) => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+              tryPromptInChat(prompt);
+            }}
+            threadId={store.threadId}
+            threadCount={store.threads.length}
+            activeItemCount={store.items.length}
+            configWarnings={store.configWarnings}
+            externalImportStatus={store.externalImportStatus}
+            onOpenCommandPalette={openCommandPalette}
+            onOpenConfigFile={(filePath) => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+              setView("chat");
+              openFilePreviewTab(filePath, { edit: true });
+            }}
+            guardianReviews={store.guardianAuditLog}
+            worldWritableWarning={store.worldWritableWarning}
+            sandboxSetupState={store.sandboxSetupState}
+            onSandboxSetupStarted={(mode) => store.setSandboxSetupInProgress(mode)}
+            onSandboxSetupFailed={(err) => store.clearSandboxSetupInProgress(err)}
+            configRequirements={store.configRequirements}
+            transportStatus={store.connection}
+            onInspectMcpServer={(serverName) => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+              openMcpInspectorDialog(serverName);
+            }}
+          />
+        </Suspense>
+      ) : null}
+      <CommandPalette
+        open={commandPaletteOpen && store.serverRequests.length === 0}
+        onClose={closeCommandPalette}
+        items={commandPaletteItems}
       />
       <CreateProjectDialog
         open={createProjectOpen}
@@ -2701,6 +4170,95 @@ export default function App() {
         onCreate={createProject}
         onPickFolder={pickFolder}
       />
+      <ReviewDialog
+        open={reviewOpen && store.serverRequests.length === 0}
+        threadId={store.threadId}
+        running={store.turnStatus === "inProgress"}
+        onClose={() => {
+          reviewOpenRef.current = false;
+          setReviewOpen(false);
+        }}
+        onStarted={(result: ReviewStartResponse, delivery: ReviewDelivery) => {
+          if (
+            delivery === "detached" &&
+            result.reviewThreadId &&
+            result.reviewThreadId !== store.threadId
+          ) {
+            const gen = bootGeneration;
+            const originSwitchSeq = reviewOriginSwitchSeqRef.current;
+            void refreshThreads(gen).then(() => {
+              if (
+                gen === bootGeneration &&
+                originSwitchSeq === switchSeqRef.current &&
+                result.reviewThreadId !== store.threadId
+              ) {
+                void selectThread(result.reviewThreadId);
+              }
+            });
+          }
+        }}
+      />
+      <HooksDialog
+        open={hooksOpen && store.serverRequests.length === 0}
+        cwd={store.cwd}
+        connected={connected}
+        onClose={() => {
+          hooksOpenRef.current = false;
+          setHooksOpen(false);
+        }}
+      />
+      <MemoriesDialog
+        open={memoriesOpen && store.serverRequests.length === 0}
+        threadId={store.threadId}
+        memoryMode={store.getThreadMemoryMode(store.threadId)}
+        connected={connected}
+        onMemoryModeChanged={(tid, mode) => store.setThreadMemoryModeState(tid, mode)}
+        onClose={() => {
+          memoriesOpenRef.current = false;
+          setMemoriesOpen(false);
+        }}
+      />
+      {shareMounted ? (
+        <Suspense fallback={null}>
+          <ShareConversationDialog
+            open={shareOpen && store.serverRequests.length === 0}
+            onClose={() => {
+              shareOpenRef.current = false;
+              setShareOpen(false);
+            }}
+            thread={shareThread}
+            workspaceRoot={activeWorkspace ?? (store.cwd || null)}
+          />
+        </Suspense>
+      ) : null}
+      {remoteControlMounted ? (
+        <Suspense fallback={null}>
+          <RemoteControlDialog
+            open={remoteControlOpen && store.serverRequests.length === 0}
+            onClose={() => {
+              remoteControlOpenRef.current = false;
+              setRemoteControlOpen(false);
+            }}
+            statusOverride={store.remoteControlStatus}
+            onStatusChange={store.setRemoteControlStatus}
+            allowRemoteControl={store.configRequirements?.allowRemoteControl ?? null}
+          />
+        </Suspense>
+      ) : null}
+      {mcpInspectorMounted ? (
+        <Suspense fallback={null}>
+          <McpInspectorDialog
+            open={mcpInspectorOpen && store.serverRequests.length === 0}
+            onClose={() => {
+              mcpInspectorOpenRef.current = false;
+              setMcpInspectorOpen(false);
+            }}
+            threadId={store.threadId}
+            servers={mcpServers}
+            initialServerName={mcpInspectorServer}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

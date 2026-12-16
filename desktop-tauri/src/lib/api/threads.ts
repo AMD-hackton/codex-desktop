@@ -13,6 +13,8 @@ import type { ThreadReadParams } from "../protocol/v2/ThreadReadParams";
 import type { ThreadReadResponse } from "../protocol/v2/ThreadReadResponse";
 import type { ThreadResumeParams } from "../protocol/v2/ThreadResumeParams";
 import type { ThreadResumeResponse } from "../protocol/v2/ThreadResumeResponse";
+import type { ThreadRollbackParams } from "../protocol/v2/ThreadRollbackParams";
+import type { ThreadRollbackResponse } from "../protocol/v2/ThreadRollbackResponse";
 import type { ThreadSearchParams } from "../protocol/v2/ThreadSearchParams";
 import type { ThreadSearchResponse } from "../protocol/v2/ThreadSearchResponse";
 import type { ThreadSetNameParams } from "../protocol/v2/ThreadSetNameParams";
@@ -107,4 +109,9 @@ export function listItems(
 /** Ask the engine to compact the thread's context (`thread/compact/start`). */
 export function compactThread(params: ThreadCompactStartParams): Promise<ThreadCompactStartResponse> {
   return rpcRequest<ThreadCompactStartResponse>("thread/compact/start", params);
+}
+
+/** Roll back the last `numTurns` turns from a thread's history (`thread/rollback`). */
+export function rollbackThread(params: ThreadRollbackParams): Promise<ThreadRollbackResponse> {
+  return rpcRequest<ThreadRollbackResponse>("thread/rollback", params);
 }

@@ -300,6 +300,194 @@ TAURI_BRIDGE_INIT_JS = r"""
 """
 
 
+TTS_INSTALL_SCRIPT = r"""
+(() => {
+  const existing = window.__codexTtsMock;
+  if (
+    existing &&
+    typeof existing.status === "function" &&
+    window.speechSynthesis &&
+    typeof window.speechSynthesis.speak === "function" &&
+    typeof window.SpeechSynthesisUtterance === "function"
+  ) {
+    return {
+      ...existing.status(),
+      action: "install",
+    };
+  }
+
+  const mock = {
+    spokenCount: 0,
+    cancelledCount: 0,
+    speaking: false,
+    lastText: "",
+    activeUtterance: null,
+    finish() {
+      const utt = mock.activeUtterance;
+      if (!utt || !mock.speaking) {
+        return { ok: false, error: "no active tts utterance" };
+      }
+      mock.speaking = false;
+      mock.activeUtterance = null;
+      if (typeof utt._emit === "function") {
+        utt._emit("end", { utterance: utt });
+      } else if (typeof utt.onend === "function") {
+        try { utt.onend({ utterance: utt }); } catch (err) { console.error(err); }
+      }
+      return {
+        ok: true,
+        spokenCount: mock.spokenCount,
+        cancelledCount: mock.cancelledCount,
+        speaking: mock.speaking,
+        lastText: mock.lastText,
+      };
+    },
+    error(code) {
+      const utt = mock.activeUtterance;
+      if (!utt || !mock.speaking) {
+        return { ok: false, error: "no active tts utterance" };
+      }
+      const errCode = String(code || "synthesis-failed");
+      mock.speaking = false;
+      mock.activeUtterance = null;
+      const ev = { error: errCode, message: errCode, utterance: utt };
+      if (typeof utt._emit === "function") {
+        utt._emit("error", ev);
+      } else if (typeof utt.onerror === "function") {
+        try { utt.onerror(ev); } catch (err) { console.error(err); }
+      }
+      return {
+        ok: true,
+        error: errCode,
+        spokenCount: mock.spokenCount,
+        cancelledCount: mock.cancelledCount,
+        speaking: mock.speaking,
+        lastText: mock.lastText,
+      };
+    },
+    status() {
+      return {
+        ok: true,
+        spokenCount: mock.spokenCount,
+        cancelledCount: mock.cancelledCount,
+        speaking: mock.speaking,
+        lastText: mock.lastText,
+      };
+    },
+  };
+
+  class MockSpeechSynthesisUtterance {
+    constructor(text = "") {
+      this.text = text === undefined || text === null ? "" : String(text);
+      this.lang = "";
+      this.voice = null;
+      this.volume = 1;
+      this.rate = 1;
+      this.pitch = 1;
+      this.onstart = null;
+      this.onend = null;
+      this.onerror = null;
+      this.onpause = null;
+      this.onresume = null;
+      this.onmark = null;
+      this.onboundary = null;
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      let set = this._listeners.get(type);
+      if (!set) {
+        set = new Set();
+        this._listeners.set(type, set);
+      }
+      set.add(fn);
+    }
+    removeEventListener(type, fn) {
+      const set = this._listeners.get(type);
+      if (set) set.delete(fn);
+    }
+    _emit(type, ev) {
+      const handler = this["on" + type];
+      if (typeof handler === "function") {
+        try { handler.call(this, ev); } catch (err) { console.error(err); }
+      }
+      const set = this._listeners.get(type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          try { fn.call(this, ev); } catch (err) { console.error(err); }
+        }
+      }
+    }
+  }
+
+  const synthListeners = new Map();
+  const synth = {
+    get speaking() { return Boolean(mock.speaking); },
+    get pending() { return false; },
+    get paused() { return false; },
+    onvoiceschanged: null,
+    getVoices() {
+      return [{ name: "Codex Mock Voice", lang: "en-US", localService: true, default: true, voiceURI: "codex-mock" }];
+    },
+    speak(utterance) {
+      const utt = utterance instanceof MockSpeechSynthesisUtterance
+        ? utterance
+        : Object.assign(new MockSpeechSynthesisUtterance(utterance?.text ?? ""), utterance || {});
+      mock.spokenCount += 1;
+      mock.speaking = true;
+      mock.lastText = String(utt.text ?? "");
+      mock.activeUtterance = utt;
+      if (typeof utt._emit === "function") {
+        utt._emit("start", { utterance: utt });
+      } else if (typeof utt.onstart === "function") {
+        try { utt.onstart({ utterance: utt }); } catch (err) { console.error(err); }
+      }
+    },
+    cancel() {
+      mock.cancelledCount += 1;
+      mock.speaking = false;
+      mock.activeUtterance = null;
+    },
+    pause() {},
+    resume() {},
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      let set = synthListeners.get(type);
+      if (!set) {
+        set = new Set();
+        synthListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = synthListeners.get(type);
+      if (set) set.delete(fn);
+    },
+  };
+
+  window.__codexTtsMock = mock;
+  Object.defineProperty(window, "SpeechSynthesisUtterance", {
+    value: MockSpeechSynthesisUtterance,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, "speechSynthesis", {
+    value: synth,
+    configurable: true,
+    writable: true,
+  });
+  return {
+    ok: true,
+    action: "install",
+    spokenCount: mock.spokenCount,
+    cancelledCount: mock.cancelledCount,
+    speaking: mock.speaking,
+    lastText: mock.lastText,
+  };
+})()
+"""
+
+
 class DaemonRuntime:
     def __init__(
         self,
@@ -351,6 +539,7 @@ class DaemonRuntime:
         self.pending_rpc: dict[int, tuple[str, int | None, threading.Event | None, dict[str, Any] | None]] = {}
         self.handshake_done = False
         self.event_listeners: dict[int, str] = {}
+        self._tts_init_page: Any = None
 
     def _update_session_engine_pid(self, pid: int | None) -> None:
         try:
@@ -458,7 +647,7 @@ class DaemonRuntime:
                             "clientInfo": {
                                 "name": "codex-desktop",
                                 "title": "Codex Desktop",
-                                "version": "0.1.0",
+                                "version": "0.2.0",
                             },
                             "capabilities": {
                                 "experimentalApi": True,
@@ -1178,6 +1367,38 @@ class DaemonRuntime:
                 return data
             raise ValueError(f"unsupported dictation-mock action: {mock_action!r}")
 
+        if action == "tts_mock":
+            mock_action = str(params.get("mock_action") or "")
+            if mock_action == "install":
+                if getattr(self, "_tts_init_page", None) is not page:
+                    page.add_init_script(TTS_INSTALL_SCRIPT)
+                    self._tts_init_page = page
+                data = page.evaluate(TTS_INSTALL_SCRIPT)
+                self._pump_ipc(page)
+                return data
+            if mock_action in ("finish", "error", "status"):
+                err_arg = str(params.get("error") or "synthesis-failed")
+                data = page.evaluate(
+                    """([act, errVal]) => {
+                      const mock = window.__codexTtsMock;
+                      if (!mock) {
+                        return { ok: false, error: "tts mock is not installed; run --action install first" };
+                      }
+                      let res;
+                      if (act === "finish") res = mock.finish();
+                      else if (act === "error") res = mock.error(errVal);
+                      else res = mock.status();
+                      return {
+                        ...res,
+                        action: act,
+                      };
+                    }""",
+                    [mock_action, err_arg],
+                )
+                self._pump_ipc(page)
+                return data
+            raise ValueError(f"unsupported tts-mock action: {mock_action!r}")
+
         if action == "layout":
             data = page.evaluate(
                 """() => {
@@ -1670,6 +1891,10 @@ def cmd_browser(args: argparse.Namespace) -> int:
         payload["mock_action"] = args.action
         payload["text"] = args.text
         payload["error"] = args.error
+    elif action == "tts-mock":
+        action = "tts_mock"
+        payload["mock_action"] = args.action
+        payload["error"] = args.error
     elif action == "frame-text":
         action = "frame_text"
         payload["title"] = args.title
@@ -1925,6 +2150,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b_dictation.add_argument("--text", default="")
     b_dictation.add_argument("--error", default="not-allowed")
+
+    b_tts = bsub.add_parser("tts-mock")
+    b_tts.add_argument("--run-id", required=True)
+    b_tts.add_argument(
+        "--action",
+        choices=["install", "finish", "error", "status"],
+        required=True,
+    )
+    b_tts.add_argument("--error", default="synthesis-failed")
 
     b_layout = bsub.add_parser("layout")
     b_layout.add_argument("--run-id", required=True)

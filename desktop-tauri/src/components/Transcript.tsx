@@ -1,9 +1,21 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
+import { stopSpeakingForThread } from "../lib/api/tts";
 import { store } from "../store/appStore";
 import type { UiItem } from "../store/appStore";
 import { ThreadItemView } from "./items/registry";
 import { ActivityGroup } from "./transcript/ActivityGroup";
 import { MessageActions } from "./message/MessageActions";
+import { UserPromptActions } from "./message/UserPromptActions";
 import { CodexMark } from "./icons";
 
 /**
@@ -27,6 +39,8 @@ const ACTIVITY_TYPES = new Set([
   "functionCallOutput",
 ]);
 
+const WINDOW_EXPAND_STEP = 50;
+
 type Segment =
   | { kind: "item"; key: string; item: UiItem }
   | {
@@ -35,6 +49,58 @@ type Segment =
       turnId: string | null;
       items: UiItem[];
     };
+
+type TurnMeta = {
+  turnsFromEnd: number;
+  userPromptText: string;
+};
+
+function extractUserPromptText(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  const content = (raw as { content?: unknown }).content;
+  if (!Array.isArray(content)) return "";
+  const texts: string[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const typed = part as { type?: unknown; text?: unknown };
+    if (typed.type === "text" && typeof typed.text === "string" && typed.text.length > 0) {
+      texts.push(typed.text);
+    }
+  }
+  return texts.join("\n");
+}
+
+function computeTurnMeta(items: UiItem[]): Map<string, TurnMeta> {
+  const orderedTurnIds: string[] = [];
+  const seenTurnIds = new Set<string>();
+  const promptByTurnId = new Map<string, string>();
+
+  for (const item of items) {
+    if (!item.turnId) continue;
+    if (!seenTurnIds.has(item.turnId)) {
+      seenTurnIds.add(item.turnId);
+      orderedTurnIds.push(item.turnId);
+    }
+    if (item.type === "userMessage") {
+      const prompt = extractUserPromptText(item.raw);
+      if (prompt) {
+        const existing = promptByTurnId.get(item.turnId);
+        promptByTurnId.set(item.turnId, existing ? `${existing}\n${prompt}` : prompt);
+      }
+    }
+  }
+
+  const meta = new Map<string, TurnMeta>();
+  const total = orderedTurnIds.length;
+  for (let i = 0; i < total; i += 1) {
+    const turnId = orderedTurnIds[i];
+    meta.set(turnId, {
+      turnsFromEnd: total - i,
+      userPromptText: promptByTurnId.get(turnId) ?? "",
+    });
+  }
+  return meta;
+}
 
 /**
  * Turns the flat item stream into the transcript's visual rhythm: messages
@@ -100,7 +166,126 @@ function lastAgentMessageIds(items: UiItem[]): Set<string> {
   return new Set([...lastByTurn.values()].map((item) => item.id));
 }
 
-export interface TranscriptViewProps {
+export interface TranscriptActionProps {
+  actionBusy?: boolean;
+  onRetryTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
+  onEditTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
+  onRollbackTurn?(info: { turnId: string; turnsFromEnd: number }): void | Promise<void>;
+  onReusePrompt?(promptText: string): void;
+  onForkThread?(): void | Promise<void>;
+}
+
+type TranscriptItemRowProps = {
+  item: UiItem;
+  streaming: boolean;
+  showMessageActions: boolean;
+  showUserPromptActions: boolean;
+  threadId: string | null;
+  turnsFromEnd: number | undefined;
+  userPromptText: string | undefined;
+  actionBusy: boolean;
+  onRetryTurn?: TranscriptActionProps["onRetryTurn"];
+  onEditTurn?: TranscriptActionProps["onEditTurn"];
+  onRollbackTurn?: TranscriptActionProps["onRollbackTurn"];
+  onReusePrompt?: TranscriptActionProps["onReusePrompt"];
+  onForkThread?: TranscriptActionProps["onForkThread"];
+};
+
+const TranscriptItemRow = memo(
+  function TranscriptItemRow({
+    item,
+    streaming,
+    showMessageActions,
+    showUserPromptActions,
+    threadId,
+    turnsFromEnd,
+    userPromptText,
+    actionBusy,
+    onRetryTurn,
+    onEditTurn,
+    onRollbackTurn,
+    onReusePrompt,
+    onForkThread,
+  }: TranscriptItemRowProps) {
+    const promptText = showUserPromptActions
+      ? extractUserPromptText(item.raw)
+      : undefined;
+
+    return (
+      <div className="transcript-entry" data-item-type={item.type}>
+        <ThreadItemView item={item.raw} streaming={streaming} />
+        {showMessageActions ? (
+          <MessageActions
+            text={item.agentText}
+            messageId={item.id}
+            threadId={threadId}
+            turnId={item.turnId}
+            turnsFromEnd={turnsFromEnd}
+            userPromptText={userPromptText}
+            busy={actionBusy}
+            onRetryTurn={onRetryTurn}
+            onEditTurn={onEditTurn}
+            onRollbackTurn={onRollbackTurn}
+            onForkThread={onForkThread}
+          />
+        ) : null}
+        {showUserPromptActions ? (
+          <UserPromptActions
+            promptText={promptText ?? ""}
+            turnId={item.turnId}
+            turnsFromEnd={turnsFromEnd}
+            busy={actionBusy}
+            onReusePrompt={onReusePrompt}
+            onRollbackTurn={onRollbackTurn}
+          />
+        ) : null}
+      </div>
+    );
+  },
+  (prev, next) => {
+    if (
+      prev.item !== next.item ||
+      prev.item.id !== next.item.id ||
+      prev.item.type !== next.item.type ||
+      prev.item.raw !== next.item.raw ||
+      prev.item.completed !== next.item.completed ||
+      prev.item.agentText !== next.item.agentText ||
+      prev.item.turnId !== next.item.turnId ||
+      prev.streaming !== next.streaming ||
+      prev.showMessageActions !== next.showMessageActions ||
+      prev.showUserPromptActions !== next.showUserPromptActions
+    ) {
+      return false;
+    }
+    if (next.showMessageActions) {
+      if (
+        prev.threadId !== next.threadId ||
+        prev.userPromptText !== next.userPromptText ||
+        prev.turnsFromEnd !== next.turnsFromEnd ||
+        prev.actionBusy !== next.actionBusy ||
+        prev.onRetryTurn !== next.onRetryTurn ||
+        prev.onEditTurn !== next.onEditTurn ||
+        prev.onRollbackTurn !== next.onRollbackTurn ||
+        prev.onForkThread !== next.onForkThread
+      ) {
+        return false;
+      }
+    }
+    if (next.showUserPromptActions) {
+      if (
+        prev.turnsFromEnd !== next.turnsFromEnd ||
+        prev.actionBusy !== next.actionBusy ||
+        prev.onReusePrompt !== next.onReusePrompt ||
+        prev.onRollbackTurn !== next.onRollbackTurn
+      ) {
+        return false;
+      }
+    }
+    return true;
+  },
+);
+
+export interface TranscriptViewProps extends TranscriptActionProps {
   threadId: string | null;
   items: UiItem[];
   turnStatus: "idle" | "inProgress";
@@ -112,6 +297,8 @@ export interface TranscriptViewProps {
   workspaceName?: string | null;
   emptyHeading?: string | null;
   compact?: boolean;
+  active?: boolean;
+  windowLimitOverride?: number;
 }
 
 export function TranscriptView({
@@ -126,41 +313,181 @@ export function TranscriptView({
   workspaceName = null,
   emptyHeading = null,
   compact = false,
+  active = true,
+  windowLimitOverride,
+  actionBusy = false,
+  onRetryTurn,
+  onEditTurn,
+  onRollbackTurn,
+  onReusePrompt,
+  onForkThread,
 }: TranscriptViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const pendingScrollAdjustRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+  );
+  const [extraVisible, setExtraVisible] = useState(0);
+  const [prevWindowThreadId, setPrevWindowThreadId] = useState(threadId);
+  if (prevWindowThreadId !== threadId) {
+    setPrevWindowThreadId(threadId);
+    if (extraVisible !== 0) setExtraVisible(0);
+  }
 
   const segments = useMemo(() => segmentItems(items), [items, revision]);
   const activityTails = useMemo(() => lastActivityKeys(segments), [segments]);
   const actionTargets = useMemo(() => lastAgentMessageIds(items), [items, revision]);
+  const turnMetaById = useMemo(() => computeTurnMeta(items), [items, revision]);
 
   // Switching threads must jump to the newest message even if the user had
   // scrolled up in the previous one.
   const previousThread = useRef(threadId);
+  const prevSegmentLenRef = useRef(segments.length);
   if (previousThread.current !== threadId) {
     previousThread.current = threadId;
     stickToBottom.current = true;
+    pendingScrollAdjustRef.current = null;
+    prevSegmentLenRef.current = segments.length;
   }
+
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
+
+  const actionsRef = useRef({
+    onRetryTurn,
+    onEditTurn,
+    onRollbackTurn,
+    onReusePrompt,
+    onForkThread,
+  });
+  useLayoutEffect(() => {
+    actionsRef.current = {
+      onRetryTurn,
+      onEditTurn,
+      onRollbackTurn,
+      onReusePrompt,
+      onForkThread,
+    };
+  }, [onRetryTurn, onEditTurn, onRollbackTurn, onReusePrompt, onForkThread]);
+
+  const stableOnRetryTurn = useCallback(
+    (info: { turnId: string; turnsFromEnd: number; promptText: string }) =>
+      actionsRef.current.onRetryTurn?.(info),
+    [],
+  );
+  const stableOnEditTurn = useCallback(
+    (info: { turnId: string; turnsFromEnd: number; promptText: string }) =>
+      actionsRef.current.onEditTurn?.(info),
+    [],
+  );
+  const stableOnRollbackTurn = useCallback(
+    (info: { turnId: string; turnsFromEnd: number }) =>
+      actionsRef.current.onRollbackTurn?.(info),
+    [],
+  );
+  const stableOnReusePrompt = useCallback(
+    (promptText: string) => actionsRef.current.onReusePrompt?.(promptText),
+    [],
+  );
+  const stableOnForkThread = useCallback(
+    () => actionsRef.current.onForkThread?.(),
+    [],
+  );
+
+  const memoRetryTurn = onRetryTurn ? stableOnRetryTurn : undefined;
+  const memoEditTurn = onEditTurn ? stableOnEditTurn : undefined;
+  const memoRollbackTurn = onRollbackTurn ? stableOnRollbackTurn : undefined;
+  const memoReusePrompt = onReusePrompt ? stableOnReusePrompt : undefined;
+  const memoForkThread = onForkThread ? stableOnForkThread : undefined;
+
+  const prevThreadForTts = useRef(threadId);
+  useEffect(() => {
+    const prevThreadId = prevThreadForTts.current;
+    if (prevThreadId !== threadId) {
+      prevThreadForTts.current = threadId;
+      stopSpeakingForThread(prevThreadId);
+    }
+  }, [threadId]);
+
+  const prevActiveForTts = useRef(active);
+  useEffect(() => {
+    const wasActive = prevActiveForTts.current;
+    prevActiveForTts.current = active;
+    if (wasActive && !active) {
+      stopSpeakingForThread(threadIdRef.current);
+    }
+  }, [active]);
+
+  useEffect(() => {
+    return () => {
+      stopSpeakingForThread(threadIdRef.current);
+    };
+  }, []);
+
+  const rawLimit =
+    windowLimitOverride !== undefined
+      ? windowLimitOverride
+      : appearance.transcriptWindowLimit;
+  const limit =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.floor(rawLimit)
+      : 0;
+  const baseEffectiveLimit = limit > 0 ? limit + extraVisible : 0;
+  const isWindowed = baseEffectiveLimit > 0 && segments.length > baseEffectiveLimit;
+  const scrolledUpDelta =
+    isWindowed && !stickToBottom.current && segments.length > prevSegmentLenRef.current
+      ? segments.length - prevSegmentLenRef.current
+      : 0;
+  const effectiveExtraVisible = extraVisible + scrolledUpDelta;
+  const effectiveLimit = limit > 0 ? limit + effectiveExtraVisible : 0;
+  const visibleSegments =
+    effectiveLimit > 0 && segments.length > effectiveLimit
+      ? segments.slice(segments.length - effectiveLimit)
+      : segments;
+  const hiddenCount = segments.length - visibleSegments.length;
+
+  const expandWindow = (next: number | ((current: number) => number)) => {
+    const el = containerRef.current;
+    if (el) {
+      pendingScrollAdjustRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+      stickToBottom.current = false;
+    }
+    setExtraVisible(next);
+  };
+
+  useLayoutEffect(() => {
+    prevSegmentLenRef.current = segments.length;
+    if (scrolledUpDelta > 0) {
+      setExtraVisible(effectiveExtraVisible);
+    }
+  }, [segments.length, scrolledUpDelta, effectiveExtraVisible]);
 
   useLayoutEffect(() => {
     const el = containerRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [revision, threadId, items.length]);
+    if (!el) return;
+    const pending = pendingScrollAdjustRef.current;
+    if (pending) {
+      pendingScrollAdjustRef.current = null;
+      el.scrollTop = pending.scrollTop + (el.scrollHeight - pending.scrollHeight);
+      return;
+    }
+    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [revision, threadId, items.length, segments.length, extraVisible, limit]);
 
   const running = turnStatus === "inProgress";
   const isEmpty = items.length === 0 && ready;
   const projectLabel = workspaceName?.trim() || null;
   const customEmptyHeading = emptyHeading && emptyHeading.trim().length > 0 ? emptyHeading : null;
-
-  // The "Worked for …" header counts up while a turn is in flight, but streamed
-  // deltas can pause for seconds; a 1s tick keeps the label honest without
-  // making the store emit for a purely visual concern.
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (!running) return;
-    const id = window.setInterval(() => tick((value) => value + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [running]);
+  const showPromptActions = !compact || Boolean(onRollbackTurn || onReusePrompt);
 
   const scrollClassName = compact
     ? "transcript-scroll transcript-scroll--compact"
@@ -203,27 +530,55 @@ export function TranscriptView({
           </div>
         )}
 
-        {segments.map((segment) => {
+        {hiddenCount > 0 ? (
+          <div
+            className="transcript-window-bar"
+            role="region"
+            aria-label="Transcript history controls"
+          >
+            <span className="transcript-window-bar__label">
+              Showing latest {visibleSegments.length} of {segments.length} blocks
+            </span>
+            <div className="transcript-window-bar__actions">
+              <button
+                type="button"
+                className="transcript-window-bar__btn"
+                aria-label="Show earlier messages"
+                onClick={() => expandWindow((prev) => prev + WINDOW_EXPAND_STEP)}
+              >
+                Show earlier messages ({hiddenCount} hidden)
+              </button>
+              <button
+                type="button"
+                className="transcript-window-bar__btn"
+                aria-label="Show all"
+                onClick={() => expandWindow(segments.length)}
+              >
+                Show all ({segments.length})
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {visibleSegments.map((segment) => {
           if (segment.kind === "activity") {
             const isTail = activityTails.has(segment.key);
             const duration =
               isTail && segment.turnId !== null
                 ? turnDurations[segment.turnId]
                 : undefined;
-            const live =
+            const isActiveTurnTail =
               isTail &&
               running &&
               segment.turnId !== null &&
-              segment.turnId === activeTurnId &&
-              turnStartedAt !== null
-                ? Math.max(0, Date.now() - turnStartedAt)
-                : null;
+              segment.turnId === activeTurnId;
             return (
               <ActivityGroup
                 key={segment.key}
                 items={segment.items}
-                durationMs={live ?? duration ?? null}
-                running={live !== null}
+                durationMs={duration ?? null}
+                running={isActiveTurnTail}
+                turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
               />
             );
           }
@@ -233,16 +588,28 @@ export function TranscriptView({
           // unexpected shape take the whole transcript down.
           if (!item.raw || typeof item.raw.type !== "string") return null;
           const isLastAgentMessage = actionTargets.has(item.id);
+          const turnMeta = item.turnId ? turnMetaById.get(item.turnId) : undefined;
+          const showMessageActions = isLastAgentMessage && !running;
+          const showUserPromptActions =
+            !running && item.type === "userMessage" && showPromptActions;
+
           return (
-            <div className="transcript-entry" key={segment.key} data-item-type={item.type}>
-              <ThreadItemView
-                item={item.raw}
-                streaming={!item.completed && running}
-              />
-              {isLastAgentMessage && !running ? (
-                <MessageActions text={item.agentText} />
-              ) : null}
-            </div>
+            <TranscriptItemRow
+              key={segment.key}
+              item={item}
+              streaming={!item.completed && running}
+              showMessageActions={showMessageActions}
+              showUserPromptActions={showUserPromptActions}
+              threadId={threadId}
+              turnsFromEnd={turnMeta?.turnsFromEnd}
+              userPromptText={turnMeta?.userPromptText}
+              actionBusy={actionBusy}
+              onRetryTurn={memoRetryTurn}
+              onEditTurn={memoEditTurn}
+              onRollbackTurn={memoRollbackTurn}
+              onReusePrompt={memoReusePrompt}
+              onForkThread={memoForkThread}
+            />
           );
         })}
       </div>
@@ -250,11 +617,23 @@ export function TranscriptView({
   );
 }
 
+export interface TranscriptProps extends TranscriptActionProps {
+  workspaceName?: string | null;
+  active?: boolean;
+  windowLimitOverride?: number;
+}
+
 export function Transcript({
   workspaceName = null,
-}: {
-  workspaceName?: string | null;
-} = {}) {
+  active = true,
+  windowLimitOverride,
+  actionBusy,
+  onRetryTurn,
+  onEditTurn,
+  onRollbackTurn,
+  onReusePrompt,
+  onForkThread,
+}: TranscriptProps = {}) {
   // The revision changes on every streamed chunk, so the layout effect below
   // follows text appended to an existing item, not just new items.
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -270,6 +649,14 @@ export function Transcript({
       ready={store.connection === "ready"}
       revision={revision}
       workspaceName={workspaceName}
+      active={active}
+      windowLimitOverride={windowLimitOverride}
+      actionBusy={actionBusy}
+      onRetryTurn={onRetryTurn}
+      onEditTurn={onEditTurn}
+      onRollbackTurn={onRollbackTurn}
+      onReusePrompt={onReusePrompt}
+      onForkThread={onForkThread}
     />
   );
 }

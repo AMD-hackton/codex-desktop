@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactElement,
 } from "react";
@@ -44,6 +45,7 @@ export interface SettingsPluginsPanelProps {
   connected: boolean;
   onBrowseDirectory(): void;
   onTryPrompt(prompt: string): void;
+  onInspectMcpServer?: (serverName: string) => void;
 }
 
 type SubTab = "plugins" | "mcps" | "skills" | "marketplace";
@@ -76,7 +78,7 @@ function mcpStatusText(item: McpItem): string {
   const status = item.status;
   if (!status) return "Configured";
   const toolCount = Object.keys(status.tools ?? {}).length;
-  const toolSuffix = toolCount > 0 ? ` · ${toolCount} tools` : "";
+  const toolSuffix = toolCount > 0 ? ` · ${toolCount} ${toolCount === 1 ? "tool" : "tools"}` : "";
   if (status.authStatus === "notLoggedIn") return "Sign-in required";
   if (status.authStatus === "oAuth") return `Signed in${toolSuffix}`;
   return `Ready${toolSuffix}`;
@@ -89,7 +91,12 @@ export function SettingsPluginsPanel({
   connected,
   onBrowseDirectory,
   onTryPrompt,
+  onInspectMcpServer,
 }: SettingsPluginsPanelProps): ReactElement {
+  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  void storeRevision;
+  const codexHome = store.engine?.codexHome ?? null;
+
   const visibleNow = open && active;
   const [activated, setActivated] = useState(visibleNow);
   const [subTab, setSubTab] = useState<SubTab>("plugins");
@@ -112,6 +119,7 @@ export function SettingsPluginsPanel({
 
   const [addMcpOpen, setAddMcpOpen] = useState(false);
   const [addMarketplaceOpen, setAddMarketplaceOpen] = useState(false);
+  const [installSkillOpen, setInstallSkillOpen] = useState(false);
 
   const pillRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -165,6 +173,7 @@ export function SettingsPluginsPanel({
       suppressFocusRestoreRef.current = false;
       setAddMcpOpen(false);
       setAddMarketplaceOpen(false);
+      setInstallSkillOpen(false);
       setSelectedKey(null);
     }
   }, [open]);
@@ -243,6 +252,28 @@ export function SettingsPluginsPanel({
     [data.visible],
   );
 
+  const installedPluginsKey = useMemo(
+    () =>
+      installedPlugins
+        .map((entry) => `${entry.key}:${entry.summary.enabled ? "1" : "0"}`)
+        .sort()
+        .join("|"),
+    [installedPlugins],
+  );
+  const prevInstalledKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!visibleNow || !connected || data.loading || data.classifying) return;
+    if (prevInstalledKeyRef.current === null) {
+      prevInstalledKeyRef.current = installedPluginsKey;
+      return;
+    }
+    if (prevInstalledKeyRef.current !== installedPluginsKey) {
+      prevInstalledKeyRef.current = installedPluginsKey;
+      setSkillsNonce((n) => n + 1);
+    }
+  }, [visibleNow, connected, data.loading, data.classifying, installedPluginsKey]);
+
   const selectedEntry = useMemo(
     () =>
       selectedKey
@@ -305,7 +336,7 @@ export function SettingsPluginsPanel({
     if (!open || !active || !selectedEntry) return undefined;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (document.querySelector(".plugins-dialog[open]")) return;
+      if (document.querySelector(".plugins-dialog[open], dialog[open]:not(.settings-dialog)")) return;
       if (document.querySelector('.settings-plugins [role="menu"]')) return;
       event.preventDefault();
       event.stopPropagation();
@@ -355,6 +386,9 @@ export function SettingsPluginsPanel({
   };
 
   const selectSubTab = (next: SubTab) => {
+    if (next === "skills" && subTab !== "skills") {
+      setSkillsNonce((n) => n + 1);
+    }
     setSubTab(next);
     setQuery("");
     setSelectedKey(null);
@@ -577,7 +611,18 @@ export function SettingsPluginsPanel({
   const safeLoginHref = loginUrl ? safeExternalUrl(loginUrl.url) : null;
 
   return (
-    <div className="settings-plugins" ref={containerRef}>
+    <div
+      className="settings-plugins"
+      ref={containerRef}
+      onKeyDown={(event) => {
+        if (
+          event.key === "Escape" &&
+          document.querySelector(".plugins-dialog[open], dialog[open]:not(.settings-dialog)")
+        ) {
+          event.stopPropagation();
+        }
+      }}
+    >
       {selectedEntry && (
         <PluginDetailView
           entry={selectedEntry}
@@ -634,6 +679,16 @@ export function SettingsPluginsPanel({
                   id: "marketplace",
                   label: "Add marketplace…",
                   onSelect: () => setAddMarketplaceOpen(true),
+                },
+                {
+                  id: "install-skill",
+                  label: "Install skill from GitHub…",
+                  onSelect: () => {
+                    if (subTab !== "skills") {
+                      selectSubTab("skills");
+                    }
+                    setInstallSkillOpen(true);
+                  },
                 },
               ]}
             />
@@ -855,6 +910,22 @@ export function SettingsPluginsPanel({
                           </span>
                         </div>
                         <div className="settings-ext-row__actions">
+                          {onInspectMcpServer && (
+                            <button
+                              type="button"
+                              className="plugins-button"
+                              disabled={!item.enabled || !item.status}
+                              title={
+                                !item.enabled || !item.status
+                                  ? "Enable this MCP server to inspect tools"
+                                  : undefined
+                              }
+                              aria-label={`Inspect tools for ${item.name}`}
+                              onClick={() => onInspectMcpServer(item.name)}
+                            >
+                              Inspect tools
+                            </button>
+                          )}
                           {needsLogin && (
                             <button
                               type="button"
@@ -936,7 +1007,14 @@ export function SettingsPluginsPanel({
               refreshNonce={skillsNonce}
               enabled={visibleNow && connected}
               warmSwitch
+              codexHome={codexHome}
               onCountChange={setSkillsCount}
+              onTryPrompt={(prompt) => {
+                suppressFocusRestoreRef.current = true;
+                onTryPrompt(prompt);
+              }}
+              installOpen={installSkillOpen}
+              onInstallOpenChange={setInstallSkillOpen}
             />
           )}
         </div>

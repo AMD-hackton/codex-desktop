@@ -82,6 +82,13 @@ function validatePreviewUrl(raw: string): UrlValidationResult {
     return { ok: false, error: SAFE_URL_ERROR };
   }
 
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: "Preview URLs with embedded credentials (user:pass@host) are blocked for security.",
+    };
+  }
+
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false, error: SAFE_URL_ERROR };
   }
@@ -423,6 +430,7 @@ export function BrowserPreviewPane({
               className="browser-preview__frame"
               title="Browser preview frame"
               sandbox="allow-scripts allow-forms"
+              referrerPolicy="no-referrer"
               srcDoc={htmlText}
             />
           )

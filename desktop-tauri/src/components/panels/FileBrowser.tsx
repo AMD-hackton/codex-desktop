@@ -1,7 +1,19 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { CSSProperties, ReactElement } from "react";
+import type { CSSProperties, FormEvent, ReactElement } from "react";
 
-import { fuzzyFileSearch, fuzzyPaths, readDirectory } from "../../lib/api/files";
+import {
+  copyPath,
+  createDirectory,
+  fuzzyFileSearch,
+  fuzzyPaths,
+  getMetadata,
+  joinWorkspaceSubpath,
+  readDirectory,
+  removePath,
+  validateRelativeWorkspaceSubpath,
+  validateSingleEntryName,
+  writeTextFile,
+} from "../../lib/api/files";
 import type { FsReadDirectoryEntry } from "../../lib/protocol/v2/FsReadDirectoryEntry";
 import { classifyPreviewFile } from "../../lib/preview/fileTypes";
 import { Icon, type IconName } from "../icons";
@@ -19,10 +31,14 @@ export type FileBrowserSuggestion = {
 export type FileBrowserProps = {
   cwd: string;
   suggested: FileBrowserSuggestion[];
-  onOpenFile?(path: string): void;
+  isPathDirty?: (path: string) => boolean;
+  onOpenFile?(path: string, options?: { edit?: boolean }): void;
   onOpenTerminal?(): void;
   onOpenSideChat?(): void;
   onOpenBrowser?(): void;
+  onOpenGitDiff?(): void;
+  onPathRenamed?(oldPath: string, newPath: string): void;
+  onPathRemoved?(removedPath: string): void;
 };
 
 const SEARCH_DEBOUNCE_MS = 180;
@@ -30,9 +46,12 @@ const MIN_QUERY_LENGTH = 2;
 const MAX_RESULTS = 40;
 const MAX_TREE_DEPTH = 32;
 const ROOT_HIDDEN_DIRS = new Set([".git", "node_modules", "target", "dist", "__pycache__"]);
+const NOT_FOUND_ERROR_RE =
+  /not found|no such file|enoent|cannot find the (?:file|path)|does not exist/i;
 
 type SearchStatus = "idle" | "searching" | "ready" | "error";
 type DirStatus = "loading" | "ready" | "error";
+type CreateKind = "file" | "folder";
 
 function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
@@ -51,6 +70,41 @@ function joinChildPath(dir: string, name: string): string {
     return `${dir}${name}`;
   }
   return `${dir}${separator}${name}`;
+}
+
+function isExactOrDescendantPath(candidate: string, target: string): boolean {
+  if (candidate === target) return true;
+  if (target.endsWith("/") || target.endsWith("\\")) {
+    return candidate.startsWith(target);
+  }
+  return candidate.startsWith(`${target}/`) || candidate.startsWith(`${target}\\`);
+}
+
+function rebasePathPrefix(candidate: string, oldPrefix: string, newPrefix: string): string {
+  if (candidate === oldPrefix) return newPrefix;
+  if (candidate.startsWith(`${oldPrefix}/`) || candidate.startsWith(`${oldPrefix}\\`)) {
+    return `${newPrefix}${candidate.slice(oldPrefix.length)}`;
+  }
+  return candidate;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function ensureTargetPathAvailable(targetPath: string): Promise<void> {
+  let exists = false;
+  try {
+    await getMetadata({ path: targetPath });
+    exists = true;
+  } catch (err) {
+    if (!NOT_FOUND_ERROR_RE.test(errorMessage(err))) {
+      throw err;
+    }
+  }
+  if (exists) {
+    throw new Error("An item already exists at that path");
+  }
 }
 
 function sortDirectoryEntries(
@@ -176,22 +230,47 @@ function FileRow({ icon, name, detail, onOpen }: FileRowProps): ReactElement {
 export function FileBrowser({
   cwd,
   suggested,
+  isPathDirty,
   onOpenFile,
   onOpenTerminal,
   onOpenSideChat,
   onOpenBrowser,
+  onOpenGitDiff,
+  onPathRenamed,
+  onPathRemoved,
 }: FileBrowserProps): ReactElement {
   const instanceId = useId();
   const sequenceRef = useRef(0);
   const treeSeqRef = useRef(0);
   const aliveRef = useRef(true);
+  const createInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const expandedDirsRef = useRef<Record<string, boolean>>({});
 
   const [query, setQuery] = useState("");
+  const [searchRefreshTick, setSearchRefreshTick] = useState(0);
   const [status, setStatus] = useState<SearchStatus>("idle");
   const [results, setResults] = useState<string[]>([]);
   const [dirEntries, setDirEntries] = useState<Record<string, FsReadDirectoryEntry[]>>({});
   const [dirStatus, setDirStatus] = useState<Record<string, DirStatus>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [refreshingTree, setRefreshingTree] = useState(false);
+
+  const [creatingKind, setCreatingKind] = useState<CreateKind | null>(null);
+  const [createInput, setCreateInput] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [createSubmitting, setCreateSubmitting] = useState(false);
+
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameInput, setRenameInput] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renameSubmitting, setRenameSubmitting] = useState(false);
+
+  const [deletingPath, setDeletingPath] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false);
+
+  expandedDirsRef.current = expandedDirs;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -240,7 +319,7 @@ export function FileBrowser({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [query, cwd, instanceId]);
+  }, [query, cwd, instanceId, searchRefreshTick]);
 
   const normalizedRoot = typeof cwd === "string" ? normalizeRootPath(cwd) : "";
 
@@ -250,6 +329,18 @@ export function FileBrowser({
 
     setExpandedDirs({});
     setDirEntries({});
+    setCreatingKind(null);
+    setCreateInput("");
+    setCreateError(null);
+    setCreateSubmitting(false);
+    setRenamingPath(null);
+    setRenameInput("");
+    setRenameError(null);
+    setRenameSubmitting(false);
+    setDeletingPath(null);
+    setDeleteError(null);
+    setDeleteSubmitting(false);
+
     if (normalizedRoot.length === 0) {
       setDirStatus({});
       return;
@@ -270,6 +361,122 @@ export function FileBrowser({
         setDirStatus({ [normalizedRoot]: "error" });
       });
   }, [normalizedRoot]);
+
+  useEffect(() => {
+    if (creatingKind !== null) {
+      createInputRef.current?.focus();
+    }
+  }, [creatingKind]);
+
+  useEffect(() => {
+    if (renamingPath !== null) {
+      const input = renameInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    }
+  }, [renamingPath]);
+
+  const refreshDirectories = async (
+    targetDirs: string[],
+    expandedSnapshot: Record<string, boolean> = expandedDirsRef.current,
+  ): Promise<void> => {
+    if (!normalizedRoot) return;
+    const seq = treeSeqRef.current;
+    const uniqueDirs = Array.from(
+      new Set(
+        targetDirs.filter((dir) => typeof dir === "string" && dir.length > 0),
+      ),
+    );
+    if (uniqueDirs.length === 0) return;
+
+    const resultsList = await Promise.all(
+      uniqueDirs.map(async (dirPath) => {
+        const isRoot = dirPath === normalizedRoot;
+        try {
+          const response = await readDirectory({ path: dirPath });
+          return {
+            dirPath,
+            ok: true as const,
+            missing: false,
+            entries: sortDirectoryEntries(response?.entries ?? [], isRoot),
+          };
+        } catch (err) {
+          const missing = !isRoot && NOT_FOUND_ERROR_RE.test(errorMessage(err));
+          return {
+            dirPath,
+            ok: false as const,
+            missing,
+            entries: [] as FsReadDirectoryEntry[],
+          };
+        }
+      }),
+    );
+
+    if (!aliveRef.current || treeSeqRef.current !== seq) return;
+
+    setDirEntries((prev) => {
+      const next = { ...prev };
+      for (const item of resultsList) {
+        if (item.ok) {
+          next[item.dirPath] = item.entries;
+        } else if (item.missing) {
+          delete next[item.dirPath];
+        }
+      }
+      return next;
+    });
+
+    setDirStatus((prev) => {
+      const next = { ...prev };
+      for (const item of resultsList) {
+        if (item.ok) {
+          next[item.dirPath] = "ready";
+        } else if (item.missing) {
+          delete next[item.dirPath];
+        } else {
+          next[item.dirPath] = "error";
+        }
+      }
+      return next;
+    });
+
+    const missingDirs = resultsList
+      .filter((item) => item.missing)
+      .map((item) => item.dirPath);
+    if (missingDirs.length > 0) {
+      setExpandedDirs((prev) => {
+        const next = { ...prev };
+        for (const key of Object.keys(next)) {
+          if (missingDirs.some((missing) => isExactOrDescendantPath(key, missing))) {
+            delete next[key];
+          }
+        }
+        return next;
+      });
+    } else if (expandedSnapshot !== expandedDirsRef.current) {
+      setExpandedDirs((prev) => ({ ...prev, ...expandedSnapshot }));
+    }
+  };
+
+  const refreshWorkspaceTree = async (extraDirs: string[] = []): Promise<void> => {
+    if (!normalizedRoot) return;
+    setRefreshingTree(true);
+    try {
+      const currentlyExpanded = Object.keys(expandedDirsRef.current).filter(
+        (dir) => expandedDirsRef.current[dir],
+      );
+      await refreshDirectories([normalizedRoot, ...currentlyExpanded, ...extraDirs]);
+      if (query.trim().length >= MIN_QUERY_LENGTH) {
+        setSearchRefreshTick((n) => n + 1);
+      }
+    } finally {
+      if (aliveRef.current) {
+        setRefreshingTree(false);
+      }
+    }
+  };
 
   const toggleDirectory = (dirPath: string) => {
     const currentlyExpanded = Boolean(expandedDirs[dirPath]);
@@ -299,6 +506,278 @@ export function FileBrowser({
         if (!aliveRef.current || treeSeqRef.current !== seq) return;
         setDirStatus((prev) => ({ ...prev, [dirPath]: "error" }));
       });
+  };
+
+  const openCreateBar = (kind: CreateKind) => {
+    setDeletingPath(null);
+    setDeleteError(null);
+    setRenamingPath(null);
+    setRenameError(null);
+    setCreateError(null);
+    if (creatingKind === kind) {
+      createInputRef.current?.focus();
+      return;
+    }
+    setCreatingKind(kind);
+    setCreateInput("");
+  };
+
+  const closeCreateBar = () => {
+    if (createSubmitting) return;
+    setCreatingKind(null);
+    setCreateInput("");
+    setCreateError(null);
+  };
+
+  const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!creatingKind || !normalizedRoot || createSubmitting) return;
+
+    const kind = creatingKind;
+    setCreateSubmitting(true);
+    setCreateError(null);
+    try {
+      const segments = validateRelativeWorkspaceSubpath(createInput);
+      const targetPath = joinWorkspaceSubpath(normalizedRoot, segments);
+      await ensureTargetPathAvailable(targetPath);
+
+      if (kind === "file") {
+        if (segments.length > 1) {
+          const parentDir = joinWorkspaceSubpath(normalizedRoot, segments.slice(0, -1));
+          await createDirectory({ path: parentDir, recursive: true });
+        }
+        await writeTextFile(targetPath, "");
+      } else {
+        await createDirectory({ path: targetPath, recursive: true });
+      }
+
+      const ancestorDirs: string[] = [];
+      for (let i = 1; i < segments.length; i += 1) {
+        ancestorDirs.push(joinWorkspaceSubpath(normalizedRoot, segments.slice(0, i)));
+      }
+
+      const nextExpanded: Record<string, boolean> = { ...expandedDirsRef.current };
+      for (const dir of ancestorDirs) {
+        nextExpanded[dir] = true;
+      }
+      expandedDirsRef.current = nextExpanded;
+      setExpandedDirs(nextExpanded);
+
+      await refreshDirectories([
+        normalizedRoot,
+        ...Object.keys(nextExpanded).filter((dir) => nextExpanded[dir]),
+        ...ancestorDirs,
+      ]);
+
+      if (!aliveRef.current) return;
+      if (query.trim().length >= MIN_QUERY_LENGTH) {
+        setSearchRefreshTick((n) => n + 1);
+      }
+
+      setCreatingKind(null);
+      setCreateInput("");
+      setCreateError(null);
+
+      if (kind === "file") {
+        onOpenFile?.(targetPath, { edit: true });
+      }
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setCreateError(errorMessage(err));
+    } finally {
+      if (aliveRef.current) {
+        setCreateSubmitting(false);
+      }
+    }
+  };
+
+  const startRename = (entryFullPath: string, entry: FsReadDirectoryEntry) => {
+    if (renameSubmitting || deleteSubmitting) return;
+    setCreatingKind(null);
+    setCreateError(null);
+    setDeletingPath(null);
+    setDeleteError(null);
+    setRenameError(null);
+    setRenamingPath(entryFullPath);
+    setRenameInput(entry.fileName);
+  };
+
+  const cancelRename = () => {
+    if (renameSubmitting) return;
+    setRenamingPath(null);
+    setRenameInput("");
+    setRenameError(null);
+  };
+
+  const submitRename = async (
+    entryFullPath: string,
+    parentDirPath: string,
+    entry: FsReadDirectoryEntry,
+  ) => {
+    if (renameSubmitting) return;
+
+    setRenameSubmitting(true);
+    setRenameError(null);
+    try {
+      const nextName = validateSingleEntryName(renameInput);
+      if (nextName === entry.fileName) {
+        setRenamingPath(null);
+        setRenameInput("");
+        return;
+      }
+
+      const destPath = joinChildPath(parentDirPath, nextName);
+      await ensureTargetPathAvailable(destPath);
+
+      await copyPath({
+        sourcePath: entryFullPath,
+        destinationPath: destPath,
+        recursive: entry.isDirectory,
+      });
+
+      try {
+        await removePath({
+          path: entryFullPath,
+          recursive: entry.isDirectory,
+          force: false,
+        });
+      } catch (removeErr) {
+        await refreshDirectories([parentDirPath]);
+        throw removeErr;
+      }
+
+      if (!aliveRef.current) return;
+
+      const rebasedExpandedDirs: string[] = [];
+      if (entry.isDirectory) {
+        const nextExpanded: Record<string, boolean> = {};
+        for (const [key, isOpen] of Object.entries(expandedDirsRef.current)) {
+          const nextKey = rebasePathPrefix(key, entryFullPath, destPath);
+          nextExpanded[nextKey] = isOpen;
+          if (isOpen && nextKey !== key) {
+            rebasedExpandedDirs.push(nextKey);
+          }
+        }
+        expandedDirsRef.current = nextExpanded;
+        setExpandedDirs(nextExpanded);
+
+        setDirEntries((prev) => {
+          const next: Record<string, FsReadDirectoryEntry[]> = {};
+          for (const [key, entries] of Object.entries(prev)) {
+            next[rebasePathPrefix(key, entryFullPath, destPath)] = entries;
+          }
+          return next;
+        });
+
+        setDirStatus((prev) => {
+          const next: Record<string, DirStatus> = {};
+          for (const [key, value] of Object.entries(prev)) {
+            next[rebasePathPrefix(key, entryFullPath, destPath)] = value;
+          }
+          return next;
+        });
+      }
+
+      await refreshDirectories([parentDirPath, ...rebasedExpandedDirs]);
+      if (!aliveRef.current) return;
+
+      if (query.trim().length >= MIN_QUERY_LENGTH) {
+        setSearchRefreshTick((n) => n + 1);
+      }
+
+      setRenamingPath(null);
+      setRenameInput("");
+      setRenameError(null);
+      onPathRenamed?.(entryFullPath, destPath);
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setRenameError(errorMessage(err));
+    } finally {
+      if (aliveRef.current) {
+        setRenameSubmitting(false);
+      }
+    }
+  };
+
+  const toggleDeleteConfirm = (entryFullPath: string) => {
+    if (deleteSubmitting || renameSubmitting) return;
+    setCreatingKind(null);
+    setCreateError(null);
+    setRenamingPath(null);
+    setRenameError(null);
+    setDeleteError(null);
+    setDeletingPath((current) => (current === entryFullPath ? null : entryFullPath));
+  };
+
+  const confirmDelete = async (
+    entryFullPath: string,
+    parentDirPath: string,
+    entry: FsReadDirectoryEntry,
+  ) => {
+    if (deleteSubmitting) return;
+    setDeleteSubmitting(true);
+    setDeleteError(null);
+    try {
+      await removePath({
+        path: entryFullPath,
+        recursive: entry.isDirectory,
+        force: false,
+      });
+
+      if (!aliveRef.current) return;
+
+      if (entry.isDirectory) {
+        const nextExpanded: Record<string, boolean> = {};
+        for (const [key, isOpen] of Object.entries(expandedDirsRef.current)) {
+          if (!isExactOrDescendantPath(key, entryFullPath)) {
+            nextExpanded[key] = isOpen;
+          }
+        }
+        expandedDirsRef.current = nextExpanded;
+        setExpandedDirs(nextExpanded);
+
+        setDirEntries((prev) => {
+          const next: Record<string, FsReadDirectoryEntry[]> = {};
+          for (const [key, entries] of Object.entries(prev)) {
+            if (!isExactOrDescendantPath(key, entryFullPath)) {
+              next[key] = entries;
+            }
+          }
+          return next;
+        });
+
+        setDirStatus((prev) => {
+          const next: Record<string, DirStatus> = {};
+          for (const [key, value] of Object.entries(prev)) {
+            if (!isExactOrDescendantPath(key, entryFullPath)) {
+              next[key] = value;
+            }
+          }
+          return next;
+        });
+      }
+
+      const remainingExpanded = Object.keys(expandedDirsRef.current).filter(
+        (dir) => expandedDirsRef.current[dir],
+      );
+      await refreshDirectories([parentDirPath, ...remainingExpanded]);
+      if (!aliveRef.current) return;
+
+      if (query.trim().length >= MIN_QUERY_LENGTH) {
+        setSearchRefreshTick((n) => n + 1);
+      }
+
+      setDeletingPath(null);
+      setDeleteError(null);
+      onPathRemoved?.(entryFullPath);
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setDeleteError(errorMessage(err));
+    } finally {
+      if (aliveRef.current) {
+        setDeleteSubmitting(false);
+      }
+    }
   };
 
   const renderTreeNodes = (dirPath: string, depth: number): ReactElement | null => {
@@ -352,29 +831,176 @@ export function FileBrowser({
         {entries.map((entry) => {
           const entryFullPath = joinChildPath(dirPath, entry.fileName);
           const relative = relativeToCwd(entryFullPath, normalizedRoot) || entry.fileName;
+          const isRenaming = renamingPath === entryFullPath;
+          const isDeleting = deletingPath === entryFullPath;
+          const targetDirty =
+            (isRenaming || isDeleting) && Boolean(isPathDirty?.(entryFullPath));
+
+          const rowActions = (
+            <div className="file-browser__row-actions">
+              <button
+                type="button"
+                className="file-browser__row-action-btn"
+                aria-label={`Rename ${relative}`}
+                title={`Rename ${relative}`}
+                disabled={renameSubmitting || deleteSubmitting}
+                onClick={() => startRename(entryFullPath, entry)}
+              >
+                <Icon name="new-chat" size={13} />
+              </button>
+              <button
+                type="button"
+                className="file-browser__row-action-btn file-browser__row-action-btn--danger"
+                aria-label={`Delete ${relative}`}
+                title={`Delete ${relative}`}
+                aria-expanded={isDeleting}
+                disabled={renameSubmitting || deleteSubmitting}
+                onClick={() => toggleDeleteConfirm(entryFullPath)}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </div>
+          );
+
+          const inlineControls = (
+            <>
+              {isRenaming ? (
+                <form
+                  className="file-browser__inline-bar file-browser__inline-bar--nested"
+                  style={depthStyle}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submitRename(entryFullPath, dirPath, entry);
+                  }}
+                >
+                  <div className="file-browser__inline-controls">
+                    <input
+                      ref={renameInputRef}
+                      type="text"
+                      className="file-browser__inline-input"
+                      aria-label={`Rename ${relative} to`}
+                      value={renameInput}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      disabled={renameSubmitting}
+                      onChange={(event) => setRenameInput(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelRename();
+                        }
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="file-browser__inline-btn file-browser__inline-btn--primary"
+                      disabled={renameSubmitting}
+                    >
+                      Save rename
+                    </button>
+                    <button
+                      type="button"
+                      className="file-browser__inline-btn"
+                      disabled={renameSubmitting}
+                      onClick={cancelRename}
+                    >
+                      Cancel rename
+                    </button>
+                  </div>
+                  {targetDirty ? (
+                    <div className="file-browser__inline-warning" role="status">
+                      <Icon name="alert" size={13} />
+                      <span>
+                        Unsaved editor changes in this file/folder will be lost or discarded.
+                      </span>
+                    </div>
+                  ) : null}
+                  {renameError ? (
+                    <p className="file-browser__inline-error" role="alert">
+                      {renameError}
+                    </p>
+                  ) : null}
+                </form>
+              ) : null}
+
+              {isDeleting ? (
+                <div
+                  className="file-browser__inline-bar file-browser__inline-bar--danger file-browser__inline-bar--nested"
+                  style={depthStyle}
+                  role="region"
+                  aria-label={`Confirm delete ${entry.fileName}`}
+                >
+                  <div className="file-browser__inline-controls">
+                    <span className="file-browser__inline-prompt">
+                      Delete {entry.isDirectory ? "folder" : "file"} &ldquo;{entry.fileName}&rdquo;?
+                    </span>
+                    <button
+                      type="button"
+                      className="file-browser__inline-btn file-browser__inline-btn--danger"
+                      aria-label={`Confirm delete ${entry.fileName}`}
+                      disabled={deleteSubmitting}
+                      onClick={() => void confirmDelete(entryFullPath, dirPath, entry)}
+                    >
+                      Confirm delete {entry.fileName}
+                    </button>
+                    <button
+                      type="button"
+                      className="file-browser__inline-btn"
+                      aria-label="Cancel delete"
+                      disabled={deleteSubmitting}
+                      onClick={() => {
+                        setDeletingPath(null);
+                        setDeleteError(null);
+                      }}
+                    >
+                      Cancel delete
+                    </button>
+                  </div>
+                  {targetDirty ? (
+                    <div className="file-browser__inline-warning" role="status">
+                      <Icon name="alert" size={13} />
+                      <span>
+                        Unsaved editor changes in this file/folder will be lost or discarded.
+                      </span>
+                    </div>
+                  ) : null}
+                  {deleteError ? (
+                    <p className="file-browser__inline-error" role="alert">
+                      {deleteError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          );
 
           if (entry.isDirectory) {
             const expanded = Boolean(expandedDirs[entryFullPath]);
             return (
               <li key={entryFullPath} className="file-browser__row-item">
-                <button
-                  type="button"
-                  className="file-browser__row file-browser__dir-row"
-                  aria-expanded={expanded}
-                  title={relative}
-                  style={depthStyle}
-                  onClick={() => toggleDirectory(entryFullPath)}
-                >
-                  <span className="file-browser__dir-chevron" aria-hidden="true">
-                    <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
-                  </span>
-                  <span className="file-browser__row-icon" aria-hidden="true">
-                    <Icon name="folder" size={15} />
-                  </span>
-                  <span className="file-browser__row-text">
-                    <span className="file-browser__row-name">{entry.fileName}</span>
-                  </span>
-                </button>
+                <div className="file-browser__tree-item-row">
+                  <button
+                    type="button"
+                    className="file-browser__row file-browser__dir-row"
+                    aria-expanded={expanded}
+                    title={relative}
+                    style={depthStyle}
+                    onClick={() => toggleDirectory(entryFullPath)}
+                  >
+                    <span className="file-browser__dir-chevron" aria-hidden="true">
+                      <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
+                    </span>
+                    <span className="file-browser__row-icon" aria-hidden="true">
+                      <Icon name="folder" size={15} />
+                    </span>
+                    <span className="file-browser__row-text">
+                      <span className="file-browser__row-name">{entry.fileName}</span>
+                    </span>
+                  </button>
+                  {rowActions}
+                </div>
+                {inlineControls}
                 {expanded ? renderTreeNodes(entryFullPath, depth + 1) : null}
               </li>
             );
@@ -399,26 +1025,30 @@ export function FileBrowser({
 
           return (
             <li key={entryFullPath} className="file-browser__row-item">
-              {onOpenFile ? (
-                <button
-                  type="button"
-                  className="file-browser__row file-browser__tree-file"
-                  title={relative}
-                  aria-label={relative}
-                  style={depthStyle}
-                  onClick={() => onOpenFile(entryFullPath)}
-                >
-                  {rowContent}
-                </button>
-              ) : (
-                <div
-                  className="file-browser__row file-browser__tree-file"
-                  title={relative}
-                  style={depthStyle}
-                >
-                  {rowContent}
-                </div>
-              )}
+              <div className="file-browser__tree-item-row">
+                {onOpenFile ? (
+                  <button
+                    type="button"
+                    className="file-browser__row file-browser__tree-file"
+                    title={relative}
+                    aria-label={relative}
+                    style={depthStyle}
+                    onClick={() => onOpenFile(entryFullPath)}
+                  >
+                    {rowContent}
+                  </button>
+                ) : (
+                  <div
+                    className="file-browser__row file-browser__tree-file"
+                    title={relative}
+                    style={depthStyle}
+                  >
+                    {rowContent}
+                  </div>
+                )}
+                {rowActions}
+              </div>
+              {inlineControls}
             </li>
           );
         })}
@@ -493,6 +1123,20 @@ export function FileBrowser({
           >
             <Icon name="globe" size={20} />
             <span className="file-browser__tile-label">Page</span>
+          </button>
+          <button
+            type="button"
+            className="file-browser__tile"
+            title={
+              onOpenGitDiff
+                ? "Inspect workspace git diff and changes"
+                : "Git diff is not wired to this tab yet."
+            }
+            disabled={!onOpenGitDiff}
+            onClick={onOpenGitDiff}
+          >
+            <Icon name="git-branch" size={20} />
+            <span className="file-browser__tile-label">Git diff</span>
           </button>
         </div>
       </div>
@@ -569,7 +1213,91 @@ export function FileBrowser({
 
       {normalizedRoot.length > 0 ? (
         <div className="file-browser__section">
-          <h3 className="file-browser__label">Workspace files</h3>
+          <div className="file-browser__section-header">
+            <h3 className="file-browser__label">Workspace files</h3>
+            <div className="file-browser__section-actions">
+              <button
+                type="button"
+                className="file-browser__toolbar-btn"
+                aria-label="New file"
+                title="New file"
+                disabled={createSubmitting}
+                onClick={() => openCreateBar("file")}
+              >
+                <Icon name="file-plus" size={14} />
+              </button>
+              <button
+                type="button"
+                className="file-browser__toolbar-btn"
+                aria-label="New folder"
+                title="New folder"
+                disabled={createSubmitting}
+                onClick={() => openCreateBar("folder")}
+              >
+                <Icon name="folder-plus" size={14} />
+              </button>
+              <button
+                type="button"
+                className="file-browser__toolbar-btn"
+                aria-label="Refresh workspace files"
+                title="Refresh workspace files"
+                disabled={refreshingTree}
+                onClick={() => void refreshWorkspaceTree()}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+            </div>
+          </div>
+
+          {creatingKind !== null ? (
+            <form
+              className="file-browser__inline-bar"
+              onSubmit={(event) => void handleCreateSubmit(event)}
+            >
+              <div className="file-browser__inline-controls">
+                <input
+                  ref={createInputRef}
+                  type="text"
+                  className="file-browser__inline-input"
+                  aria-label={creatingKind === "file" ? "New file path" : "New folder path"}
+                  placeholder={creatingKind === "file" ? "src/notes.ts" : "src/utils"}
+                  value={createInput}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={createSubmitting}
+                  onChange={(event) => setCreateInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      closeCreateBar();
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="file-browser__inline-btn file-browser__inline-btn--primary"
+                  disabled={createSubmitting}
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  className="file-browser__inline-btn"
+                  disabled={createSubmitting}
+                  onClick={closeCreateBar}
+                >
+                  Cancel
+                </button>
+              </div>
+              {createError ? (
+                <p className="file-browser__inline-error" role="alert">
+                  {createError}
+                </p>
+              ) : null}
+            </form>
+          ) : null}
+
           {renderTreeNodes(normalizedRoot, 0)}
         </div>
       ) : null}

@@ -15,5 +15,24 @@ export default defineConfig({
   },
   build: {
     target: "chrome105",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("node_modules/pdfjs-dist")) return "vendor-pdf";
+          if (normalized.includes("node_modules/@xterm")) return "vendor-xterm";
+          if (normalized.includes("node_modules/highlight.js")) return "vendor-hljs";
+          if (normalized.includes("node_modules/fflate")) return "vendor-zip";
+          if (
+            normalized.includes("node_modules/react-dom") ||
+            normalized.includes("node_modules/react/") ||
+            normalized.includes("node_modules/scheduler")
+          ) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

@@ -909,8 +909,10 @@ onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
   and closing the last `"New tab"` closes the split pane).
 
 `FileBrowser` props: `{ cwd: string; suggested: { id: string; name: string; path: string;
-kind?: "file" | "image" | "pdf" }[]; onOpenFile?(path: string): void;
-onOpenTerminal?(): void; onOpenSideChat?(): void; onOpenBrowser?(): void }`. It performs fuzzy search
+kind?: "file" | "image" | "pdf" }[]; isPathDirty?: (path: string) => boolean;
+onOpenFile?(path: string, options?: { edit?: boolean }): void; onOpenTerminal?(): void;
+onOpenSideChat?(): void; onOpenBrowser?(): void; onOpenGitDiff?(): void;
+onPathRenamed?(oldPath: string, newPath: string): void; onPathRemoved?(path: string): void }`. It performs fuzzy search
 (`fuzzyFileSearch`) and directory browsing (`fs/readDirectory`) over `cwd`:
 
 ```ts
@@ -925,21 +927,22 @@ column, `gap: 18px`, `background: var(--bg)` (`#ffffff`), overflow auto. Search 
 `background: var(--bg-inset)` (`#f6f4f1`), `border: 1px solid var(--border)`,
 `radius: --radius-md`, icon `search` `16px` `--text-muted` at left, input transparent
 `14px`, `:focus-within` border `--accent`. Section labels `13px 600` `--text-secondary`
-(`Open`, `Results`, `Workspace files`, `Suggested`). Open tiles: row `gap: 10px`;
+(`Open`, `Results`, `Workspace files`, `Suggested`), with `Workspace files` header actions
+(`New file`, `New folder`, `Refresh workspace files`, §36). Open tiles: row `gap: 10px`;
 tile `108×76`, `border: 1px solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`,
-icon `20px` (`terminal` **Terminal**, `chat` **Side chat**, `globe` **Page**), label
-`13px`; **Terminal** (`onOpenTerminal`), **Side chat** (`onOpenSideChat`, enabled when
-wired with `title="Open a parallel conversation in this workspace"` and disabled with
-`title="Side chat is not wired to this tab yet."` when omitted), and **Page**
-(`onOpenBrowser`) open split-view Terminal, Side chat (§31), and Browser preview tabs (§29)
-when wired. Directory rows
-(`fs/readDirectory`, expandable folders with `aria-expanded` and file rows with
-`aria-label={relative}` plus extension badge) allow navigating workspace folders and opening
-files alongside **Suggested** (`38px`, `radius: --radius-sm`, hover `--bg-hover`, icon
-`file`/`image` `15px`, name `13px`, path `11px` `--text-muted` truncate) and **Results**
-(path relative to `cwd`, icon `file` `15px`); clicking a file row invokes `onOpenFile(path)`
-to open the in-app split-view preview (§29), where `Open externally` forwards to
-`open_path`.
+icon `20px` (`terminal` **Terminal**, `chat` **Side chat**, `globe` **Page**, `git-branch`
+**Git diff**), label `13px`; **Terminal** (`onOpenTerminal`), **Side chat** (`onOpenSideChat`,
+enabled when wired with `title="Open a parallel conversation in this workspace"` and disabled
+with `title="Side chat is not wired to this tab yet."` when omitted), **Page**
+(`onOpenBrowser`), and **Git diff** (`onOpenGitDiff`, §35) open split-view Terminal, Side chat
+(§31), Browser preview, and Git diff tabs (§29) when wired. Directory rows
+(`fs/readDirectory`, expandable folders with `aria-expanded`, file rows with
+`aria-label={relative}` plus extension badge, and per-row **Rename** / **Delete** controls, §36)
+allow navigating and managing workspace folders and files alongside **Suggested** (`38px`,
+`radius: --radius-sm`, hover `--bg-hover`, icon `file`/`image` `15px`, name `13px`, path `11px`
+`--text-muted` truncate) and **Results** (path relative to `cwd`, icon `file` `15px`);
+clicking a file row invokes `onOpenFile(path)` to open the in-app split-view preview (§29),
+where `Open externally` forwards to `open_path`.
 
 ### 18. SettingsDialog
 
@@ -1041,7 +1044,9 @@ var(--border-strong)`, `--text-secondary`), `Allow for session` (borderless ghos
 `--text-secondary`), `Allow once` (primary dark ink pill: `bg: var(--text)`, `border: 1px
 solid var(--text)`, `color: var(--text-inverse)`, `font-weight: 600`). Focus the
 least-destructive action on open; Escape denies; keep the existing keyboard/ARIA/blind-diff
-behaviour.
+behaviour. Interactive `item/tool/requestUserInput`, `item/permissions/requestApproval`, and
+`mcpServer/elicitation/request` cards extend this stack (§32); unknown request methods keep
+the `Decline and stop turn` fallback.
 
 ### 20. ReasoningBlock + PlanBlock
 
@@ -1122,7 +1127,8 @@ links — is never rendered in either surface.
   `SettingsDialog` when `Integrations > Plugins` is active (`active` prop gates initial loading).
   - **Header & sub-tabs**: `Browse directory` (closes Settings and opens the standalone
     `Plugins` directory) and an `Add` dropdown menu (`Browse plugin directory…`, `Add MCP
-    server…`, `Add marketplace…`) — there is no `Refresh` button in the Settings header. Below
+    server…`, `Add marketplace…`, `Install skill from GitHub…`) — there is no `Refresh` button in
+    the Settings header. Below
     it: a `tablist` with four counted sub-tabs — `Plugins <N>`, `MCPs <N>`, `Skills <N>`,
     `Marketplace <N>` (no `Apps` tab) — paired with a search box (`Search plugins`, `Search MCPs`,
     `Search skills`, `Search marketplaces`). Sub-tab accessible names include their count so
@@ -1141,8 +1147,9 @@ links — is never rendered in either surface.
     `config/mcpServer/reload`), OAuth sign-in (`mcpServer/oauth/login` + 2s polling), and an
     `Add MCP server…` dialog opened via the header `Add` menu (or empty-state button,
     `config/value/write` → `mcp_servers."<name>"` + `config/mcpServer/reload`).
-  - **`Skills <N>`**: reuses `SkillsTab` (scope badge, search filter, `Enable <name>` switches via
-    `skills/config/write`).
+  - **`Skills <N>`**: reuses `SkillsTab` (scope/category badges, `Filter skills` pills, `Skill
+    category` selector, `Install from GitHub…`, search filter, `Enable <name>` switches via
+    `skills/config/write`, `SkillDetailDialog`, `InstallSkillDialog`; see §43).
   - **`Marketplace <N>`**: lists marketplaces from `plugin/list` with plugin counts, `Add` →
     `Add marketplace…` (`marketplace/add`), `Update` (`marketplace/upgrade`), and `Remove`
     (`marketplace/remove`, omitted for built-in/reserved marketplaces `openai-api-curated` and
@@ -1160,7 +1167,8 @@ for display.
   tab; the query clears when switching tabs), icon button `Refresh plugins` (re-runs `plugin/list`,
   drops the detail cache, forces skills `forceReload`), `Add` menu → `Add marketplace…` dialog
   (git URL / path → `marketplace/add`; an engine error containing "reserved" is rewritten to a
-  friendly message). Under it: `tablist` (`Plugins` | `Skills`) and a `Filter plugins` menu
+  friendly message) or `Install skill from GitHub…` (`InstallSkillDialog`, §43). Under it:
+  `tablist` (`Plugins` | `Skills`) and a `Filter plugins` menu
   (All / Installed / Not installed). There is intentionally no `Manage ↗` link (it points at
   ChatGPT).
 - **ChatGPT-bound content is hidden** (no placeholder): a plugin is hidden when its `plugin/read`
@@ -1189,8 +1197,12 @@ for display.
   Version, Website / Privacy Policy / Terms of Service as external-link icons) and fine print.
   `Try now` and the hero rows call `store.seedComposer(prompt)` and switch to chat; `Try now` is
   absent when there is no `defaultPrompt`. There is no `Settings` button (nothing to configure).
-- **Skills tab**: grid of rows (name, scope badge User/Project/System/Admin, description,
-  `role="switch"` `Enable <name>` → `skills/config/write`, reload), search filter, empty state.
+- **Skills tab**: `role="group" aria-label="Filter skills"` toggle buttons (`All`, `Installed (<N>)`,
+  `OpenAI Curated (39)`), `Skill category` `<select>`, `Install from GitHub…` button, installed
+  rows (name, scope badge `User`/`Project`/`System`/`Admin`, category badge, description,
+  `Inspect <displayName>`, `Try <displayName>`, `Uninstall <displayName>`, `role="switch"`
+  `Enable <name>` → `skills/config/write`, reload), bundled curated skill cards, search filter,
+  and empty state (see §43).
 - **Accessible-name notes**: in the standalone directory, the breadcrumb button and the IconRail
   button are both named `Plugins` (use `--nth`). In `SettingsDialog`, the `Integrations > Plugins`
   rail tab has exact name `Plugins` while sub-tabs include counts (`Plugins <N>`, `MCPs <N>`,
@@ -1337,10 +1349,10 @@ are **never displayed** in this panel.
 
 The split-view pane (`<aside className="app-browser" aria-label="Workspace preview">`) hosts
 switchable **New tab** (`FileBrowser` launcher), **File preview** (`DOCX`, `PDF`, `PPTX`,
-`XLSX`/CSV/TSV, `Markdown`, `Code`, `Image`), **Browser preview**, and **Integrated
-Terminal** tabs alongside the conversation column. Styled exclusively with `tokens.css`
-variables (light shell surfaces `--bg`, `--bg-chrome`, `--bg-inset`, `--border`, `--text`,
-`--accent`; zero dark wireframe styling).
+`XLSX`/CSV/TSV, `Markdown`, `Code`, `Image`), **Git diff** (§35), **Side chat** (§31),
+**Browser preview**, and **Integrated Terminal** tabs alongside the conversation column. Styled
+exclusively with `tokens.css` variables (light shell surfaces `--bg`, `--bg-chrome`,
+`--bg-inset`, `--border`, `--text`, `--accent`; zero dark wireframe styling).
 
 - **Installed packages (`desktop-tauri/package.json`)**:
   - `@xterm/xterm@6.0.0` (paired with `@xterm/addon-fit@0.11.0`) for the interactive PTY
@@ -1355,16 +1367,16 @@ variables (light shell surfaces `--bg`, `--bg-chrome`, `--bg-inset`, `--border`,
   - Toggling `Workspace files` (`IconRail` `pages`) or `Split view` (`TopBar` `split`) opens
     `.app-browser` (`min-width: 320px`, `260px` at `<=860px`; below `1280px`, opening split
     view closes `RightPanel`).
-  - `TabBar` switches between `New tab` launcher tabs and opened preview, browser, terminal, or
-    side chat tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a
-    file/browser/terminal/side chat replaces an active launcher tab or appends otherwise, and
-    every tab exposes `Close <title>` (closing the last content tab resets to `"New tab"`, and
-    closing the last `"New tab"` closes the split pane).
+  - `TabBar` switches between `New tab` launcher tabs and opened preview, git diff, browser,
+    terminal, or side chat tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a
+    file/git-diff/browser/terminal/side chat replaces an active launcher tab or appends
+    otherwise, and every tab exposes `Close <title>` (closing the last content tab resets to
+    `"New tab"`, and closing the last `"New tab"` closes the split pane).
   - `FileBrowser` combines fuzzy search (`fuzzyFileSearch`), live directory browsing
-    (`Workspace files` via `fs/readDirectory`, expandable folders with `aria-expanded` and
-    file rows with `aria-label={relative}`), **Suggested** recent files, and the **Open**
-    launch tiles (**Terminal** → `Terminal` tab, **Side chat** → `Side chat` tab (§31), **Page**
-    → `Browser` tab).
+    (`Workspace files` via `fs/readDirectory`, expandable folders with `aria-expanded`, file
+    rows with `aria-label={relative}`, and workspace CRUD controls §36), **Suggested** recent
+    files, and the **Open** launch tiles (**Terminal** → `Terminal` tab, **Side chat** →
+    `Side chat` tab (§31), **Page** → `Browser` tab, **Git diff** → `Git diff` tab (§35)).
   - Clicking a file row in `FileBrowser` opens an in-app preview tab resolved by file
     extension; in `RightPanel`, clicking a file row under `Outputs` still invokes `open_path`
     directly, while its sibling `Preview <title>` button opens the file inside the split-view
@@ -1551,7 +1563,8 @@ Styled exclusively with `tokens.css` variables (`--bg`, `--bg-chrome`, `--bg-ins
 - **Side chat composer & exact accessible labels**:
   - Pending attachment chip strip above the textarea: `role="list"` with
     `aria-label="Side chat attached files"`, rendering removable chips (`Remove <name>`).
-  - `SlashCommandPalette` (`/new`, `/compact`, `/model`, `/approvals`, `/status`) paired with
+  - `SlashCommandPalette` (`/new`, `/fork`, `/plan`, `/compact`, `/skills`, `/model`, `/approvals`,
+    `/status`) paired with
     `ComposerInput` (`rows={1}`, auto-resizing up to `200px`, `Enter` submits, `Shift+Enter`
     inserts newline, 60ms IME grace): `aria-label="Side chat message input"` (`role="combobox"`,
     placeholder `"Ask in side chat"` or `"Waiting for side chat…"` when disabled).
@@ -1569,3 +1582,546 @@ Styled exclusively with `tokens.css` variables (`--bg`, `--bg-chrome`, `--bg-ins
   - Shares `.app-panes` beside `.app-chat` cleanly at `1024×760` with `horizontal_overflow:
     false` (opening Split view / Side chat below `1280px` hides `RightPanel` automatically, and
     `@container (max-width: 440px)` wraps the header/toolbar cleanly inside `.app-browser`).
+
+### 32. Interactive Approval & Elicitation Cards (`ApprovalStack`)
+
+Interactive server requests share `.approval-stack` / `.approval-card` chrome (`tokens.css` only,
+`--bg-elevated`, `--bg-inset`, `--border`, `--text`, `--text-secondary`, `--text-muted`) inside the
+same modal `role="alertdialog"` and `Escape`-cancels lifecycle (§19):
+
+- **Tool User Input (`"Input requested"`, `item/tool/requestUserInput`, `ToolRequestUserInputParams`)**:
+  - Renders each `ToolRequestUserInputQuestion` (`header` badge, `question` `<label>`) sequentially:
+    - When `options` is present, renders `role="radio"` rows (`label` + muted `description`) inside a
+      `role="radiogroup"` plus an `"Other"` radio revealing a custom text/secret input when `isOther`
+      is true.
+    - When `options` is `null`, renders an input (`type="password"` with `"Show secret"` /
+      `"Hide secret"` `aria-pressed` eye toggle when `isSecret` is true).
+  - Actions: `Cancel` (submits `{ answers: {} }`) and primary `Submit` (disabled until every
+    question has non-empty input; submits `ToolRequestUserInputResponse`).
+- **Granular Permissions (`"Approve additional permissions"`, `item/permissions/requestApproval`, `PermissionsRequestApprovalParams`)**:
+  - Displays `reason`, `cwd`, and read-only permission badges (`network` / `Network access`,
+    `read`/`write` entries with optional `kindLabel` such as `glob` or special-path labels, and
+    `Glob scan max depth: N`), keeping Allow actions disabled when `blind` is true.
+  - Actions: `Deny` (`{ permissions: {}, scope: "turn" }`), `Allow for session` (`scope: "session"`),
+    and primary `Allow once` (`scope: "turn"`), returning `PermissionsRequestApprovalResponse`.
+- **MCP Server Elicitation (`"MCP input: <serverName>"`, `mcpServer/elicitation/request`, `McpServerElicitationRequestParams`)**:
+  - Displays server title and `message`:
+    - `mode: "form"` (`McpElicitationSchema`): generates labeled inputs (`boolean` checkbox,
+      `number`/`integer`, single-select `<select>`, multi-select `role="group"` checkboxes, `string`
+      with `minLength`/`maxLength`/`format` → `email`/`url`/`date`/`datetime-local`), or a
+      `"Response JSON"` `<textarea>` fallback with collapsible `Requested schema` details; validates
+      inline via `role="alert"` on submit.
+    - `mode: "url"`: displays validated `http:`/`https:` link (or `"Unverified URL scheme"` warning
+      badge for non-HTTP URLs) plus `elicitationId`.
+  - Actions: `Cancel` (`action: "cancel"`), `Decline` (`action: "decline"`), and primary `Submit`
+    (`mode: "form"`, structured `content`) or `Approve & continue` (`mode: "url"`, `content: null`).
+
+### 33. Category 1 Composer Interactions, Review, Hooks & Memory
+
+All surfaces reuse `tokens.css` variables (`--bg-elevated`, `--bg-inset`, `--bg-overlay`,
+`--border`, `--text`, `--accent`, `--send`) and keep `Composer` / `SlashCommandPalette` accessible
+patterns (§12, §25):
+
+- **Turn Steering & Queueing (`turn/steer`, `turnQueue.ts`)**:
+  - `steerTurn({ threadId, expectedTurnId, input })` sends mid-turn guidance without interrupting
+    the active turn while `Stop generating` remains visible; `turnQueue.ts` tracks FIFO queued
+    follow-up drafts while a turn is running.
+- **Collaboration / Plan Mode (`collaborationMode/list`, `appStore.collaborationMode`)**:
+  - `listCollaborationModes` fetches `Default` / `Plan` `CollaborationModeMask` presets via
+    `collaborationMode/list`; `appStore` and `sideChatStore` track `collaborationMode` (`"default"` |
+    `"plan"`) for `turn/start.collaborationMode`, and emitted `plan` items render in `PlanBlock`
+    (§20).
+- **Inline `$skill` & `@mention` Autocomplete (`InlineMentionPalette`, `skills/list`, `fuzzyFileSearch`)**:
+  - Triggered by `@` or `$` tokens (`composerMentions.ts`), opens an upward `role="listbox"`
+    (`aria-label="Workspace files"` for `@` showing `<name>` + `<dir>`, or `aria-label="Skills"`
+    for `$` showing `$<name>` + description plus `"Browse all skills…"` footer).
+  - Selecting an item inserts `mention` / `skill` `UserInput` data rendered as `AttachmentCard`
+    tokens in `UserMessage` (§4).
+- **Code Review (`ReviewDialog`, `review/start`)**:
+  - Native modal `<dialog>` titled `"Start review"` (close `"Close review dialog"`) with
+    `"Review target"` `role="radiogroup"` (`Uncommitted changes`, `Base branch`, `Commit`,
+    `Custom instructions`) and `"Delivery"` `role="radiogroup"` (`Inline — run in current chat`,
+    `Detached — open new review thread`, disabling inline submit while a turn is running);
+    `ReviewBanner` (§23) renders `Entered review · <target>` and `Exited review · <target>`.
+- **Hooks Inspection (`HooksDialog`, `hooks/list`)**:
+  - Native modal `<dialog>` titled `"Workspace hooks"` (close `"Close workspace hooks"`) with
+    `Refresh` button, hook count badge, warnings (`role="status"`), errors (`role="alert"`), and
+    per-hook cards (`eventName`, source badge, `trustStatus`, `Enabled`/`Disabled` badge, `Handler`,
+    `Matcher`, `Command`, `Timeout`, `Source path`, `Status message`).
+- **Thread Memory (`MemoriesDialog`, `thread/memoryMode/set`, `memory/reset`)**:
+  - Native modal `<dialog>` titled `"Memories"` (close `"Close memories dialog"`) with
+    `"Current chat memory mode"` `aria-pressed` toggles (`Enabled` / `Disabled` calling
+    `thread/memoryMode/set`) and two-step `"Reset all memories"` → `"Confirm memory reset"`
+    (`Cancel` / `Confirm reset`) calling `memory/reset` and announcing `"All memories have been reset."`.
+
+### 34. Message Actions & UserPromptActions (`MessageActions`, `UserPromptActions`)
+
+Message-level and prompt-level action rows stay quiet and compact using `tokens.css` variables
+only (`--bg-elevated`, `--bg-overlay`, `--bg-hover`, `--bg-selected`, `--border`, `--text`,
+`--text-muted`, `--accent`, `--danger`) with `26×26` `--radius-sm` buttons (`15px` icons):
+
+- **Agent `MessageActions` (`components/message/MessageActions.tsx`, `role="group" aria-label="Message actions"`)**:
+  - **Copy**: writes agent answer text via `navigator.clipboard.writeText`, swaps `copy` →
+    `check` for 1.2s, and updates the hidden `role="status"` region (`"Copied"` / status feedback).
+  - **Feedback (`Good response` / `Bad response`, `feedback/upload`)**: clicking `Good response`
+    (`classification: "good_response"`) or `Bad response` (`classification: "bad_response"`) updates
+    `aria-pressed` and sends `feedback/upload` (`FeedbackUploadParams`: `{ classification,
+    reason, threadId, includeLogs }`); **Send detailed feedback…** opens an accessible modal
+    (`role="dialog" aria-label="Send feedback"`) with `Feedback details`, `Include session logs`,
+    `Cancel`, and `Send feedback` (`Sending…` while pending), submitting `"other"` when no thumb
+    polarity is active (or the active `"good_response"` / `"bad_response"` polarity) and reporting
+    `"Feedback sent"` (`role="status"`) or an error (`role="alert"`).
+  - **Read aloud (`Read aloud` / `Stop reading`, Web Speech TTS)**: reads the agent answer using
+    `window.speechSynthesis` and `SpeechSynthesisUtterance`. Shows `speaker`
+    (`aria-label="Read aloud"`) at rest, toggles to `"Stop reading"` (`aria-pressed="true"`) while
+    speaking, cancels playback on stop, thread switch, or unmount (`speechSynthesis.cancel()`),
+    surfaces `onerror` inline via `role="alert"`, and disables gracefully when
+    `window.speechSynthesis` is unavailable.
+  - **More actions (`More actions`, `role="menu" aria-label="Message options"`)**: opens an
+    accessible menu offering `Retry turn`, `Edit & resend`, `Fork from chat` (`thread/fork`),
+    `Rollback turn` (two-step `"Confirm rollback (N turn)"` / `"Confirm rollback (N turns)"` and
+    `"Cancel rollback"` calling `thread/rollback`), and `Send detailed feedback…`.
+- **User `UserPromptActions` (`components/message/UserPromptActions.tsx`, `role="group" aria-label="Prompt actions"`)**:
+  - Compact hover/`focus-within` action group alongside `UserMessage` bubbles providing:
+    - **Copy prompt**: copies the user prompt text via `navigator.clipboard.writeText` and updates
+      `role="status"` (`"Copied"`).
+    - **Reuse prompt**: loads the prompt back into `Message input` without rolling back prior turns.
+    - **Rollback from here**: calls `thread/rollback` (`ThreadRollbackParams` with `{ threadId,
+      numTurns }`) after two-step confirmation (`Confirm rollback` / `Cancel`) to drop turns from
+      that prompt onward, hydrating `ThreadRollbackResponse.thread` (`turns`) cleanly while keeping
+      workspace files untouched (disabled while a turn is `inProgress`).
+
+### 35. GitDiffPane & FileChangeCard (`components/preview/GitDiffPane.tsx`, `components/items/FileChangeCard.tsx`)
+
+Split-view Git diff inspection and transcript file-change shortcuts share `tokens.css` surface
+and diff variables (`--bg`, `--bg-chrome`, `--bg-inset`, `--bg-hover`, `--bg-selected`, `--border`,
+`--text`, `--text-secondary`, `--text-muted`, `--success`, `--danger`, `--accent`):
+
+- **`GitDiffPane` (`role="region" aria-label="Git diff viewer"`)**:
+  - Opened in split view (`.app-browser`) via the `FileBrowser` **Git diff** launch tile
+    (`TabBar` title `Git diff`), `TopBar` / `RailMoreMenu`, or from a `FileChangeCard` diff action.
+  - **Diff scopes (`role="tablist" aria-label="Diff scope"`)**:
+    - **Working tree**: queries workspace git status and uncommitted diff via `command/exec`
+      (`git status --porcelain`, `git diff --no-ext-diff HEAD`).
+    - **Unstaged**: queries unstaged working-tree changes (`git diff --no-ext-diff`).
+    - **Staged**: queries staged index changes (`git diff --no-ext-diff --cached`).
+    - **Remote**: calls `gitDiffToRemote` (`GitDiffToRemoteParams { cwd }`) returning
+      `GitDiffToRemoteResponse { sha, diff }` and renders the resolved base SHA badge alongside the
+      upstream/remote diff.
+    - **Last turn**: displays live aggregated unified diffs streamed via `turn/diff/updated`
+      (`TurnDiffUpdatedNotification`: `{ threadId, turnId, diff }`) for the active thread.
+  - **Toolbar & diff view**: provides **Refresh git diff**, **Unified** / **Split** view mode toggle,
+    **Stage all**, **Copy diff** / **Copied**, optional **Review**, **Search changed files** filter,
+    scope-specific empty titles (`"Working tree is clean"`, `"No unstaged changes"`,
+    `"No staged changes"`, `"No changes vs remote"`, `"No diff from the last turn"`) kept separate
+    from error alerts (`role="alert"`), changed-file rows with per-file ARIA labels (`Stage <path>`,
+    `Unstage <path>`, `Open <path>`, `Discard <path>` with confirmed `"Discard"` -> `"Confirm discard"`
+    / `"Cancel"`), header **Open in editor** (`"Open <path> in editor"`, calling
+    `onOpenFile(absPath, { edit: true })` directly, distinct from `FileChangeCard`'s `codex:open-file`
+    dispatch), and
+    diff hunk table rows (`--font-mono`, `@@` headers on `--bg-inset`, additions styled with
+    `--success`, deletions styled with `--danger`).
+- **`FileChangeCard` (`components/items/FileChangeCard.tsx`)**:
+  - Preserves the compact `ToolRow` (`verb="Edited"`, `1 file ...` / `N files ...`, `+`/`-`/`~`
+    lines, move-path suffix, and collapsible `diff · <path>` `<pre>` details) while adding an
+    `"Open <path> in editor"` button (visible `Open in editor`) that dispatches `codex:open-file`
+    with `{ path, edit: true }` to open the changed file directly in split-view Edit mode.
+
+### 36. CodeEditor & FileBrowser CRUD (`components/preview/CodeEditor.tsx`, `components/panels/FileBrowser.tsx`)
+
+Workspace file editing and directory CRUD operate through the sidecar filesystem RPCs
+(`fs/readFile`, `fs/writeFile`, `fs/createDirectory`, `fs/copy`, `fs/remove`, `fs/watch`,
+`fs/unwatch`) inside `allowed_write_roots` using `tokens.css` variables only:
+
+- **`CodeEditor` (paired with `CodePreview` / `FilePreviewPane`)**:
+  - Adds **Edit file** (`Edit` / `Editing`), **Live split**, **Discard changes** (`Discard`),
+    **Save file** (visible `Save` / `Saving…`, UTF-8 → base64 via `fs/writeFile`), **Reload preview**,
+    **Open externally**, and **Preview in Browser** inside `FilePreviewPane` for text, code, and
+    markdown files, mounting `<div role="region" aria-label="Code editor">` with a monospace
+    `<textarea aria-label="Edit <fileName>">` (`--font-mono`, `Tab indents` / `Tab moves focus`,
+    `Ctrl+S` / `Cmd+S` save shortcut), header `Unsaved` / `Saved` badges, and footer `Ln X, Col Y`,
+    line count, language badge, and `Modified` / `Saving…` / `Saved` status.
+  - Registers `fs/watch` (`FsWatchParams { watchId, path }`) for connected workspace files and cleans
+    up via `fs/unwatch` (`FsUnwatchParams { watchId }`) on unmount or path change, listening to
+    `codex:fs-changed` (from `fs/changed` notifications) to auto-reload clean buffers and warn
+    before overwriting dirty edits.
+- **`FileBrowser` Workspace CRUD (`components/panels/FileBrowser.tsx`)**:
+  - Extends `Workspace files` (`fs/readDirectory`, header **Refresh workspace files** button) with
+    inline workspace actions:
+    - **New file**: validates relative path and creates an empty file via `fs/writeFile`, then opens
+      it in `CodeEditor` (`edit: true`).
+    - **New folder**: creates directories via `fs/createDirectory` (`{ path, recursive: true }`).
+    - **Rename**: per-row `Rename <relative>` action opens inline `Rename <relative> to` /
+      `Save rename` / `Cancel rename`, copying to the target path (`fs/copy`) and removing the old
+      entry (`fs/remove`).
+    - **Delete**: per-row `Delete <relative>` confirms via `Confirm delete <fileName>` /
+      `Cancel delete` and removes files or subdirectories via `fs/remove` (`recursive: true`,
+      `force: false`); workspace root deletion is always forbidden (`forbid_root_itself=True`).
+  - Inline validation (`role="alert"`) rejects empty names, path traversal, or NUL bytes, and
+    refreshes affected directory listings automatically.
+
+### 37. Appearance, Dark Mode & Command Palette
+
+- **Theme & Display Appearance Tokens (`lib/appearance.ts`, `styles/tokens.css`)**:
+  - Stores `AppearancePreferences` (`theme`, `fontScale`, `contentWidth`, `motion`,
+    `transcriptWindowLimit`) under `localStorage` key `codex.desktop.appearance.v1` with fresh
+    defaults `theme: "light"`, `fontScale: "md"`, `contentWidth: "standard"`,
+    `motion: "system"`, and `transcriptWindowLimit: 80`. Applies changes before paint and mirrors
+    them to `desktop.appearance` via `config/value/write`.
+  - Sets `data-theme="light" | "dark"`, `data-font-scale="sm" | "md" | "lg"`,
+    `data-content-width="standard" | "wide" | "full"`, and
+    `data-motion="normal" | "reduced"` on `document.documentElement`.
+  - Fresh `"light"` theme preserves `--bg-chrome: #fcf8f1` (`rgb(252, 248, 241)`), `--bg: #ffffff`,
+    and subtle warm hairlines; `"dark"` applies `--bg-chrome: #101114`, `--bg: #17181c`,
+    `--bg-elev: #1e2026`, dark contrast ink/border variables, and `color-scheme: dark`.
+- **Appearance Controls & Diagnostics (`components/settings/GeneralSettingsPanel.tsx`, `components/SettingsDialog.tsx`)**:
+  - `Settings > General` provides `role="radiogroup"` controls for `Color theme` (`Light`, `Dark`,
+    `System`), `Font size` (`Small`, `Default`, `Large`), `Conversation width` (`Standard`,
+    `Wide`, `Full`), and `Motion preference` (`System`, `Reduced motion`), `<select aria-label="Transcript history window">`
+    (`40`, `80`, `200`, `0` / `All messages`), `Reset appearance`, `Open Command Palette`, and the
+    keyboard shortcuts table (`Ctrl/Cmd+K`, `Ctrl/Cmd+Shift+D`, `Ctrl/Cmd+=/−/0`, `Ctrl/Cmd+,`,
+    `Ctrl/Cmd+N`, `Ctrl/Cmd+B`, `Ctrl/Cmd+Shift+B`).
+  - `Settings > About` includes `Performance & session diagnostics` summary cards (`Loaded threads`,
+    `Active transcript items`, `Resolved theme`, `Font scale`, `Conversation width`,
+    `Motion preference`, `Transcript window`) plus `Open Command Palette` and
+    `Reset appearance defaults`.
+- **Command Palette (`components/panels/CommandPalette.tsx`)**:
+  - Modal `<dialog aria-label="Command palette">` opened via `Ctrl/Cmd+K` or `Open Command Palette`.
+  - Includes `<input role="combobox" aria-label="Search commands">`, `Clear search` button, and
+    `<div role="listbox" aria-label="Commands">` containing `<button role="option">` items across
+    navigation, threads, workspace panels, appearance toggles, and settings sections.
+  - Supports `ArrowDown`, `ArrowUp`, `Home`, `End`, `Enter`, `Escape`, and backdrop click to close
+    while restoring focus to the prior trigger.
+
+### 38. Settings Config, Experimental & External Agent Migration
+
+- **Config Editor & Layers (`components/settings/ConfigSettingsPanel.tsx`)**:
+  - Queries effective config, `origins`, `layers` (`includeLayers: true`), and managed requirements
+    via `config/read`. Provides `Reload config` and `Open config.toml in editor` (opening
+    `$CODEX_HOME/config.toml`).
+  - Displays an effective configuration table (`Key`, `Effective value`, `Origin` badge) preserving
+    raw engine values (such as `"workspace-write"`), typed quick-editor `<select>` controls
+    (`Approval policy`, `Sandbox mode`, `Web search mode`, `Reasoning summary`,
+    `Model verbosity`, `Review model`, `Custom instructions`) committed together via
+    `config/batchWrite` (`Save config changes` → `"Configuration saved."`), custom key/value
+    override writer (`Config key path`, `Config key value`, `Merge strategy`, `Write config key`),
+    and collapsible `Configuration layers & requirements` (`Loaded layers (N)`,
+    `Managed requirements`).
+- **Experimental Feature Flags (`components/settings/ExperimentalSettingsPanel.tsx`)**:
+  - Queries `experimentalFeature/list` and persists flag toggles via
+    `experimentalFeature/enablement/set` plus best-effort `config/value/write` (`features.<key>`).
+  - Provides `Refresh features`, search box `Filter experimental features`, stage filter buttons
+    (`Filter by feature stage`: `All`, `Beta`, `Under development`, `Stable`, `Deprecated`),
+    `<ul aria-label="Experimental features">` rows with stage badges and beta announcements, and
+    per-feature switches (`Enable <title>`).
+- **External Agent Config Migration (`components/settings/GeneralSettingsPanel.tsx`)**:
+  - `Scan external configs` invokes `externalAgentConfig/detect` (`includeHome: true`, optional
+    `cwds`) and renders `<ul aria-label="Detected external configurations">` checkboxes for
+    `AGENTS_MD`, `MCP_SERVER_CONFIG`, and `SKILLS` alongside `Select all`, `Clear`, and
+    `Import selected`.
+  - `Import selected` calls `externalAgentConfig/import` (`migrationItems`), follows asynchronous
+    `externalAgentConfig/import/progress` and `externalAgentConfig/import/completed` events, and
+    reports completion status (`"Import <importId>: Completed"`) with grouped item counts.
+
+### 39. Bundle Code-Splitting & Transcript Windowing
+
+- **Bundle Code-Splitting (`vite.config.ts`, `App.tsx`, `components/preview/FilePreviewPane.tsx`)**:
+  - Splits heavy third-party packages (`vendor-pdf`, `vendor-xterm`, `vendor-hljs`, `vendor-zip`,
+    `vendor-react`) via Vite `manualChunks`.
+  - `App.tsx` lazy-loads `SettingsDialog` (mounted lazily on first open behind
+    `<Suspense fallback={null}>`), rail pages (`PluginsPage`, `TasksPage`, `HistoryPage`,
+    `WorktreesPage`, `AppsPage`), and heavy split panes (`GitDiffPane`, `TerminalPane`,
+    `SideChatPane`) behind
+    `<Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>`.
+  - `FilePreviewPane.tsx` lazy-loads rich document viewers (`DocxPreview`, `PdfPreview`,
+    `PptxPreview`, `XlsxPreview`) behind `React.lazy` + `<Suspense>` (`.preview-state`).
+  - `CommandPalette`, `RightPanel`, and internal `Settings` tab panels stay statically
+    bundled/mounted cleanly, and `WindowBar`, `IconRail`, `ThreadList`, `TopBar`, `Transcript`,
+    `Composer`, `ApprovalStack`, `FileBrowser`, and `FilePreviewPane` stay eager.
+- **Transcript Windowing & Code Chunking (`components/Transcript.tsx`, `desktop-tauri/src/components/preview/CodePreview.tsx`, `app.css`)**:
+  - Renders at most `transcriptWindowLimit` (`40`, `80`, `200`, or `0` for unlimited) trailing
+    transcript items initially; when older items exist, displays `.transcript-window-bar` with
+    `Show earlier messages` (`+50` per click, `aria-label="Show earlier messages"`) and
+    `Show all` (`aria-label="Show all"`) controls.
+  - `CodePreview` (used inside Split View `FilePreviewPane` and `MarkdownPreview` `Source` mode)
+    caps initial rendering at `1,500` visible rows and exposes `"Show all code lines"`
+    (`aria-label="Show all code lines"`, visible `"Show all lines"`) to reveal remaining lines on
+    demand.
+
+### 40. Distribusi, Redaksi Rahasia & Export Percakapan
+
+Conversation sharing, export persistence, secret redaction, and distribution diagnostic bundles
+reuse `tokens.css` variables (`--bg`, `--bg-chrome`, `--bg-elevated`, `--bg-inset`, `--border`,
+`--text`, `--text-secondary`, `--text-muted`, `--accent`, `--danger`) and keep sensitive tokens
+masked by default:
+
+- **Secret Redaction Engine (`lib/security/redaction.ts`: `redactText()`, `redactJsonSecrets()`)**:
+  - Deterministically masks OpenAI/API keys (`sk-...`), HTTP `Bearer`/`Basic` and `Authorization`
+    headers, GitHub tokens (`ghp_...`, `gho_...`, `github_pat_...`), Slack/Google/AWS access keys
+    (`AKIA...`), PEM private keys, generic `api_key` / `token` / `secret` / `password` assignments
+    and sensitive JSON keys, and credential-bearing URL userinfo (`https://user:pass@host`).
+    Standard patterns emit typed `[REDACTED:<CATEGORY>]` placeholders (`[REDACTED:API_KEY]`,
+    `[REDACTED:AUTH_HEADER]`, `[REDACTED:CREDENTIAL]`, `[REDACTED:SENSITIVE_KEY]`,
+    `[REDACTED:GITHUB_TOKEN]`, `[REDACTED:AWS_KEY]`, `[REDACTED:PRIVATE_KEY]`, etc.), whereas
+    `URL_CREDENTIALS_RE` replaces URL userinfo with `[REDACTED]` (`https://[REDACTED]@host`) while
+    recording category `"URL_CREDENTIALS"`, returning `{ count, categories }` for live UI feedback.
+  - Applied by default across `ShareConversationDialog.tsx`, `SettingsDialog.tsx` (`About`
+    diagnostic bundle export via `buildDiagnosticBundle()` in `lib/api/distribution.ts`), and
+    `McpInspectorDialog.tsx` tool/resource outputs; revealing or exporting unredacted output requires
+    explicit user opt-in and renders an inline warning/badge.
+- **Share & Export Conversation (`components/panels/ShareConversationDialog.tsx`, `lib/api/distribution.ts`, `TopBar.tsx`, `WindowBar.tsx`, `Composer.tsx`, `SideChatPane.tsx`, `App.tsx`)**:
+  - Entry points: `TopBar` **`Share`** (`aria-label="Share"`), `WindowBar` **`File -> Export
+    Conversation…`**, global shortcut `Ctrl/Cmd+Shift+E`, `CommandPalette` **`Share / Export
+    Conversation`**, or `/share` slash command.
+  - Native modal `<dialog role="dialog">` with title **`"Share & Export Conversation"`** and close
+    button `aria-label="Close share dialog"`.
+  - Fetches conversation metadata via `getConversationSummary` (`GetConversationSummaryParams` →
+    `GetConversationSummaryResponse { summary }` containing `gitInfo` [`branch`, `sha`,
+    `origin_url`], `cliVersion`, `modelProvider`, `source`, `timestamp`, `updatedAt`).
+  - Controls:
+    - `<div role="tablist" aria-label="Export format">` with `<button role="tab">` tabs:
+      **`Markdown`**, **`JSON`**, and **`HTML`** (escaped static HTML source, zero inline
+      `<script>` tags), updating `<div role="region">` labeled **`"Preview (Markdown)"`**,
+      **`"Preview (JSON)"`**, or **`"Preview (escaped HTML source)"`** alongside `"{lineCount}
+      lines · {charCount} chars"`.
+    - **`"Redact secrets before export"`** checkbox (checked by default): live status
+      (`aria-live="polite"`) renders **`"Redacted 1 secret"`** / **`"Redacted <N> secrets"`** +
+      category chips (e.g. `API_KEY`, `AUTH_HEADER`) or **`"No secrets detected"`**; unchecking
+      displays **`"Warning: secret redaction disabled"`** and `role="status"` **`"API keys, tokens,
+      credentials, and private keys will be exported in plain text."`**.
+    - Footer actions **`Close`**, **`Copy to clipboard`** (`"Copied"`), and **`Download`**.
+    - Workspace root save: **`"Export filename"`** textbox (single-entry filename enforced via
+      `validateSingleEntryName` -> `joinWorkspaceSubpath`) and **`"Save to workspace"`** button
+      (`"Saving…"`): probes `fs/getMetadata` then writes UTF-8 base64 via `fs/writeFile`. If the
+      file already exists, opens `role="alertdialog" aria-label="Confirm file overwrite"` with
+      **`Cancel`** and **`Confirm overwrite`** before overwriting, announcing **`"Saved export to
+      <path>"`**.
+- **Distribution & Diagnostic Bundle (`components/SettingsDialog.tsx` `About` tab, `.github/workflows/desktop-release.yml`)**:
+  - Extends `Settings > About` (retaining **`"Build information"`** [`fake-codex-app-server/0.142.5-verify`,
+    `Desktop app v0.2.0`] and **`"Performance & session diagnostics"`**) with **`"Distribution &
+    diagnostic bundle"`**.
+  - Renders target platform pills (`aria-label="Release target platforms"`): **`macOS arm64`**,
+    **`macOS x64`**, **`Windows x64`**, **`Linux x64`**, alongside SHA-256 verification rows
+    (**`"Linux SHA-256 verification"`** `sha256sum -c SHA256SUMS.txt`, **`"macOS SHA-256
+    verification"`** `shasum -a 256 -c SHA256SUMS.txt`, **`"Windows SHA-256 verification"`**
+    `certutil -hashfile <installer> SHA256`) and **`Copy <Platform> verification command`**
+    (**`Copy`** / **`Copied`**).
+  - **`Export redacted diagnostic bundle`** downloads `codex-diagnostics-<stamp>.json` as a
+    client-side Blob (no `fs/writeFile`, no copy-bundle button) sanitized via
+    `buildDiagnosticBundle()` in `lib/api/distribution.ts` (using `redactJsonSecrets()` /
+    `redactText()` from `lib/security/redaction.ts`) and displays `role="status"` **`"Bundle
+    downloaded · Redacted <N> secret(s)"`** or **`"Bundle downloaded · 0 secrets redacted"`**.
+  - Release workflow (`.github/workflows/desktop-release.yml`): `workflow_dispatch` inputs (`tag`,
+    `codex_engine_tag`, `bundle_sidecar`, `prerelease`) build `linux-x64` (`deb,rpm,appimage`),
+    `windows-x64` (`nsis,msi`), `macos-arm64` (`dmg`), and `macos-x64` (`dmg`), verify sidecar
+    SHA-256 against the `openai/codex` release asset digest, and output `release-manifest.json`,
+    `SHA256SUMS.txt`, and `RELEASE_NOTES.md`.
+
+### 41. Keamanan: Guardian Auto-Review, Windows Sandbox & Hardening Preview
+
+Security monitoring, sandbox provisioning, and preview origin/XSS hardening surface clear policy
+rationales and require explicit two-step confirmation for privileged overrides:
+
+- **Guardian Auto-Review Banner & 2-Step Override (`components/panels/GuardianReviewBanner.tsx`, `store/appStore.ts`, `App.tsx`)**:
+  - Subscribes to `ServerNotification` events `item/autoApprovalReview/started`, `guardianWarning`,
+    and `item/autoApprovalReview/completed`.
+  - Inside `<section aria-label="Guardian review and security alerts">`, denied reviews render
+    `<article aria-label="Guardian review: Blocked by Guardian">` with `role="alert"` **`"Blocked by
+    Guardian"`**, **`"Risk: <level>"`** (`aria-label="Risk level: <level>"`, e.g. `high`),
+    **`"Auth: <level>"`** (`aria-label="User authorization: <level>"`, e.g. `low`), **`"Shell
+    command"`**, action summary, and `review.rationale`, paired with `<article aria-label="Guardian
+    warning">` (**`"Warning"`**, warning text, and **`Dismiss`** `aria-label="Dismiss Guardian
+    warning"`).
+  - Requires two-step manual override: **`Approve denied action`** reveals `<div role="group"
+    aria-label="Confirm action override">` (**`Confirm override`** and **`Cancel`**) before sending
+    `thread/approveGuardianDeniedAction` (`{ threadId, event }`).
+  - When `item/autoApprovalReview/completed` arrives with `review.status === "approved"` (and
+    `userAuthorization: "high"`), the banner remains mounted and transitions to a dismissible
+    `<article aria-label="Guardian review: Approved">` showing `role="status"` **`"Approved"`**,
+    **`"Override confirmed — this denied action was approved for the thread."`**, and **`Dismiss`**
+    (`aria-label="Dismiss Guardian notice"`), with a `"{N} Guardian notices"` collapse bar
+    (**`Collapse notices`** / **`Show notices`**) when multiple non-blocking items exist.
+- **Settings > Permissions Security & Windows Sandbox (`components/settings/SecuritySettingsPanel.tsx`, `SettingsDialog.tsx`)**:
+  - Preserves **`"Access profiles"`** (`PermissionPicker` + profile list) inside `Settings >
+    Permissions` and mounts `SecuritySettingsPanel.tsx` below it (also reachable via
+    `CommandPalette` **`Security & Sandbox Settings`** or `/security`).
+  - **`"Windows Sandbox Readiness & Setup"`** (`aria-label="Windows Sandbox Readiness and Setup"`):
+    queries `windowsSandbox/readiness`, rendering status badge **`notConfigured`** / **`ready`** /
+    **`updateRequired`** (`Checking...`, `Unsupported on host`, `Unavailable`), **`Refresh`**,
+    **`Setup mode`** `<select>` (**`unelevated (restricted token)`** → `"unelevated"`, **`elevated
+    (admin helper)`** → `"elevated"`), and **`Run sandbox setup`** invoking
+    `windowsSandbox/setupStart` (`{ mode, cwd }`).
+  - Surfacing `windowsSandbox/setupCompleted` (`"Windows sandbox setup (<mode>) completed
+    successfully."`), re-queries `windowsSandbox/readiness` (`"ready"`), and displays
+    `windows/worldWritableWarning` (`role="status" aria-label="World-writable directory warning"`,
+    **`"World-writable directories detected"`**, `+<extraCount> extra`, `samplePaths` list; no
+    dismiss button).
+  - **`"Webview CSP & Preview Isolation"`** (`aria-label="Webview CSP and Preview Isolation"`):
+    displays **`Enforced`** badge and `<details>` **`"Inspect production CSP header"`** matching
+    `app.security.csp` in `desktop-tauri/src-tauri/tauri.conf.json`.
+  - **`"Managed Requirements & Guardian Audit Log"`** (`aria-label="Managed Requirements and
+    Guardian Audit Log"`): displays **`"Managed requirements"`** (`"No managed enforcement rules
+    detected"` when empty) and **`"Guardian audit log"`** (`"No Guardian reviews recorded in this
+    session."` or active session reviews).
+- **Preview Credential-URL & XSS Hardening (`BrowserPreviewPane.tsx`)**:
+  - `validatePreviewUrl()` in `BrowserPreviewPane.tsx` rejects URLs containing embedded
+    credentials (`parsed.username || parsed.password`, e.g. `https://user:pass@example.com`) with
+    inline `role="alert"` **`"Preview URLs with embedded credentials (user:pass@host) are blocked for
+    security."`**, while preserving **`"Only external http:// and https:// URLs can be
+    previewed."`** for disallowed schemes (`javascript:`, `data:`, `vbscript:`, `file:`, `blob:`,
+    `about:`, `tauri:`, `asset:`, `ipc:`) and same-origin URLs.
+  - Both `srcDoc` (local HTML, `sandbox="allow-scripts allow-forms"`) and `src` (external URL,
+    `sandbox="allow-scripts allow-same-origin allow-forms allow-popups"`) preview `<iframe>`
+    elements (`title="Browser preview frame"`) set **`referrerPolicy="no-referrer"`**, while
+    existing link sanitizers in Markdown (`lib/format/markdown.tsx`), DOCX (`DocxPreview.tsx` /
+    `lib/preview/docxParser.ts`), and plugins (`safeExternalUrl` in `lib/plugins.ts`) retain
+    their existing scheme allowlists (`http(s):` / `mailto:` for Markdown and DOCX, `http(s):` for
+    `safeExternalUrl`).
+
+### 42. Fitur Lanjutan: Remote Control, MCP Inspector & Mode Shell Langsung (!cmd)
+
+Advanced remote pairing, MCP tool/resource inspection, and direct shell execution live inside
+dedicated dialogs (`RemoteControlDialog.tsx`, `McpInspectorDialog.tsx`), `Settings > Integrations >
+Plugins > MCPs`, `Apps`, and the main/side chat composers:
+
+- **Remote Control (`components/panels/RemoteControlDialog.tsx`, `AppsPage.tsx`)**:
+  - Standalone modal `<dialog>` titled **`"Remote Control"`** (close `aria-label="Close remote
+    control dialog"`), opened via **`Apps > Workspace Tools > Open remote control`**,
+    `CommandPalette` **`Remote Control`**, or `/remote` (NOT hosted inside `Settings > General`).
+  - Header **`Refresh`** reads `remoteControl/status/read` and subscribes to
+    `remoteControl/status/changed`, showing status badge **`disabled`** / **`connected`** and
+    `environmentId` (e.g. `env-remote-77`).
+  - **`Enable remote control`** (`remoteControl/enable`) toggles to **`Disable remote control`**
+    (`remoteControl/disable`).
+  - **`Start pairing`** (`remoteControl/pairing/start`) renders **`"Active Pairing Session"`**
+    displaying `pairingCode` (`842-915`), `manualPairingCode` (`RC-842-915-VERIFY`), **`Copy pairing
+    code`**, **`Copy manual pairing code`**, and **`Refresh pairing status`**
+    (`remoteControl/pairing/status` → **`Pending claim`** / **`Claimed`**).
+  - **`"Paired Clients"`** (**`Refresh clients`** → `remoteControl/client/list`) renders paired
+    clients (e.g. **`Verify iPhone`**) and enforces two-step client revocation: **`Revoke`**
+    (`aria-label="Revoke <displayName>"`) opens `role="region" aria-label="Confirm revoking
+    <displayName>"` with **`Cancel`** and **`Confirm revoke`** before calling
+    `remoteControl/client/revoke`.
+- **MCP Inspector (`components/panels/McpInspectorDialog.tsx`, `SettingsPluginsPanel.tsx`)**:
+  - Opened via **`Inspect tools`** (`aria-label="Inspect tools for <name>"`, disabled when
+    `!item.enabled || !item.status`) in `Settings > Integrations > Plugins > MCPs`, `CommandPalette`
+    **`MCP Inspector`**, or `/mcp` (`AppsPage.tsx` does not render an inspect button).
+  - Modal `<dialog>` titled **`"MCP Inspector"`** (close `aria-label="Close MCP Inspector"`),
+    **`MCP Server`** `<select>`, and `role="tablist" aria-label="Inspector sections"` (**`Tools
+    <N>`**, **`Resources <N>`**):
+    - **`Tools <N>`**: selects a tool (`search`, `get`, `ping`), edits **`Arguments (JSON)`**
+      (`<textarea>`, with **`Fill sample`** / **`Reset`**), and invokes **`Run tool`**
+      (`mcpServer/tool/call`).
+    - **`Resources <N>`**: lists clickable resource and template buttons, populates **`Resource URI`**,
+      and invokes **`Read resource`** (`mcpServer/resource/read`).
+  - Both tool and resource payloads render inside `<section aria-label="Inspector output">`
+    (**`"Result"`**, `<code>`) redacted by default (`"Redacted <N> secret(s)"` or `"Redacted
+    output"` vs `"Unredacted output"` when revealed), with explicit toggle button **`Show unredacted
+    output`** ↔ **`Hide secrets`** and **`Copy`** (`aria-label="Copy output"`).
+- **Direct Host Shell Mode `!<cmd>` (`components/Composer.tsx`, `components/preview/SideChatPane.tsx`, `lib/api/advanced.ts`)**:
+  - Submitting bare **`!`** shows inline `role="alert"` **`"Enter a shell command after ! (e.g. !git
+    status)."`** (with **`Dismiss shell result`**) without dispatching a turn.
+  - Submitting **`!<cmd>`** (e.g. `!echo direct-shell`) opens `role="region" aria-label="Direct shell
+    command confirmation"` (**`"Confirm direct shell command"`**, echoed command, **`Cancel`** /
+    `Escape`, and **`Confirm run shell`**).
+  - Confirming calls `thread/shellCommand` (`ThreadShellCommandParams { threadId, command }` with
+    leading `!` stripped), clears the draft, displays `role="status"` **`"Executed via
+    thread/shellCommand: <cmd>"`**, and streams the `commandExecution` (`source: "userShell"`)
+    output into the transcript.
+
+### 43. Katalog OpenAI Curated Skills (openai/skills) & GitHub Skill Installer
+
+Bundled curated skills from `openai/skills` and ad-hoc GitHub skill installation extend the shared
+`Skills` experience across both `PluginsPage` (§26) and `Settings > Integrations > Plugins`
+(`SettingsPluginsPanel`) while preserving baseline `Skills` counts until the user installs skills
+into `$CODEX_HOME/skills/`:
+
+- **Archive Source (`desktop-tauri/public/curated-skills/openai-skills.zip`)**:
+  - Bundles the 39 curated skills from `openai/skills` (`skills/.curated/<slug>/` with `SKILL.md`,
+    `agents/openai.yaml`, and optional `scripts/`, `references/`, or `assets/`) inside
+    `public/curated-skills/openai-skills.zip` (fetched locally via
+    `/curated-skills/openai-skills.zip` and unpacked client-side with `fflate`).
+  - Keeps browsing and curated installation 100% functional offline without calling GitHub APIs.
+- **Curated Skills Browser (`components/plugins/SkillsTab.tsx`, `components/plugins/SkillDetailDialog.tsx`, `PluginsPage.tsx`, `SettingsPluginsPanel.tsx`)**:
+  - Preserves existing `Installed Skills` rows (`Enable <displayName>` `role="switch"` via
+    `skills/config/write`, scope badge `User`/`Project`/`System`/`Admin`, curated category badge,
+    `Search skills` input) and adds a `role="group" aria-label="Filter skills"` toolbar of
+    `<button aria-pressed>` toggle controls (**`All`**, **`Installed (<N>)`** with dynamic
+    installed count e.g. `Installed (3)` → `Installed (4)`, **`OpenAI Curated (39)`** —
+    `role="button"`, not `role="tab"`), a **`Skill category`** `<select>` (`All categories` + 8
+    curated categories), and an **`Install from GitHub…`** button.
+  - **Accessible button names & modal inertness**: on `SkillsTab` rows and curated cards, buttons
+    carry `aria-label` names **`Inspect <displayName>`**, **`Install <displayName>`**,
+    **`Try <displayName>`**, and **`Uninstall <displayName>`** (expanding inline
+    `Confirm uninstall <displayName>` with **`Cancel`** / **`Confirm uninstall`**). When a curated
+    skill is installed and **`All`** is active, both `Installed Skills` and `OpenAI Curated Skills`
+    render `Inspect <displayName>` and `Try <displayName>`. Opening **`Inspect <displayName>`**
+    renders modal `<dialog>` `SkillDetailDialog` (`showModal()`), making background `SkillsTab`
+    controls inert; inside `SkillDetailDialog`, the actions are **`Close skill details`** (header
+    icon), **`Close`**, **`Try in chat`**, **`Install`**, and **`Uninstall`** (expanding
+    `Confirm skill uninstall` with **`Cancel`** / **`Confirm uninstall`**).
+  - **`Inspect` (`SkillDetailDialog`)**: displays `title`, `$<skillName>` (when `skillName !== title`,
+    e.g. `$cli-creator`, `$gh-fix-ci`), `scopeLabel` (`User`/`Project`/`System`/`Admin` or
+    `OpenAI Curated`), `category`, **`Installed`** badge, **`MCP: <value>`** dependency badges
+    (from `dependencies.tools` where `type === "mcp"`, or catalog `mcpDependencies`), `description`
+    (`SKILL.md` / catalog description), `defaultPrompt` (**`Suggested prompt`**), validated
+    `https://github.com/...` **`GitHub source`** link, and **`SKILL.md`** body preview (does not
+    display `brandColor` or raw `agents/openai.yaml`).
+  - **`Try <displayName>` / `Try in chat`**: calls `store.seedComposer(prompt)` and returns to chat
+    (closing `SettingsDialog` when invoked from Settings and `SkillDetailDialog` when invoked via
+    `Try in chat`), seeding `combobox "Message input"` with `defaultPrompt` (for `cli-creator`:
+    `"Create a composable CLI from this source material, install it on PATH, test it from outside the source folder, and create a companion skill that teaches Codex when to use it."`)
+    or the fallback `` `Use $${name} ` `` (with `Use ` prefix and trailing space) when `defaultPrompt`
+    is absent.
+- **Offline Curated Install Flow (`Install <displayName>` / `installCuratedSkillToFolder`)**:
+  - Reads the selected skill tree from `public/curated-skills/openai-skills.zip`, validates relative
+    entry paths (`validateRelativeWorkspaceSubpath`, rejecting traversal or absolute segments) and
+    `SKILL.md` presence, and writes into `$CODEX_HOME/skills/<slug>/` via `fs/createDirectory`
+    (`recursive: true`) + `fs/writeFile` (`dataBase64`) using `installCuratedSkillToFolder` backup
+    and rollback on overwrite failure (preserving/restoring any existing directory if a write fails
+    before cleaning up the backup), then calls `skills/config/write` (`enabled: true`) and
+    re-queries `skills/list` with `forceReload: true` so the skill appears under `Installed (<N>)`
+    with `User` scope and `interface` metadata.
+- **GitHub Skill Installer (`components/plugins/InstallSkillDialog.tsx`, `PluginsPage.tsx`, `SettingsPluginsPanel.tsx`)**:
+  - Opened via **`Add`** → **`Install skill from GitHub…`** in both `PluginsPage` and
+    `SettingsPluginsPanel`, or **`Install from GitHub…`** in `SkillsTab`.
+  - Modal `<dialog>` titled **`"Install skill from GitHub"`** (`Close install skill dialog` icon,
+    **`Cancel`**, **`Install skill`**) with `<label>`-driven input accessible names:
+    - **`"Skill GitHub URL or curated slug"`**
+    - **`"Install folder name (optional)"`**
+  - Accepts either a curated skill slug (e.g. `cli-creator`, `gh-fix-ci`, or `skills/.curated/<id>`
+    — routed through the offline `public/curated-skills/openai-skills.zip` installer) or a GitHub
+    URL.
+  - **GitHub URL Validation**: accepts `https://github.com/<owner>/<repo>`,
+    `https://github.com/<owner>/<repo>/tree/<ref>/<subpath>`, or
+    `https://github.com/<owner>/<repo>/blob/<ref>/.../SKILL.md` (rejecting non-HTTPS schemes,
+    non-`github.com` hosts, custom ports, embedded URL credentials, query strings/hash fragments,
+    empty owner/repo, control characters, and `.` / `..` path traversal segments) with inline
+    `role="alert"` validation feedback.
+  - **`command/exec` Atomic Staging Flow (`GITHUB_SKILL_INSTALL_PY`)**: for remote GitHub URLs,
+    executes `GITHUB_SKILL_INSTALL_PY` via `command/exec` (`lib/api/files.ts` `execCommand`) to
+    fetch the `codeload.github.com` archive, enforce size/file limits and zip-slip checks, validate
+    `SKILL.md` inside a sibling temporary staging directory, and atomically swap into
+    `$CODEX_HOME/skills/<slug>/` (leaving any prior install intact on failure), then enables via
+    `skills/config/write` and triggers `skills/list` (`forceReload: true`).
+- **2-Step Overwrite & Uninstall Guards**:
+  - **Overwrite Guard (`InstallSkillDialog` & curated card)**: when `$CODEX_HOME/skills/<slug>`
+    already exists (checked via `fs/getMetadata`), installation pauses and displays
+    `role="alertdialog"` (**`"Confirm skill replace"`** in `InstallSkillDialog`, or
+    **`"Confirm replace <displayName>"`** on the curated card) with **`Confirm replace`** /
+    **`Cancel`** before replacing the existing directory.
+  - **Uninstall Guard (`SkillsTab` & `SkillDetailDialog`)**: user-installed skills under
+    `$CODEX_HOME/skills/` expose **`Uninstall <displayName>`** on `SkillsTab` rows and
+    **`Uninstall`** inside `SkillDetailDialog`, requiring 2-step confirmation (**`Confirm uninstall`**
+    / **`Cancel`**) before invoking `fs/remove` (`{ path: "<CODEX_HOME>/skills/<slug>", recursive:
+    true, force: true }`) and refreshing `skills/list` (`forceReload: true`); system, repo, admin,
+    built-in web-tools, and plugin-bundled skills do not expose `Uninstall`.
+- **`$skill` Autocomplete Integration (`components/composer/InlineMentionPalette.tsx`, `components/Composer.tsx`, `plugins_fixture.py`)**:
+  - Installed and enabled skills under `$CODEX_HOME/skills/<slug>/` carry `interface`
+    (`displayName`, `shortDescription`, `brandColor`, `defaultPrompt`) and optional `dependencies`
+    parsed from `agents/openai.yaml` (mirrored in the test harness via `_parse_skill_openai_yaml` in
+    `.cursor/skills/verify-codex-desktop/scripts/plugins_fixture.py`).
+  - Typing `$` (e.g. `$cli-creator`) in `Composer` immediately surfaces the installed skill inside
+    `InlineMentionPalette` (`role="listbox" aria-label="Skills"`), displaying `$<name>` plus
+    `interface.shortDescription` / `shortDescription` and attaching `{ type: "skill", name, path }`
+    onto `turn/start`.

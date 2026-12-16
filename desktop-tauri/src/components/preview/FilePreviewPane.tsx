@@ -1,24 +1,45 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 
-import { base64ToBytes, readFile } from "../../lib/api/files";
+import {
+  base64ToBytes,
+  readFile,
+  unwatchPath,
+  watchPath,
+  writeTextFile,
+} from "../../lib/api/files";
 import { baseName } from "../../lib/format/paths";
 import {
   classifyPreviewFile,
   formatByteSize,
 } from "../../lib/preview/fileTypes";
 import { Icon } from "../icons";
+import { CodeEditor } from "./CodeEditor";
 import { CodePreview } from "./CodePreview";
-import { DocxPreview } from "./DocxPreview";
 import { MarkdownPreview } from "./MarkdownPreview";
-import { PdfPreview } from "./PdfPreview";
-import { PptxPreview } from "./PptxPreview";
-import { XlsxPreview } from "./XlsxPreview";
 import "./preview.css";
+
+const DocxPreview = lazy(() =>
+  import("./DocxPreview").then((m) => ({ default: m.DocxPreview })),
+);
+const PdfPreview = lazy(() =>
+  import("./PdfPreview").then((m) => ({ default: m.PdfPreview })),
+);
+const PptxPreview = lazy(() =>
+  import("./PptxPreview").then((m) => ({ default: m.PptxPreview })),
+);
+const XlsxPreview = lazy(() =>
+  import("./XlsxPreview").then((m) => ({ default: m.XlsxPreview })),
+);
 
 export type FilePreviewPaneProps = {
   path: string;
   cwd: string;
+  initialEditMode?: boolean;
+  editRequestNonce?: number;
+  connected?: boolean;
+  onDirtyChange?(dirty: boolean): void;
+  onSaved?(path: string): void;
   onOpenExternal?(path: string): void;
   onOpenInBrowser?(info: { title: string; htmlPath: string }): void;
 };
@@ -28,11 +49,31 @@ type LoadState =
   | { status: "error"; message: string }
   | { status: "ready"; bytes: Uint8Array };
 
+type PendingDirtyAction = "exit-edit" | "reload";
+
+type FsChangedEventDetail = {
+  path?: unknown;
+  changedPaths?: unknown;
+};
+
 const MAX_BINARY_PREVIEW_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
+const SAVED_NOTICE_MS = 2_200;
 
 function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
+}
+
+function normalizeWatchedPath(value: string): string {
+  const norm = toForwardSlashes(value.trim());
+  if (/^[A-Za-z]:\//.test(norm)) {
+    return `${norm.charAt(0).toLowerCase()}${norm.slice(1)}`;
+  }
+  return norm;
+}
+
+function isSameWatchedPath(a: string, b: string): boolean {
+  return normalizeWatchedPath(a) === normalizeWatchedPath(b);
 }
 
 function relativeToCwd(path: string, cwd: string): string {
@@ -108,41 +149,168 @@ function ImagePreviewSurface({
 export function FilePreviewPane({
   path,
   cwd,
+  initialEditMode,
+  editRequestNonce,
+  connected,
+  onDirtyChange,
+  onSaved,
   onOpenExternal,
   onOpenInBrowser,
 }: FilePreviewPaneProps): ReactElement {
+  const watchInstanceId = useId();
   const [loadState, setLoadState] = useState<LoadState>({ status: "loading" });
-  const [reloadTick, setReloadTick] = useState(0);
+  const [reloadState, setReloadState] = useState({ tick: 0, silent: false });
+  const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [liveSplit, setLiveSplit] = useState(false);
+  const [savedText, setSavedText] = useState("");
+  const [draftText, setDraftText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [externalChangeNotice, setExternalChangeNotice] = useState(false);
+  const [justSaved, setJustSaved] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingDirtyAction | null>(null);
 
   const seqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const watchSeqRef = useRef(0);
   const aliveRef = useRef(true);
+  const eolRef = useRef<"\n" | "\r\n">("\n");
+  const pathRef = useRef(path);
+  const dirtyRef = useRef(false);
+  const editingRef = useRef(false);
+  const prevPathRef = useRef<string | null>(null);
+  const prevInitialEditRef = useRef(Boolean(initialEditMode));
+  const prevEditRequestNonceRef = useRef(editRequestNonce);
+  const pendingInitialEditRef = useRef(Boolean(initialEditMode));
+  const savedTimerRef = useRef<number | null>(null);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  const onSavedRef = useRef(onSaved);
+  const lastReportedDirtyRef = useRef(false);
+
+  pathRef.current = path;
+  editingRef.current = editing;
+  onDirtyChangeRef.current = onDirtyChange;
+  onSavedRef.current = onSaved;
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
       seqRef.current += 1;
+      saveSeqRef.current += 1;
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+      if (lastReportedDirtyRef.current) {
+        lastReportedDirtyRef.current = false;
+        onDirtyChangeRef.current?.(false);
+      }
     };
   }, []);
 
   useEffect(() => {
+    const pathChanged = prevPathRef.current !== path;
+    prevPathRef.current = path;
+
+    if (pathChanged) {
+      saveSeqRef.current += 1;
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+      eolRef.current = "\n";
+      pendingInitialEditRef.current = Boolean(initialEditMode);
+      prevInitialEditRef.current = Boolean(initialEditMode);
+      prevEditRequestNonceRef.current = editRequestNonce;
+      setLoadedPath(null);
+      setEditing(false);
+      setLiveSplit(false);
+      setSavedText("");
+      setDraftText("");
+      setSaving(false);
+      setSaveError(null);
+      setExternalChangeNotice(false);
+      setJustSaved(false);
+      setPendingAction(null);
+    }
+
+    const silentReload = !pathChanged && reloadState.silent;
     const seq = ++seqRef.current;
-    setLoadState({ status: "loading" });
+    if (!silentReload) {
+      setLoadState({ status: "loading" });
+    }
 
     readFile({ path })
       .then((res) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
-        const bytes = base64ToBytes(res.dataBase64);
-        setLoadState({ status: "ready", bytes });
+        const nextBytes = base64ToBytes(res.dataBase64);
+        const nextClassification = classifyPreviewFile(path, nextBytes);
+        const nextIsText =
+          nextClassification.kind === "markdown" ||
+          nextClassification.kind === "code" ||
+          nextClassification.isDelimitedTable;
+        const nextTooLarge =
+          nextBytes.byteLength > MAX_BINARY_PREVIEW_BYTES ||
+          (nextIsText && nextBytes.byteLength > MAX_TEXT_PREVIEW_BYTES);
+
+        if (silentReload && dirtyRef.current) {
+          setLoadedPath(nextTooLarge ? null : path);
+          setExternalChangeNotice(true);
+          return;
+        }
+
+        if (nextIsText && !nextTooLarge) {
+          const raw = new TextDecoder("utf-8", { fatal: false }).decode(nextBytes);
+          const detectedEol: "\n" | "\r\n" = raw.includes("\r\n") ? "\r\n" : "\n";
+          const normalized = raw.replace(/\r\n/g, "\n");
+          eolRef.current = detectedEol;
+          setSavedText(normalized);
+          setDraftText(normalized);
+          setSaveError(null);
+          setExternalChangeNotice(false);
+          if (pendingInitialEditRef.current) {
+            pendingInitialEditRef.current = false;
+            setEditing(true);
+          }
+        } else {
+          eolRef.current = "\n";
+          setSavedText("");
+          setDraftText("");
+          setExternalChangeNotice(false);
+          pendingInitialEditRef.current = false;
+          setEditing(false);
+          setLiveSplit(false);
+        }
+
+        setLoadedPath(nextTooLarge ? null : path);
+        setLoadState({ status: "ready", bytes: nextBytes });
       })
       .catch((err: unknown) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
+        if (silentReload && dirtyRef.current) {
+          setLoadedPath(null);
+          setExternalChangeNotice(true);
+          return;
+        }
+        pendingInitialEditRef.current = false;
+        setLoadedPath(null);
+        setEditing(false);
+        setLiveSplit(false);
+        setSavedText("");
+        setDraftText("");
+        setExternalChangeNotice(false);
         setLoadState({
           status: "error",
           message: err instanceof Error ? err.message : String(err),
         });
       });
-  }, [path, reloadTick]);
+
+    return () => {
+      seqRef.current += 1;
+    };
+  }, [path, reloadState]);
 
   const fileName = baseName(path) || path || "Untitled";
   const relativePath = relativeToCwd(path, cwd);
@@ -159,14 +327,236 @@ export function FilePreviewPane({
     classification.isDelimitedTable;
   const tooLargeBinary = bytes !== null && bytes.byteLength > MAX_BINARY_PREVIEW_BYTES;
   const tooLargeText = bytes !== null && isTextPreview && bytes.byteLength > MAX_TEXT_PREVIEW_BYTES;
+  const canEdit =
+    loadState.status === "ready" &&
+    !tooLargeBinary &&
+    !tooLargeText &&
+    isTextPreview;
 
-  const decodedText = useMemo(() => {
-    if (!bytes || tooLargeBinary || tooLargeText) return "";
-    if (classification.kind !== "markdown" && classification.kind !== "code") return "";
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  }, [bytes, tooLargeBinary, tooLargeText, classification.kind]);
+  useEffect(() => {
+    const nextInitial = Boolean(initialEditMode);
+    const prevInitial = prevInitialEditRef.current;
+    const prevNonce = prevEditRequestNonceRef.current;
+    prevInitialEditRef.current = nextInitial;
+    prevEditRequestNonceRef.current = editRequestNonce;
+
+    if (!nextInitial) {
+      pendingInitialEditRef.current = false;
+      return;
+    }
+
+    const shouldEnterEdit = !prevInitial || editRequestNonce !== prevNonce;
+    if (!shouldEnterEdit) return;
+
+    if (loadState.status === "ready") {
+      if (canEdit) {
+        if (!editingRef.current) {
+          setPendingAction(null);
+          setSaveError(null);
+        }
+        setEditing(true);
+      }
+    } else if (loadState.status === "loading") {
+      pendingInitialEditRef.current = true;
+    }
+  }, [initialEditMode, editRequestNonce, loadState.status, canEdit]);
+
+  const dirty = editing && canEdit && draftText !== savedText;
+  dirtyRef.current = dirty;
+
+  useEffect(() => {
+    if (lastReportedDirtyRef.current !== dirty) {
+      lastReportedDirtyRef.current = dirty;
+      onDirtyChangeRef.current?.(dirty);
+    }
+  }, [dirty]);
+
+  useEffect(() => {
+    if (connected === false || loadedPath !== path || !path.trim()) {
+      return;
+    }
+
+    const watchId = `file-preview-${watchInstanceId}-${++watchSeqRef.current}`;
+    try {
+      if (typeof watchPath === "function") {
+        Promise.resolve(watchPath({ watchId, path })).catch(() => {});
+      }
+    } catch {
+      // Best-effort: unit/mock environments without fs/watch must not break preview.
+    }
+
+    return () => {
+      try {
+        if (typeof unwatchPath === "function") {
+          Promise.resolve(unwatchPath({ watchId })).catch(() => {});
+        }
+      } catch {
+        // Best-effort cleanup.
+      }
+    };
+  }, [connected, loadedPath, path, watchInstanceId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFsChanged = (event: Event) => {
+      const currentPath = pathRef.current;
+      if (!currentPath || !currentPath.trim()) return;
+      const detail = (event as CustomEvent<FsChangedEventDetail | undefined>).detail;
+      if (!detail || typeof detail !== "object") return;
+
+      const candidatePaths: string[] = [];
+      if (typeof detail.path === "string" && detail.path.trim().length > 0) {
+        candidatePaths.push(detail.path);
+      }
+      if (Array.isArray(detail.changedPaths)) {
+        for (const item of detail.changedPaths) {
+          if (typeof item === "string" && item.trim().length > 0) {
+            candidatePaths.push(item);
+          }
+        }
+      }
+      if (candidatePaths.length === 0) return;
+
+      const matchesCurrent = candidatePaths.some((candidate) =>
+        isSameWatchedPath(candidate, currentPath),
+      );
+      if (!matchesCurrent) return;
+
+      if (dirtyRef.current) {
+        setExternalChangeNotice(true);
+        return;
+      }
+
+      setExternalChangeNotice(false);
+      setSaveError(null);
+      setReloadState((prev) => ({ tick: prev.tick + 1, silent: true }));
+    };
+
+    window.addEventListener("codex:fs-changed", onFsChanged);
+    return () => {
+      window.removeEventListener("codex:fs-changed", onFsChanged);
+    };
+  }, []);
 
   const sizeLabel = bytes !== null ? formatByteSize(bytes.byteLength) : null;
+
+  const handleDraftChange = (next: string) => {
+    setDraftText(next);
+    if (justSaved && next !== savedText) {
+      setJustSaved(false);
+    }
+  };
+
+  const handleSave = async (): Promise<boolean> => {
+    if (!canEdit || !dirty || saving) return false;
+    const targetPath = path;
+    const saveSeq = ++saveSeqRef.current;
+    const draftSnapshot = draftText;
+    const savePayload =
+      eolRef.current === "\r\n" ? draftSnapshot.replace(/\n/g, "\r\n") : draftSnapshot;
+
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await writeTextFile(targetPath, savePayload);
+      if (!aliveRef.current || pathRef.current !== targetPath || saveSeq !== saveSeqRef.current) {
+        return false;
+      }
+      const encodedBytes = new TextEncoder().encode(savePayload);
+      setSavedText(draftSnapshot);
+      setExternalChangeNotice(false);
+      setLoadState({ status: "ready", bytes: encodedBytes });
+      setJustSaved(true);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = window.setTimeout(() => {
+        if (aliveRef.current) {
+          setJustSaved(false);
+        }
+        savedTimerRef.current = null;
+      }, SAVED_NOTICE_MS);
+      onSavedRef.current?.(targetPath);
+      return true;
+    } catch (err: unknown) {
+      if (!aliveRef.current || pathRef.current !== targetPath || saveSeq !== saveSeqRef.current) {
+        return false;
+      }
+      setSaveError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      if (aliveRef.current && pathRef.current === targetPath && saveSeq === saveSeqRef.current) {
+        setSaving(false);
+      }
+    }
+  };
+
+  const handleToggleEdit = () => {
+    if (!canEdit || saving) return;
+    if (!editing) {
+      setPendingAction(null);
+      setSaveError(null);
+      setEditing(true);
+      return;
+    }
+    if (dirty) {
+      setPendingAction("exit-edit");
+      return;
+    }
+    setPendingAction(null);
+    setSaveError(null);
+    setEditing(false);
+    setLiveSplit(false);
+  };
+
+  const handleDiscard = () => {
+    if (!dirty || saving) return;
+    setPendingAction(null);
+    setSaveError(null);
+    setDraftText(savedText);
+  };
+
+  const handleReload = () => {
+    if (saving) return;
+    if (editing && dirty) {
+      setPendingAction("reload");
+      return;
+    }
+    setPendingAction(null);
+    setSaveError(null);
+    setExternalChangeNotice(false);
+    setReloadState((prev) => ({ tick: prev.tick + 1, silent: false }));
+  };
+
+  const handleConfirmSaveAndContinue = async () => {
+    const action = pendingAction;
+    if (!action) return;
+    const savedOk = await handleSave();
+    setPendingAction(null);
+    if (!savedOk) return;
+    if (action === "exit-edit") {
+      setEditing(false);
+      setLiveSplit(false);
+    } else if (action === "reload") {
+      setExternalChangeNotice(false);
+      setReloadState((prev) => ({ tick: prev.tick + 1, silent: false }));
+    }
+  };
+
+  const handleConfirmDiscardAndContinue = () => {
+    const action = pendingAction;
+    if (!action || saving) return;
+    setPendingAction(null);
+    setSaveError(null);
+    setDraftText(savedText);
+    if (action === "exit-edit") {
+      setEditing(false);
+      setLiveSplit(false);
+    } else if (action === "reload") {
+      setExternalChangeNotice(false);
+      setReloadState((prev) => ({ tick: prev.tick + 1, silent: false }));
+    }
+  };
 
   return (
     <section className="file-preview" aria-label={`File preview: ${fileName}`}>
@@ -178,6 +568,18 @@ export function FilePreviewPane({
             </h2>
             <span className="file-preview__badge">{classification.badge}</span>
             {sizeLabel ? <span className="file-preview__size">{sizeLabel}</span> : null}
+            {dirty ? (
+              <span className="file-preview__status-badge file-preview__status-badge--unsaved">
+                Unsaved
+              </span>
+            ) : justSaved ? (
+              <span
+                className="file-preview__status-badge file-preview__status-badge--saved"
+                role="status"
+              >
+                Saved
+              </span>
+            ) : null}
           </div>
           {relativePath ? (
             <div className="file-preview__path" title={path}>
@@ -198,12 +600,72 @@ export function FilePreviewPane({
             </button>
           ) : null}
 
+          {canEdit ? (
+            <>
+              <button
+                type="button"
+                className="file-preview__btn"
+                aria-label="Edit file"
+                aria-pressed={editing}
+                disabled={saving}
+                onClick={handleToggleEdit}
+              >
+                <Icon name="new-chat" size={13} />
+                <span>{editing ? "Editing" : "Edit"}</span>
+              </button>
+
+              {editing ? (
+                <>
+                  {classification.kind === "markdown" ? (
+                    <button
+                      type="button"
+                      className="file-preview__btn"
+                      aria-pressed={liveSplit}
+                      onClick={() => setLiveSplit((current) => !current)}
+                    >
+                      <Icon name="split" size={13} />
+                      <span>Live split</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    className="file-preview__btn"
+                    aria-label="Discard changes"
+                    title="Discard changes"
+                    disabled={!dirty || saving}
+                    onClick={handleDiscard}
+                  >
+                    <span>Discard</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className={
+                      dirty
+                        ? "file-preview__btn file-preview__btn--primary"
+                        : "file-preview__btn"
+                    }
+                    aria-label="Save file"
+                    title="Save file (Ctrl+S / Cmd+S)"
+                    disabled={!dirty || saving}
+                    onClick={() => void handleSave()}
+                  >
+                    <Icon name="check" size={13} />
+                    <span>{saving ? "Saving…" : "Save"}</span>
+                  </button>
+                </>
+              ) : null}
+            </>
+          ) : null}
+
           <button
             type="button"
             className="file-preview__btn file-preview__btn--icon"
             aria-label="Reload preview"
             title="Reload preview"
-            onClick={() => setReloadTick((n) => n + 1)}
+            disabled={saving}
+            onClick={handleReload}
           >
             <Icon name="refresh" size={14} />
           </button>
@@ -221,6 +683,77 @@ export function FilePreviewPane({
           ) : null}
         </div>
       </header>
+
+      {saveError ? (
+        <div className="preview-banner preview-banner--error" role="alert">
+          <Icon name="alert" size={15} />
+          <span className="preview-banner__message">Could not save file: {saveError}</span>
+          <button
+            type="button"
+            className="preview-banner__dismiss"
+            aria-label="Dismiss save error"
+            onClick={() => setSaveError(null)}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {externalChangeNotice ? (
+        <div className="preview-banner preview-banner--warning" role="status">
+          <Icon name="alert" size={15} />
+          <span className="preview-banner__message">
+            File changed on disk. Save overwrites or Reload preview discards local edits.
+          </span>
+          <button
+            type="button"
+            className="preview-banner__dismiss"
+            aria-label="Dismiss external change notice"
+            onClick={() => setExternalChangeNotice(false)}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {pendingAction ? (
+        <div
+          className="preview-banner preview-banner--warning preview-banner--actions"
+          role="region"
+          aria-label="Unsaved changes"
+        >
+          <Icon name="alert" size={15} />
+          <span className="preview-banner__message">
+            You have unsaved changes to {fileName}.
+          </span>
+          <div className="preview-banner__controls">
+            <button
+              type="button"
+              className="file-preview__btn file-preview__btn--primary"
+              disabled={saving}
+              onClick={() => void handleConfirmSaveAndContinue()}
+            >
+              Save &amp; continue
+            </button>
+            <button
+              type="button"
+              className="file-preview__btn"
+              disabled={saving}
+              onClick={handleConfirmDiscardAndContinue}
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              className="file-preview__btn"
+              disabled={saving}
+              onClick={() => setPendingAction(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="file-preview__body">
         {loadState.status === "loading" ? (
@@ -260,23 +793,65 @@ export function FilePreviewPane({
               ) : null}
             </div>
           </div>
-        ) : classification.kind === "docx" ? (
-          <DocxPreview bytes={loadState.bytes} fileName={fileName} />
-        ) : classification.kind === "pdf" ? (
-          <PdfPreview bytes={loadState.bytes} fileName={fileName} />
-        ) : classification.kind === "pptx" ? (
-          <PptxPreview bytes={loadState.bytes} fileName={fileName} />
-        ) : classification.kind === "xlsx" ? (
-          <XlsxPreview
-            bytes={loadState.bytes}
-            classification={classification}
-            fileName={fileName}
-          />
+        ) : canEdit && editing ? (
+          classification.kind === "markdown" && liveSplit ? (
+            <div className="preview-editor__split">
+              <div className="preview-editor__split-pane">
+                <CodeEditor
+                  value={draftText}
+                  language={classification.language}
+                  fileName={fileName}
+                  dirty={dirty}
+                  saving={saving}
+                  onChange={handleDraftChange}
+                  onSave={() => void handleSave()}
+                />
+              </div>
+              <div className="preview-editor__split-pane preview-editor__split-pane--preview">
+                <MarkdownPreview text={draftText} fileName={fileName} />
+              </div>
+            </div>
+          ) : (
+            <CodeEditor
+              value={draftText}
+              language={classification.language}
+              fileName={fileName}
+              dirty={dirty}
+              saving={saving}
+              onChange={handleDraftChange}
+              onSave={() => void handleSave()}
+            />
+          )
+        ) : classification.kind === "docx" ||
+          classification.kind === "pdf" ||
+          classification.kind === "pptx" ||
+          classification.kind === "xlsx" ? (
+          <Suspense
+            fallback={
+              <div className="preview-state" role="status">
+                Loading viewer…
+              </div>
+            }
+          >
+            {classification.kind === "docx" ? (
+              <DocxPreview bytes={loadState.bytes} fileName={fileName} />
+            ) : classification.kind === "pdf" ? (
+              <PdfPreview bytes={loadState.bytes} fileName={fileName} />
+            ) : classification.kind === "pptx" ? (
+              <PptxPreview bytes={loadState.bytes} fileName={fileName} />
+            ) : (
+              <XlsxPreview
+                bytes={loadState.bytes}
+                classification={classification}
+                fileName={fileName}
+              />
+            )}
+          </Suspense>
         ) : classification.kind === "markdown" ? (
-          <MarkdownPreview text={decodedText} fileName={fileName} />
+          <MarkdownPreview text={savedText} fileName={fileName} />
         ) : classification.kind === "code" ? (
           <CodePreview
-            code={decodedText}
+            code={savedText}
             language={classification.language}
             fileName={fileName}
           />

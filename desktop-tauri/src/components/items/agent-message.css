@@ -4,7 +4,7 @@
   padding: 2px 0;
   color: var(--text);
   font-family: var(--font-ui);
-  font-size: 15px;
+  font-size: calc(var(--ui-font-size) + 1px);
   line-height: 1.68;
   overflow-wrap: anywhere;
 }
@@ -68,7 +68,7 @@
   background: var(--bg-inset);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: calc(var(--code-font-size) + 0.5px);
 }
 
 .agent-message .md pre {
@@ -79,7 +79,7 @@
   background: var(--bg-inset);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--code-font-size);
   line-height: 1.5;
   white-space: pre;
   overflow: auto;

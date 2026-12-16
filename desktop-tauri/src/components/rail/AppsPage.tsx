@@ -40,6 +40,8 @@ export interface AppsPageProps {
   onTryPrompt(prompt: string): void;
   onOpenSettings(tab: SettingsTabKey): void;
   onLaunchSideChat?(): void;
+  onLaunchGitDiff?(): void;
+  onOpenRemoteControl?(): void;
   onLaunchTerminal(): void;
   onLaunchBrowser(): void;
   onLaunchFiles(): void;
@@ -100,6 +102,8 @@ export function AppsPage({
   onTryPrompt,
   onOpenSettings,
   onLaunchSideChat,
+  onLaunchGitDiff,
+  onOpenRemoteControl,
   onLaunchTerminal,
   onLaunchBrowser,
   onLaunchFiles,
@@ -607,7 +611,15 @@ export function AppsPage({
   );
 
   const workspaceCards = useMemo(() => {
-    const items = [
+    const items: Array<{
+      id: string;
+      title: string;
+      icon: IconName;
+      badge: string;
+      description: string;
+      actionLabel?: string;
+      onLaunch: () => void;
+    }> = [
       ...(onLaunchSideChat
         ? [
             {
@@ -618,6 +630,33 @@ export function AppsPage({
               description:
                 "Run a second Codex conversation side-by-side in the workspace split view.",
               onLaunch: onLaunchSideChat,
+            },
+          ]
+        : []),
+      ...(onLaunchGitDiff
+        ? [
+            {
+              id: "git-diff",
+              title: "Git Diff Viewer",
+              icon: "git-branch" as IconName,
+              badge: "Workspace git",
+              description:
+                "Inspect staged, unstaged, last-turn, and remote Git diffs across the active workspace.",
+              onLaunch: onLaunchGitDiff,
+            },
+          ]
+        : []),
+      ...(onOpenRemoteControl
+        ? [
+            {
+              id: "remote-control",
+              title: "Remote Control",
+              icon: "link" as IconName,
+              badge: "Device pairing",
+              description:
+                "Connect a remote environment or secondary Codex client to this desktop session.",
+              actionLabel: "Open remote control",
+              onLaunch: onOpenRemoteControl,
             },
           ]
         : []),
@@ -652,7 +691,15 @@ export function AppsPage({
     return items.filter((item) =>
       matchesFilter(trimmedQuery, [item.title, item.description, item.badge, "workspace"]),
     );
-  }, [onLaunchBrowser, onLaunchFiles, onLaunchSideChat, onLaunchTerminal, trimmedQuery]);
+  }, [
+    onLaunchBrowser,
+    onLaunchFiles,
+    onLaunchGitDiff,
+    onLaunchSideChat,
+    onLaunchTerminal,
+    onOpenRemoteControl,
+    trimmedQuery,
+  ]);
 
   const showDesktopSection =
     (category === "all" || category === "desktop") &&
@@ -692,7 +739,11 @@ export function AppsPage({
     tabRefs.current[next]?.focus();
   };
 
-  const workspaceTotal = onLaunchSideChat ? 4 : 3;
+  const workspaceTotal =
+    3 +
+    (onLaunchSideChat ? 1 : 0) +
+    (onLaunchGitDiff ? 1 : 0) +
+    (onOpenRemoteControl ? 1 : 0);
   const tabCounts: Record<CategoryKey, number> = {
     all: 5 + 2 + mcpServers.length + workspaceTotal,
     desktop: 5,
@@ -1181,7 +1232,7 @@ export function AppsPage({
                             className="rail-button rail-button--sm rail-button--primary"
                             onClick={tool.onLaunch}
                           >
-                            Launch
+                            {tool.actionLabel ?? "Launch"}
                           </button>
                         </div>
                       </article>

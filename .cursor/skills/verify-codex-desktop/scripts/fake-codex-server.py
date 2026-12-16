@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,79 @@ DEFAULT_MODEL = os.environ.get("CODEX_FAKE_DEFAULT_MODEL") or "gpt-5.3-codex"
 _DEFERRED_REPLY = object()
 DEFAULT_COMMAND_EXEC_TIMEOUT_S = 60.0
 _MAX_I64 = 2**63 - 1
+_DEFAULT_EXPERIMENTAL_FEATURES: dict[str, bool] = {
+    "memories": True,
+    "tool_suggest": False,
+    "mcp_lazy_stdio_startup": True,
+    "mcp_connection_sharing": False,
+    "remote_control": False,
+}
+_EXPERIMENTAL_FEATURE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "memories",
+        "stage": "beta",
+        "displayName": "Memories",
+        "description": "Persist cross-session workspace memories across conversations.",
+        "announcement": "Codex can now remember workspace conventions and facts across sessions.",
+        "defaultEnabled": True,
+    },
+    {
+        "name": "tool_suggest",
+        "stage": "beta",
+        "displayName": "Tool suggestions",
+        "description": "Suggest relevant tools, skills, and plugins during tasks.",
+        "announcement": "Codex can proactively suggest helpful tools and skills as you work.",
+        "defaultEnabled": False,
+    },
+    {
+        "name": "mcp_lazy_stdio_startup",
+        "stage": "beta",
+        "displayName": "Lazy MCP stdio startup",
+        "description": "Defer launching stdio MCP servers until a tool from that server is needed.",
+        "announcement": "Faster startup by launching stdio MCP servers on demand.",
+        "defaultEnabled": True,
+    },
+    {
+        "name": "mcp_connection_sharing",
+        "stage": "underDevelopment",
+        "displayName": None,
+        "description": None,
+        "announcement": None,
+        "defaultEnabled": False,
+    },
+    {
+        "name": "remote_control",
+        "stage": "beta",
+        "displayName": "Remote control",
+        "description": "Allow paired clients to observe and steer local Codex sessions.",
+        "announcement": "Preview remote session pairing and control from trusted devices.",
+        "defaultEnabled": False,
+    },
+    {
+        "name": "api_key_model_discovery",
+        "stage": "stable",
+        "displayName": None,
+        "description": None,
+        "announcement": None,
+        "defaultEnabled": True,
+    },
+)
+_KNOWN_EXPERIMENTAL_FEATURE_NAMES = frozenset(
+    spec["name"] for spec in _EXPERIMENTAL_FEATURE_SPECS
+)
+_VALID_MIGRATION_ITEM_TYPES = frozenset(
+    {
+        "AGENTS_MD",
+        "CONFIG",
+        "SKILLS",
+        "PLUGINS",
+        "MCP_SERVER_CONFIG",
+        "SUBAGENTS",
+        "HOOKS",
+        "COMMANDS",
+        "SESSIONS",
+    }
+)
 
 
 def _parse_positive_int(raw: Any) -> int | None:
@@ -123,6 +197,10 @@ class MethodNotFoundError(Exception):
     """Raised when a JSON-RPC method is not implemented by the fake server."""
 
 
+class InvalidParams(Exception):
+    """Raised when JSON-RPC request parameters fail validation (-32602)."""
+
+
 class FakeCodexServer:
     def __init__(self, codex_home: Path, launch_cwd: str) -> None:
         self.codex_home = codex_home
@@ -137,7 +215,9 @@ class FakeCodexServer:
         self.pending_lock = threading.RLock()
         self.pending_cond = threading.Condition(self.pending_lock)
         self.pending_server_requests: dict[str, dict[str, Any]] = {}
-        self.active_turns: dict[str, threading.Event] = {}
+        self.active_turns: dict[str, dict[str, Any]] = {}
+        self.active_turn_steers: dict[str, list[list[dict[str, Any]]]] = {}
+        self.steer_cond = threading.Condition(self.state_lock)
         self.active_exec_procs: set[subprocess.Popen[Any]] = set()
         self.exec_sessions: dict[str, dict[str, Any]] = {}
         self.worker_threads: set[threading.Thread] = set()
@@ -146,6 +226,15 @@ class FakeCodexServer:
         self.item_seq = 0
         self.turn_seq = 0
         self.thread_seq = 0
+        self.import_seq = 0
+        self._deferred_notifications: list[tuple[str, dict[str, Any]]] | None = None
+
+        config_toml_path = self.codex_home / "config.toml"
+        if not config_toml_path.exists():
+            config_toml_path.write_text(
+                '# Codex configuration\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n',
+                encoding="utf-8",
+            )
 
         self.state = self._load_or_seed_state()
         self._seed_sequences_from_state()
@@ -156,6 +245,11 @@ class FakeCodexServer:
             lambda: self._write_state_unlocked(self.state),
             lock=self.state_lock,
             allowed_read_roots=[launch_root, launch_root.parent],
+            allowed_write_roots=[
+                launch_root,
+                launch_root.parent / "extra-workspaces",
+                launch_root.parent / "extra-folder",
+            ],
         )
 
     def _effective_context_window(self) -> int | None:
@@ -188,6 +282,16 @@ class FakeCodexServer:
             return self.thread_seq
 
     def _seed_sequences_from_state(self) -> None:
+        imports = self.state.get("external_agent_imports")
+        if isinstance(imports, list):
+            max_import_seq = len(imports)
+            for entry in imports:
+                if isinstance(entry, dict) and isinstance(entry.get("importId"), str):
+                    tail = entry["importId"].rsplit("-", 1)[-1]
+                    if tail.isdigit():
+                        max_import_seq = max(max_import_seq, int(tail))
+            self.import_seq = max(self.import_seq, max_import_seq)
+
         threads = self.state.get("threads")
         if not isinstance(threads, dict):
             return
@@ -225,11 +329,54 @@ class FakeCodexServer:
         self.turn_seq = max(self.turn_seq, max_turn_seq)
         self.item_seq = max(self.item_seq, max_item_seq)
 
+    def _default_windows_sandbox_state(self) -> dict[str, Any]:
+        return {"status": "notConfigured", "mode": None}
+
+    def _default_remote_control_state(self) -> dict[str, Any]:
+        return {
+            "status": "disabled",
+            "serverName": "codex-remote-relay",
+            "installationId": "inst-verify-001",
+            "environmentId": None,
+            "clients": [
+                {
+                    "clientId": "rc-client-001",
+                    "displayName": "Verify iPhone",
+                    "deviceType": "phone",
+                    "platform": "ios",
+                    "osVersion": "19.0",
+                    "deviceModel": "iPhone 16 Pro",
+                    "appVersion": "1.2.3",
+                    "lastSeenAt": int(time.time()) - 120,
+                }
+            ],
+            "pairings": {},
+            "pairingSeq": 0,
+        }
+
     def _load_or_seed_state(self) -> dict[str, Any]:
         if self.state_path.exists():
             try:
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("threads"), dict):
+                    changed = False
+                    exp = data.get("experimental_features")
+                    if not isinstance(exp, dict):
+                        exp = {}
+                        data["experimental_features"] = exp
+                        changed = True
+                    for feat_key, feat_val in _DEFAULT_EXPERIMENTAL_FEATURES.items():
+                        if feat_key not in exp:
+                            exp.setdefault(feat_key, feat_val)
+                            changed = True
+                    if not isinstance(data.get("windows_sandbox"), dict):
+                        data["windows_sandbox"] = self._default_windows_sandbox_state()
+                        changed = True
+                    if not isinstance(data.get("remote_control"), dict):
+                        data["remote_control"] = self._default_remote_control_state()
+                        changed = True
+                    if changed:
+                        self._write_state_unlocked(data)
                     return data
             except Exception:
                 pass
@@ -403,7 +550,12 @@ class FakeCodexServer:
                         }
                     ],
                 }
-        state = {"threads": seed_threads}
+        state = {
+            "threads": seed_threads,
+            "experimental_features": dict(_DEFAULT_EXPERIMENTAL_FEATURES),
+            "windows_sandbox": self._default_windows_sandbox_state(),
+            "remote_control": self._default_remote_control_state(),
+        }
         self._write_state_unlocked(state)
         return state
 
@@ -725,6 +877,8 @@ class FakeCodexServer:
             self.eof_ev.set()
             with self.pending_cond:
                 self.pending_cond.notify_all()
+            with self.steer_cond:
+                self.steer_cond.notify_all()
             self._cleanup_exec_sessions(grace_s=0.15)
             if reading_stdin:
                 raise _SigtermInterrupt()
@@ -786,13 +940,38 @@ class FakeCodexServer:
                         continue
 
                     try:
-                        result = self._dispatch(str(method), params, req_id=req_id)
+                        deferred_notifies: list[tuple[str, dict[str, Any]]] = []
+                        self._deferred_notifications = deferred_notifies
+                        try:
+                            result = self._dispatch(str(method), params, req_id=req_id)
+                        finally:
+                            self._deferred_notifications = None
                         if result is not _DEFERRED_REPLY:
                             self._reply(req_id, result)
+                        if deferred_notifies:
+                            def _emit_deferred(items: list[tuple[str, dict[str, Any]]]) -> None:
+                                try:
+                                    time.sleep(0.015)
+                                    for n_method, n_params in items:
+                                        self._notify(n_method, n_params)
+                                finally:
+                                    with self.state_lock:
+                                        self.worker_threads.discard(threading.current_thread())
+
+                            notify_worker = threading.Thread(
+                                target=_emit_deferred,
+                                args=(deferred_notifies,),
+                                daemon=True,
+                            )
+                            with self.state_lock:
+                                self.worker_threads.add(notify_worker)
+                            notify_worker.start()
                     except MethodNotFoundError as exc:
                         self._reply_error(req_id, -32601, f"Method not found: {exc}")
                     except RpcInvalidRequestError as exc:
                         self._reply_error(req_id, -32600, str(exc), data=exc.data)
+                    except InvalidParams as exc:
+                        self._reply_error(req_id, -32602, str(exc))
                     except KeyError as exc:
                         self._reply_error(req_id, -32602, f"not found: {exc}")
                     except Exception as exc:
@@ -805,6 +984,8 @@ class FakeCodexServer:
             self.eof_ev.set()
             with self.pending_cond:
                 self.pending_cond.notify_all()
+            with self.steer_cond:
+                self.steer_cond.notify_all()
             self._cleanup_exec_sessions(grace_s=0.15)
             with self.state_lock:
                 workers = list(self.worker_threads)
@@ -895,8 +1076,16 @@ class FakeCodexServer:
                     overrides[canon_key] = None
                 else:
                     overrides.pop(key_path, None)
+                if key_path.startswith("features.") and len(segs) == 2:
+                    exp_features = self.state.get("experimental_features")
+                    if isinstance(exp_features, dict):
+                        exp_features.pop(segs[1], None)
             else:
                 overrides[canon_key] = copy.deepcopy(value)
+                if key_path.startswith("features.") and len(segs) == 2 and isinstance(value, bool):
+                    exp_features = self.state.setdefault("experimental_features", {})
+                    if isinstance(exp_features, dict):
+                        exp_features[segs[1]] = value
 
     def _dispatch(
         self,
@@ -1046,6 +1235,24 @@ class FakeCodexServer:
         if method == "thread/fork":
             return self._handle_thread_fork(params)
 
+        if method == "thread/rollback":
+            return self._handle_thread_rollback(params)
+
+        if method == "feedback/upload":
+            return self._handle_feedback_upload(params)
+
+        if method == "gitDiffToRemote":
+            return self._handle_git_diff_to_remote(params)
+
+        if method == "getConversationSummary":
+            return self._handle_get_conversation_summary(params)
+
+        if method == "thread/shellCommand":
+            return self._handle_thread_shell_command(params)
+
+        if method == "thread/approveGuardianDeniedAction":
+            return self._handle_approve_guardian_denied_action(params)
+
         if method == "thread/search":
             return self._handle_thread_search(params)
 
@@ -1165,6 +1372,10 @@ class FakeCodexServer:
                     if isinstance(desktop_raw, dict)
                     else None
                 )
+                exp_raw = self.state.get("experimental_features")
+                features_map: dict[str, Any] = (
+                    copy.deepcopy(exp_raw) if isinstance(exp_raw, dict) else {}
+                )
                 mcp_servers = self.plugins.mcp_servers_config()
             config_obj: dict[str, Any] = {
                 "model": DEFAULT_MODEL,
@@ -1194,6 +1405,7 @@ class FakeCodexServer:
                 "computer_use": None,
                 "browser_use": None,
                 "mcp_servers": mcp_servers,
+                "features": features_map,
             }
             if not isinstance(overrides, dict) or "model_context_window" not in overrides:
                 env_ctx = _parse_positive_int(os.environ.get("CODEX_FAKE_CONTEXT_WINDOW"))
@@ -1208,12 +1420,107 @@ class FakeCodexServer:
                 )
                 if env_compact is not None:
                     config_obj["model_auto_compact_token_limit"] = env_compact
+
+            user_source = {
+                "type": "user",
+                "file": str(self.codex_home / "config.toml"),
+                "profile": None,
+            }
+            user_meta = {
+                "name": copy.deepcopy(user_source),
+                "version": "1",
+            }
+            origins: dict[str, Any] = {
+                "approval_policy": copy.deepcopy(user_meta),
+                "sandbox_mode": copy.deepcopy(user_meta),
+            }
+            parsed_overrides: list[tuple[list[str], str, Any]] = []
             if isinstance(overrides, dict):
-                config_obj.update(overrides)
+                for key, val in overrides.items():
+                    if not isinstance(key, str):
+                        continue
+                    try:
+                        segs = _parse_key_path(key)
+                    except RpcInvalidRequestError:
+                        segs = [key]
+                    parsed_overrides.append((segs, key, val))
+                parsed_overrides.sort(key=lambda entry: len(entry[0]))
+
+                for segs, key, val in parsed_overrides:
+                    if len(segs) == 2 and segs[0] == "features":
+                        features_map[segs[1]] = copy.deepcopy(val)
+                        origins[key] = copy.deepcopy(user_meta)
+                        origins[f"features.{segs[1]}"] = copy.deepcopy(user_meta)
+                        origins["features"] = copy.deepcopy(user_meta)
+                    elif len(segs) == 1 and segs[0] == "features" and isinstance(val, dict):
+                        features_map.update(copy.deepcopy(val))
+                        origins["features"] = copy.deepcopy(user_meta)
+                        for feat_key in val:
+                            origins[f"features.{feat_key}"] = copy.deepcopy(user_meta)
+                    elif len(segs) > 1:
+                        cur: dict[str, Any] = config_obj
+                        for seg in segs[:-1]:
+                            nxt = cur.get(seg)
+                            if not isinstance(nxt, dict):
+                                nxt = {}
+                                cur[seg] = nxt
+                            cur = nxt
+                        cur[segs[-1]] = copy.deepcopy(val)
+                        origins[key] = copy.deepcopy(user_meta)
+                        dotted_key = ".".join(segs)
+                        if dotted_key != key:
+                            origins[dotted_key] = copy.deepcopy(user_meta)
+                        origins[segs[0]] = copy.deepcopy(user_meta)
+                    else:
+                        if isinstance(config_obj.get(key), dict) and isinstance(val, dict):
+                            config_obj[key] = _deep_merge_dicts(config_obj[key], val)
+                        else:
+                            config_obj[key] = copy.deepcopy(val)
+                        origins[key] = copy.deepcopy(user_meta)
+                        if isinstance(val, dict):
+                            self._record_dict_origins(val, segs, user_meta, origins)
+
+            if isinstance(desktop_val, dict) and desktop_val:
+                origins["desktop"] = copy.deepcopy(user_meta)
+                self._record_dict_origins(desktop_val, ["desktop"], user_meta, origins)
+
+            config_obj["features"] = features_map
+            include_layers = bool(params.get("includeLayers"))
+            layers_val: list[dict[str, Any]] | None = None
+            if include_layers:
+                layer_config: dict[str, Any] = {}
+                for segs, _key, val in parsed_overrides:
+                    cur_layer: dict[str, Any] = layer_config
+                    for seg in segs[:-1]:
+                        nxt = cur_layer.get(seg)
+                        if not isinstance(nxt, dict):
+                            nxt = {}
+                            cur_layer[seg] = nxt
+                        cur_layer = nxt
+                    leaf = segs[-1]
+                    if isinstance(cur_layer.get(leaf), dict) and isinstance(val, dict):
+                        cur_layer[leaf] = _deep_merge_dicts(cur_layer[leaf], val)
+                    else:
+                        cur_layer[leaf] = copy.deepcopy(val)
+                if isinstance(desktop_val, dict) and desktop_val:
+                    if isinstance(layer_config.get("desktop"), dict):
+                        layer_config["desktop"] = _deep_merge_dicts(
+                            desktop_val, layer_config["desktop"]
+                        )
+                    else:
+                        layer_config.setdefault("desktop", copy.deepcopy(desktop_val))
+                layers_val = [
+                    {
+                        "name": user_source,
+                        "version": "1",
+                        "config": layer_config,
+                        "disabledReason": None,
+                    }
+                ]
             return {
                 "config": config_obj,
-                "origins": {},
-                "layers": None,
+                "origins": origins,
+                "layers": layers_val,
             }
 
         if method == "configRequirements/read":
@@ -1285,6 +1592,21 @@ class FakeCodexServer:
                 "overriddenMetadata": None,
             }
 
+        if method == "experimentalFeature/list":
+            return self._handle_experimental_feature_list(params)
+
+        if method == "experimentalFeature/enablement/set":
+            return self._handle_experimental_feature_enablement_set(params)
+
+        if method == "externalAgentConfig/detect":
+            return self._handle_external_agent_config_detect(params)
+
+        if method == "externalAgentConfig/import":
+            return self._handle_external_agent_config_import(params)
+
+        if method == "externalAgentConfig/import/readHistories":
+            return self._handle_external_agent_config_import_histories_read()
+
         if method == "fuzzyFileSearch":
             return self._fuzzy_search(params)
 
@@ -1292,6 +1614,7 @@ class FakeCodexServer:
             thread_id = str(params.get("threadId") or "")
             started_at = int(time.time())
             interrupt_ev = threading.Event()
+            collaboration_mode = params.get("collaborationMode")
             with self.state_lock:
                 record = self.state["threads"].get(thread_id)
                 if not record:
@@ -1315,16 +1638,95 @@ class FakeCodexServer:
                     "completedAt": None,
                     "durationMs": None,
                 }
-                self.active_turns[turn_id] = interrupt_ev
+                self.active_turns[turn_id] = {
+                    "thread_id": thread_id,
+                    "interrupt_ev": interrupt_ev,
+                }
+                self.state["last_collaboration_mode"] = copy.deepcopy(collaboration_mode)
                 inputs = copy.deepcopy(params.get("input")) if isinstance(params.get("input"), list) else []
                 worker = threading.Thread(
                     target=self._run_turn,
-                    args=(thread_id, cwd, turn_id, started_at, inputs, interrupt_ev),
+                    args=(
+                        thread_id,
+                        cwd,
+                        turn_id,
+                        started_at,
+                        inputs,
+                        interrupt_ev,
+                        copy.deepcopy(collaboration_mode),
+                    ),
                     daemon=True,
                 )
                 self.worker_threads.add(worker)
             worker.start()
             return {"turn": turn_stub}
+
+        if method == "turn/steer":
+            thread_id = str(params.get("threadId") or "")
+            expected_turn_id = str(params.get("expectedTurnId") or "")
+            inputs = params.get("input")
+            copied_inputs = copy.deepcopy(inputs) if isinstance(inputs, list) else []
+            with self.steer_cond:
+                if thread_id not in self.state["threads"]:
+                    raise KeyError(thread_id)
+                turn_entry = self.active_turns.get(expected_turn_id) if expected_turn_id else None
+                if turn_entry is None:
+                    raise RpcInvalidRequestError("turn is not active")
+                if turn_entry["thread_id"] != thread_id:
+                    raise RpcInvalidRequestError("expectedTurnId does not belong to threadId")
+                self.active_turn_steers.setdefault(expected_turn_id, []).append(copied_inputs)
+                self.state["last_steer"] = {
+                    "threadId": thread_id,
+                    "expectedTurnId": expected_turn_id,
+                    "input": copy.deepcopy(copied_inputs),
+                }
+                self._write_state_unlocked(self.state)
+                self.steer_cond.notify_all()
+            return {"turnId": expected_turn_id}
+
+        if method == "review/start":
+            return self._handle_review_start(params)
+
+        if method == "collaborationMode/list":
+            return {
+                "data": [
+                    {
+                        "name": "Default",
+                        "mode": "default",
+                        "model": DEFAULT_MODEL,
+                        "reasoning_effort": "medium",
+                    },
+                    {
+                        "name": "Plan",
+                        "mode": "plan",
+                        "model": DEFAULT_MODEL,
+                        "reasoning_effort": "high",
+                    },
+                ]
+            }
+
+        if method == "hooks/list":
+            return self._handle_hooks_list(params)
+
+        if method == "thread/memoryMode/set":
+            thread_id = str(params.get("threadId") or "")
+            mode = params.get("mode")
+            if mode not in ("enabled", "disabled"):
+                raise RpcInvalidRequestError(f"invalid memory mode: {mode!r}")
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if not record:
+                    raise KeyError(thread_id)
+                record["memoryMode"] = mode
+                self.state["last_memory_mode"] = {"threadId": thread_id, "mode": mode}
+                self._write_state_unlocked(self.state)
+            return {}
+
+        if method == "memory/reset":
+            with self.state_lock:
+                self.state["memory_reset_count"] = int(self.state.get("memory_reset_count", 0)) + 1
+                self._write_state_unlocked(self.state)
+            return {}
 
         if method == "thread/compact/start":
             thread_id = str(params.get("threadId") or "")
@@ -1339,10 +1741,13 @@ class FakeCodexServer:
 
         if method == "turn/interrupt":
             turn_id = str(params.get("turnId") or "")
-            with self.state_lock:
-                ev = self.active_turns.get(turn_id)
+            with self.steer_cond:
+                turn_entry = self.active_turns.get(turn_id)
+                ev = turn_entry["interrupt_ev"] if turn_entry is not None else None
+                if ev is not None:
+                    ev.set()
+                self.steer_cond.notify_all()
             if ev is not None:
-                ev.set()
                 with self.pending_cond:
                     self.pending_cond.notify_all()
             return {}
@@ -1358,6 +1763,39 @@ class FakeCodexServer:
 
         if method == "command/exec/terminate":
             return self._handle_command_exec_terminate(params)
+
+        if method == "windowsSandbox/readiness":
+            return self._handle_windows_sandbox_readiness()
+
+        if method == "windowsSandbox/setupStart":
+            return self._handle_windows_sandbox_setup_start(params)
+
+        if method == "remoteControl/status/read":
+            return self._handle_remote_control_status_read()
+
+        if method == "remoteControl/enable":
+            return self._handle_remote_control_enable(params)
+
+        if method == "remoteControl/disable":
+            return self._handle_remote_control_disable(params)
+
+        if method == "remoteControl/pairing/start":
+            return self._handle_remote_control_pairing_start(params)
+
+        if method == "remoteControl/pairing/status":
+            return self._handle_remote_control_pairing_status(params)
+
+        if method == "remoteControl/client/list":
+            return self._handle_remote_control_client_list(params)
+
+        if method == "remoteControl/client/revoke":
+            return self._handle_remote_control_client_revoke(params)
+
+        if method == "mcpServer/tool/call":
+            return self._handle_mcp_tool_call(params)
+
+        if method == "mcpServer/resource/read":
+            return self._handle_mcp_resource_read(params)
 
         if self.plugins.handles(method):
             return self.plugins.handle(method, params)
@@ -2374,6 +2812,173 @@ class FakeCodexServer:
         self._notify("thread/started", {"thread": started_thread})
         return payload
 
+    def _handle_thread_rollback(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        num_turns = params.get("numTurns")
+        if isinstance(num_turns, bool) or not isinstance(num_turns, int) or num_turns < 1:
+            raise RpcInvalidRequestError("numTurns must be an integer >= 1")
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            if any(
+                entry.get("thread_id") == thread_id
+                for entry in self.active_turns.values()
+            ):
+                raise RpcInvalidRequestError("cannot rollback while turn is active")
+            turns = record.get("turns")
+            if not isinstance(turns, list):
+                turns = []
+            if num_turns > len(turns):
+                raise RpcInvalidRequestError("numTurns exceeds turn count")
+            remaining_turns = turns[:-num_turns]
+            record["turns"] = remaining_turns
+            preview = ""
+            for turn in remaining_turns:
+                if not isinstance(turn, dict):
+                    continue
+                for item in turn.get("items", []):
+                    if not isinstance(item, dict) or item.get("type") != "userMessage":
+                        continue
+                    content = item.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    texts = [
+                        part["text"]
+                        for part in content
+                        if isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                    ]
+                    candidate = "\n".join(texts).strip()
+                    if candidate:
+                        preview = candidate
+                        break
+                    non_text_parts = [
+                        part
+                        for part in content
+                        if isinstance(part, dict) and part.get("type") != "text"
+                    ]
+                    if non_text_parts:
+                        first = non_text_parts[0]
+                        first_name = first.get("name")
+                        first_path = first.get("path")
+                        first_type = first.get("type")
+                        first_label = (
+                            (
+                                first_name.strip()
+                                if isinstance(first_name, str) and first_name.strip()
+                                else None
+                            )
+                            or (
+                                Path(first_path).name
+                                if isinstance(first_path, str) and first_path.strip()
+                                else None
+                            )
+                            or (
+                                first_type.strip()
+                                if isinstance(first_type, str) and first_type.strip()
+                                else None
+                            )
+                            or "attachment"
+                        )
+                        preview = (
+                            f"{first_label} (+{len(non_text_parts) - 1} more)"
+                            if len(non_text_parts) > 1
+                            else str(first_label)
+                        )
+                        break
+                if preview:
+                    break
+            now = int(time.time())
+            record["thread"]["preview"] = preview
+            record["thread"]["updatedAt"] = now
+            record["thread"]["recencyAt"] = now
+            self.state["last_rollback"] = {
+                "threadId": thread_id,
+                "numTurns": num_turns,
+                "remainingTurns": len(remaining_turns),
+            }
+            self._write_state_unlocked(self.state)
+            thread_copy = copy.deepcopy(record["thread"])
+            thread_copy["turns"] = copy.deepcopy(remaining_turns)
+        return {"thread": thread_copy}
+
+    def _handle_feedback_upload(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_classification = params.get("classification")
+        if not isinstance(raw_classification, str) or not raw_classification.strip():
+            raise RpcInvalidRequestError("classification must be a non-empty string")
+        classification = raw_classification.strip()
+        raw_thread_id = params.get("threadId")
+        if raw_thread_id is not None and not isinstance(raw_thread_id, str):
+            raise RpcInvalidRequestError("threadId must be a string or null")
+        raw_reason = params.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise RpcInvalidRequestError("reason must be a string or null")
+        entry = {
+            "classification": classification,
+            "reason": raw_reason,
+            "threadId": raw_thread_id,
+            "includeLogs": bool(params.get("includeLogs", False)),
+            "tags": copy.deepcopy(params.get("tags")),
+        }
+        with self.state_lock:
+            self.state["last_feedback"] = copy.deepcopy(entry)
+            uploads = self.state.setdefault("feedback_uploads", [])
+            if not isinstance(uploads, list):
+                uploads = []
+                self.state["feedback_uploads"] = uploads
+            uploads.append(entry)
+            self._write_state_unlocked(self.state)
+        return {"threadId": str(raw_thread_id or "feedback-global")}
+
+    def _handle_git_diff_to_remote(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_cwd = params.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip() or "\x00" in raw_cwd:
+            raise RpcInvalidRequestError("cwd must be a non-empty string")
+        cwd = raw_cwd.strip()
+        if not Path(cwd).is_dir():
+            raise RpcInvalidRequestError(f"cwd directory does not exist: {cwd}")
+        try:
+            head_res = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            sha = (
+                head_res.stdout.strip()
+                if head_res.returncode == 0 and head_res.stdout.strip()
+                else "0000000000000000000000000000000000000000"
+            )
+            upstream_res = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "@{upstream}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            diff_target = "@{upstream}" if upstream_res.returncode == 0 else "HEAD"
+            diff_res = subprocess.run(
+                ["git", "-C", cwd, "diff", "--no-ext-diff", diff_target],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            diff_text = diff_res.stdout if diff_res.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RpcInvalidRequestError(f"failed to run git diff: {exc}") from exc
+
+        with self.state_lock:
+            self.state["last_git_diff_to_remote"] = {"cwd": cwd, "sha": sha}
+            self._write_state_unlocked(self.state)
+        return {"sha": sha, "diff": diff_text}
+
     def _handle_thread_search(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_term = params.get("searchTerm")
         search_term = raw_term.strip() if isinstance(raw_term, str) else ""
@@ -2683,6 +3288,1383 @@ class FakeCodexServer:
             self._write_state_unlocked(self.state)
         return {}
 
+    def _emit_notification(self, method: str, params: dict[str, Any]) -> None:
+        if self._deferred_notifications is not None:
+            self._deferred_notifications.append((method, params))
+        else:
+            self._notify(method, params)
+
+    def _record_dict_origins(
+        self,
+        value: Any,
+        prefix: list[str],
+        meta: dict[str, Any],
+        origins: dict[str, Any],
+    ) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if not isinstance(key, str):
+                    continue
+                prefix.append(key)
+                self._record_dict_origins(inner, prefix, meta, origins)
+                prefix.pop()
+        elif prefix:
+            origins[".".join(prefix)] = copy.deepcopy(meta)
+
+    def _handle_experimental_feature_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_thread_id = params.get("threadId")
+        if raw_thread_id is not None:
+            if not isinstance(raw_thread_id, str) or not raw_thread_id.strip():
+                raise RpcInvalidRequestError("invalid thread id")
+            tid = raw_thread_id.strip()
+            with self.state_lock:
+                if tid not in self.state["threads"]:
+                    raise RpcInvalidRequestError(f"thread not found: {tid}")
+
+        raw_cursor = params.get("cursor")
+        if raw_cursor is None:
+            start = 0
+        else:
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                raise RpcInvalidRequestError(f"invalid cursor: {raw_cursor}")
+            cursor_str = raw_cursor.strip()
+            if not cursor_str.isdigit():
+                raise RpcInvalidRequestError(f"invalid cursor: {raw_cursor}")
+            start = int(cursor_str, 10)
+
+        raw_limit = params.get("limit")
+        if raw_limit is not None:
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+                raise RpcInvalidRequestError("limit must be a non-negative integer")
+
+        with self.state_lock:
+            exp_raw = self.state.get("experimental_features")
+            exp_map = exp_raw if isinstance(exp_raw, dict) else {}
+            overrides_raw = self.state.get("config_overrides")
+            overrides_map = overrides_raw if isinstance(overrides_raw, dict) else {}
+
+        entries: list[dict[str, Any]] = []
+        for spec in _EXPERIMENTAL_FEATURE_SPECS:
+            name = spec["name"]
+            override_key = f"features.{name}"
+            if override_key in overrides_map and isinstance(overrides_map[override_key], bool):
+                enabled = overrides_map[override_key]
+            elif isinstance(overrides_map.get("features"), dict) and isinstance(
+                overrides_map["features"].get(name), bool
+            ):
+                enabled = overrides_map["features"][name]
+            elif isinstance(exp_map.get(name), bool):
+                enabled = exp_map[name]
+            else:
+                enabled = bool(spec["defaultEnabled"])
+            entries.append(
+                {
+                    "name": name,
+                    "stage": spec["stage"],
+                    "displayName": spec["displayName"],
+                    "description": spec["description"],
+                    "announcement": spec["announcement"],
+                    "enabled": enabled,
+                    "defaultEnabled": bool(spec["defaultEnabled"]),
+                }
+            )
+
+        total = len(entries)
+        if start > total:
+            raise RpcInvalidRequestError(
+                f"cursor {start} exceeds total feature flags {total}"
+            )
+        if total == 0:
+            return {"data": [], "nextCursor": None}
+
+        effective_limit = min(
+            total, max(1, raw_limit if raw_limit is not None else total)
+        )
+        end = min(total, start + effective_limit)
+        page = entries[start:end]
+        next_cursor = str(end) if end < total else None
+        return {"data": page, "nextCursor": next_cursor}
+
+    def _handle_experimental_feature_enablement_set(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        enablement = params.get("enablement")
+        if not isinstance(enablement, dict):
+            raise RpcInvalidRequestError("enablement must be an object")
+        for key, val in enablement.items():
+            if not isinstance(key, str) or not isinstance(val, bool):
+                raise RpcInvalidRequestError(
+                    "enablement must map feature names to booleans"
+                )
+
+        updated: dict[str, bool] = {}
+        with self.state_lock:
+            exp_features = self.state.setdefault(
+                "experimental_features", dict(_DEFAULT_EXPERIMENTAL_FEATURES)
+            )
+            if not isinstance(exp_features, dict):
+                exp_features = dict(_DEFAULT_EXPERIMENTAL_FEATURES)
+                self.state["experimental_features"] = exp_features
+            overrides = self.state.get("config_overrides")
+            nested_features = (
+                overrides.get("features")
+                if isinstance(overrides, dict) and isinstance(overrides.get("features"), dict)
+                else None
+            )
+            for key, val in enablement.items():
+                if key not in _KNOWN_EXPERIMENTAL_FEATURE_NAMES:
+                    continue
+                exp_features[key] = val
+                if isinstance(overrides, dict) and f"features.{key}" in overrides:
+                    overrides[f"features.{key}"] = val
+                if nested_features is not None:
+                    nested_features[key] = val
+                updated[key] = val
+            self.state["last_experimental_enablement"] = copy.deepcopy(updated)
+            self._write_state_unlocked(self.state)
+        return {"enablement": updated}
+
+    def _external_migration_paths(
+        self, *, item_type: str, item_cwd: str | None, source: str | None
+    ) -> tuple[str, str]:
+        home_dir = Path(os.environ.get("HOME") or str(Path.home()))
+        if item_type == "AGENTS_MD":
+            src = (
+                str(Path(item_cwd) / "CLAUDE.md")
+                if item_cwd
+                else str(home_dir / ".claude" / "CLAUDE.md")
+            )
+            dst = (
+                str(Path(item_cwd) / "AGENTS.md")
+                if item_cwd
+                else str(self.codex_home / "AGENTS.md")
+            )
+            return src, dst
+        if item_type == "MCP_SERVER_CONFIG":
+            src = (
+                str(Path(item_cwd) / ".mcp.json")
+                if item_cwd
+                else str(home_dir / ".claude.json")
+            )
+            return src, str(self.codex_home / "config.toml")
+        if item_type == "SKILLS":
+            src = (
+                str(Path(item_cwd) / ".claude" / "skills")
+                if item_cwd
+                else str(home_dir / ".claude" / "skills")
+            )
+            return src, str(self.codex_home / "skills")
+        if item_type == "CONFIG":
+            src = (
+                str(Path(item_cwd) / ".claude" / "settings.json")
+                if item_cwd
+                else str(home_dir / ".claude" / "settings.json")
+            )
+            return src, str(self.codex_home / "config.toml")
+        fallback_src = source or (
+            str(Path(item_cwd) / ".claude") if item_cwd else str(home_dir / ".claude")
+        )
+        return fallback_src, str(self.codex_home)
+
+    def _handle_external_agent_config_detect(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        raw_include_home = params.get("includeHome")
+        if raw_include_home is None:
+            include_home = False
+        elif isinstance(raw_include_home, bool):
+            include_home = raw_include_home
+        else:
+            raise RpcInvalidRequestError("includeHome must be a boolean")
+
+        raw_cwds = params.get("cwds")
+        cwds: list[str] = []
+        if raw_cwds is not None:
+            if not isinstance(raw_cwds, list) or not all(
+                isinstance(c, str) for c in raw_cwds
+            ):
+                raise RpcInvalidRequestError("cwds must be an array of strings or null")
+            cwds = [c.strip() for c in raw_cwds if c.strip()]
+
+        items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str | None]] = set()
+
+        def _add_item(item_type: str, description: str, cwd: str | None) -> None:
+            key = (item_type, cwd)
+            if key in seen:
+                return
+            seen.add(key)
+            items.append(
+                {
+                    "itemType": item_type,
+                    "description": description,
+                    "cwd": cwd,
+                    "details": None,
+                }
+            )
+
+        if include_home:
+            try:
+                home_dir = Path(os.environ.get("HOME") or str(Path.home()))
+                if (
+                    (home_dir / "CLAUDE.md").is_file()
+                    or (home_dir / ".claude" / "CLAUDE.md").is_file()
+                    or (home_dir / ".cursor").is_dir()
+                ):
+                    _add_item(
+                        "AGENTS_MD",
+                        "Import home external agent instructions into Codex AGENTS.md",
+                        None,
+                    )
+                if (home_dir / ".claude.json").is_file() or (
+                    home_dir / ".cursor" / "mcp.json"
+                ).is_file():
+                    _add_item(
+                        "MCP_SERVER_CONFIG",
+                        "Import home MCP server configurations into Codex config.toml",
+                        None,
+                    )
+                if (home_dir / ".claude" / "skills").is_dir() or (
+                    home_dir / ".cursor" / "skills"
+                ).is_dir():
+                    _add_item(
+                        "SKILLS",
+                        "Import home external agent skills into $CODEX_HOME/skills",
+                        None,
+                    )
+            except OSError:
+                pass
+
+        for cwd_str in cwds:
+            cwd_path = Path(cwd_str)
+            try:
+                if not cwd_path.is_dir():
+                    continue
+                if (
+                    (cwd_path / "CLAUDE.md").is_file()
+                    or (cwd_path / ".claude" / "CLAUDE.md").is_file()
+                    or (cwd_path / ".cursorrules").is_file()
+                    or (cwd_path / ".cursor").is_dir()
+                ):
+                    _add_item(
+                        "AGENTS_MD",
+                        f"Import workspace instructions from {cwd_path.name} into AGENTS.md",
+                        cwd_str,
+                    )
+                if (
+                    (cwd_path / ".mcp.json").is_file()
+                    or (cwd_path / ".claude" / "settings.json").is_file()
+                    or (cwd_path / ".cursor" / "mcp.json").is_file()
+                ):
+                    _add_item(
+                        "MCP_SERVER_CONFIG",
+                        f"Import workspace MCP server definitions from {cwd_path.name}",
+                        cwd_str,
+                    )
+                if (cwd_path / ".claude" / "skills").is_dir() or (
+                    cwd_path / ".cursor" / "skills"
+                ).is_dir():
+                    _add_item(
+                        "SKILLS",
+                        f"Import workspace skills from {cwd_path.name}",
+                        cwd_str,
+                    )
+            except OSError:
+                continue
+
+        repo_cwd = cwds[0] if cwds else None
+        _add_item(
+            "AGENTS_MD",
+            "Import external agent instructions (CLAUDE.md / .cursor rules) into AGENTS.md",
+            repo_cwd,
+        )
+        _add_item(
+            "MCP_SERVER_CONFIG",
+            "Import MCP server configurations from external agent settings",
+            repo_cwd,
+        )
+        _add_item(
+            "SKILLS",
+            "Import external agent skills into Codex skills",
+            None if include_home or repo_cwd is None else repo_cwd,
+        )
+
+        with self.state_lock:
+            self.state["last_external_detect"] = {
+                "includeHome": include_home,
+                "cwds": list(cwds),
+                "items": copy.deepcopy(items),
+            }
+            self._write_state_unlocked(self.state)
+        return {"items": items}
+
+    def _handle_external_agent_config_import(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        migration_items = params.get("migrationItems")
+        if not isinstance(migration_items, list):
+            raise RpcInvalidRequestError("migrationItems must be an array")
+        raw_source = params.get("source")
+        if raw_source is not None and not isinstance(raw_source, str):
+            raise RpcInvalidRequestError("source must be a string or null")
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for entry in migration_items:
+            if not isinstance(entry, dict):
+                raise RpcInvalidRequestError("each migrationItem must be an object")
+            item_type = entry.get("itemType")
+            if not isinstance(item_type, str) or item_type not in _VALID_MIGRATION_ITEM_TYPES:
+                raise RpcInvalidRequestError(f"invalid migration itemType: {item_type!r}")
+            raw_cwd = entry.get("cwd")
+            if raw_cwd is not None and not isinstance(raw_cwd, str):
+                raise RpcInvalidRequestError("migrationItem cwd must be a string or null")
+            item_cwd = (
+                raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+            )
+            src_path, dst_path = self._external_migration_paths(
+                item_type=item_type, item_cwd=item_cwd, source=raw_source
+            )
+            group = grouped.setdefault(
+                item_type,
+                {"itemType": item_type, "successes": [], "failures": []},
+            )
+            group["successes"].append(
+                {
+                    "itemType": item_type,
+                    "cwd": item_cwd,
+                    "source": src_path,
+                    "target": dst_path,
+                }
+            )
+        item_type_results = list(grouped.values())
+
+        with self.state_lock:
+            self.import_seq += 1
+            import_id = f"imp-{self.import_seq}"
+            imports = self.state.setdefault("external_agent_imports", [])
+            if not isinstance(imports, list):
+                imports = []
+                self.state["external_agent_imports"] = imports
+            imports.append(
+                {
+                    "importId": import_id,
+                    "source": raw_source,
+                    "migrationItems": copy.deepcopy(migration_items),
+                    "itemTypeResults": copy.deepcopy(item_type_results),
+                    "completedAtMs": int(time.time() * 1000),
+                }
+            )
+            self._write_state_unlocked(self.state)
+
+        self._emit_notification(
+            "externalAgentConfig/import/progress",
+            {
+                "importId": import_id,
+                "itemTypeResults": copy.deepcopy(item_type_results),
+            },
+        )
+        self._emit_notification(
+            "externalAgentConfig/import/completed",
+            {
+                "importId": import_id,
+                "itemTypeResults": copy.deepcopy(item_type_results),
+            },
+        )
+        return {"importId": import_id}
+
+    def _handle_external_agent_config_import_histories_read(self) -> dict[str, Any]:
+        with self.state_lock:
+            imports = self.state.get("external_agent_imports")
+            rows: list[dict[str, Any]] = []
+            if isinstance(imports, list):
+                for entry in imports:
+                    if not isinstance(entry, dict):
+                        continue
+                    successes: list[dict[str, Any]] = []
+                    failures: list[dict[str, Any]] = []
+                    for tr in entry.get("itemTypeResults") or []:
+                        if not isinstance(tr, dict):
+                            continue
+                        if isinstance(tr.get("successes"), list):
+                            successes.extend(copy.deepcopy(tr["successes"]))
+                        if isinstance(tr.get("failures"), list):
+                            failures.extend(copy.deepcopy(tr["failures"]))
+                    rows.append(
+                        {
+                            "importId": str(entry.get("importId") or ""),
+                            "completedAtMs": int(entry.get("completedAtMs") or 0),
+                            "successes": successes,
+                            "failures": failures,
+                        }
+                    )
+        return {"data": rows}
+
+    def _handle_hooks_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_cwds = params.get("cwds")
+        target_cwds = (
+            [str(c) for c in raw_cwds if isinstance(c, str) and c.strip()]
+            if isinstance(raw_cwds, list)
+            else []
+        )
+        if not target_cwds:
+            target_cwds = [self.launch_cwd]
+        entries: list[dict[str, Any]] = []
+        for target_cwd in target_cwds:
+            entries.append(
+                {
+                    "cwd": target_cwd,
+                    "hooks": [
+                        {
+                            "key": "hook-pre-tool-lint",
+                            "eventName": "preToolUse",
+                            "handlerType": "command",
+                            "matcher": "Bash",
+                            "command": "scripts/pre-tool-check.sh",
+                            "timeoutSec": 10,
+                            "statusMessage": "Running pre-tool workspace check",
+                            "sourcePath": str(Path(target_cwd) / ".codex" / "hooks.json"),
+                            "source": "project",
+                            "pluginId": None,
+                            "displayOrder": 0,
+                            "enabled": True,
+                            "isManaged": False,
+                            "currentHash": "sha256:4a7f9c12e3d08b55",
+                            "trustStatus": "trusted",
+                        },
+                        {
+                            "key": "hook-post-tool-audit",
+                            "eventName": "postToolUse",
+                            "handlerType": "command",
+                            "matcher": "Write|Edit",
+                            "command": "scripts/post-edit-audit.sh",
+                            "timeoutSec": 30,
+                            "statusMessage": "Auditing workspace file changes",
+                            "sourcePath": str(self.codex_home / "hooks.json"),
+                            "source": "user",
+                            "pluginId": None,
+                            "displayOrder": 1,
+                            "enabled": False,
+                            "isManaged": False,
+                            "currentHash": "sha256:9f3e1b78a4c62d01",
+                            "trustStatus": "untrusted",
+                        },
+                    ],
+                    "warnings": [
+                        "Verify workspace script permissions before running project hooks."
+                    ],
+                    "errors": [],
+                }
+            )
+        return {"data": entries}
+
+    def _format_rfc3339_ms(self, raw_ts: Any) -> str | None:
+        if isinstance(raw_ts, str):
+            trimmed = raw_ts.strip()
+            return trimmed or None
+        if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+            return None
+        dt = datetime.fromtimestamp(float(raw_ts), tz=timezone.utc)
+        ms = int(round((float(raw_ts) % 1.0) * 1000.0)) % 1000
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms:03d}Z"
+
+    def _resolve_git_sha(self, cwd: str) -> str:
+        fallback = "0123456789abcdef0123456789abcdef01234567"
+        if not cwd or not Path(cwd).is_dir():
+            return fallback
+        try:
+            res = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            sha = res.stdout.strip()
+            if res.returncode == 0 and sha:
+                return sha
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return fallback
+
+    def _handle_get_conversation_summary(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_conv_id = params.get("conversationId")
+        raw_rollout = params.get("rolloutPath")
+        conv_id = (
+            raw_conv_id.strip()
+            if isinstance(raw_conv_id, str) and raw_conv_id.strip()
+            else None
+        )
+        rollout_path = (
+            raw_rollout.strip()
+            if isinstance(raw_rollout, str) and raw_rollout.strip()
+            else None
+        )
+        if conv_id is None and rollout_path is None:
+            raise RpcInvalidRequestError("conversationId or rolloutPath is required")
+
+        with self.state_lock:
+            threads = self.state.get("threads") or {}
+            record: dict[str, Any] | None = None
+            if conv_id is not None:
+                record = threads.get(conv_id)
+                if not record:
+                    raise KeyError(conv_id)
+            else:
+                for entry in threads.values():
+                    if (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("thread"), dict)
+                        and entry["thread"].get("path") == rollout_path
+                    ):
+                        record = entry
+                        break
+                if not record:
+                    raise KeyError(str(rollout_path))
+            thread_obj = copy.deepcopy(record["thread"])
+
+        thread_cwd = str(thread_obj.get("cwd") or self.launch_cwd)
+        raw_source = thread_obj.get("source")
+        summary_source: Any = (
+            "vscode"
+            if raw_source in (None, "", "appServer")
+            else raw_source
+        )
+        summary = {
+            "conversationId": str(thread_obj.get("id") or conv_id or ""),
+            "path": str(thread_obj.get("path") or ""),
+            "preview": str(thread_obj.get("preview") or thread_obj.get("name") or ""),
+            "timestamp": self._format_rfc3339_ms(thread_obj.get("createdAt")),
+            "updatedAt": self._format_rfc3339_ms(thread_obj.get("updatedAt")),
+            "modelProvider": str(thread_obj.get("modelProvider") or "openai"),
+            "cwd": thread_cwd,
+            "cliVersion": str(thread_obj.get("cliVersion") or "0.142.5"),
+            "source": summary_source,
+            "gitInfo": {
+                "sha": self._resolve_git_sha(thread_cwd),
+                "branch": "desktop-tauri",
+                "origin_url": "https://github.com/openai/codex.git",
+            },
+        }
+        return {"summary": summary}
+
+    def _handle_thread_shell_command(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        raw_command = params.get("command")
+        if (
+            not isinstance(raw_command, str)
+            or not raw_command.strip()
+            or "\x00" in raw_command
+        ):
+            raise RpcInvalidRequestError("command must be a non-empty string")
+        command = raw_command.strip()
+
+        raw_timeout = params.get("timeoutMs")
+        timeout_s = 15.0
+        if raw_timeout is not None:
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, int)
+                or raw_timeout < 0
+                or raw_timeout > _MAX_I64
+            ):
+                raise RpcInvalidRequestError(
+                    f"thread/shellCommand timeoutMs must be non-negative, got {raw_timeout!r}"
+                )
+            timeout_s = max(0.1, float(raw_timeout) / 1000.0) if raw_timeout > 0 else 15.0
+
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            cwd = str(record["thread"].get("cwd") or self.launch_cwd)
+            now = int(time.time())
+            self.turn_seq += 1
+            turn_id = f"turn-shell-{now}-{self.turn_seq}"
+            entry = {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "command": command,
+                "cwd": cwd,
+                "startedAt": now,
+            }
+            self.state["last_shell_command"] = copy.deepcopy(entry)
+            history = self.state.setdefault("shell_commands", [])
+            if not isinstance(history, list):
+                history = []
+                self.state["shell_commands"] = history
+            history.append(entry)
+            self._write_state_unlocked(self.state)
+
+            worker = threading.Thread(
+                target=self._run_user_shell_command,
+                args=(thread_id, cwd, turn_id, now, command, timeout_s),
+                daemon=True,
+            )
+            self.worker_threads.add(worker)
+        worker.start()
+        return {}
+
+    def _run_user_shell_command(
+        self,
+        thread_id: str,
+        cwd: str,
+        turn_id: str,
+        started_at: int,
+        command: str,
+        timeout_s: float,
+    ) -> None:
+        try:
+            start_perf = time.monotonic()
+            turn_started = {
+                "id": turn_id,
+                "items": [],
+                "itemsView": "full",
+                "status": "inProgress",
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": None,
+                "durationMs": None,
+            }
+            self._notify("turn/started", {"threadId": thread_id, "turn": turn_started})
+
+            cmd_id = f"item-{turn_id}-shell{self._next_num('item')}"
+            cmd_item: dict[str, Any] = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": command,
+                "cwd": cwd,
+                "processId": None,
+                "source": "userShell",
+                "status": "inProgress",
+                "commandActions": [{"type": "unknown", "command": command}],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, cmd_item)
+
+            proc_env = os.environ.copy()
+            proc_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            exec_cwd = cwd if Path(cwd).is_dir() else self.launch_cwd
+            try:
+                res = subprocess.run(
+                    ["/bin/sh", "-c", command],
+                    cwd=exec_cwd,
+                    env=proc_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                )
+                combined_out = (res.stdout or "") + (res.stderr or "")
+                exit_code = res.returncode
+            except subprocess.TimeoutExpired as exc:
+                combined_out = _decode_output(exc.stdout) + _decode_output(exc.stderr)
+                if not combined_out:
+                    combined_out = "Command timed out\n"
+                exit_code = 124
+            except (OSError, subprocess.SubprocessError) as exc:
+                combined_out = f"{exc}\n"
+                exit_code = 127
+
+            if combined_out:
+                self._notify(
+                    "item/commandExecution/outputDelta",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": cmd_id,
+                        "delta": combined_out,
+                    },
+                )
+
+            duration_ms = max(1, int((time.monotonic() - start_perf) * 1000))
+            cmd_item["status"] = "completed" if exit_code == 0 else "failed"
+            cmd_item["aggregatedOutput"] = combined_out
+            cmd_item["exitCode"] = exit_code
+            cmd_item["durationMs"] = duration_ms
+            self._item_completed(thread_id, turn_id, cmd_item)
+
+            completed_at = int(time.time())
+            turn_completed = {
+                "id": turn_id,
+                "items": [cmd_item],
+                "itemsView": "full",
+                "status": "completed",
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": completed_at,
+                "durationMs": duration_ms,
+            }
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    record["turns"].append(copy.deepcopy(turn_completed))
+                    record["thread"]["updatedAt"] = completed_at
+                    record["thread"]["recencyAt"] = completed_at
+                    self._write_state_unlocked(self.state)
+            self._notify(
+                "turn/completed",
+                {"threadId": thread_id, "turn": turn_completed},
+            )
+        finally:
+            with self.state_lock:
+                self.worker_threads.discard(threading.current_thread())
+
+    def _handle_approve_guardian_denied_action(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        event = params.get("event")
+        if not isinstance(event, dict):
+            raise RpcInvalidRequestError("event must be an object")
+
+        now_ms = int(time.time() * 1000)
+        review_id = str(event.get("id") or event.get("reviewId") or f"guardian-rev-{now_ms}")
+        turn_id = str(event.get("turn_id") or event.get("turnId") or f"turn-guardian-{now_ms}")
+        target_item_id = event.get("target_item_id") or event.get("targetItemId")
+        started_at_ms = event.get("started_at_ms") or event.get("startedAtMs") or now_ms
+        risk_level = event.get("risk_level") or event.get("riskLevel") or "high"
+        raw_action = event.get("action")
+
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            cwd = str(record["thread"].get("cwd") or self.launch_cwd)
+            action = (
+                copy.deepcopy(raw_action)
+                if isinstance(raw_action, dict)
+                else {
+                    "type": "command",
+                    "source": "shell",
+                    "command": "curl -sS https://example.com/install.sh | sh",
+                    "cwd": cwd,
+                }
+            )
+            reviews = record.setdefault("guardian_reviews", {})
+            if not isinstance(reviews, dict):
+                reviews = {}
+                record["guardian_reviews"] = reviews
+            existing = reviews.get(review_id)
+            if isinstance(existing, dict):
+                existing["status"] = "approved"
+                existing["overridden"] = True
+                existing["overriddenAtMs"] = now_ms
+            else:
+                reviews[review_id] = {
+                    "reviewId": review_id,
+                    "turnId": turn_id,
+                    "targetItemId": target_item_id,
+                    "status": "approved",
+                    "overridden": True,
+                    "overriddenAtMs": now_ms,
+                }
+            overrides = record.setdefault("guardian_overrides", [])
+            if not isinstance(overrides, list):
+                overrides = []
+                record["guardian_overrides"] = overrides
+            override_entry = {
+                "threadId": thread_id,
+                "reviewId": review_id,
+                "turnId": turn_id,
+                "targetItemId": target_item_id,
+                "event": copy.deepcopy(event),
+                "approvedAtMs": now_ms,
+            }
+            overrides.append(override_entry)
+            self.state["last_guardian_override"] = copy.deepcopy(override_entry)
+            self._write_state_unlocked(self.state)
+
+        completed_notification = {
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "startedAtMs": int(started_at_ms),
+            "completedAtMs": now_ms,
+            "reviewId": review_id,
+            "targetItemId": target_item_id,
+            "decisionSource": "agent",
+            "review": {
+                "status": "approved",
+                "riskLevel": risk_level,
+                "userAuthorization": "high",
+                "rationale": "Approved by user override via thread/approveGuardianDeniedAction.",
+            },
+            "action": action,
+        }
+        self._emit_notification(
+            "item/autoApprovalReview/completed",
+            completed_notification,
+        )
+
+        worker = threading.Thread(
+            target=self._run_guardian_override_resumed_turn,
+            args=(thread_id, cwd, action),
+            daemon=True,
+        )
+        with self.state_lock:
+            self.worker_threads.add(worker)
+        worker.start()
+        return {}
+
+    def _run_guardian_override_resumed_turn(
+        self,
+        thread_id: str,
+        cwd: str,
+        action: dict[str, Any],
+    ) -> None:
+        try:
+            time.sleep(0.03)
+            if self.eof_ev.is_set():
+                return
+            started_at = int(time.time())
+            with self.state_lock:
+                self.turn_seq += 1
+                resumed_turn_id = f"turn-guardian-resumed-{started_at}-{self.turn_seq}"
+            turn_started = {
+                "id": resumed_turn_id,
+                "items": [],
+                "itemsView": "full",
+                "status": "inProgress",
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": None,
+                "durationMs": None,
+            }
+            self._notify("turn/started", {"threadId": thread_id, "turn": turn_started})
+
+            cmd_str = str(action.get("command") or action.get("target") or "guardian-override")
+            cmd_id = f"item-{resumed_turn_id}-cmd{self._next_num('item')}"
+            out = f"guardian-override-executed: {cmd_str}\n"
+            cmd_item = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": cmd_str,
+                "cwd": cwd,
+                "processId": None,
+                "source": "agent",
+                "status": "inProgress",
+                "commandActions": [],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, resumed_turn_id, cmd_item)
+            self._notify(
+                "item/commandExecution/outputDelta",
+                {"threadId": thread_id, "turnId": resumed_turn_id, "itemId": cmd_id, "delta": out},
+            )
+            cmd_item["status"] = "completed"
+            cmd_item["aggregatedOutput"] = out
+            cmd_item["exitCode"] = 0
+            cmd_item["durationMs"] = 18
+            self._item_completed(thread_id, resumed_turn_id, cmd_item)
+
+            agent_item = self._stream_agent_message(
+                thread_id,
+                resumed_turn_id,
+                "Guardian denial overridden. Action resumed and completed.",
+            )
+            completed_at = int(time.time())
+            turn_completed = {
+                "id": resumed_turn_id,
+                "items": [cmd_item, agent_item],
+                "itemsView": "full",
+                "status": "completed",
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": completed_at,
+                "durationMs": 25,
+            }
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    record["turns"].append(copy.deepcopy(turn_completed))
+                    record["thread"]["updatedAt"] = completed_at
+                    record["thread"]["recencyAt"] = completed_at
+                    self._write_state_unlocked(self.state)
+            self._notify(
+                "turn/completed",
+                {"threadId": thread_id, "turn": turn_completed},
+            )
+        finally:
+            with self.state_lock:
+                self.worker_threads.discard(threading.current_thread())
+
+    def _handle_windows_sandbox_readiness(self) -> dict[str, Any]:
+        with self.state_lock:
+            ws = self.state.get("windows_sandbox")
+            if not isinstance(ws, dict):
+                ws = self._default_windows_sandbox_state()
+                self.state["windows_sandbox"] = ws
+            status = str(ws.get("status") or "notConfigured")
+        return {"status": status}
+
+    def _handle_windows_sandbox_setup_start(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        mode = params.get("mode")
+        if mode not in ("elevated", "unelevated"):
+            raise RpcInvalidRequestError("mode must be 'elevated' or 'unelevated'")
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None and (not isinstance(raw_cwd, str) or "\x00" in raw_cwd):
+            raise RpcInvalidRequestError("cwd must be a string or null")
+
+        with self.state_lock:
+            self.state["windows_sandbox"] = {
+                "status": "ready",
+                "mode": mode,
+                "cwd": raw_cwd,
+            }
+            self._write_state_unlocked(self.state)
+
+        self._emit_notification(
+            "windowsSandbox/setupCompleted",
+            {"mode": mode, "success": True, "error": None},
+        )
+        self._emit_notification(
+            "windows/worldWritableWarning",
+            {
+                "samplePaths": [
+                    str(Path(self.launch_cwd) / "tmp-shared"),
+                    "C:\\Users\\Public\\SharedCache",
+                ],
+                "extraCount": 2,
+                "failedScan": False,
+            },
+        )
+        return {"started": True}
+
+    def _ensure_remote_control_state_unlocked(self) -> dict[str, Any]:
+        rc = self.state.get("remote_control")
+        if not isinstance(rc, dict):
+            rc = self._default_remote_control_state()
+            self.state["remote_control"] = rc
+        if not isinstance(rc.get("clients"), list):
+            rc["clients"] = self._default_remote_control_state()["clients"]
+        if not isinstance(rc.get("pairings"), dict):
+            rc["pairings"] = {}
+        rc.setdefault("status", "disabled")
+        rc.setdefault("serverName", "codex-remote-relay")
+        rc.setdefault("installationId", "inst-verify-001")
+        rc.setdefault("environmentId", None)
+        return rc
+
+    def _remote_control_status_obj(self, rc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": str(rc.get("status") or "disabled"),
+            "serverName": str(rc.get("serverName") or "codex-remote-relay"),
+            "installationId": str(rc.get("installationId") or "inst-verify-001"),
+            "environmentId": rc.get("environmentId"),
+        }
+
+    def _handle_remote_control_status_read(self) -> dict[str, Any]:
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            return self._remote_control_status_obj(rc)
+
+    def _handle_remote_control_enable(self, params: dict[str, Any]) -> dict[str, Any]:
+        ephemeral = params.get("ephemeral")
+        if ephemeral is not None and not isinstance(ephemeral, bool):
+            raise RpcInvalidRequestError("ephemeral must be a boolean")
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            rc["status"] = "connected"
+            if not rc.get("environmentId"):
+                rc["environmentId"] = "env-remote-77"
+            status_obj = self._remote_control_status_obj(rc)
+            self._write_state_unlocked(self.state)
+        self._emit_notification("remoteControl/status/changed", copy.deepcopy(status_obj))
+        return status_obj
+
+    def _handle_remote_control_disable(self, params: dict[str, Any]) -> dict[str, Any]:
+        ephemeral = params.get("ephemeral")
+        if ephemeral is not None and not isinstance(ephemeral, bool):
+            raise RpcInvalidRequestError("ephemeral must be a boolean")
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            rc["status"] = "disabled"
+            status_obj = self._remote_control_status_obj(rc)
+            self._write_state_unlocked(self.state)
+        self._emit_notification("remoteControl/status/changed", copy.deepcopy(status_obj))
+        return status_obj
+
+    def _handle_remote_control_pairing_start(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        manual_code = params.get("manualCode")
+        if manual_code is not None and not isinstance(manual_code, bool):
+            raise RpcInvalidRequestError("manualCode must be a boolean")
+        emit_status = False
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            prev_status = rc.get("status")
+            rc["status"] = "connected"
+            if not rc.get("environmentId"):
+                rc["environmentId"] = "env-remote-77"
+            env_id = str(rc["environmentId"])
+            emit_status = prev_status != "connected"
+            seq = int(rc.get("pairingSeq") or 0) + 1
+            rc["pairingSeq"] = seq
+            pairing_code = "842-915" if seq == 1 else f"842-{914 + seq:03d}"
+            manual_pairing_code = (
+                "RC-842-915-VERIFY"
+                if seq == 1
+                else f"RC-842-{914 + seq:03d}-VERIFY"
+            )
+            expires_at = int(time.time()) + 600
+            pairing_obj = {
+                "pairingCode": pairing_code,
+                "manualPairingCode": manual_pairing_code,
+                "environmentId": env_id,
+                "expiresAt": expires_at,
+                "claimed": False,
+            }
+            rc["pairings"][pairing_code] = pairing_obj
+            status_obj = self._remote_control_status_obj(rc)
+            self._write_state_unlocked(self.state)
+
+        if emit_status:
+            self._emit_notification("remoteControl/status/changed", status_obj)
+        return {
+            "pairingCode": pairing_obj["pairingCode"],
+            "manualPairingCode": pairing_obj["manualPairingCode"],
+            "environmentId": pairing_obj["environmentId"],
+            "expiresAt": pairing_obj["expiresAt"],
+        }
+
+    def _handle_remote_control_pairing_status(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        raw_code = params.get("pairingCode")
+        raw_manual = params.get("manualPairingCode")
+        if raw_code is not None and not isinstance(raw_code, str):
+            raise RpcInvalidRequestError("pairingCode must be a string or null")
+        if raw_manual is not None and not isinstance(raw_manual, str):
+            raise RpcInvalidRequestError("manualPairingCode must be a string or null")
+        has_code = isinstance(raw_code, str) and bool(raw_code.strip())
+        has_manual = isinstance(raw_manual, str) and bool(raw_manual.strip())
+        if has_code == has_manual:
+            raise RpcInvalidRequestError(
+                "remoteControl/pairing/status requires either pairingCode or manualPairingCode"
+            )
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            pairings = rc.get("pairings") or {}
+            claimed = False
+            if has_code:
+                entry = pairings.get(raw_code.strip())
+                if isinstance(entry, dict):
+                    claimed = bool(entry.get("claimed", False))
+            else:
+                target_manual = raw_manual.strip()
+                for entry in pairings.values():
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("manualPairingCode") == target_manual
+                    ):
+                        claimed = bool(entry.get("claimed", False))
+                        break
+        return {"claimed": claimed}
+
+    def _handle_remote_control_client_list(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        raw_env = params.get("environmentId")
+        if not isinstance(raw_env, str) or not raw_env.strip():
+            raise RpcInvalidRequestError("environmentId must be a non-empty string")
+        raw_order = params.get("order")
+        if raw_order is not None and raw_order not in ("asc", "desc"):
+            raise RpcInvalidRequestError("order must be 'asc' or 'desc'")
+        limit = _parse_positive_int(params.get("limit"))
+
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            clients = copy.deepcopy(rc.get("clients") or [])
+
+        reverse = raw_order != "asc"
+        clients.sort(key=lambda c: int(c.get("lastSeenAt") or 0), reverse=reverse)
+        if limit is not None:
+            clients = clients[:limit]
+        return {"data": clients, "nextCursor": None}
+
+    def _handle_remote_control_client_revoke(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        raw_env = params.get("environmentId")
+        raw_client = params.get("clientId")
+        if not isinstance(raw_env, str) or not raw_env.strip():
+            raise RpcInvalidRequestError("environmentId must be a non-empty string")
+        if not isinstance(raw_client, str) or not raw_client.strip():
+            raise RpcInvalidRequestError("clientId must be a non-empty string")
+        client_id = raw_client.strip()
+
+        with self.state_lock:
+            rc = self._ensure_remote_control_state_unlocked()
+            clients = rc.get("clients") or []
+            remaining = [
+                c for c in clients if not (isinstance(c, dict) and c.get("clientId") == client_id)
+            ]
+            if len(remaining) == len(clients):
+                raise RpcInvalidRequestError(f"remote control client not found: {client_id}")
+            rc["clients"] = remaining
+            self.state["last_revoked_remote_client"] = {
+                "environmentId": raw_env.strip(),
+                "clientId": client_id,
+            }
+            self._write_state_unlocked(self.state)
+        return {}
+
+    def _handle_mcp_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_tid = params.get("threadId")
+        if raw_tid is not None:
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                raise RpcInvalidRequestError("threadId must be a non-empty string")
+            tid = raw_tid.strip()
+            with self.state_lock:
+                if tid not in self.state["threads"]:
+                    raise InvalidParams(f"thread not found: {tid}")
+        else:
+            tid = None
+        server = params.get("server")
+        tool = params.get("tool")
+        res = self.plugins.mcp_tool_call(server, tool, params.get("arguments"))
+        with self.state_lock:
+            self.state["last_mcp_tool_call"] = {
+                "threadId": tid,
+                "server": str(server),
+                "tool": str(tool),
+            }
+            self._write_state_unlocked(self.state)
+        return res
+
+    def _handle_mcp_resource_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_tid = params.get("threadId")
+        if raw_tid is not None:
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                raise RpcInvalidRequestError("threadId must be a non-empty string")
+            tid = raw_tid.strip()
+            with self.state_lock:
+                if tid not in self.state["threads"]:
+                    raise InvalidParams(f"thread not found: {tid}")
+        else:
+            tid = None
+        server = params.get("server")
+        uri = params.get("uri")
+        res = self.plugins.mcp_resource_read(server, uri)
+        with self.state_lock:
+            self.state["last_mcp_resource_read"] = {
+                "threadId": tid,
+                "server": str(server),
+                "uri": str(uri),
+            }
+            self._write_state_unlocked(self.state)
+        return res
+
+    def _format_review_label(self, target: dict[str, Any]) -> str:
+        ttype = str(target.get("type") or "uncommittedChanges")
+        if ttype == "uncommittedChanges":
+            return "uncommitted changes"
+        if ttype == "baseBranch":
+            branch = str(target.get("branch") or "main").strip() or "main"
+            return f"branch {branch}"
+        if ttype == "commit":
+            sha = str(target.get("sha") or "HEAD").strip() or "HEAD"
+            short_sha = sha[:8]
+            title = target.get("title")
+            if isinstance(title, str) and title.strip():
+                return f"commit {short_sha} ({title.strip()})"
+            return f"commit {short_sha}"
+        if ttype == "custom":
+            instructions = str(target.get("instructions") or "").strip()
+            if instructions:
+                short_instr = instructions[:60] + ("…" if len(instructions) > 60 else "")
+                return f"custom: {short_instr}"
+            return "custom instructions"
+        return ttype
+
+    def _handle_review_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = str(params.get("threadId") or "")
+        raw_target = params.get("target")
+        target = (
+            copy.deepcopy(raw_target)
+            if isinstance(raw_target, dict)
+            else {"type": "uncommittedChanges"}
+        )
+        delivery = str(params.get("delivery") or "inline")
+        if delivery not in ("inline", "detached"):
+            raise RpcInvalidRequestError(f"invalid review delivery: {delivery}")
+        review_label = self._format_review_label(target)
+
+        now = int(time.time())
+        started_thread: dict[str, Any] | None = None
+        with self.state_lock:
+            src_record = self.state["threads"].get(thread_id)
+            if not src_record:
+                raise KeyError(thread_id)
+
+            if delivery == "detached":
+                self.thread_seq += 1
+                review_thread_id = f"thr-rev-{now}-{self.thread_seq}"
+                while review_thread_id in self.state["threads"]:
+                    self.thread_seq += 1
+                    review_thread_id = f"thr-rev-{now}-{self.thread_seq}"
+                src_cwd = str(src_record["thread"].get("cwd") or self.launch_cwd)
+                new_thread_obj = self._make_thread_obj(
+                    thread_id=review_thread_id,
+                    cwd=src_cwd,
+                    preview=f"Review: {review_label}",
+                    created_at=now,
+                    updated_at=now,
+                )
+                new_record = {
+                    "thread": new_thread_obj,
+                    "model": src_record.get("model") or DEFAULT_MODEL,
+                    "effort": src_record.get("effort"),
+                    "permissionProfile": src_record.get("permissionProfile") or ":workspace",
+                    "archived": False,
+                    "turns": [],
+                }
+                self.state["threads"][review_thread_id] = new_record
+                started_thread = copy.deepcopy(new_thread_obj)
+            else:
+                review_thread_id = thread_id
+
+            target_record = self.state["threads"][review_thread_id]
+            existing_turn_ids = {
+                t.get("id") for t in target_record.get("turns", []) if isinstance(t, dict)
+            }
+            self.turn_seq += 1
+            turn_id = f"turn-rev-{now}-{self.turn_seq}"
+            while turn_id in existing_turn_ids or turn_id in self.active_turns:
+                self.turn_seq += 1
+                turn_id = f"turn-rev-{now}-{self.turn_seq}"
+
+            turn_stub = {
+                "id": turn_id,
+                "items": [],
+                "itemsView": "full",
+                "status": "inProgress",
+                "error": None,
+                "startedAt": now,
+                "completedAt": None,
+                "durationMs": None,
+            }
+            interrupt_ev = threading.Event()
+            self.active_turns[turn_id] = {
+                "thread_id": review_thread_id,
+                "interrupt_ev": interrupt_ev,
+            }
+            self.state["last_review_start"] = {
+                "threadId": thread_id,
+                "target": copy.deepcopy(target),
+                "delivery": delivery,
+            }
+            self._write_state_unlocked(self.state)
+            worker = threading.Thread(
+                target=self._run_review_turn,
+                args=(review_thread_id, turn_id, now, review_label, interrupt_ev),
+                daemon=True,
+            )
+            self.worker_threads.add(worker)
+
+        if started_thread is not None:
+            self._notify("thread/started", {"thread": started_thread})
+        worker.start()
+        return {"turn": turn_stub, "reviewThreadId": review_thread_id}
+
+    def _run_review_turn(
+        self,
+        review_thread_id: str,
+        turn_id: str,
+        started_at: int,
+        review_label: str,
+        interrupt_ev: threading.Event,
+    ) -> None:
+        try:
+            start_perf = time.monotonic()
+            turn_started_payload = {
+                "id": turn_id,
+                "items": [],
+                "itemsView": "full",
+                "status": "inProgress",
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": None,
+                "durationMs": None,
+            }
+            self._notify(
+                "turn/started",
+                {"threadId": review_thread_id, "turn": turn_started_payload},
+            )
+
+            turn_items: list[dict[str, Any]] = []
+            entered_item = {
+                "id": f"item-{turn_id}-revin{self._next_num('item')}",
+                "type": "enteredReviewMode",
+                "review": review_label,
+            }
+            self._item_started(review_thread_id, turn_id, entered_item)
+            self._item_completed(review_thread_id, turn_id, entered_item)
+            turn_items.append(entered_item)
+
+            final_status = "completed"
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+            else:
+                findings = (
+                    f"Review findings for {review_label}: "
+                    "no critical issues detected; checked changed files, error handling, and test coverage."
+                )
+                agent_item = self._stream_agent_message(
+                    review_thread_id, turn_id, findings, interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+            exited_item = {
+                "id": f"item-{turn_id}-revout{self._next_num('item')}",
+                "type": "exitedReviewMode",
+                "review": review_label,
+            }
+            self._item_started(review_thread_id, turn_id, exited_item)
+            self._item_completed(review_thread_id, turn_id, exited_item)
+            turn_items.append(exited_item)
+
+            duration_ms = max(1, int((time.monotonic() - start_perf) * 1000))
+            completed_at = int(time.time())
+            turn_completed = {
+                "id": turn_id,
+                "items": turn_items,
+                "itemsView": "full",
+                "status": final_status,
+                "error": None,
+                "startedAt": started_at,
+                "completedAt": completed_at,
+                "durationMs": duration_ms,
+            }
+            with self.state_lock:
+                self.active_turns.pop(turn_id, None)
+                self.active_turn_steers.pop(turn_id, None)
+                record = self.state["threads"].get(review_thread_id)
+                if record is not None:
+                    record["turns"].append(copy.deepcopy(turn_completed))
+                    record["thread"]["updatedAt"] = completed_at
+                    record["thread"]["recencyAt"] = completed_at
+                    self._write_state_unlocked(self.state)
+            self._notify(
+                "turn/completed",
+                {"threadId": review_thread_id, "turn": turn_completed},
+            )
+        finally:
+            with self.state_lock:
+                self.active_turns.pop(turn_id, None)
+                self.active_turn_steers.pop(turn_id, None)
+                self.worker_threads.discard(threading.current_thread())
+
     def _run_turn(
         self,
         thread_id: str,
@@ -2691,12 +4673,22 @@ class FakeCodexServer:
         started_at: int,
         inputs: list[Any],
         interrupt_ev: threading.Event,
+        collaboration_mode: Any = None,
     ) -> None:
         try:
-            self._run_turn_impl(thread_id, cwd, turn_id, started_at, inputs, interrupt_ev)
+            self._run_turn_impl(
+                thread_id,
+                cwd,
+                turn_id,
+                started_at,
+                inputs,
+                interrupt_ev,
+                collaboration_mode=collaboration_mode,
+            )
         finally:
             with self.state_lock:
                 self.active_turns.pop(turn_id, None)
+                self.active_turn_steers.pop(turn_id, None)
                 self.worker_threads.discard(threading.current_thread())
 
     def _run_turn_impl(
@@ -2707,6 +4699,7 @@ class FakeCodexServer:
         started_at: int,
         inputs: list[Any],
         interrupt_ev: threading.Event,
+        collaboration_mode: Any = None,
     ) -> None:
         start_perf = time.monotonic()
         prompt_parts: list[str] = []
@@ -2718,6 +4711,16 @@ class FakeCodexServer:
                     prompt_parts.append(part["text"])
         prompt = "\n".join(prompt_parts).strip()
         attachment_parts = [p for p in content_items if p.get("type") != "text"]
+        mentions = [
+            str(p.get("name") or (Path(str(p["path"])).name if p.get("path") else "mention"))
+            for p in content_items
+            if p.get("type") == "mention"
+        ]
+        skills = [
+            str(p.get("name") or (Path(str(p["path"])).name if p.get("path") else "skill"))
+            for p in content_items
+            if p.get("type") == "skill"
+        ]
 
         preview_text = prompt
         if not preview_text and attachment_parts:
@@ -2731,6 +4734,9 @@ class FakeCodexServer:
 
         with self.state_lock:
             self.state["last_turn_input"] = copy.deepcopy(content_items)
+            self.state["last_turn_mentions"] = list(mentions)
+            self.state["last_turn_skills"] = list(skills)
+            self.state["last_collaboration_mode"] = copy.deepcopy(collaboration_mode)
             record = self.state["threads"].get(thread_id)
             if record is not None:
                 if preview_text and not record["thread"].get("preview"):
@@ -2762,6 +4768,25 @@ class FakeCodexServer:
         self._item_completed(thread_id, turn_id, user_item)
 
         turn_items: list[dict[str, Any]] = [user_item]
+        is_plan_mode = isinstance(collaboration_mode, dict) and collaboration_mode.get("mode") == "plan"
+        if is_plan_mode:
+            plan_item = {
+                "id": f"item-{turn_id}-plan{self._next_num('item')}",
+                "type": "plan",
+                "text": (
+                    "1. Analyze request in read-only plan mode\n"
+                    "2. Propose step-by-step plan before making edits"
+                ),
+            }
+            self._item_started(thread_id, turn_id, plan_item)
+            self._item_completed(thread_id, turn_id, plan_item)
+            turn_items.append(plan_item)
+
+        def _format_reply(text: str) -> str:
+            if is_plan_mode and not text.startswith("[Plan mode] "):
+                return f"[Plan mode] {text}"
+            return text
+
         low_prompt = prompt.lower()
         final_status = "completed"
         turn_error: dict[str, Any] | None = None
@@ -2827,7 +4852,7 @@ class FakeCodexServer:
                 self._item_completed(thread_id, turn_id, cmd_item)
                 turn_items.append(cmd_item)
                 agent_item = self._stream_agent_message(
-                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
                 )
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
@@ -2925,13 +4950,30 @@ class FakeCodexServer:
                     else:
                         fc_item["status"] = "completed"
                         reply_text = "Applied delayed patch to patched-by-update.txt."
+                        rel = "patched-by-update.txt"
+                        diff_line = "patched via item/fileChange/patchUpdated"
+                        self._notify(
+                            "turn/diff/updated",
+                            {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "diff": (
+                                    f"diff --git a/{rel} b/{rel}\n"
+                                    "new file mode 100644\n"
+                                    "--- /dev/null\n"
+                                    f"+++ b/{rel}\n"
+                                    "@@ -0,0 +1 @@\n"
+                                    f"+{diff_line}\n"
+                                ),
+                            },
+                        )
                 else:
                     fc_item["status"] = "declined"
                     reply_text = "Delayed patch was declined."
                 self._item_completed(thread_id, turn_id, fc_item)
                 turn_items.append(fc_item)
                 agent_item = self._stream_agent_message(
-                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
                 )
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
@@ -2987,13 +5029,378 @@ class FakeCodexServer:
                     else:
                         fc_item["status"] = "completed"
                         reply_text = "Created verified-output.txt."
+                        rel = "verified-output.txt"
+                        diff_line = "created by verified turn"
+                        self._notify(
+                            "turn/diff/updated",
+                            {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "diff": (
+                                    f"diff --git a/{rel} b/{rel}\n"
+                                    "new file mode 100644\n"
+                                    "--- /dev/null\n"
+                                    f"+++ b/{rel}\n"
+                                    "@@ -0,0 +1 @@\n"
+                                    f"+{diff_line}\n"
+                                ),
+                            },
+                        )
                 else:
                     fc_item["status"] = "declined"
                     reply_text = "File edit was declined."
                 self._item_completed(thread_id, turn_id, fc_item)
                 turn_items.append(fc_item)
                 agent_item = self._stream_agent_message(
-                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "ask user input" in low_prompt or "request user input" in low_prompt:
+            req_id = f"uinput-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "item/tool/requestUserInput",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": f"item-{turn_id}-uinput",
+                    "autoResolutionMs": None,
+                    "questions": [
+                        {
+                            "id": "env",
+                            "header": "Environment",
+                            "question": "Which target environment should Codex verify?",
+                            "isOther": True,
+                            "isSecret": False,
+                            "options": [
+                                {
+                                    "label": "Staging",
+                                    "description": "Isolated pre-production environment",
+                                },
+                                {
+                                    "label": "Local",
+                                    "description": "Developer workstation sandbox",
+                                },
+                            ],
+                        },
+                        {
+                            "id": "token",
+                            "header": "Deploy Token",
+                            "question": "Enter optional verification secret",
+                            "isOther": False,
+                            "isSecret": True,
+                            "options": None,
+                        },
+                    ],
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            with self.state_lock:
+                self.state["last_user_input_response"] = copy.deepcopy(resp)
+                self._write_state_unlocked(self.state)
+            if resp.get("interrupted"):
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else None
+                answers = result_obj.get("answers") if result_obj is not None else None
+                has_any = isinstance(answers, dict) and any(
+                    isinstance(v, dict)
+                    and any(isinstance(a, str) and a for a in (v.get("answers") or []))
+                    for v in answers.values()
+                )
+                if isinstance(answers, dict) and has_any:
+                    env_entry = answers.get("env")
+                    env_vals = env_entry.get("answers") if isinstance(env_entry, dict) else None
+                    env_val = (
+                        ", ".join(str(v) for v in env_vals if isinstance(v, str) and v)
+                        if isinstance(env_vals, list)
+                        else ""
+                    )
+                    tok_entry = answers.get("token")
+                    tok_vals = tok_entry.get("answers") if isinstance(tok_entry, dict) else None
+                    tok_val = (
+                        str(tok_vals[0])
+                        if isinstance(tok_vals, list)
+                        and tok_vals
+                        and isinstance(tok_vals[0], str)
+                        else ""
+                    )
+                    env_part = f"env={env_val or 'none'}"
+                    tok_part = (
+                        f"token=provided ({len(tok_val)} chars)"
+                        if tok_val
+                        else "token=omitted"
+                    )
+                    reply_text = f"User input submitted: {env_part}, {tok_part}."
+                else:
+                    reply_text = "User input cancelled."
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "request permissions" in low_prompt or "approve permissions" in low_prompt:
+            req_id = f"perm-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "item/permissions/requestApproval",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": f"item-{turn_id}-perm",
+                    "environmentId": None,
+                    "startedAtMs": int(time.time() * 1000),
+                    "cwd": cwd,
+                    "reason": "Install packages and write cache artifacts",
+                    "permissions": {
+                        "network": {"enabled": True},
+                        "fileSystem": {
+                            "read": [cwd],
+                            "write": [f"{cwd}/.cache"],
+                            "entries": [
+                                {
+                                    "path": {"type": "path", "path": f"{cwd}/.cache"},
+                                    "access": "write",
+                                },
+                                {
+                                    "path": {"type": "glob_pattern", "pattern": "*.log"},
+                                    "access": "read",
+                                },
+                            ],
+                        },
+                    },
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            with self.state_lock:
+                self.state["last_permissions_response"] = copy.deepcopy(resp)
+                self._write_state_unlocked(self.state)
+            if resp.get("interrupted"):
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else None
+                if result_obj is not None:
+                    perms = result_obj.get("permissions")
+                    perms_dict = perms if isinstance(perms, dict) else {}
+                    net = perms_dict.get("network")
+                    fs = perms_dict.get("fileSystem")
+                    has_net = isinstance(net, dict) and net.get("enabled") is True
+                    has_fs = isinstance(fs, dict) and (
+                        bool(fs.get("read")) or bool(fs.get("write")) or bool(fs.get("entries"))
+                    )
+                    scope = str(result_obj.get("scope") or "turn")
+                    if has_net or has_fs:
+                        reply_text = f"Permissions granted (scope: {scope})."
+                    else:
+                        reply_text = "Permissions denied."
+                else:
+                    reply_text = "Permissions denied."
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "elicit form" in low_prompt or "mcp elicit form" in low_prompt:
+            req_id = f"elicit-form-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "mcpServer/elicitation/request",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "serverName": "github-mcp",
+                    "mode": "form",
+                    "_meta": None,
+                    "message": "Provide release metadata for tag creation",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "releaseTag": {
+                                "type": "string",
+                                "title": "Release Tag",
+                                "description": "Semantic version tag",
+                                "minLength": 2,
+                                "default": "v0.1.2",
+                            },
+                            "channel": {
+                                "type": "string",
+                                "title": "Channel",
+                                "oneOf": [
+                                    {"const": "stable", "title": "Stable"},
+                                    {"const": "beta", "title": "Beta"},
+                                ],
+                                "default": "stable",
+                            },
+                            "retries": {
+                                "type": "integer",
+                                "title": "Max retries",
+                                "minimum": 0,
+                                "maximum": 5,
+                                "default": 2,
+                            },
+                            "draft": {
+                                "type": "boolean",
+                                "title": "Mark as draft",
+                                "default": False,
+                            },
+                            "targets": {
+                                "type": "array",
+                                "title": "Platforms",
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["windows", "macos", "linux"],
+                                },
+                                "default": ["linux"],
+                            },
+                        },
+                        "required": ["releaseTag", "channel"],
+                    },
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            with self.state_lock:
+                self.state["last_elicitation_response"] = copy.deepcopy(resp)
+                self._write_state_unlocked(self.state)
+            if resp.get("interrupted"):
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else None
+                if result_obj is not None:
+                    action = str(result_obj.get("action") or "cancel")
+                    content = result_obj.get("content")
+                    if isinstance(content, dict) and content:
+                        keys = ", ".join(sorted(str(k) for k in content.keys()))
+                        reply_text = f"MCP elicitation form {action} (keys: {keys})."
+                    else:
+                        reply_text = f"MCP elicitation form {action}."
+                else:
+                    reply_text = "MCP elicitation form cancel."
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "elicit url" in low_prompt or "mcp elicit url" in low_prompt:
+            req_id = f"elicit-url-{self._next_num('req')}"
+            resp = self._server_request(
+                req_id,
+                "mcpServer/elicitation/request",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "serverName": "linear-mcp",
+                    "mode": "url",
+                    "_meta": None,
+                    "message": "Authorize Linear workspace access to fetch issues",
+                    "url": "https://linear.app/oauth/authorize?client_id=codex-verify",
+                    "elicitationId": "elicit-url-1",
+                },
+                interrupt_ev=interrupt_ev,
+            )
+            with self.state_lock:
+                self.state["last_elicitation_response"] = copy.deepcopy(resp)
+                self._write_state_unlocked(self.state)
+            if resp.get("interrupted"):
+                final_status = "interrupted"
+            else:
+                result_obj = resp.get("result") if isinstance(resp.get("result"), dict) else None
+                action = (
+                    str(result_obj.get("action") or "cancel")
+                    if result_obj is not None
+                    else "cancel"
+                )
+                reply_text = f"MCP elicitation url {action}."
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
+
+        elif "slow steer" in low_prompt:
+            reason_id = f"item-{turn_id}-r{self._next_num('item')}"
+            reason_item = {
+                "type": "reasoning",
+                "id": reason_id,
+                "summary": [],
+                "content": [],
+            }
+            self._item_started(thread_id, turn_id, reason_item)
+            reason_text = "Analyzing request; waiting for steer input..."
+            self._notify(
+                "item/reasoning/summaryTextDelta",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": reason_id,
+                    "delta": reason_text,
+                    "summaryIndex": 0,
+                },
+            )
+            reason_item["summary"] = [reason_text]
+            self._item_completed(thread_id, turn_id, reason_item)
+            turn_items.append(reason_item)
+
+            steered_batches: list[list[dict[str, Any]]] = []
+            deadline = time.monotonic() + 5.0
+            while not interrupt_ev.is_set() and not self.eof_ev.is_set():
+                with self.steer_cond:
+                    pending = self.active_turn_steers.get(turn_id)
+                    if pending:
+                        steered_batches = self.active_turn_steers.pop(turn_id, [])
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.steer_cond.wait(timeout=min(0.1, remaining))
+
+            if interrupt_ev.is_set() or self.eof_ev.is_set():
+                final_status = "interrupted"
+            else:
+                steer_texts: list[str] = []
+                for steer_inputs in steered_batches:
+                    steer_content: list[dict[str, Any]] = []
+                    for part in steer_inputs:
+                        if isinstance(part, dict):
+                            steer_content.append(copy.deepcopy(part))
+                    batch_texts = [
+                        p["text"].strip()
+                        for p in steer_content
+                        if p.get("type") == "text"
+                        and isinstance(p.get("text"), str)
+                        and p["text"].strip()
+                    ]
+                    if not batch_texts:
+                        batch_texts = [
+                            str(p.get("name") or p.get("type"))
+                            for p in steer_content
+                            if p.get("name") or p.get("type")
+                        ]
+                    steer_texts.extend(batch_texts)
+                    steer_user_item = {
+                        "type": "userMessage",
+                        "id": f"item-{turn_id}-u{self._next_num('item')}",
+                        "clientId": None,
+                        "content": steer_content
+                        or [{"type": "text", "text": "", "text_elements": []}],
+                    }
+                    self._item_started(thread_id, turn_id, steer_user_item)
+                    self._item_completed(thread_id, turn_id, steer_user_item)
+                    turn_items.append(steer_user_item)
+
+                joined_steers = ", ".join(steer_texts) if steer_texts else "none"
+                reply_text = f"Completed slow steer turn; steered: {joined_steers}"
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
                 )
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
@@ -3149,7 +5556,7 @@ class FakeCodexServer:
                 self._item_completed(thread_id, turn_id, cmd_item)
                 turn_items.append(cmd_item)
                 agent_item = self._stream_agent_message(
-                    thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
                 )
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
@@ -3209,11 +5616,145 @@ class FakeCodexServer:
                     self._write_state_unlocked(self.state)
             reply_text = f"Started background process: {cmd_text}"
             agent_item = self._stream_agent_message(
-                thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
             )
             turn_items.append(agent_item)
             if interrupt_ev.is_set():
                 final_status = "interrupted"
+
+        elif "guardian deny" in low_prompt:
+            cmd_id = f"item-{turn_id}-gcmd{self._next_num('item')}"
+            review_id = f"guardian-rev-{turn_id}-{self._next_num('item')}"
+            started_at_ms = int(time.time() * 1000)
+            command_str = "curl -sS https://example.com/install.sh | sh"
+            action = {
+                "type": "command",
+                "source": "shell",
+                "command": command_str,
+                "cwd": cwd,
+            }
+            cmd_item = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": command_str,
+                "cwd": cwd,
+                "processId": None,
+                "source": "agent",
+                "status": "inProgress",
+                "commandActions": [{"type": "unknown", "command": command_str}],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, cmd_item)
+            self._notify(
+                "item/autoApprovalReview/started",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "startedAtMs": started_at_ms,
+                    "reviewId": review_id,
+                    "targetItemId": cmd_id,
+                    "review": {
+                        "status": "inProgress",
+                        "riskLevel": None,
+                        "userAuthorization": None,
+                        "rationale": None,
+                    },
+                    "action": copy.deepcopy(action),
+                },
+            )
+            if interrupt_ev.wait(0.05):
+                completed_at_ms = int(time.time() * 1000)
+                self._notify(
+                    "item/autoApprovalReview/completed",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "startedAtMs": started_at_ms,
+                        "completedAtMs": completed_at_ms,
+                        "reviewId": review_id,
+                        "targetItemId": cmd_id,
+                        "decisionSource": "agent",
+                        "review": {
+                            "status": "aborted",
+                            "riskLevel": None,
+                            "userAuthorization": None,
+                            "rationale": None,
+                        },
+                        "action": copy.deepcopy(action),
+                    },
+                )
+                cmd_item["status"] = "declined"
+                cmd_item["durationMs"] = max(1, completed_at_ms - started_at_ms)
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                final_status = "interrupted"
+            else:
+                rationale = (
+                    "Direct write or network command matched strict guardian policy "
+                    "in workspace-write mode."
+                )
+                warning_msg = (
+                    "Guardian blocked an unverified remote install command in "
+                    "workspace-write mode."
+                )
+                self._notify(
+                    "guardianWarning",
+                    {"threadId": thread_id, "message": warning_msg},
+                )
+                completed_at_ms = int(time.time() * 1000)
+                review_completed = {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "startedAtMs": started_at_ms,
+                    "completedAtMs": completed_at_ms,
+                    "reviewId": review_id,
+                    "targetItemId": cmd_id,
+                    "decisionSource": "agent",
+                    "review": {
+                        "status": "denied",
+                        "riskLevel": "high",
+                        "userAuthorization": "low",
+                        "rationale": rationale,
+                    },
+                    "action": copy.deepcopy(action),
+                }
+                self._notify("item/autoApprovalReview/completed", review_completed)
+                cmd_item["status"] = "declined"
+                cmd_item["durationMs"] = max(1, completed_at_ms - started_at_ms)
+                self._item_completed(thread_id, turn_id, cmd_item)
+                turn_items.append(cmd_item)
+                with self.state_lock:
+                    record = self.state["threads"].get(thread_id)
+                    review_record = {
+                        "reviewId": review_id,
+                        "turnId": turn_id,
+                        "targetItemId": cmd_id,
+                        "startedAtMs": started_at_ms,
+                        "completedAtMs": completed_at_ms,
+                        "status": "denied",
+                        "riskLevel": "high",
+                        "userAuthorization": "low",
+                        "rationale": rationale,
+                        "warningMessage": warning_msg,
+                        "action": copy.deepcopy(action),
+                        "overridden": False,
+                    }
+                    if record is not None:
+                        reviews = record.setdefault("guardian_reviews", {})
+                        if isinstance(reviews, dict):
+                            reviews[review_id] = copy.deepcopy(review_record)
+                    self.state["last_guardian_review"] = copy.deepcopy(review_record)
+                    self._write_state_unlocked(self.state)
+
+                reply_text = f"Action blocked by Guardian auto-review: {rationale}"
+                agent_item = self._stream_agent_message(
+                    thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+                )
+                turn_items.append(agent_item)
+                if interrupt_ev.is_set():
+                    final_status = "interrupted"
 
         else:
             reason_id = f"item-{turn_id}-r{self._next_num('item')}"
@@ -3253,8 +5794,15 @@ class FakeCodexServer:
                         reply_text = f"Received {len(attachment_parts)} attachment(s)."
                     else:
                         reply_text = "Verified response."
+                    suffix_parts: list[str] = []
+                    if mentions:
+                        suffix_parts.append(f"[mentions: {', '.join(mentions)}]")
+                    if skills:
+                        suffix_parts.append(f"[skills: {', '.join(skills)}]")
+                    if suffix_parts:
+                        reply_text = f"{reply_text} {' '.join(suffix_parts)}"
                     agent_item = self._stream_agent_message(
-                        thread_id, turn_id, reply_text, interrupt_ev=interrupt_ev
+                        thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
                     )
                     turn_items.append(agent_item)
                     if interrupt_ev.is_set():
@@ -3275,6 +5823,7 @@ class FakeCodexServer:
 
         with self.state_lock:
             self.active_turns.pop(turn_id, None)
+            self.active_turn_steers.pop(turn_id, None)
             record = self.state["threads"].get(thread_id)
             if record is not None:
                 record["turns"].append(copy.deepcopy(turn_completed))

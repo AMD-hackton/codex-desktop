@@ -12,6 +12,7 @@ import {
   MAX_ATTACHMENTS,
   attachmentFromBrowserFile,
   attachmentFromPath,
+  attachmentFromSkill,
   buildTurnInputs,
   pickOsFiles,
   type ComposerAttachment,
@@ -21,11 +22,23 @@ import {
   isDictationSupported,
   type DictationController,
 } from "../../lib/api/dictation";
+import { listCollaborationModes } from "../../lib/api/interactions";
+import { runThreadShellCommand } from "../../lib/api/advanced";
 import { reasoningEffortsFor } from "../../lib/api/models";
-import { compactThread, updateThreadSettings } from "../../lib/api/threads";
-import { interruptTurn, startTurn } from "../../lib/api/turns";
+import { compactThread, forkThread, updateThreadSettings } from "../../lib/api/threads";
+import { interruptTurn, startTurn, steerTurn } from "../../lib/api/turns";
+import { detectActiveMention, removeMentionToken } from "../../lib/composerMentions";
 import { formatTokens, validContextWindow } from "../../lib/format/tokens";
+import type { CollaborationMode } from "../../lib/protocol/CollaborationMode";
+import type { ModeKind } from "../../lib/protocol/ModeKind";
+import type { ReasoningEffort } from "../../lib/protocol/ReasoningEffort";
+import type { CollaborationModeMask } from "../../lib/protocol/v2/CollaborationModeMask";
 import type { Thread } from "../../lib/protocol/v2/Thread";
+import {
+  MAX_QUEUED_MESSAGES,
+  createQueuedTurnMessage,
+  type QueuedTurnMessage,
+} from "../../lib/turnQueue";
 import { workspaceName } from "../../lib/workspaces";
 import { store, type UiItem } from "../../store/appStore";
 import { sideChatRegistry, type SideChatSession } from "../../store/sideChatStore";
@@ -33,7 +46,12 @@ import { TranscriptView } from "../Transcript";
 import { AttachPopover } from "../composer/AttachPopover";
 import { ComposerInput } from "../composer/ComposerInput";
 import { ContextWindowMeter } from "../composer/ContextWindowMeter";
-import { SlashCommandPalette, type SlashCommand } from "../composer/SlashCommandPalette";
+import { InlineMentionPalette, type InlineMentionSkill } from "../composer/InlineMentionPalette";
+import {
+  SlashCommandPalette,
+  findExactSlashCommand,
+  type SlashCommand,
+} from "../composer/SlashCommandPalette";
 import { Icon } from "../icons";
 import { ModelPicker, type ModelOption } from "../panels/ModelPicker";
 import { PermissionPicker } from "../panels/PermissionPicker";
@@ -44,30 +62,62 @@ export interface SideChatPaneProps {
   sessionId: string;
   initialThreadId?: string | null;
   initialCwd: string;
-  active: boolean;
+  active?: boolean;
   connected: boolean;
   onTitleChange(title: string): void;
   onPromoteToMain(threadId: string): void;
   onOpenSettings(tab?: SettingsTabKey): void;
+  onOpenDiff?(cwd?: string, threadId?: string | null): void;
+  onForkToThread?(threadId: string): void | Promise<void>;
+  onOpenShare?(threadId: string | null): void;
+  onOpenRemoteControl?(): void;
+  onOpenMcpInspector?(): void;
 }
 
 const EMPTY_ITEMS: UiItem[] = [];
 const EMPTY_DURATIONS: Record<string, number> = {};
+const EMPTY_QUEUED_MESSAGES: QueuedTurnMessage[] = [];
+const AWAITING_TURN_START_TIMEOUT_MS = 600;
 
 const SIDE_SLASH_COMMANDS: SlashCommand[] = [
   { name: "new", description: "Start a new side chat", category: "Session" },
+  { name: "fork", description: "Fork this conversation into a new thread", category: "Session" },
+  { name: "plan", description: "Toggle read-only Plan mode", category: "Mode" },
+  { name: "diff", description: "Open Git diff viewer for this workspace", category: "Tools" },
   {
     name: "compact",
     description: "Summarize this side chat to free up context",
     category: "Session",
   },
+  { name: "skills", description: "Insert a skill via $ autocomplete", category: "Tools" },
+  { name: "settings", description: "Open application settings", category: "Settings" },
+  { name: "config", description: "Inspect and edit Codex configuration", category: "Settings" },
+  { name: "experimental", description: "Manage experimental engine features", category: "Settings" },
   { name: "model", description: "Pick the model and reasoning effort", category: "Settings" },
   { name: "approvals", description: "Change what the agent may run", category: "Settings" },
   { name: "status", description: "Show workspace, engine and usage", category: "Settings" },
+  { name: "theme", description: "Switch between Light and Dark theme", category: "Appearance" },
+  { name: "share", description: "Share or export this conversation", category: "Session" },
+  { name: "remote", description: "Open Remote Control pairing settings", category: "Tools" },
+  { name: "mcp", description: "Inspect MCP server tools and resources", category: "Tools" },
+  { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function stopKey(threadId: string, turnId: string): string {
+  return `${threadId}:${turnId}`;
+}
+
+function clearStoppedTurnsForThread(set: Set<string>, threadId: string): void {
+  const prefix = `${threadId}:`;
+  for (const entry of set) {
+    if (entry.startsWith(prefix)) {
+      set.delete(entry);
+    }
+  }
 }
 
 function firstLine(text: string | null | undefined): string {
@@ -88,20 +138,45 @@ function attachmentDedupKey(attachment: ComposerAttachment): string | null {
       return `localImage:${attachment.source.path}`;
     case "mention":
       return `mention:${attachment.source.path}`;
+    case "skill":
+      return `skill:${attachment.source.path}`;
     default:
       return null;
   }
+}
+
+function buildCollaborationMode(
+  mode: ModeKind,
+  modes: readonly CollaborationModeMask[],
+  activeModelId: string | null,
+  effort: string | null,
+  fallbackModel: string | null = null,
+): CollaborationMode {
+  const mask = modes.find((entry) => entry.mode === mode) ?? null;
+  return {
+    mode,
+    settings: {
+      model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
+      reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
+      developer_instructions: null,
+    },
+  };
 }
 
 export function SideChatPane({
   sessionId,
   initialThreadId = null,
   initialCwd,
-  active,
+  active = true,
   connected,
   onTitleChange,
   onPromoteToMain,
   onOpenSettings,
+  onOpenDiff,
+  onForkToThread,
+  onOpenShare,
+  onOpenRemoteControl,
+  onOpenMcpInspector,
 }: SideChatPaneProps): ReactElement {
   useSyncExternalStore(store.subscribe, store.getSnapshot);
   const sideRevision = useSyncExternalStore(
@@ -118,14 +193,30 @@ export function SideChatPane({
   const activeTurnId = session?.activeTurnId ?? null;
   const turnStartedAt = session?.turnStartedAt ?? null;
   const turnDurations = session?.turnDurations ?? EMPTY_DURATIONS;
+  const lastCompletedTurn = session?.lastCompletedTurn ?? null;
+  const queuedMessages = session?.queuedMessages ?? EMPTY_QUEUED_MESSAGES;
+  const hasStickyPlanMode = Boolean(session?.hasStickyPlanMode);
   const usage = session?.usage ?? null;
   const model = session?.model ?? null;
   const effort = session?.effort ?? null;
   const permissionProfile = session?.permissionProfile ?? null;
+  const collaborationMode: ModeKind = session?.collaborationMode ?? "default";
   const errorText = session?.errorText ?? "";
 
   const [text, setText] = useState("");
+  const textRef = useRef(text);
+  useLayoutEffect(() => {
+    textRef.current = text;
+  }, [text]);
+
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [caret, setCaret] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [awaitingTurnStart, setAwaitingTurnStart] = useState(false);
+  const [actionInFlight, setActionInFlight] = useState(false);
+  const [forkInFlight, setForkInFlight] = useState(false);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
@@ -137,6 +228,13 @@ export function SideChatPane({
   const [dictationInterim, setDictationInterim] = useState("");
   const [dictationError, setDictationError] = useState<string | null>(null);
   const dictationRef = useRef<DictationController | null>(null);
+  const [pendingShellCommand, setPendingShellCommand] = useState<string | null>(null);
+  const [shellRunning, setShellRunning] = useState(false);
+  const [shellResult, setShellResult] = useState<{
+    ok: boolean;
+    command: string;
+    message: string;
+  } | null>(null);
 
   const [compacting, setCompacting] = useState(false);
   const compactInFlight = useRef(false);
@@ -149,8 +247,16 @@ export function SideChatPane({
   const threadIdRef = useRef(threadId);
   const bootedRef = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
+  const actionInFlightRef = useRef(false);
+  const forkInFlightRef = useRef(false);
   const sendSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const forkSeqRef = useRef(0);
   const modelSelectSeqRef = useRef(0);
+  const awaitingTurnStartThreadRef = useRef<string | null>(null);
+  const pendingDrainThreadRef = useRef<string | null>(null);
+  const lastProcessedCompletedSeqRef = useRef<number>(session?.lastCompletedTurn?.seq ?? 0);
+  const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
 
   useLayoutEffect(() => {
     sessionIdRef.current = sessionId;
@@ -232,18 +338,65 @@ export function SideChatPane({
 
   // Clean up transient composer state when switching sessions or threads.
   useEffect(() => {
+    const prevPendingThread = awaitingTurnStartThreadRef.current;
+    if (
+      prevPendingThread &&
+      prevPendingThread !== threadId &&
+      store.isTurnDispatchPending(prevPendingThread) &&
+      !store.isThreadRunning(prevPendingThread)
+    ) {
+      const seqAtSwitch = store.getThreadCompletionSeq(prevPendingThread);
+      window.setTimeout(() => {
+        if (
+          !store.isThreadRunning(prevPendingThread) &&
+          store.getThreadCompletionSeq(prevPendingThread) === seqAtSwitch
+        ) {
+          store.setTurnDispatchPending(prevPendingThread, false);
+        }
+      }, AWAITING_TURN_START_TIMEOUT_MS);
+    }
     sendSeqRef.current += 1;
     inFlight.current = false;
     setSending(false);
+    actionSeqRef.current += 1;
+    actionInFlightRef.current = false;
+    setActionInFlight(false);
+    forkSeqRef.current += 1;
+    forkInFlightRef.current = false;
+    setForkInFlight(false);
+    modelSelectSeqRef.current += 1;
+    awaitingTurnStartThreadRef.current = null;
+    setAwaitingTurnStart(false);
+    pendingDrainThreadRef.current = null;
+    lastProcessedCompletedSeqRef.current =
+      sideChatRegistry.getSession(sessionId)?.lastCompletedTurn?.seq ?? 0;
     dictationRef.current?.abort();
     dictationRef.current = null;
     setDictating(false);
     setDictationInterim("");
     setDictationError(null);
+    setPendingShellCommand(null);
+    setShellRunning(false);
+    setShellResult(null);
     attachmentsRef.current = [];
     setAttachments([]);
     setAttachMenuOpen(false);
+    setCaret(0);
+    setDismissedMentionKey(null);
   }, [sessionId, threadId]);
+
+  useEffect(() => {
+    return store.subscribeThreadRemoved((removedId) => {
+      clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
+      if (pendingDrainThreadRef.current === removedId) {
+        pendingDrainThreadRef.current = null;
+      }
+      if (awaitingTurnStartThreadRef.current === removedId) {
+        awaitingTurnStartThreadRef.current = null;
+        setAwaitingTurnStart(false);
+      }
+    });
+  }, []);
 
   // Close popovers and stop dictation when the pane becomes hidden.
   useEffect(() => {
@@ -278,15 +431,133 @@ export function SideChatPane({
   const closeAttachMenu = useCallback(() => setAttachMenuOpen(false), []);
 
   const composerDisabled = !connected || !threadId || loading;
+  const dispatchPending = store.isTurnDispatchPending(threadId);
+  const rollbackInFlight = store.isRollbackInFlight(threadId);
   const running = turnStatus === "inProgress";
+  const effectiveAwaitingTurnStart =
+    awaitingTurnStart &&
+    awaitingTurnStartThreadRef.current === threadId &&
+    !composerDisabled &&
+    !running;
+  const effectiveDispatchPending = dispatchPending && !composerDisabled && !running;
+  const effectiveRunning = running || effectiveAwaitingTurnStart || effectiveDispatchPending;
+  const composerReadOnly = actionInFlight || rollbackInFlight;
+  const effectiveActionBusy =
+    composerDisabled ||
+    effectiveRunning ||
+    sending ||
+    awaitingTurnStart ||
+    actionInFlight ||
+    forkInFlight ||
+    dispatchPending ||
+    rollbackInFlight;
+  const headerBusy =
+    effectiveRunning ||
+    sending ||
+    awaitingTurnStart ||
+    actionInFlight ||
+    forkInFlight ||
+    dispatchPending ||
+    rollbackInFlight;
+  const blockedByApproval = store.hasPendingServerRequestForThread(threadId);
   const workspaceRoot = sessionCwd.trim() ? sessionCwd.trim() : null;
   const workspaceLabel = workspaceName(sessionCwd);
   const slashListId = `side-slash-${sessionId}`;
-  const paletteOpen = !composerDisabled && !sending && /^\/[^\s]*$/.test(text);
+  const mentionListId = `side-mention-${sessionId}`;
+
+  const slashOpen =
+    !composerDisabled &&
+    !sending &&
+    !actionInFlight &&
+    !forkInFlight &&
+    !rollbackInFlight &&
+    /^\/[^\s]*$/.test(text);
+  const rawMention =
+    !composerDisabled &&
+    !sending &&
+    !actionInFlight &&
+    !forkInFlight &&
+    !rollbackInFlight &&
+    !slashOpen
+      ? detectActiveMention(text, caret)
+      : null;
+  const mentionKey = rawMention
+    ? `${rawMention.kind}:${rawMention.start}:${rawMention.query}`
+    : null;
+  const mentionTrigger =
+    rawMention && mentionKey !== dismissedMentionKey ? rawMention : null;
+
+  useEffect(() => {
+    if (dismissedMentionKey !== null && mentionKey !== dismissedMentionKey) {
+      setDismissedMentionKey(null);
+    }
+  }, [dismissedMentionKey, mentionKey]);
+
+  const handleTextChange = (nextText: string) => {
+    setText(nextText);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      !active ||
+      pendingShellCommand === null ||
+      slashOpen ||
+      Boolean(mentionTrigger) ||
+      shellRunning
+    ) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (attachMenuOpen) return;
+      if (document.querySelector("dialog[open]")) return;
+      const stackEl = stackRef.current;
+      if (
+        stackEl?.querySelector(
+          '.model-picker__panel, .permission-picker__popover, .composer-context-popover, .composer-attach-popover, [aria-expanded="true"].model-picker__trigger, [aria-expanded="true"].permission-picker__trigger, [aria-expanded="true"].composer-context--button, [aria-expanded="true"].composer-attach',
+        )
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        Boolean(target.closest(".composer-stack")) &&
+        !stackEl?.contains(target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setPendingShellCommand(null);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [active, pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
+
+  // Cancel popovers and dictation while rollback/edit locks the side chat composer.
+  useEffect(() => {
+    if (!composerReadOnly) return;
+    setAttachMenuOpen(false);
+    if (dictationRef.current?.isListening()) {
+      dictationRef.current.abort();
+      dictationRef.current = null;
+      setDictating(false);
+      setDictationInterim("");
+    }
+  }, [composerReadOnly]);
 
   const compactionCount = items.filter((item) => item.type === "contextCompaction").length;
   const provider = store.provider;
-  const activeModelId = provider ? (model ?? provider.model ?? null) : null;
+  const effectiveModelId = model ?? provider?.model ?? null;
+  const fallbackModelId = provider
+    ? (store.routerModels[0]?.id ?? null)
+    : (store.models.find((entry) => entry.isDefault)?.id ?? store.models[0]?.id ?? null);
+  const activeModelId = provider ? effectiveModelId : null;
   const matchedRouterModel =
     provider && store.routerModels.length > 0 && activeModelId
       ? store.routerModels.find((m) => m.id === activeModelId)
@@ -398,9 +669,16 @@ export function SideChatPane({
     const next = [...existing, ...accepted];
     attachmentsRef.current = next;
     setAttachments(next);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
   };
 
+  const isComposerLocked = () =>
+    actionInFlightRef.current || store.isRollbackInFlight(threadIdRef.current);
+
   const removeAttachment = (id: string) => {
+    if (isComposerLocked()) return;
     const next = attachmentsRef.current.filter((item) => item.id !== id);
     attachmentsRef.current = next;
     setAttachments(next);
@@ -410,11 +688,13 @@ export function SideChatPane({
     const originSessionId = sessionIdRef.current;
     const originThreadId = threadIdRef.current;
     setAttachMenuOpen(false);
+    if (isComposerLocked()) return;
     const picked = await pickOsFiles();
     if (
       !mountedRef.current ||
       sessionIdRef.current !== originSessionId ||
-      threadIdRef.current !== originThreadId
+      threadIdRef.current !== originThreadId ||
+      isComposerLocked()
     ) {
       return;
     }
@@ -435,6 +715,7 @@ export function SideChatPane({
 
   const handlePickWorkspaceFile = (path: string) => {
     setAttachMenuOpen(false);
+    if (isComposerLocked()) return;
     try {
       addAttachments([attachmentFromPath(path, workspaceRoot)]);
     } catch (err) {
@@ -442,8 +723,54 @@ export function SideChatPane({
     }
   };
 
+  const handlePickMentionFile = (path: string) => {
+    if (!mentionTrigger || isComposerLocked()) return;
+    const removed = removeMentionToken(text, mentionTrigger);
+    setText(removed.text);
+    setCaret(removed.caret);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(removed.caret, removed.caret);
+      }
+    });
+    try {
+      addAttachments([attachmentFromPath(path, workspaceRoot)]);
+    } catch (err) {
+      sideChatRegistry.pushError(sessionIdRef.current, errorMessage(err));
+    }
+  };
+
+  const handlePickMentionSkill = (skill: InlineMentionSkill) => {
+    if (!mentionTrigger || isComposerLocked()) return;
+    const removed = removeMentionToken(text, mentionTrigger);
+    setText(removed.text);
+    setCaret(removed.caret);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(removed.caret, removed.caret);
+      }
+    });
+    try {
+      addAttachments([attachmentFromSkill(skill.name, skill.path, skill.description)]);
+    } catch (err) {
+      sideChatRegistry.pushError(sessionIdRef.current, errorMessage(err));
+    }
+  };
+
   const handleBrowserFiles = async (files: File[]) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || isComposerLocked()) return;
     const originSessionId = sessionIdRef.current;
     const originThreadId = threadIdRef.current;
     const built: ComposerAttachment[] = [];
@@ -453,7 +780,8 @@ export function SideChatPane({
         if (
           !mountedRef.current ||
           sessionIdRef.current !== originSessionId ||
-          threadIdRef.current !== originThreadId
+          threadIdRef.current !== originThreadId ||
+          isComposerLocked()
         ) {
           return;
         }
@@ -472,7 +800,8 @@ export function SideChatPane({
     if (
       !mountedRef.current ||
       sessionIdRef.current !== originSessionId ||
-      threadIdRef.current !== originThreadId
+      threadIdRef.current !== originThreadId ||
+      isComposerLocked()
     ) {
       return;
     }
@@ -484,6 +813,7 @@ export function SideChatPane({
       dictationRef.current?.stop();
       return;
     }
+    if (isComposerLocked()) return;
 
     setDictationError(null);
     if (!isDictationSupported()) {
@@ -494,7 +824,7 @@ export function SideChatPane({
     dictationRef.current?.abort();
     const controller = createDictationController({
       onFinal(segment) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || isComposerLocked()) return;
         const trimmed = segment.trim();
         if (trimmed) {
           setText((prev) => {
@@ -529,8 +859,22 @@ export function SideChatPane({
   const compact = async () => {
     const activeThreadId = threadIdRef.current;
     const originSessionId = sessionIdRef.current;
-    if (!activeThreadId || composerDisabled || compacting || compactInFlight.current) return;
-    if (running) {
+    if (
+      !activeThreadId ||
+      composerDisabled ||
+      compacting ||
+      compactInFlight.current ||
+      actionInFlightRef.current ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      forkInFlightRef.current ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    if (effectiveRunning || store.isThreadRunning(activeThreadId)) {
       sideChatRegistry.pushError(
         originSessionId,
         "Can't compact while a turn is running. Wait for it to finish or stop it first.",
@@ -545,7 +889,11 @@ export function SideChatPane({
     try {
       await compactThread({ threadId: activeThreadId });
     } catch (err) {
-      if (mountedRef.current && sessionIdRef.current === originSessionId) {
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
         setCompacting(false);
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
       }
@@ -573,8 +921,23 @@ export function SideChatPane({
 
   const handleNewSideChat = async () => {
     const originSessionId = sessionIdRef.current;
-    if (!connected || loading) return;
-    if (running) {
+    const activeThreadId = threadIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      !connected ||
+      loading ||
+      currentSession?.loading ||
+      actionInFlightRef.current ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      forkInFlightRef.current ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    if (effectiveRunning || (activeThreadId && store.isThreadRunning(activeThreadId))) {
       sideChatRegistry.pushError(
         originSessionId,
         "Can't start a new side chat while a turn is running. Wait for it to finish or stop it first.",
@@ -591,10 +954,103 @@ export function SideChatPane({
     }
   };
 
+  const handleForkSideChat = async () => {
+    const originSessionId = sessionIdRef.current;
+    const activeThreadId = threadIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      !connected ||
+      loading ||
+      currentSession?.loading ||
+      !activeThreadId ||
+      actionInFlightRef.current ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      forkInFlightRef.current ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    if (effectiveRunning || store.isThreadRunning(activeThreadId)) {
+      sideChatRegistry.pushError(
+        originSessionId,
+        "Finish or stop the active turn before forking.",
+      );
+      return;
+    }
+    const seq = ++forkSeqRef.current;
+    forkInFlightRef.current = true;
+    setForkInFlight(true);
+    try {
+      let res;
+      store.beginBackgroundThreadStart();
+      try {
+        res = await forkThread({ threadId: activeThreadId });
+      } finally {
+        store.endBackgroundThreadStart();
+      }
+      if (
+        !mountedRef.current ||
+        forkSeqRef.current !== seq ||
+        sessionIdRef.current !== originSessionId ||
+        threadIdRef.current !== activeThreadId
+      ) {
+        return;
+      }
+      const forkedId = typeof res?.thread?.id === "string" ? res.thread.id : "";
+      if (!forkedId) {
+        sideChatRegistry.pushError(originSessionId, "Engine did not return a forked thread id.");
+        return;
+      }
+      store.markThreadsStale();
+      await sideChatRegistry.attachExistingThread(originSessionId, forkedId);
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        forkSeqRef.current === seq &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (forkSeqRef.current === seq) {
+        forkInFlightRef.current = false;
+        if (mountedRef.current) setForkInFlight(false);
+      }
+    }
+  };
+
+  const togglePlanMode = () => {
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    const currentMode: ModeKind = currentSession?.collaborationMode ?? "default";
+    const next: ModeKind = currentMode === "plan" ? "default" : "plan";
+    sideChatRegistry.setCollaborationMode(originSessionId, next);
+    if (next === "plan") {
+      void listCollaborationModes()
+        .then((res) => {
+          if (!mountedRef.current) return;
+          store.setCollaborationModes(res?.data ?? []);
+        })
+        .catch(() => undefined);
+    }
+  };
+
   const selectModel = async (id: string) => {
     const originSessionId = sessionIdRef.current;
     const activeThreadId = threadIdRef.current;
-    if (!activeThreadId || !connected) return;
+    if (
+      !activeThreadId ||
+      !connected ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
     if (store.provider && !store.routerModels.some((entry) => entry.id === id)) return;
     const seq = ++modelSelectSeqRef.current;
     try {
@@ -611,7 +1067,8 @@ export function SideChatPane({
       if (
         mountedRef.current &&
         seq === modelSelectSeqRef.current &&
-        sessionIdRef.current === originSessionId
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
       ) {
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
       }
@@ -621,7 +1078,16 @@ export function SideChatPane({
   const selectEffort = async (next: string | null) => {
     const originSessionId = sessionIdRef.current;
     const activeThreadId = threadIdRef.current;
-    if (!activeThreadId || !connected || store.provider) return;
+    if (
+      !activeThreadId ||
+      !connected ||
+      store.provider ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
     try {
       await updateThreadSettings({ threadId: activeThreadId, effort: next });
       if (
@@ -632,7 +1098,11 @@ export function SideChatPane({
         sideChatRegistry.setThreadMeta(originSessionId, { effort: next });
       }
     } catch (err) {
-      if (mountedRef.current && sessionIdRef.current === originSessionId) {
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
       }
     }
@@ -641,7 +1111,15 @@ export function SideChatPane({
   const selectPermission = async (id: string) => {
     const originSessionId = sessionIdRef.current;
     const activeThreadId = threadIdRef.current;
-    if (!activeThreadId || !connected) return;
+    if (
+      !activeThreadId ||
+      !connected ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
     try {
       await updateThreadSettings({ threadId: activeThreadId, permissions: id });
       if (
@@ -652,8 +1130,271 @@ export function SideChatPane({
         sideChatRegistry.setThreadMeta(originSessionId, { permissionProfile: id });
       }
     } catch (err) {
-      if (mountedRef.current && sessionIdRef.current === originSessionId) {
+      if (
+        mountedRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    }
+  };
+
+  const openDiffViewer = () => {
+    if (onOpenDiff) {
+      onOpenDiff(sessionCwd, threadIdRef.current);
+    } else {
+      window.dispatchEvent(new CustomEvent("codex:command", { detail: { name: "diff" } }));
+    }
+  };
+
+  const populateDraftAndFocus = (promptText: string) => {
+    const activeThreadId = threadIdRef.current;
+    const currentSession = sideChatRegistry.getSession(sessionIdRef.current);
+    if (
+      store.connection !== "ready" ||
+      !activeThreadId ||
+      !currentSession ||
+      currentSession.loading ||
+      inFlight.current ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    setText(promptText);
+    setCaret(promptText.length);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(promptText.length, promptText.length);
+      }
+    });
+  };
+
+  const dispatchTurn = async ({
+    rawText,
+    sentAttachments,
+    clearComposerDraft,
+    rethrowOnError = false,
+  }: {
+    rawText: string;
+    sentAttachments: ComposerAttachment[];
+    clearComposerDraft: boolean;
+    rethrowOnError?: boolean;
+  }): Promise<boolean> => {
+    const value = rawText.trim();
+    const activeThreadId = threadIdRef.current;
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      (!value && sentAttachments.length === 0) ||
+      composerDisabled ||
+      currentSession?.turnStatus === "inProgress" ||
+      awaitingTurnStart ||
+      sending ||
+      inFlight.current ||
+      forkInFlightRef.current ||
+      !activeThreadId ||
+      !currentSession ||
+      currentSession.threadId !== activeThreadId ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return false;
+    }
+
+    const input = buildTurnInputs(rawText, sentAttachments);
+    if (input.length === 0) return false;
+
+    if (dictating) {
+      dictationRef.current?.stop();
+    }
+    setAttachMenuOpen(false);
+
+    clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, activeThreadId);
+    if (pendingDrainThreadRef.current === activeThreadId) {
+      pendingDrainThreadRef.current = null;
+    }
+
+    const sendingMode: ModeKind = currentSession.collaborationMode;
+    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          sessionEffectiveModelId,
+          currentSession.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = currentSession.lastCompletedTurn?.seq ?? 0;
+    const storeCompletionSeqAtStart = store.getThreadCompletionSeq(activeThreadId);
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    store.setTurnDispatchPending(activeThreadId, true);
+    try {
+      await startTurn({
+        threadId: activeThreadId,
+        input,
+        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      });
+      if (needExplicitMode) {
+        sideChatRegistry.setStickyPlanMode(
+          originSessionId,
+          activeThreadId,
+          sendingMode === "plan",
+        );
+      }
+      const latestSession = sideChatRegistry.getSession(originSessionId);
+      const sessionAlreadyCompleted =
+        latestSession?.lastCompletedTurn !== null &&
+        latestSession?.lastCompletedTurn !== undefined &&
+        latestSession.lastCompletedTurn.seq > completionSeqAtStart &&
+        latestSession.threadId === activeThreadId;
+      const storeAlreadyCompleted =
+        store.getThreadCompletionSeq(activeThreadId) > storeCompletionSeqAtStart;
+      const alreadyCompleted = sessionAlreadyCompleted || storeAlreadyCompleted;
+      const activeNow =
+        store.isThreadRunning(activeThreadId) ||
+        (latestSession?.threadId === activeThreadId && latestSession.turnStatus === "inProgress");
+      if (alreadyCompleted || activeNow) {
+        store.setTurnDispatchPending(activeThreadId, false);
+      }
+      if (
+        !mountedRef.current ||
+        seq !== sendSeqRef.current ||
+        sessionIdRef.current !== originSessionId ||
+        threadIdRef.current !== activeThreadId
+      ) {
+        if (!alreadyCompleted && !activeNow) {
+          window.setTimeout(() => {
+            if (
+              !store.isThreadRunning(activeThreadId) &&
+              store.getThreadCompletionSeq(activeThreadId) === storeCompletionSeqAtStart
+            ) {
+              store.setTurnDispatchPending(activeThreadId, false);
+            }
+          }, AWAITING_TURN_START_TIMEOUT_MS);
+        }
+        return true;
+      }
+      if (!activeNow && !alreadyCompleted) {
+        awaitingTurnStartThreadRef.current = activeThreadId;
+        setAwaitingTurnStart(true);
+      }
+      if (clearComposerDraft && textRef.current.trim() === value) {
+        setText("");
+        setCaret(0);
+        setDismissedMentionKey(null);
+      }
+      if (clearComposerDraft && sentAttachments.length > 0) {
+        const sentIds = new Set(sentAttachments.map((item) => item.id));
+        const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
+        attachmentsRef.current = remaining;
+        setAttachments(remaining);
+      }
+      return true;
+    } catch (err) {
+      store.setTurnDispatchPending(activeThreadId, false);
+      if (rethrowOnError) {
+        throw err;
+      }
+      if (
+        mountedRef.current &&
+        seq === sendSeqRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+      return false;
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const shellRejectionMessage = (
+    trimmed: string,
+    sentAttachments: readonly ComposerAttachment[],
+    isTurnBusy: boolean,
+  ): string => {
+    if (sentAttachments.length > 0) {
+      return "Remove file attachments before running a !shell command.";
+    }
+    if (trimmed.slice(1).trim().length === 0) {
+      return "Enter a shell command after ! (e.g. !git status).";
+    }
+    if (isTurnBusy) {
+      return "Finish or stop the current turn before running a !shell command.";
+    }
+    return "Enter a shell command after ! (e.g. !git status).";
+  };
+
+  const confirmShellCommand = async () => {
+    const command = pendingShellCommand;
+    if (!command || shellRunning) return;
+    const activeThreadId = threadIdRef.current;
+    if (!activeThreadId) {
+      setShellResult({
+        ok: false,
+        command,
+        message: "Start or select a conversation before running a shell command.",
+      });
+      setPendingShellCommand(null);
+      return;
+    }
+    const seq = sendSeqRef.current;
+    setShellRunning(true);
+    try {
+      await runThreadShellCommand({ threadId: activeThreadId, command });
+      if (!mountedRef.current || sendSeqRef.current !== seq) return;
+      setPendingShellCommand(null);
+      const currentTrimmed = textRef.current.trim();
+      if (currentTrimmed.startsWith("!") && currentTrimmed.slice(1).trim() === command) {
+        setText("");
+        setCaret(0);
+        setDismissedMentionKey(null);
+      }
+      setShellResult({
+        ok: true,
+        command,
+        message: `Executed via thread/shellCommand: ${command}`,
+      });
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    } catch (error) {
+      if (!mountedRef.current || sendSeqRef.current !== seq) return;
+      setPendingShellCommand(null);
+      if (!textRef.current.trim()) {
+        const restored = `!${command}`;
+        setText(restored);
+        setCaret(restored.length);
+        setDismissedMentionKey(null);
+      }
+      setShellResult({
+        ok: false,
+        command,
+        message: errorMessage(error),
+      });
+    } finally {
+      if (mountedRef.current && sendSeqRef.current === seq) {
+        setShellRunning(false);
       }
     }
   };
@@ -662,13 +1403,343 @@ export function SideChatPane({
     const value = text.trim();
     const sentAttachments = attachmentsRef.current;
     const activeThreadId = threadIdRef.current;
+    if (
+      sentAttachments.length === 0 &&
+      !composerDisabled &&
+      !actionInFlightRef.current &&
+      !forkInFlightRef.current &&
+      !store.isRollbackInFlight(activeThreadId) &&
+      !sending &&
+      !inFlight.current
+    ) {
+      const matched = findExactSlashCommand(value, SIDE_SLASH_COMMANDS);
+      if (matched) {
+        handleSlashCommand(matched);
+        return;
+      }
+    }
+    if (value.startsWith("!")) {
+      if (
+        composerDisabled ||
+        actionInFlightRef.current ||
+        forkInFlightRef.current ||
+        store.isRollbackInFlight(activeThreadId) ||
+        sending ||
+        inFlight.current ||
+        shellRunning ||
+        !activeThreadId
+      ) {
+        return;
+      }
+      const currentSession = sideChatRegistry.getSession(sessionIdRef.current);
+      const turnBusy =
+        effectiveRunning ||
+        currentSession?.turnStatus === "inProgress" ||
+        awaitingTurnStart ||
+        store.isThreadRunning(activeThreadId) ||
+        store.isTurnDispatchPending(activeThreadId);
+      const shellCandidate = value.slice(1).trim();
+      if (sentAttachments.length > 0 || shellCandidate.length === 0 || turnBusy) {
+        setPendingShellCommand(null);
+        setShellResult({
+          ok: false,
+          command: value,
+          message: shellRejectionMessage(value, sentAttachments, turnBusy),
+        });
+        return;
+      }
+      setPendingShellCommand(shellCandidate);
+      setShellResult(null);
+      return;
+    }
+    if (
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    await dispatchTurn({
+      rawText: text,
+      sentAttachments,
+      clearComposerDraft: true,
+    });
+  };
+
+  const abortDictationForAction = () => {
+    setAttachMenuOpen(false);
+    if (dictationRef.current?.isListening()) {
+      dictationRef.current.abort();
+      dictationRef.current = null;
+      setDictating(false);
+      setDictationInterim("");
+    }
+  };
+
+  const handleRollbackTurn = async ({
+    turnsFromEnd,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+  }) => {
+    const originSessionId = sessionIdRef.current;
+    const activeThreadId = threadIdRef.current;
+    if (
+      !connected ||
+      loading ||
+      !activeThreadId ||
+      effectiveRunning ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    abortDictationForAction();
+    const seq = ++actionSeqRef.current;
+    actionInFlightRef.current = true;
+    setActionInFlight(true);
+    try {
+      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        actionSeqRef.current === seq &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (actionSeqRef.current === seq) {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) {
+          setActionInFlight(false);
+        }
+      }
+    }
+  };
+
+  const handleEditTurn = async ({
+    turnsFromEnd,
+    promptText,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+  }) => {
+    const originSessionId = sessionIdRef.current;
+    const activeThreadId = threadIdRef.current;
+    if (
+      !connected ||
+      loading ||
+      !activeThreadId ||
+      effectiveRunning ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    abortDictationForAction();
+    const seq = ++actionSeqRef.current;
+    actionInFlightRef.current = true;
+    setActionInFlight(true);
+    try {
+      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+      if (
+        !mountedRef.current ||
+        actionSeqRef.current !== seq ||
+        sessionIdRef.current !== originSessionId ||
+        threadIdRef.current !== activeThreadId
+      ) {
+        return;
+      }
+      actionInFlightRef.current = false;
+      setActionInFlight(false);
+      populateDraftAndFocus(promptText);
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        actionSeqRef.current === seq &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (actionSeqRef.current === seq) {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) {
+          setActionInFlight(false);
+        }
+      }
+    }
+  };
+
+  const handleRetryTurn = async ({
+    turnsFromEnd,
+    promptText,
+  }: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+  }) => {
+    const trimmedPrompt = promptText.trim();
+    const originSessionId = sessionIdRef.current;
+    const activeThreadId = threadIdRef.current;
+    if (
+      !trimmedPrompt ||
+      !connected ||
+      loading ||
+      !activeThreadId ||
+      effectiveRunning ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    abortDictationForAction();
+    const seq = ++actionSeqRef.current;
+    actionInFlightRef.current = true;
+    setActionInFlight(true);
+    let rollbackSucceeded = false;
+    try {
+      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+      rollbackSucceeded = true;
+      if (
+        !mountedRef.current ||
+        actionSeqRef.current !== seq ||
+        sessionIdRef.current !== originSessionId ||
+        threadIdRef.current !== activeThreadId
+      ) {
+        return;
+      }
+      const dispatched = await dispatchTurn({
+        rawText: promptText,
+        sentAttachments: [],
+        clearComposerDraft: false,
+        rethrowOnError: true,
+      });
+      if (
+        !dispatched &&
+        mountedRef.current &&
+        actionSeqRef.current === seq &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        actionInFlightRef.current = false;
+        setActionInFlight(false);
+        populateDraftAndFocus(promptText);
+        sideChatRegistry.pushError(
+          originSessionId,
+          "Could not restart the turn; your prompt was restored to the input.",
+        );
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        actionSeqRef.current === seq &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        if (rollbackSucceeded) {
+          actionInFlightRef.current = false;
+          setActionInFlight(false);
+          populateDraftAndFocus(promptText);
+        }
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (actionSeqRef.current === seq) {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) {
+          setActionInFlight(false);
+        }
+      }
+    }
+  };
+
+  const handleTranscriptFork = async () => {
+    const activeThreadId = threadIdRef.current;
+    if (
+      !connected ||
+      loading ||
+      !activeThreadId ||
+      effectiveRunning ||
+      sending ||
+      inFlight.current ||
+      awaitingTurnStart ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    if (onForkToThread) {
+      const seq = ++actionSeqRef.current;
+      actionInFlightRef.current = true;
+      setActionInFlight(true);
+      try {
+        await onForkToThread(activeThreadId);
+      } finally {
+        if (actionSeqRef.current === seq) {
+          actionInFlightRef.current = false;
+          if (mountedRef.current) {
+            setActionInFlight(false);
+          }
+        }
+      }
+      return;
+    }
+    await handleForkSideChat();
+  };
+
+  const steer = async () => {
+    const value = text.trim();
+    const sentAttachments = attachmentsRef.current;
+    const activeThreadId = threadIdRef.current;
+    const currentTurnId = activeTurnId;
     const originSessionId = sessionIdRef.current;
     if (
       (!value && sentAttachments.length === 0) ||
       composerDisabled ||
-      inFlight.current ||
-      !activeThreadId
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId) ||
+      !running ||
+      !activeThreadId ||
+      !currentTurnId ||
+      sending ||
+      inFlight.current
     ) {
+      return;
+    }
+    if (value.startsWith("!")) {
+      setPendingShellCommand(null);
+      setShellResult({
+        ok: false,
+        command: value,
+        message: shellRejectionMessage(value, sentAttachments, true),
+      });
       return;
     }
 
@@ -684,14 +1755,22 @@ export function SideChatPane({
     inFlight.current = true;
     setSending(true);
     try {
-      await startTurn({ threadId: activeThreadId, input });
+      await steerTurn({
+        threadId: activeThreadId,
+        expectedTurnId: currentTurnId,
+        input,
+      });
       if (
         mountedRef.current &&
         seq === sendSeqRef.current &&
         sessionIdRef.current === originSessionId &&
         threadIdRef.current === activeThreadId
       ) {
-        setText((current) => (current.trim() === value ? "" : current));
+        if (textRef.current.trim() === value) {
+          setText("");
+          setCaret(0);
+          setDismissedMentionKey(null);
+        }
         if (sentAttachments.length > 0) {
           const sentIds = new Set(sentAttachments.map((item) => item.id));
           const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
@@ -703,7 +1782,8 @@ export function SideChatPane({
       if (
         mountedRef.current &&
         seq === sendSeqRef.current &&
-        sessionIdRef.current === originSessionId
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
       ) {
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
       }
@@ -717,25 +1797,605 @@ export function SideChatPane({
     }
   };
 
+  const queueFollowUp = () => {
+    const value = text.trim();
+    const sentAttachments = attachmentsRef.current;
+    const activeThreadId = threadIdRef.current;
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      (!value && sentAttachments.length === 0) ||
+      composerDisabled ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId) ||
+      sending ||
+      !activeThreadId ||
+      !currentSession ||
+      currentSession.threadId !== activeThreadId
+    ) {
+      return;
+    }
+    if (value.startsWith("!")) {
+      setPendingShellCommand(null);
+      setShellResult({
+        ok: false,
+        command: value,
+        message: shellRejectionMessage(value, sentAttachments, true),
+      });
+      return;
+    }
+
+    if (currentSession.queuedMessages.length >= MAX_QUEUED_MESSAGES) {
+      sideChatRegistry.pushError(
+        originSessionId,
+        `You can queue up to ${MAX_QUEUED_MESSAGES} follow-up messages per thread.`,
+      );
+      return;
+    }
+
+    if (dictating) {
+      dictationRef.current?.stop();
+    }
+    setAttachMenuOpen(false);
+
+    const item = createQueuedTurnMessage(text, sentAttachments);
+    if (!sideChatRegistry.enqueueQueuedMessage(originSessionId, activeThreadId, item)) {
+      sideChatRegistry.pushError(
+        originSessionId,
+        `You can queue up to ${MAX_QUEUED_MESSAGES} follow-up messages per thread.`,
+      );
+      return;
+    }
+
+    setText("");
+    setCaret(0);
+    setDismissedMentionKey(null);
+    attachmentsRef.current = [];
+    setAttachments([]);
+  };
+
+  const steerQueued = async (id: string) => {
+    const activeThreadId = threadIdRef.current;
+    const currentTurnId = activeTurnId;
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      !activeThreadId ||
+      !currentTurnId ||
+      composerDisabled ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId) ||
+      sending ||
+      inFlight.current ||
+      !currentSession ||
+      currentSession.threadId !== activeThreadId
+    ) {
+      return;
+    }
+
+    const item = currentSession.queuedMessages.find((entry) => entry.id === id);
+    if (!item) return;
+
+    sideChatRegistry.removeQueuedMessage(originSessionId, activeThreadId, id);
+
+    const input = buildTurnInputs(item.text, item.attachments);
+    if (input.length === 0) return;
+
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    try {
+      await steerTurn({
+        threadId: activeThreadId,
+        expectedTurnId: currentTurnId,
+        input,
+      });
+    } catch (err) {
+      sideChatRegistry.prependQueuedMessage(originSessionId, activeThreadId, item);
+      if (
+        mountedRef.current &&
+        seq === sendSeqRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const sendQueuedNow = async (id: string) => {
+    const activeThreadId = threadIdRef.current;
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      !activeThreadId ||
+      composerDisabled ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      running ||
+      awaitingTurnStart ||
+      sending ||
+      inFlight.current ||
+      !currentSession ||
+      currentSession.threadId !== activeThreadId ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+
+    const item = currentSession.queuedMessages.find((entry) => entry.id === id);
+    if (!item) return;
+
+    sideChatRegistry.removeQueuedMessage(originSessionId, activeThreadId, id);
+
+    const input = buildTurnInputs(item.text, item.attachments);
+    if (input.length === 0) return;
+
+    clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, activeThreadId);
+    if (pendingDrainThreadRef.current === activeThreadId) {
+      pendingDrainThreadRef.current = null;
+    }
+
+    const sendingMode: ModeKind = currentSession.collaborationMode;
+    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          sessionEffectiveModelId,
+          currentSession.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = currentSession.lastCompletedTurn?.seq ?? 0;
+    const storeCompletionSeqAtStart = store.getThreadCompletionSeq(activeThreadId);
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    store.setTurnDispatchPending(activeThreadId, true);
+    try {
+      await startTurn({
+        threadId: activeThreadId,
+        input,
+        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      });
+      if (needExplicitMode) {
+        sideChatRegistry.setStickyPlanMode(
+          originSessionId,
+          activeThreadId,
+          sendingMode === "plan",
+        );
+      }
+      const latestSession = sideChatRegistry.getSession(originSessionId);
+      const sessionAlreadyCompleted =
+        latestSession?.lastCompletedTurn !== null &&
+        latestSession?.lastCompletedTurn !== undefined &&
+        latestSession.lastCompletedTurn.seq > completionSeqAtStart &&
+        latestSession.threadId === activeThreadId;
+      const storeAlreadyCompleted =
+        store.getThreadCompletionSeq(activeThreadId) > storeCompletionSeqAtStart;
+      const alreadyCompleted = sessionAlreadyCompleted || storeAlreadyCompleted;
+      const activeNow =
+        store.isThreadRunning(activeThreadId) ||
+        (latestSession?.threadId === activeThreadId && latestSession.turnStatus === "inProgress");
+      if (alreadyCompleted || activeNow) {
+        store.setTurnDispatchPending(activeThreadId, false);
+      }
+      if (
+        !mountedRef.current ||
+        seq !== sendSeqRef.current ||
+        sessionIdRef.current !== originSessionId ||
+        threadIdRef.current !== activeThreadId
+      ) {
+        if (!alreadyCompleted && !activeNow) {
+          window.setTimeout(() => {
+            if (
+              !store.isThreadRunning(activeThreadId) &&
+              store.getThreadCompletionSeq(activeThreadId) === storeCompletionSeqAtStart
+            ) {
+              store.setTurnDispatchPending(activeThreadId, false);
+            }
+          }, AWAITING_TURN_START_TIMEOUT_MS);
+        }
+        return;
+      }
+      if (!activeNow && !alreadyCompleted) {
+        awaitingTurnStartThreadRef.current = activeThreadId;
+        setAwaitingTurnStart(true);
+      }
+    } catch (err) {
+      store.setTurnDispatchPending(activeThreadId, false);
+      sideChatRegistry.prependQueuedMessage(originSessionId, activeThreadId, item);
+      if (
+        mountedRef.current &&
+        seq === sendSeqRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
+        sideChatRegistry.pushError(originSessionId, errorMessage(err));
+      }
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const editQueued = (id: string) => {
+    const activeThreadId = threadIdRef.current;
+    const originSessionId = sessionIdRef.current;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (
+      !activeThreadId ||
+      composerDisabled ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId) ||
+      sending ||
+      !currentSession ||
+      currentSession.threadId !== activeThreadId
+    ) {
+      return;
+    }
+
+    const item = currentSession.queuedMessages.find((entry) => entry.id === id);
+    if (!item) return;
+
+    sideChatRegistry.removeQueuedMessage(originSessionId, activeThreadId, id);
+
+    const clonedAttachments = item.attachments.map((att) => ({
+      ...att,
+      source: { ...att.source },
+    }));
+    attachmentsRef.current = clonedAttachments;
+    setAttachments(clonedAttachments);
+
+    setText(item.text);
+    setCaret(item.text.length);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(item.text.length, item.text.length);
+      }
+    });
+  };
+
+  const removeQueued = (id: string) => {
+    const activeThreadId = threadIdRef.current;
+    const originSessionId = sessionIdRef.current;
+    if (!activeThreadId) return;
+    sideChatRegistry.removeQueuedMessage(originSessionId, activeThreadId, id);
+  };
+
   const stop = async () => {
     const activeThreadId = threadIdRef.current;
     const currentTurnId = activeTurnId;
     const originSessionId = sessionIdRef.current;
     if (!activeThreadId || !currentTurnId) return;
+    const seq = sendSeqRef.current;
+    const key = stopKey(activeThreadId, currentTurnId);
+    stoppedByUserTurnsRef.current.add(key);
+    if (pendingDrainThreadRef.current === activeThreadId) {
+      pendingDrainThreadRef.current = null;
+    }
     try {
       await interruptTurn({ threadId: activeThreadId, turnId: currentTurnId });
     } catch (err) {
-      if (mountedRef.current && sessionIdRef.current === originSessionId) {
+      stoppedByUserTurnsRef.current.delete(key);
+      if (
+        mountedRef.current &&
+        seq === sendSeqRef.current &&
+        sessionIdRef.current === originSessionId &&
+        threadIdRef.current === activeThreadId
+      ) {
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
       }
     }
   };
 
+  // Clear awaitingTurnStart once turn/started arrives, connection drops, or thread switches.
+  useEffect(() => {
+    if (!awaitingTurnStart) return;
+    if (
+      composerDisabled ||
+      awaitingTurnStartThreadRef.current !== threadId ||
+      running
+    ) {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+    }
+  }, [awaitingTurnStart, composerDisabled, threadId, running]);
+
+  // Safety timeout fallback in case turn/started and turn/completed are coalesced or dropped.
+  useEffect(() => {
+    if (!awaitingTurnStart) return;
+    const pendingThreadId = awaitingTurnStartThreadRef.current;
+    const seqAtStart = pendingThreadId ? store.getThreadCompletionSeq(pendingThreadId) : 0;
+    const timer = window.setTimeout(() => {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+      if (
+        pendingThreadId &&
+        !store.isThreadRunning(pendingThreadId) &&
+        store.getThreadCompletionSeq(pendingThreadId) === seqAtStart
+      ) {
+        store.setTurnDispatchPending(pendingThreadId, false);
+      }
+    }, AWAITING_TURN_START_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [awaitingTurnStart]);
+
+  // Watch monotonic turn completion records so <16ms rAF-coalesced turns are never
+  // missed and pending drains survive temporary blockers (e.g. an in-flight steer or approval).
+  useEffect(() => {
+    const completed = lastCompletedTurn;
+    if (!completed || completed.seq === lastProcessedCompletedSeqRef.current) {
+      return;
+    }
+    lastProcessedCompletedSeqRef.current = completed.seq;
+
+    const completedThreadId = threadId;
+    if (
+      awaitingTurnStartThreadRef.current !== null &&
+      (completedThreadId === null || awaitingTurnStartThreadRef.current === completedThreadId)
+    ) {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+    }
+
+    const stoppedKey =
+      completedThreadId && completed.turnId
+        ? stopKey(completedThreadId, completed.turnId)
+        : null;
+    const stopped = stoppedKey ? stoppedByUserTurnsRef.current.has(stoppedKey) : false;
+    if (stoppedKey) {
+      stoppedByUserTurnsRef.current.delete(stoppedKey);
+    }
+    if (completedThreadId && (completed.status === "interrupted" || !stopped)) {
+      clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
+    }
+
+    const failedOrStopped =
+      stopped ||
+      completed.status === "failed" ||
+      completed.status === "interrupted" ||
+      store.quotaExhausted;
+
+    if (failedOrStopped) {
+      if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
+        pendingDrainThreadRef.current = null;
+      }
+      return;
+    }
+
+    if (completedThreadId && queuedMessages.length > 0) {
+      pendingDrainThreadRef.current = completedThreadId;
+    }
+  }, [lastCompletedTurn, threadId, store.quotaExhausted, queuedMessages.length]);
+
+  // Auto-dispatch the next queued message once any temporary blockers clear.
+  useEffect(() => {
+    if (!threadId) return;
+    if (queuedMessages.length === 0) {
+      if (pendingDrainThreadRef.current === threadId) {
+        pendingDrainThreadRef.current = null;
+      }
+      return;
+    }
+    if (
+      pendingDrainThreadRef.current !== threadId ||
+      composerDisabled ||
+      sending ||
+      inFlight.current ||
+      actionInFlight ||
+      actionInFlightRef.current ||
+      forkInFlight ||
+      forkInFlightRef.current ||
+      running ||
+      awaitingTurnStart ||
+      dispatchPending ||
+      rollbackInFlight ||
+      store.isThreadRunning(threadId) ||
+      store.isTurnDispatchPending(threadId) ||
+      store.isRollbackInFlight(threadId) ||
+      store.quotaExhausted ||
+      blockedByApproval
+    ) {
+      return;
+    }
+
+    const originSessionId = sessionIdRef.current;
+    const activeThreadId = threadId;
+    const currentSession = sideChatRegistry.getSession(originSessionId);
+    if (!currentSession || currentSession.threadId !== activeThreadId) {
+      pendingDrainThreadRef.current = null;
+      return;
+    }
+
+    pendingDrainThreadRef.current = null;
+    const item = sideChatRegistry.shiftQueuedMessage(originSessionId, activeThreadId);
+    if (!item) return;
+
+    const input = buildTurnInputs(item.text, item.attachments);
+    if (input.length === 0) return;
+
+    const sendingMode: ModeKind = currentSession.collaborationMode;
+    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          sessionEffectiveModelId,
+          currentSession.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = currentSession.lastCompletedTurn?.seq ?? 0;
+    const storeCompletionSeqAtStart = store.getThreadCompletionSeq(activeThreadId);
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    store.setTurnDispatchPending(activeThreadId, true);
+    void startTurn({
+      threadId: activeThreadId,
+      input,
+      ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+    })
+      .then(() => {
+        if (needExplicitMode) {
+          sideChatRegistry.setStickyPlanMode(
+            originSessionId,
+            activeThreadId,
+            sendingMode === "plan",
+          );
+        }
+        const latestSession = sideChatRegistry.getSession(originSessionId);
+        const sessionAlreadyCompleted =
+          latestSession?.lastCompletedTurn !== null &&
+          latestSession?.lastCompletedTurn !== undefined &&
+          latestSession.lastCompletedTurn.seq > completionSeqAtStart &&
+          latestSession.threadId === activeThreadId;
+        const storeAlreadyCompleted =
+          store.getThreadCompletionSeq(activeThreadId) > storeCompletionSeqAtStart;
+        const alreadyCompleted = sessionAlreadyCompleted || storeAlreadyCompleted;
+        const activeNow =
+          store.isThreadRunning(activeThreadId) ||
+          (latestSession?.threadId === activeThreadId && latestSession.turnStatus === "inProgress");
+        if (alreadyCompleted || activeNow) {
+          store.setTurnDispatchPending(activeThreadId, false);
+        }
+        if (
+          !mountedRef.current ||
+          seq !== sendSeqRef.current ||
+          sessionIdRef.current !== originSessionId ||
+          threadIdRef.current !== activeThreadId
+        ) {
+          if (!alreadyCompleted && !activeNow) {
+            window.setTimeout(() => {
+              if (
+                !store.isThreadRunning(activeThreadId) &&
+                store.getThreadCompletionSeq(activeThreadId) === storeCompletionSeqAtStart
+              ) {
+                store.setTurnDispatchPending(activeThreadId, false);
+              }
+            }, AWAITING_TURN_START_TIMEOUT_MS);
+          }
+          return;
+        }
+        if (!activeNow && !alreadyCompleted) {
+          awaitingTurnStartThreadRef.current = activeThreadId;
+          setAwaitingTurnStart(true);
+        }
+      })
+      .catch((err: unknown) => {
+        store.setTurnDispatchPending(activeThreadId, false);
+        sideChatRegistry.prependQueuedMessage(originSessionId, activeThreadId, item);
+        if (
+          mountedRef.current &&
+          seq === sendSeqRef.current &&
+          sessionIdRef.current === originSessionId &&
+          threadIdRef.current === activeThreadId
+        ) {
+          sideChatRegistry.pushError(originSessionId, errorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (seq === sendSeqRef.current) {
+          inFlight.current = false;
+          if (mountedRef.current) {
+            setSending(false);
+          }
+        }
+      });
+  }, [
+    sessionId,
+    composerDisabled,
+    threadId,
+    running,
+    awaitingTurnStart,
+    dispatchPending,
+    rollbackInFlight,
+    actionInFlight,
+    forkInFlight,
+    sending,
+    store.quotaExhausted,
+    blockedByApproval,
+    queuedMessages.length,
+    collaborationMode,
+    hasStickyPlanMode,
+    store.collaborationModes,
+    effectiveModelId,
+    effort,
+    fallbackModelId,
+    lastCompletedTurn,
+  ]);
+
   const handleSlashCommand = (command: SlashCommand) => {
+    const activeThreadId = threadIdRef.current;
+    if (
+      composerDisabled ||
+      sending ||
+      inFlight.current ||
+      actionInFlightRef.current ||
+      forkInFlightRef.current ||
+      store.isRollbackInFlight(activeThreadId)
+    ) {
+      return;
+    }
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    if (command.name === "skills") {
+      setText("$");
+      setCaret(1);
+      setDismissedMentionKey(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(1, 1);
+        }
+      });
+      return;
+    }
     setText("");
+    setCaret(0);
+    setDismissedMentionKey(null);
     switch (command.name) {
       case "new":
         void handleNewSideChat();
+        break;
+      case "fork":
+        void handleForkSideChat();
+        break;
+      case "plan":
+        togglePlanMode();
+        break;
+      case "diff":
+        openDiffViewer();
         break;
       case "compact":
         void compact();
@@ -744,10 +2404,46 @@ export function SideChatPane({
         onOpenSettings("model");
         break;
       case "approvals":
+      case "security":
         onOpenSettings("permissions");
         break;
       case "status":
         onOpenSettings("general");
+        break;
+      case "share":
+        if (onOpenShare) {
+          onOpenShare(activeThreadId ?? null);
+        } else {
+          window.dispatchEvent(
+            new CustomEvent("codex:command", { detail: { name: "share" } }),
+          );
+        }
+        break;
+      case "remote":
+        if (onOpenRemoteControl) {
+          onOpenRemoteControl();
+        } else {
+          window.dispatchEvent(
+            new CustomEvent("codex:command", { detail: { name: "remote" } }),
+          );
+        }
+        break;
+      case "mcp":
+        if (onOpenMcpInspector) {
+          onOpenMcpInspector();
+        } else {
+          window.dispatchEvent(
+            new CustomEvent("codex:command", { detail: { name: "mcp" } }),
+          );
+        }
+        break;
+      case "settings":
+      case "config":
+      case "experimental":
+      case "theme":
+        window.dispatchEvent(
+          new CustomEvent("codex:command", { detail: { name: command.name } }),
+        );
         break;
       default:
         break;
@@ -765,10 +2461,22 @@ export function SideChatPane({
             className="side-chat__select"
             aria-label="Side chat conversation"
             value={threadId ?? ""}
-            disabled={!connected || loading}
+            disabled={!connected || loading || headerBusy}
             onChange={(event) => {
               const nextId = event.target.value;
-              if (!nextId || nextId === threadId) return;
+              const currentThreadId = threadIdRef.current;
+              if (
+                !nextId ||
+                nextId === currentThreadId ||
+                headerBusy ||
+                actionInFlightRef.current ||
+                forkInFlightRef.current ||
+                inFlight.current ||
+                store.isTurnDispatchPending(currentThreadId) ||
+                store.isRollbackInFlight(currentThreadId)
+              ) {
+                return;
+              }
               void Promise.resolve(
                 sideChatRegistry.attachExistingThread(sessionId, nextId),
               ).catch((err: unknown) => {
@@ -809,7 +2517,7 @@ export function SideChatPane({
             className="side-chat__btn"
             aria-label="New side chat"
             title="Start a new side chat"
-            disabled={!connected || Boolean(session?.loading) || running}
+            disabled={!connected || Boolean(session?.loading) || headerBusy}
             onClick={() => void handleNewSideChat()}
           >
             <Icon name="new-chat" size={14} />
@@ -820,9 +2528,22 @@ export function SideChatPane({
             className="side-chat__btn"
             aria-label="Open in main chat"
             title="Open in main chat"
-            disabled={!connected || !session?.threadId || Boolean(session?.loading)}
+            disabled={!connected || !session?.threadId || Boolean(session?.loading) || headerBusy}
             onClick={() => {
-              if (threadId) onPromoteToMain(threadId);
+              const activeThreadId = threadIdRef.current;
+              if (
+                !activeThreadId ||
+                headerBusy ||
+                actionInFlightRef.current ||
+                forkInFlightRef.current ||
+                inFlight.current ||
+                store.isThreadRunning(activeThreadId) ||
+                store.isTurnDispatchPending(activeThreadId) ||
+                store.isRollbackInFlight(activeThreadId)
+              ) {
+                return;
+              }
+              onPromoteToMain(activeThreadId);
             }}
           >
             <Icon name="external" size={14} />
@@ -848,6 +2569,7 @@ export function SideChatPane({
 
       <div className="side-chat__transcript">
         <TranscriptView
+          active={active}
           threadId={threadId}
           items={items}
           turnStatus={turnStatus}
@@ -859,6 +2581,12 @@ export function SideChatPane({
           workspaceName={workspaceLabel || null}
           emptyHeading="Ask anything in side chat"
           compact
+          actionBusy={effectiveActionBusy}
+          onReusePrompt={populateDraftAndFocus}
+          onRollbackTurn={(info) => handleRollbackTurn(info)}
+          onEditTurn={(info) => handleEditTurn(info)}
+          onRetryTurn={(info) => handleRetryTurn(info)}
+          onForkThread={handleTranscriptFork}
         />
         {loading && items.length === 0 ? (
           <div className="side-chat__status" role="status" aria-live="polite">
@@ -869,7 +2597,7 @@ export function SideChatPane({
       </div>
 
       <div className="side-chat__composer-slot">
-        <div className="composer-stack">
+        <div className="composer-stack" ref={stackRef}>
           <input
             ref={fileInputRef}
             type="file"
@@ -883,22 +2611,110 @@ export function SideChatPane({
               void handleBrowserFiles(picked);
             }}
           />
+          <InlineMentionPalette
+            trigger={mentionTrigger}
+            workspaceRoot={workspaceRoot}
+            listId={mentionListId}
+            onPickFile={handlePickMentionFile}
+            onPickSkill={handlePickMentionSkill}
+            onManageSkills={() => onOpenSettings("plugins")}
+            onClose={() => {
+              if (mentionKey) setDismissedMentionKey(mentionKey);
+              requestAnimationFrame(() => {
+                textareaRef.current?.focus();
+              });
+            }}
+          />
           <SlashCommandPalette
-            open={paletteOpen}
+            open={slashOpen}
             query={text}
             commands={SIDE_SLASH_COMMANDS}
             listId={slashListId}
             onPick={handleSlashCommand}
-            onClose={() => setText("")}
+            onClose={() => {
+              setText("");
+              setCaret(0);
+              if (pendingShellCommand !== null && !shellRunning) {
+                setPendingShellCommand(null);
+              }
+            }}
           />
+          {pendingShellCommand !== null && (
+            <div
+              className="composer-shell-confirm"
+              role="region"
+              aria-label="Direct shell command confirmation"
+            >
+              <div className="composer-shell-confirm__head">
+                <Icon name="terminal" size={14} />
+                <span>Confirm direct shell command</span>
+              </div>
+              <p className="composer-shell-confirm__note">
+                Invokes <code>thread/shellCommand</code> directly in the active workspace without starting an agent turn.
+              </p>
+              <code className="composer-shell-confirm__cmd">{pendingShellCommand}</code>
+              <div className="composer-shell-confirm__actions">
+                <button
+                  type="button"
+                  className="composer-shell-confirm__btn composer-shell-confirm__btn--secondary"
+                  disabled={shellRunning}
+                  onClick={() => setPendingShellCommand(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="composer-shell-confirm__btn composer-shell-confirm__btn--primary"
+                  disabled={shellRunning}
+                  onClick={() => void confirmShellCommand()}
+                >
+                  {shellRunning ? "Running…" : "Confirm run shell"}
+                </button>
+              </div>
+            </div>
+          )}
+          {shellResult !== null && (
+            <div
+              className={`composer-shell-result ${
+                shellResult.ok
+                  ? "composer-shell-result--ok"
+                  : "composer-shell-result--error"
+              }`}
+              role={shellResult.ok ? "status" : "alert"}
+              aria-live="polite"
+            >
+              <span className="composer-shell-result__text">
+                {shellResult.message}
+              </span>
+              <button
+                type="button"
+                className="composer-shell-result__dismiss"
+                aria-label="Dismiss shell result"
+                onClick={() => setShellResult(null)}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
+          )}
           <ComposerInput
+            textareaRef={textareaRef}
+            onSelectionChange={setCaret}
             value={text}
-            onChange={setText}
+            onChange={handleTextChange}
             onSubmit={() => void send()}
             onStop={activeTurnId ? () => void stop() : undefined}
+            canSteer={Boolean(activeTurnId)}
+            onSteer={() => void steer()}
+            onQueue={queueFollowUp}
+            queuedMessages={queuedMessages}
+            onSteerQueued={(id) => void steerQueued(id)}
+            onSendQueuedNow={(id) => void sendQueuedNow(id)}
+            onEditQueued={editQueued}
+            onRemoveQueued={removeQueued}
             disabled={composerDisabled}
-            busy={sending}
-            running={running}
+            busy={sending || actionInFlight || forkInFlight || rollbackInFlight}
+            readOnly={composerReadOnly}
+            running={effectiveRunning}
             attachments={attachments}
             onRemoveAttachment={removeAttachment}
             onAttachFiles={(files) => void handleBrowserFiles(files)}
@@ -922,8 +2738,12 @@ export function SideChatPane({
             onToggleDictation={handleToggleDictation}
             popup={{
               role: "combobox",
-              expanded: paletteOpen,
-              controls: paletteOpen ? slashListId : undefined,
+              expanded: slashOpen || Boolean(mentionTrigger),
+              controls: slashOpen
+                ? slashListId
+                : mentionTrigger
+                  ? mentionListId
+                  : undefined,
             }}
             placeholder={composerDisabled ? "Waiting for side chat…" : "Ask in side chat"}
             inputLabel="Side chat message input"
@@ -933,12 +2753,36 @@ export function SideChatPane({
             dictateLabel="Dictate in side chat"
             stopDictateLabel="Stop side chat dictation"
             attachedListLabel="Side chat attached files"
+            modePillSlot={
+              collaborationMode === "plan" ? (
+                <span className="composer-mode-pill" role="status">
+                  <span>Plan mode</span>
+                  <button
+                    type="button"
+                    className="composer-mode-pill__exit"
+                    aria-label="Exit plan mode"
+                    title="Exit plan mode"
+                    disabled={composerReadOnly}
+                    onClick={() => sideChatRegistry.setCollaborationMode(sessionId, "default")}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </span>
+              ) : undefined
+            }
             permissionSlot={
               <PermissionPicker
                 profiles={profileOptions}
                 selectedId={permissionProfile}
                 onSelect={(id) => void selectPermission(id)}
-                disabled={!connected || !threadId || loading}
+                disabled={
+                  !connected ||
+                  !threadId ||
+                  loading ||
+                  actionInFlight ||
+                  forkInFlight ||
+                  rollbackInFlight
+                }
               />
             }
             modelSlot={
@@ -953,6 +2797,9 @@ export function SideChatPane({
                   !connected ||
                   !threadId ||
                   loading ||
+                  actionInFlight ||
+                  forkInFlight ||
+                  rollbackInFlight ||
                   (Boolean(provider) && store.routerModels.length < 2)
                 }
               />
@@ -966,10 +2813,19 @@ export function SideChatPane({
                 modelName={model ?? provider?.model ?? null}
                 compacting={compacting}
                 canCompact={Boolean(
-                  threadId && usage && !composerDisabled && !sending && !running && !compacting,
+                  threadId &&
+                    usage &&
+                    !composerDisabled &&
+                    !sending &&
+                    !actionInFlight &&
+                    !forkInFlight &&
+                    !dispatchPending &&
+                    !rollbackInFlight &&
+                    !effectiveRunning &&
+                    !compacting,
                 )}
                 compactDisabledReason={
-                  running
+                  effectiveRunning
                     ? "Finish the current turn before compacting."
                     : !usage
                       ? "Context usage appears after the first turn."

@@ -22,6 +22,7 @@ export type RailMoreActions = {
   onNewProject(): void;
   onBrowseWorkspace(): void;
   onOpenSideChat?(): void;
+  onOpenGitDiff?(): void;
   onOpenTerminal(): void;
   onOpenBrowser(): void;
   onToggleRightPanel(): void;
@@ -80,6 +81,7 @@ export function RailMoreMenu({
   triggerRef.current = trigger;
 
   const hasSideChat = typeof actions.onOpenSideChat === "function";
+  const hasGitDiff = typeof actions.onOpenGitDiff === "function";
   const hasRestart = typeof actions.onRestart === "function";
 
   useLayoutEffect(() => {
@@ -96,7 +98,7 @@ export function RailMoreMenu({
       Math.max(MARGIN, window.innerWidth - width - MARGIN),
     );
     setPosition((prev) => (prev.top === top && prev.left === left ? prev : { top, left }));
-  }, [anchor.top, anchor.right, hasSideChat, hasRestart]);
+  }, [anchor.top, anchor.right, hasSideChat, hasGitDiff, hasRestart]);
 
   useEffect(() => {
     const items = itemsIn(panelRef.current);
@@ -181,6 +183,7 @@ export function RailMoreMenu({
   };
 
   const openSideChat = actions.onOpenSideChat;
+  const openGitDiff = actions.onOpenGitDiff;
   const entries: MenuEntry[] = [
     {
       kind: "item",
@@ -212,6 +215,17 @@ export function RailMoreMenu({
             label: "Open side chat",
             icon: "chat" as const,
             run: () => openSideChat(),
+          },
+        ]
+      : []),
+    ...(openGitDiff
+      ? [
+          {
+            kind: "item" as const,
+            id: "open-git-diff",
+            label: "Open Git diff",
+            icon: "git-branch" as const,
+            run: () => openGitDiff(),
           },
         ]
       : []),

@@ -1,9 +1,11 @@
 import { DEFAULT_PERMISSION_ID } from "../lib/api/permissions";
-import { readThread, resumeThread, startThread, updateThreadSettings } from "../lib/api/threads";
+import { readThread, resumeThread, rollbackThread, startThread, updateThreadSettings } from "../lib/api/threads";
 import { clampText } from "../lib/format/safeText";
+import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { Thread } from "../lib/protocol/v2/Thread";
 import type { ThreadTokenUsage } from "../lib/protocol/v2/ThreadTokenUsage";
 import type { JsonRpcMessage } from "../lib/rpc";
+import { MAX_QUEUED_MESSAGES, type QueuedTurnMessage } from "../lib/turnQueue";
 import { store, type UiItem } from "./appStore";
 
 export interface SideChatSession {
@@ -16,10 +18,15 @@ export interface SideChatSession {
   activeTurnId: string | null;
   turnStartedAt: number | null;
   turnDurations: Record<string, number>;
+  lastCompletedTurn: { seq: number; turnId: string | null; status: string } | null;
+  lastTurnDiff: { turnId: string; diff: string } | null;
+  queuedMessages: QueuedTurnMessage[];
+  hasStickyPlanMode: boolean;
   usage: ThreadTokenUsage | null;
   model: string | null;
   effort: string | null;
   permissionProfile: string | null;
+  collaborationMode: ModeKind;
   loading: boolean;
   errorText: string;
 }
@@ -287,17 +294,63 @@ function extractUserMessageTitle(raw: Record<string, unknown>): string {
 }
 
 export class SideChatRegistry {
+  lastTurnDiffByThread: Record<string, { turnId: string; diff: string }> = {};
+
   private sessions = new Map<string, SideChatSession>();
   private byId = new Map<string, Map<string, UiItem>>();
+  private indexById = new Map<string, Map<string, number>>();
   private truncatedItems = new Map<string, Set<string>>();
+  private stickyPlanThreadIds = new Set<string>();
+  private rollbackInFlightByThread = new Set<string>();
+  private rollbackTokenByThread = new Map<string, number>();
+  private rollbackSeq = 0;
   private opSeq = new Map<string, number>();
   private opCounter = 0;
   private registryGen = 0;
+  private completedTurnSeq = 0;
 
   private listeners = new Set<Listener>();
   private revision = 0;
   private notifiedRevision = -1;
   private notifyScheduled = false;
+
+  constructor() {
+    store.subscribeThreadRemoved((removedId) => {
+      this.handleThreadRemoved(removedId);
+    });
+  }
+
+  private clearLastTurnDiff(threadId: string | null | undefined): boolean {
+    if (!threadId || !Object.hasOwn(this.lastTurnDiffByThread, threadId)) return false;
+    const { [threadId]: _removed, ...rest } = this.lastTurnDiffByThread;
+    this.lastTurnDiffByThread = rest;
+    return true;
+  }
+
+  private handleThreadRemoved(removedId: string): void {
+    if (!removedId) return;
+    this.stickyPlanThreadIds.delete(removedId);
+    this.rollbackInFlightByThread.delete(removedId);
+    this.rollbackTokenByThread.delete(removedId);
+    let changed = this.clearLastTurnDiff(removedId);
+    for (const session of this.sessions.values()) {
+      if (session.threadId === removedId) {
+        if (session.queuedMessages.length > 0) {
+          session.queuedMessages = [];
+          changed = true;
+        }
+        if (session.hasStickyPlanMode) {
+          session.hasStickyPlanMode = false;
+          changed = true;
+        }
+        if (session.lastTurnDiff !== null) {
+          session.lastTurnDiff = null;
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.bump();
+  }
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -355,6 +408,15 @@ export class SideChatRegistry {
     return map;
   }
 
+  private getIndexByIdMap(sessionId: string): Map<string, number> {
+    let map = this.indexById.get(sessionId);
+    if (!map) {
+      map = new Map<string, number>();
+      this.indexById.set(sessionId, map);
+    }
+    return map;
+  }
+
   private getTruncatedSet(sessionId: string): Set<string> {
     let set = this.truncatedItems.get(sessionId);
     if (!set) {
@@ -368,7 +430,44 @@ export class SideChatRegistry {
     session.items = [];
     session.turnDurations = {};
     this.byId.get(sessionId)?.clear();
+    this.indexById.get(sessionId)?.clear();
     this.truncatedItems.get(sessionId)?.clear();
+  }
+
+  private commitUpdatedItem(
+    sessionId: string,
+    session: SideChatSession,
+    existing: UiItem,
+    updated: UiItem,
+  ): UiItem {
+    this.getByIdMap(sessionId).set(existing.id, updated);
+    const indexById = this.getIndexByIdMap(sessionId);
+    let idx = indexById.get(existing.id);
+    if (idx === undefined || session.items[idx] !== existing) {
+      idx = session.items.lastIndexOf(existing);
+      if (idx === -1) {
+        idx = session.items.findIndex((entry) => entry.id === existing.id);
+      }
+      if (idx !== -1) indexById.set(existing.id, idx);
+    }
+    if (idx !== -1) {
+      const nextItems = [...session.items];
+      nextItems[idx] = updated;
+      session.items = nextItems;
+    }
+    return updated;
+  }
+
+  private updateItemRef(
+    sessionId: string,
+    session: SideChatSession,
+    existing: UiItem,
+    patch: Partial<UiItem>,
+  ): UiItem {
+    return this.commitUpdatedItem(sessionId, session, existing, {
+      ...existing,
+      ...patch,
+    });
   }
 
   private upsertItem(
@@ -384,48 +483,79 @@ export class SideChatRegistry {
 
     const byId = this.getByIdMap(sessionId);
     const truncatedSet = this.getTruncatedSet(sessionId);
-    let item = byId.get(id);
+    const existing = byId.get(id);
+    const resolvedTurnId =
+      typeof turnId === "string" && turnId.length > 0 ? turnId : undefined;
 
-    if (!item) {
+    if (!existing) {
       const resolved = type ?? "unknown";
       let initialRaw = isRecord(raw) ? { ...raw } : syntheticItem(id, resolved);
       if (typeof initialRaw.type !== "string") {
         initialRaw = { ...initialRaw, type: resolved };
       }
-      item = makeItem(id, resolved, initialRaw, truncatedSet);
-      item.turnId = turnId ?? session.activeTurnId;
+      const seeded = makeItem(id, resolved, initialRaw, truncatedSet);
+      const item: UiItem = {
+        ...seeded,
+        turnId: resolvedTurnId ?? session.activeTurnId,
+        completed: completed ?? false,
+      };
       byId.set(id, item);
+      this.getIndexByIdMap(sessionId).set(id, session.items.length);
       session.items = [...session.items, item];
-    } else {
-      if (turnId && item.turnId !== turnId) item.turnId = turnId;
-      // A late `item/started` snapshot must never reopen a finished item.
-      if (completed === false && item.completed) return item;
-
-      if (type && item.type === "unknown") item.type = type;
-      if (isRecord(raw)) {
-        let nextRaw: Record<string, unknown> = { ...raw };
-        if (typeof nextRaw.type !== "string") {
-          nextRaw.type = item.type;
-        }
-        if (item.type === "fileChange") {
-          const incomingChanges = nextRaw.changes;
-          const prevRaw: unknown = item.raw;
-          const prevChanges = isRecord(prevRaw) ? prevRaw.changes : undefined;
-          if (
-            (!Array.isArray(incomingChanges) || incomingChanges.length === 0) &&
-            Array.isArray(prevChanges) &&
-            prevChanges.length > 0
-          ) {
-            nextRaw = { ...nextRaw, changes: prevChanges };
-          }
-        }
-        item.raw = nextRaw;
-        seedAccumulators(item, nextRaw, truncatedSet);
-      }
+      return item;
     }
 
-    if (completed !== undefined) item.completed = completed;
-    return item;
+    // A late `item/started` snapshot must never reopen a finished item.
+    if (completed === false && existing.completed) {
+      if (resolvedTurnId && existing.turnId !== resolvedTurnId) {
+        return this.commitUpdatedItem(sessionId, session, existing, {
+          ...existing,
+          turnId: resolvedTurnId,
+        });
+      }
+      return existing;
+    }
+
+    const nextItem: UiItem = { ...existing };
+    let changed = false;
+
+    if (resolvedTurnId && nextItem.turnId !== resolvedTurnId) {
+      nextItem.turnId = resolvedTurnId;
+      changed = true;
+    }
+    if (type && nextItem.type === "unknown") {
+      nextItem.type = type;
+      changed = true;
+    }
+    if (isRecord(raw)) {
+      let nextRaw: Record<string, unknown> = { ...raw };
+      if (typeof nextRaw.type !== "string") {
+        nextRaw.type = nextItem.type;
+      }
+      if (nextItem.type === "fileChange") {
+        const incomingChanges = nextRaw.changes;
+        const prevRaw: unknown = existing.raw;
+        const prevChanges = isRecord(prevRaw) ? prevRaw.changes : undefined;
+        if (
+          (!Array.isArray(incomingChanges) || incomingChanges.length === 0) &&
+          Array.isArray(prevChanges) &&
+          prevChanges.length > 0
+        ) {
+          nextRaw = { ...nextRaw, changes: prevChanges };
+        }
+      }
+      nextItem.raw = nextRaw;
+      seedAccumulators(nextItem, nextRaw, truncatedSet);
+      changed = true;
+    }
+    if (completed !== undefined && nextItem.completed !== completed) {
+      nextItem.completed = completed;
+      changed = true;
+    }
+
+    return changed
+      ? this.commitUpdatedItem(sessionId, session, existing, nextItem)
+      : existing;
   }
 
   private applyMeta(session: SideChatSession, meta?: SideChatThreadMeta): void {
@@ -476,15 +606,21 @@ export class SideChatRegistry {
       activeTurnId: null,
       turnStartedAt: null,
       turnDurations: {},
+      lastCompletedTurn: null,
+      lastTurnDiff: null,
+      queuedMessages: [],
+      hasStickyPlanMode: false,
       usage: null,
       model: null,
       effort: null,
       permissionProfile: null,
+      collaborationMode: "default",
       loading: false,
       errorText: "",
     };
     this.sessions.set(sessionId, session);
     this.byId.set(sessionId, new Map<string, UiItem>());
+    this.indexById.set(sessionId, new Map<string, number>());
     this.truncatedItems.set(sessionId, new Set<string>());
     this.bump();
     return session;
@@ -499,9 +635,11 @@ export class SideChatRegistry {
     const session = this.sessions.get(sessionId);
     if (session?.threadId) {
       store.unregisterBackgroundThread(session.threadId);
+      this.clearLastTurnDiff(session.threadId);
     }
     this.sessions.delete(sessionId);
     this.byId.delete(sessionId);
+    this.indexById.delete(sessionId);
     this.truncatedItems.delete(sessionId);
     this.opSeq.delete(sessionId);
     this.bumpImmediate();
@@ -513,12 +651,18 @@ export class SideChatRegistry {
     if (!session) return;
     if (session.threadId) {
       store.unregisterBackgroundThread(session.threadId);
+      this.clearLastTurnDiff(session.threadId);
     }
     session.threadId = null;
     session.loading = false;
     session.turnStatus = "idle";
     session.activeTurnId = null;
     session.turnStartedAt = null;
+    session.lastCompletedTurn = null;
+    session.lastTurnDiff = null;
+    session.queuedMessages = [];
+    session.hasStickyPlanMode = false;
+    session.collaborationMode = "default";
     this.bump();
   }
 
@@ -531,7 +675,12 @@ export class SideChatRegistry {
     }
     this.sessions.clear();
     this.byId.clear();
+    this.indexById.clear();
     this.truncatedItems.clear();
+    this.stickyPlanThreadIds.clear();
+    this.rollbackInFlightByThread.clear();
+    this.rollbackTokenByThread.clear();
+    this.lastTurnDiffByThread = {};
     this.opSeq.clear();
     this.bumpImmediate();
   }
@@ -550,6 +699,18 @@ export class SideChatRegistry {
       if (session.threadId === threadId) return sessionId;
     }
     return null;
+  }
+
+  getThreadDiff(threadId: string | null | undefined): string | null {
+    if (!threadId) return null;
+    const entry = this.lastTurnDiffByThread[threadId];
+    if (entry && typeof entry.diff === "string") {
+      return entry.diff;
+    }
+    const sessionId = this.findSessionByThreadId(threadId);
+    if (!sessionId) return null;
+    const sessionDiff = this.sessions.get(sessionId)?.lastTurnDiff?.diff;
+    return typeof sessionDiff === "string" ? sessionDiff : null;
   }
 
   updateCwdForRemovedPath(
@@ -586,6 +747,72 @@ export class SideChatRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.applyMeta(session, meta);
+    this.bump();
+  }
+
+  setCollaborationMode(sessionId: string, mode: ModeKind): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.collaborationMode === mode) return;
+    session.collaborationMode = mode;
+    this.bump();
+  }
+
+  enqueueQueuedMessage(
+    sessionId: string,
+    expectedThreadId: string,
+    msg: QueuedTurnMessage,
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || !expectedThreadId || session.threadId !== expectedThreadId) return false;
+    if (session.queuedMessages.length >= MAX_QUEUED_MESSAGES) return false;
+    session.queuedMessages = [...session.queuedMessages, msg];
+    this.bump();
+    return true;
+  }
+
+  removeQueuedMessage(sessionId: string, expectedThreadId: string, msgId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || !expectedThreadId || session.threadId !== expectedThreadId) return;
+    const next = session.queuedMessages.filter((entry) => entry.id !== msgId);
+    if (next.length === session.queuedMessages.length) return;
+    session.queuedMessages = next;
+    this.bump();
+  }
+
+  shiftQueuedMessage(sessionId: string, expectedThreadId: string): QueuedTurnMessage | null {
+    const session = this.sessions.get(sessionId);
+    if (!session || !expectedThreadId || session.threadId !== expectedThreadId) return null;
+    if (session.queuedMessages.length === 0) return null;
+    const [head, ...rest] = session.queuedMessages;
+    session.queuedMessages = rest;
+    this.bump();
+    return head;
+  }
+
+  prependQueuedMessage(
+    sessionId: string,
+    expectedThreadId: string,
+    msg: QueuedTurnMessage,
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || !expectedThreadId || session.threadId !== expectedThreadId) return;
+    if (session.queuedMessages.some((entry) => entry.id === msg.id)) return;
+    if (session.queuedMessages.length >= MAX_QUEUED_MESSAGES) return;
+    session.queuedMessages = [msg, ...session.queuedMessages];
+    this.bump();
+  }
+
+  setStickyPlanMode(sessionId: string, expectedThreadId: string, sticky: boolean): void {
+    if (!expectedThreadId) return;
+    if (sticky) {
+      this.stickyPlanThreadIds.add(expectedThreadId);
+    } else {
+      this.stickyPlanThreadIds.delete(expectedThreadId);
+    }
+    const session = this.sessions.get(sessionId);
+    if (!session || session.threadId !== expectedThreadId) return;
+    if (session.hasStickyPlanMode === sticky) return;
+    session.hasStickyPlanMode = sticky;
     this.bump();
   }
 
@@ -627,15 +854,15 @@ export class SideChatRegistry {
       if (!Array.isArray(items)) continue;
       for (const item of items) {
         if (!isRecord(item) || typeof item.id !== "string") continue;
-        const stored = this.upsertItem(
+        this.upsertItem(
           sessionId,
           session,
           item.id,
           typeof item.type === "string" ? item.type : "unknown",
           item,
           true,
+          turnId,
         );
-        if (stored && turnId) stored.turnId = turnId;
       }
     }
 
@@ -690,6 +917,7 @@ export class SideChatRegistry {
 
       if (currentSession.threadId && currentSession.threadId !== newThreadId) {
         store.unregisterBackgroundThread(currentSession.threadId);
+        this.clearLastTurnDiff(currentSession.threadId);
       }
       store.registerBackgroundThread(newThreadId);
 
@@ -698,6 +926,11 @@ export class SideChatRegistry {
       currentSession.turnStatus = "idle";
       currentSession.activeTurnId = null;
       currentSession.turnStartedAt = null;
+      currentSession.lastCompletedTurn = null;
+      currentSession.lastTurnDiff = null;
+      currentSession.queuedMessages = [];
+      currentSession.hasStickyPlanMode = false;
+      currentSession.collaborationMode = "default";
       currentSession.threadId = newThreadId;
       currentSession.cwd =
         (typeof result?.cwd === "string" && result.cwd) || folder || currentSession.cwd;
@@ -810,11 +1043,20 @@ export class SideChatRegistry {
       const currentSession = this.sessions.get(sessionId);
       if (!currentSession) return false;
 
-      if (currentSession.threadId && currentSession.threadId !== targetThreadId) {
-        store.unregisterBackgroundThread(currentSession.threadId);
+      const prevThreadId = currentSession.threadId;
+      if (prevThreadId && prevThreadId !== targetThreadId) {
+        store.unregisterBackgroundThread(prevThreadId);
+        this.clearLastTurnDiff(prevThreadId);
       }
       store.registerBackgroundThread(targetThreadId);
       currentSession.threadId = targetThreadId;
+      currentSession.lastCompletedTurn = null;
+      currentSession.lastTurnDiff = this.lastTurnDiffByThread[targetThreadId] ?? null;
+      currentSession.collaborationMode = "default";
+      if (prevThreadId !== targetThreadId) {
+        currentSession.queuedMessages = [];
+      }
+      currentSession.hasStickyPlanMode = this.stickyPlanThreadIds.has(targetThreadId);
 
       this.hydrateItemsInternal(sessionId, currentSession, turns);
 
@@ -871,6 +1113,104 @@ export class SideChatRegistry {
     }
   }
 
+  isRollbackInFlight(threadId: string | null): boolean {
+    return Boolean(threadId && this.rollbackInFlightByThread.has(threadId));
+  }
+
+  async applyThreadRollback(sessionId: string, numTurns: number): Promise<Thread> {
+    if (!sessionId) {
+      throw new Error("Side chat session id is required to roll back.");
+    }
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error("Side chat session not found.");
+    }
+    const targetThreadId = session.threadId;
+    if (!targetThreadId) {
+      throw new Error("Side chat has no active thread to roll back.");
+    }
+    if (!Number.isInteger(numTurns) || numTurns < 1) {
+      throw new Error("Rollback turn count must be a positive integer.");
+    }
+    if (
+      session.loading ||
+      session.turnStatus === "inProgress" ||
+      session.activeTurnId !== null ||
+      store.isThreadRunning(targetThreadId)
+    ) {
+      throw new Error("Cannot roll back while a side chat turn is running.");
+    }
+    if (store.isTurnDispatchPending(targetThreadId)) {
+      throw new Error("Cannot roll back while a turn is starting.");
+    }
+    if (
+      this.rollbackInFlightByThread.has(targetThreadId) ||
+      store.isRollbackInFlight(targetThreadId)
+    ) {
+      throw new Error("A rollback is already in progress for this thread.");
+    }
+
+    const gen = this.registryGen;
+    const seq = this.nextOpSeq(sessionId);
+    const rollbackToken = ++this.rollbackSeq;
+    this.rollbackTokenByThread.set(targetThreadId, rollbackToken);
+    this.rollbackInFlightByThread.add(targetThreadId);
+    store.setRollbackInFlight(targetThreadId, true);
+    try {
+      const response = await rollbackThread({ threadId: targetThreadId, numTurns });
+      if (
+        gen !== this.registryGen ||
+        this.rollbackTokenByThread.get(targetThreadId) !== rollbackToken
+      ) {
+        throw new Error("Engine connection reset during rollback.");
+      }
+      const updatedThread = response?.thread;
+      if (!updatedThread || typeof updatedThread.id !== "string") {
+        throw new Error("Engine did not return an updated thread after rollback.");
+      }
+
+      store.syncThreadAfterRollback(updatedThread, targetThreadId);
+      this.clearLastTurnDiff(targetThreadId);
+      if (updatedThread.id !== targetThreadId) {
+        this.clearLastTurnDiff(updatedThread.id);
+      }
+
+      if (!this.isCurrentOp(sessionId, gen, seq)) {
+        return updatedThread;
+      }
+
+      const currentSession = this.sessions.get(sessionId);
+      if (!currentSession || currentSession.threadId !== targetThreadId) {
+        return updatedThread;
+      }
+
+      this.hydrateItemsInternal(sessionId, currentSession, updatedThread.turns ?? []);
+      currentSession.lastTurnDiff = null;
+      currentSession.errorText = "";
+      currentSession.lastCompletedTurn = null;
+
+      const explicitName = updatedThread.name?.trim() || "";
+      const preview = updatedThread.preview?.trim() || "";
+      currentSession.title =
+        explicitName ||
+        formatTabTitle(preview) ||
+        this.extractTitleFromItems(currentSession.items) ||
+        DEFAULT_SIDE_CHAT_TITLE;
+
+      this.bump();
+      return updatedThread;
+    } finally {
+      if (
+        gen === this.registryGen &&
+        this.rollbackTokenByThread.get(targetThreadId) === rollbackToken
+      ) {
+        this.rollbackTokenByThread.delete(targetThreadId);
+        this.rollbackInFlightByThread.delete(targetThreadId);
+        store.setRollbackInFlight(targetThreadId, false);
+      }
+    }
+  }
+
   private applyTextDelta(
     sessionId: string,
     session: SideChatSession,
@@ -888,39 +1228,60 @@ export class SideChatRegistry {
     const existing = byId.get(itemId);
     if (existing && (existing.completed || truncatedSet.has(itemId))) return false;
 
-    const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
-    const turnChanged =
-      Boolean(existing) &&
-      typeof turnId === "string" &&
-      turnId.length > 0 &&
-      existing?.turnId !== turnId;
+    const turnId =
+      typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+    const target =
+      existing ??
+      this.upsertItem(sessionId, session, itemId, itemType, undefined, undefined, turnId);
+    if (!target || target.completed) return false;
 
-    const item = this.upsertItem(sessionId, session, itemId, itemType, undefined, undefined, turnId);
-    if (!item || item.completed) return false;
+    const { text: nextText, truncated } = appendBounded(target[field], delta);
+    if (truncated) truncatedSet.add(target.id);
 
-    const { text: nextText, truncated } = appendBounded(item[field], delta);
-    if (truncated) truncatedSet.add(item.id);
-    if (nextText === item[field]) {
-      return !existing || turnChanged;
+    const patch: Partial<UiItem> = {};
+    let changed = false;
+
+    if (existing && turnId && existing.turnId !== turnId) {
+      patch.turnId = turnId;
+      changed = true;
     }
-
-    item[field] = nextText;
-    if (updateRaw) {
-      const prevRaw: unknown = item.raw;
-      if (isRecord(prevRaw)) {
-        item.raw = updateRaw(prevRaw, nextText);
+    if (existing && existing.type === "unknown") {
+      patch.type = itemType;
+      changed = true;
+    }
+    if (nextText !== target[field]) {
+      patch[field] = nextText;
+      if (updateRaw) {
+        const prevRaw: unknown = target.raw;
+        if (isRecord(prevRaw)) {
+          patch.raw = updateRaw(prevRaw, nextText);
+        }
       }
+      changed = true;
     }
-    return true;
+
+    if (changed) {
+      this.updateItemRef(sessionId, session, target, patch);
+      return true;
+    }
+    return !existing;
   }
 
   handleMessage = (msg: JsonRpcMessage): void => {
     if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
-      if (this.sessions.size === 0) return;
+      this.rollbackInFlightByThread.clear();
+      this.rollbackTokenByThread.clear();
+      const hadDiffs = Object.keys(this.lastTurnDiffByThread).length > 0;
+      this.lastTurnDiffByThread = {};
+      if (this.sessions.size === 0) {
+        if (hadDiffs) this.bump();
+        return;
+      }
       for (const session of this.sessions.values()) {
         session.turnStatus = "idle";
         session.activeTurnId = null;
         session.turnStartedAt = null;
+        session.lastTurnDiff = null;
         session.loading = false;
       }
       this.bump();
@@ -940,6 +1301,18 @@ export class SideChatRegistry {
     if (!session) return;
 
     switch (msg.method) {
+      case "turn/diff/updated": {
+        const turnId = typeof params.turnId === "string" ? params.turnId : "";
+        const diff = typeof params.diff === "string" ? params.diff : null;
+        if (diff === null) return;
+        const entry = { turnId, diff };
+        session.lastTurnDiff = entry;
+        this.lastTurnDiffByThread = {
+          ...this.lastTurnDiffByThread,
+          [threadId]: entry,
+        };
+        break;
+      }
       case "turn/started": {
         session.turnStatus = "inProgress";
         session.errorText = "";
@@ -968,6 +1341,16 @@ export class SideChatRegistry {
         }
         session.activeTurnId = null;
         session.turnStartedAt = null;
+        const completedStatus =
+          completedTurn && typeof completedTurn.status === "string" && completedTurn.status
+            ? completedTurn.status
+            : "completed";
+        this.completedTurnSeq += 1;
+        session.lastCompletedTurn = {
+          seq: this.completedTurnSeq,
+          turnId: completedId ?? null,
+          status: completedStatus,
+        };
 
         if (completedTurn?.status === "failed") {
           const turnError = isRecord(completedTurn.error) ? completedTurn.error : null;
@@ -985,20 +1368,21 @@ export class SideChatRegistry {
         }
 
         const turnItems = Array.isArray(completedTurn?.items) ? completedTurn.items : [];
+        const resolvedCompletedId =
+          typeof completedId === "string" && completedId.length > 0 ? completedId : undefined;
         for (const rawItem of turnItems) {
           if (!isRecord(rawItem)) continue;
           const itemId = typeof rawItem.id === "string" ? rawItem.id : undefined;
           const itemType = typeof rawItem.type === "string" ? rawItem.type : undefined;
-          const merged = this.upsertItem(
+          this.upsertItem(
             sessionId,
             session,
             itemId,
             itemType,
             rawItem,
             true,
-            completedId,
+            resolvedCompletedId,
           );
-          if (merged && completedId) merged.turnId = completedId;
           if (itemType === "userMessage") {
             this.maybeUpdateTitleFromUserMessage(session, rawItem);
           }
@@ -1046,25 +1430,33 @@ export class SideChatRegistry {
           (entry: unknown) => entry !== null && typeof entry === "object",
         );
         if (!hasValidChanges) return;
-        const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
-        const item = this.upsertItem(
-          sessionId,
-          session,
-          itemId,
-          "fileChange",
-          undefined,
-          undefined,
-          turnId,
-        );
-        if (!item || item.completed) return;
-        const prevRawUnknown: unknown = item.raw;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const target =
+          existing ??
+          this.upsertItem(
+            sessionId,
+            session,
+            itemId,
+            "fileChange",
+            undefined,
+            undefined,
+            turnId,
+          );
+        if (!target || target.completed) return;
+        const prevRawUnknown: unknown = target.raw;
         const prevRaw = isRecord(prevRawUnknown)
           ? prevRawUnknown
-          : { id: item.id, type: "fileChange", status: "inProgress" };
-        item.raw = {
-          ...prevRaw,
-          changes: params.changes,
+          : { id: target.id, type: "fileChange", status: "inProgress" };
+        const patch: Partial<UiItem> = {
+          raw: {
+            ...prevRaw,
+            changes: params.changes,
+          },
         };
+        if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
+        if (existing && existing.type === "unknown") patch.type = "fileChange";
+        this.updateItemRef(sessionId, session, target, patch);
         break;
       }
       case "item/agentMessage/delta": {

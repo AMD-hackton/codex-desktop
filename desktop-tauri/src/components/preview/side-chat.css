@@ -294,7 +294,7 @@
 
 .side-chat .composer-textarea {
   min-height: 36px;
-  font-size: 14px;
+  font-size: var(--ui-font-size);
 }
 
 /* Narrow split pane adjustments -------------------------------------------- */
@@ -342,6 +342,15 @@
   }
 
   .side-chat .composer-mic {
+    margin-left: auto;
+  }
+
+  .side-chat .composer-queue__item {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .side-chat .composer-queue__actions {
     margin-left: auto;
   }
 

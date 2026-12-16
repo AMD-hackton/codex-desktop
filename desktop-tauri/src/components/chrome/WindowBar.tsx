@@ -9,16 +9,24 @@ export type WindowBarProps = {
   canGoForward: boolean;
   rightPanelOpen: boolean;
   splitOpen: boolean;
+  darkMode?: boolean;
   onToggleSidebar(): void;
   onGoBack(): void;
   onGoForward(): void;
   onNewChat(): void;
+  onExportConversation?(): void;
+  canExportConversation?: boolean;
   onOpenSettings(): void;
   onOpenAbout(): void;
   onRestart(): void;
   onToggleRightPanel(): void;
   onToggleSplit(): void;
   onReload(): void;
+  onOpenCommandPalette?(): void;
+  onToggleDarkMode?(): void;
+  onZoomIn?(): void;
+  onZoomOut?(): void;
+  onResetZoom?(): void;
 };
 
 type MenuId = "file" | "edit" | "view" | "help";
@@ -34,6 +42,7 @@ type MenuEntry =
       shortcut?: string;
       keyShortcut?: string;
       checked?: boolean;
+      disabled?: boolean;
       onSelect(): void;
     }
   | {
@@ -122,22 +131,40 @@ function RestoreGlyph(): ReactElement {
   );
 }
 
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const uaDataPlatform = (
+    navigator as Navigator & { userAgentData?: { platform?: string } }
+  ).userAgentData?.platform;
+  const platform = uaDataPlatform || navigator.platform;
+  if (platform) return /mac/i.test(platform);
+  return /Macintosh|Mac OS/i.test(navigator.userAgent);
+}
+
 export function WindowBar({
   sidebarOpen,
   canGoBack,
   canGoForward,
   rightPanelOpen,
   splitOpen,
+  darkMode = false,
   onToggleSidebar,
   onGoBack,
   onGoForward,
   onNewChat,
+  onExportConversation,
+  canExportConversation = true,
   onOpenSettings,
   onOpenAbout,
   onRestart,
   onToggleRightPanel,
   onToggleSplit,
   onReload,
+  onOpenCommandPalette,
+  onToggleDarkMode,
+  onZoomIn,
+  onZoomOut,
+  onResetZoom,
 }: WindowBarProps): ReactElement {
   const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [activeBarIndex, setActiveBarIndex] = useState(0);
@@ -469,6 +496,10 @@ export function WindowBar({
     }
   };
 
+  const isMac = isMacPlatform();
+  const modLabel = isMac ? "Cmd" : "Ctrl";
+  const modAria = isMac ? "Meta" : "Control";
+
   const menus: readonly MenuDefinition[] = [
     {
       id: "file",
@@ -478,16 +509,29 @@ export function WindowBar({
           type: "item",
           id: "new-chat",
           label: "New Chat",
-          shortcut: "Ctrl+N",
-          keyShortcut: "Control+N",
+          shortcut: `${modLabel}+N`,
+          keyShortcut: `${modAria}+N`,
           onSelect: () => runAction("file", onNewChat),
+        },
+        {
+          type: "item",
+          id: "export-conversation",
+          label: "Export Conversation…",
+          shortcut: isMac ? "⌘⇧E" : "Ctrl+Shift+E",
+          keyShortcut: `${modAria}+Shift+E`,
+          disabled: !onExportConversation || !canExportConversation,
+          onSelect: () => {
+            if (onExportConversation && canExportConversation) {
+              runAction("file", onExportConversation);
+            }
+          },
         },
         {
           type: "item",
           id: "settings",
           label: "Settings…",
-          shortcut: "Ctrl+,",
-          keyShortcut: "Control+,",
+          shortcut: `${modLabel}+,`,
+          keyShortcut: `${modAria}+,`,
           onSelect: () => runAction("file", onOpenSettings),
         },
         {
@@ -557,10 +601,19 @@ export function WindowBar({
       entries: [
         {
           type: "item",
+          id: "command-palette",
+          label: "Command Palette…",
+          shortcut: `${modLabel}+K`,
+          keyShortcut: `${modAria}+K`,
+          onSelect: () => runAction("view", () => onOpenCommandPalette?.()),
+        },
+        { type: "separator", id: "view-sep-palette" },
+        {
+          type: "item",
           id: "toggle-sidebar",
           label: "Toggle Sidebar",
-          shortcut: "Ctrl+B",
-          keyShortcut: "Control+B",
+          shortcut: `${modLabel}+B`,
+          keyShortcut: `${modAria}+B`,
           checked: sidebarOpen,
           onSelect: () => runAction("view", onToggleSidebar),
         },
@@ -568,8 +621,8 @@ export function WindowBar({
           type: "item",
           id: "toggle-right-panel",
           label: "Toggle Right Panel",
-          shortcut: "Ctrl+Shift+B",
-          keyShortcut: "Control+Shift+B",
+          shortcut: `${modLabel}+Shift+B`,
+          keyShortcut: `${modAria}+Shift+B`,
           checked: rightPanelOpen,
           onSelect: () => runAction("view", onToggleRightPanel),
         },
@@ -580,13 +633,47 @@ export function WindowBar({
           checked: splitOpen,
           onSelect: () => runAction("view", onToggleSplit),
         },
+        {
+          type: "item",
+          id: "dark-mode",
+          label: "Dark Mode",
+          shortcut: `${modLabel}+Shift+D`,
+          keyShortcut: `${modAria}+Shift+D`,
+          checked: Boolean(darkMode),
+          onSelect: () => runAction("view", () => onToggleDarkMode?.()),
+        },
+        { type: "separator", id: "view-sep-zoom" },
+        {
+          type: "item",
+          id: "zoom-in",
+          label: "Zoom In",
+          shortcut: `${modLabel}+=`,
+          keyShortcut: `${modAria}+=`,
+          onSelect: () => runAction("view", () => onZoomIn?.()),
+        },
+        {
+          type: "item",
+          id: "zoom-out",
+          label: "Zoom Out",
+          shortcut: `${modLabel}+-`,
+          keyShortcut: `${modAria}+-`,
+          onSelect: () => runAction("view", () => onZoomOut?.()),
+        },
+        {
+          type: "item",
+          id: "reset-zoom",
+          label: "Reset Zoom",
+          shortcut: `${modLabel}+0`,
+          keyShortcut: `${modAria}+0`,
+          onSelect: () => runAction("view", () => onResetZoom?.()),
+        },
         { type: "separator", id: "view-sep" },
         {
           type: "item",
           id: "reload",
           label: "Reload",
-          shortcut: "Ctrl+R",
-          keyShortcut: "Control+R",
+          shortcut: `${modLabel}+R`,
+          keyShortcut: `${modAria}+R`,
           onSelect: () => runAction("view", onReload),
         },
       ],
@@ -821,6 +908,7 @@ export function WindowBar({
                         className="window-bar__menu-item"
                         aria-keyshortcuts={entry.keyShortcut}
                         data-checked={entry.checked ? "true" : undefined}
+                        disabled={entry.disabled}
                         onClick={entry.onSelect}
                       >
                         {menu.hasChecks ? (

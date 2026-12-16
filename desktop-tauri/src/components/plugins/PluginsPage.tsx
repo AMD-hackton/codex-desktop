@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+} from "react";
 import {
   buildSections,
   matchesQuery,
@@ -6,6 +13,7 @@ import {
   pluginTitle,
   type PluginEntry,
 } from "../../lib/plugins";
+import { store } from "../../store/appStore";
 import { Icon } from "../icons";
 import { AddMarketplaceDialog } from "./AddMarketplaceDialog";
 import { PluginDetailView } from "./PluginDetailView";
@@ -78,20 +86,25 @@ function PluginRow({ entry, data, onOpen }: PluginRowProps): ReactElement {
 }
 
 export function PluginsPage({ cwd, onExit, onTryPrompt }: PluginsPageProps): ReactElement {
+  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  void storeRevision;
+  const codexHome = store.engine?.codexHome ?? null;
+
   const data = usePlugins(cwd);
   const [tab, setTab] = useState<Tab>("plugins");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<InstallFilter>("all");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [installSkillOpen, setInstallSkillOpen] = useState(false);
   const [skillsNonce, setSkillsNonce] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const selected = selectedKey ? data.entries.find((entry) => entry.key === selectedKey) ?? null : null;
 
   // Esc: detail -> list, list -> chat. Menus and dialogs consume their own Esc.
-  const stateRef = useRef({ selectedKey, query, addOpen });
-  stateRef.current = { selectedKey, query, addOpen };
+  const stateRef = useRef({ selectedKey, query, addOpen, installSkillOpen });
+  stateRef.current = { selectedKey, query, addOpen, installSkillOpen };
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -192,7 +205,20 @@ export function PluginsPage({ cwd, onExit, onTryPrompt }: PluginsPageProps): Rea
                 <Icon name="chevron-down" size={12} />
               </>
             }
-            items={[{ id: "marketplace", label: "Add marketplace…", onSelect: () => setAddOpen(true) }]}
+            items={[
+              { id: "marketplace", label: "Add marketplace…", onSelect: () => setAddOpen(true) },
+              {
+                id: "install-skill",
+                label: "Install skill from GitHub…",
+                onSelect: () => {
+                  if (tab !== "skills") {
+                    setTab("skills");
+                    setQuery("");
+                  }
+                  setInstallSkillOpen(true);
+                },
+              },
+            ]}
           />
         </header>
 
@@ -244,7 +270,15 @@ export function PluginsPage({ cwd, onExit, onTryPrompt }: PluginsPageProps): Rea
           className="plugins-panel"
         >
           {tab === "skills" ? (
-            <SkillsTab query={query} cwd={cwd} refreshNonce={skillsNonce} />
+            <SkillsTab
+              query={query}
+              cwd={cwd}
+              refreshNonce={skillsNonce}
+              codexHome={codexHome}
+              onTryPrompt={onTryPrompt}
+              installOpen={installSkillOpen}
+              onInstallOpenChange={setInstallSkillOpen}
+            />
           ) : data.error ? (
             <div className="plugins-state plugins-state--error" role="alert">
               <p>{data.error}</p>

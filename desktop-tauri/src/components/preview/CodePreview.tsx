@@ -12,6 +12,7 @@ export type CodePreviewProps = {
 };
 
 const COPY_FEEDBACK_MS = 1_800;
+const INITIAL_RENDERED_LINES = 1_500;
 
 export function CodePreview({
   code,
@@ -21,7 +22,14 @@ export function CodePreview({
   const source = typeof code === "string" ? code : "";
   const [wrapLines, setWrapLines] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [prevFile, setPrevFile] = useState({ source, fileName });
   const copyTimerRef = useRef<number | null>(null);
+
+  if (prevFile.source !== source || prevFile.fileName !== fileName) {
+    setPrevFile({ source, fileName });
+    if (showAll) setShowAll(false);
+  }
 
   useEffect(() => {
     return () => {
@@ -37,6 +45,14 @@ export function CodePreview({
   );
 
   const lineCount = lines.length;
+  const renderedCount = showAll
+    ? lineCount
+    : Math.min(lineCount, INITIAL_RENDERED_LINES);
+  const visibleLines = useMemo(
+    () => (renderedCount < lineCount ? lines.slice(0, renderedCount) : lines),
+    [lines, lineCount, renderedCount],
+  );
+
   const displayLanguage =
     typeof language === "string" && language.trim().length > 0
       ? language.trim()
@@ -97,7 +113,7 @@ export function CodePreview({
       <div className="preview-code__body" data-wrap={wrapLines ? "true" : "false"}>
         <table className="preview-code__table">
           <tbody>
-            {lines.map((lineNode, idx) => (
+            {visibleLines.map((lineNode, idx) => (
               <tr key={idx} className="preview-code__row">
                 <td className="preview-code__gutter" aria-hidden="true">
                   {idx + 1}
@@ -110,6 +126,22 @@ export function CodePreview({
           </tbody>
         </table>
       </div>
+
+      {lineCount > renderedCount ? (
+        <div className="preview-editor__footer" role="status">
+          <span className="preview-toolbar__meta">
+            Showing {renderedCount.toLocaleString()} of {lineCount.toLocaleString()} lines
+          </span>
+          <button
+            type="button"
+            className="preview-toolbar__btn"
+            aria-label="Show all code lines"
+            onClick={() => setShowAll(true)}
+          >
+            Show all lines
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -17,6 +17,28 @@ export interface SlashCommandPaletteProps {
   listId?: string;
 }
 
+const IME_ENTER_GRACE_MS = 60;
+
+function matchTier(command: SlashCommand, needle: string): number {
+  const name = command.name.toLowerCase();
+  if (name === needle) return 0;
+  if (name.startsWith(needle)) return 1;
+  if (name.includes(needle)) return 2;
+  if (command.description.toLowerCase().includes(needle)) return 3;
+  return 4;
+}
+
+export function findExactSlashCommand(
+  input: string,
+  commands: readonly SlashCommand[],
+): SlashCommand | null {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const name = trimmed.slice(1);
+  if (!name || /\s/.test(name)) return null;
+  return commands.find((command) => command.name === name) ?? null;
+}
+
 export function SlashCommandPalette({
   open,
   query,
@@ -28,15 +50,21 @@ export function SlashCommandPalette({
   const idPrefix = useId();
   const [active, setActive] = useState(0);
   const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
+  const composingRef = useRef(false);
+  const composedAtRef = useRef(0);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase().replace(/^\//, "");
     if (!needle) return commands;
-    return commands.filter(
-      (command) =>
-        command.name.toLowerCase().includes(needle) ||
-        command.description.toLowerCase().includes(needle),
-    );
+    return commands
+      .map((command, index) => ({
+        command,
+        index,
+        tier: matchTier(command, needle),
+      }))
+      .filter((entry) => entry.tier < 4)
+      .sort((a, b) => a.tier - b.tier || a.index - b.index)
+      .map((entry) => entry.command);
   }, [commands, query]);
 
   // Reset the cursor whenever the palette opens or the query changes: a
@@ -59,12 +87,51 @@ export function SlashCommandPalette({
     optionRefs.current[active]?.scrollIntoView({ block: "nearest" });
   }, [open, active]);
 
+  // WKWebView fires `compositionend` before `keydown` with `isComposing === false`
+  // and `keyCode === 13`, so track the textarea's composition lifecycle directly.
+  useEffect(() => {
+    if (!open) {
+      composingRef.current = false;
+      return;
+    }
+
+    const matchesTarget = (target: EventTarget | null): boolean =>
+      target instanceof Element &&
+      target.closest(".composer-textarea")?.getAttribute("aria-controls") === listId;
+
+    const handleCompositionStart = (event: CompositionEvent) => {
+      if (!matchesTarget(event.target)) return;
+      composingRef.current = true;
+    };
+
+    const handleCompositionEnd = (event: CompositionEvent) => {
+      if (!matchesTarget(event.target)) return;
+      composingRef.current = false;
+      composedAtRef.current = performance.now();
+    };
+
+    window.addEventListener("compositionstart", handleCompositionStart, true);
+    window.addEventListener("compositionend", handleCompositionEnd, true);
+    return () => {
+      composingRef.current = false;
+      window.removeEventListener("compositionstart", handleCompositionStart, true);
+      window.removeEventListener("compositionend", handleCompositionEnd, true);
+    };
+  }, [open, listId]);
+
   useEffect(() => {
     if (!open) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       // An Enter that commits an IME composition belongs to the textarea.
-      if (event.isComposing || event.keyCode === 229) return;
+      if (
+        event.isComposing ||
+        event.keyCode === 229 ||
+        composingRef.current ||
+        performance.now() - composedAtRef.current < IME_ENTER_GRACE_MS
+      ) {
+        return;
+      }
       // Only own keys that originate inside the composer textarea targeting this
       // palette when no nested picker popover is open. A global handler that
       // swallows Arrow/Enter/Escape would hijack dialogs, other inputs, or
@@ -78,7 +145,7 @@ export function SlashCommandPalette({
       const composer = textarea.closest(".composer");
       if (
         composer?.querySelector(
-          '.model-picker__panel, .permission-picker__popover, .composer-context-popover, [aria-expanded="true"].model-picker__trigger, [aria-expanded="true"].permission-picker__trigger, [aria-expanded="true"].composer-context--button',
+          '.model-picker__panel, .permission-picker__popover, .composer-context-popover, .composer-attach-popover, [aria-expanded="true"].model-picker__trigger, [aria-expanded="true"].permission-picker__trigger, [aria-expanded="true"].composer-context--button, [aria-expanded="true"].composer-attach',
         )
       ) {
         return;

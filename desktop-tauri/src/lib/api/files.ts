@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { rpcRequest } from "../rpc";
 import type { CommandExecParams } from "../protocol/v2/CommandExecParams";
 import type { CommandExecResponse } from "../protocol/v2/CommandExecResponse";
+import type { FsCopyParams } from "../protocol/v2/FsCopyParams";
+import type { FsCopyResponse } from "../protocol/v2/FsCopyResponse";
 import type { FsCreateDirectoryParams } from "../protocol/v2/FsCreateDirectoryParams";
 import type { FsCreateDirectoryResponse } from "../protocol/v2/FsCreateDirectoryResponse";
 import type { FsGetMetadataParams } from "../protocol/v2/FsGetMetadataParams";
@@ -12,12 +14,18 @@ import type { FsReadFileParams } from "../protocol/v2/FsReadFileParams";
 import type { FsReadFileResponse } from "../protocol/v2/FsReadFileResponse";
 import type { FsRemoveParams } from "../protocol/v2/FsRemoveParams";
 import type { FsRemoveResponse } from "../protocol/v2/FsRemoveResponse";
+import type { FsUnwatchParams } from "../protocol/v2/FsUnwatchParams";
+import type { FsUnwatchResponse } from "../protocol/v2/FsUnwatchResponse";
+import type { FsWatchParams } from "../protocol/v2/FsWatchParams";
+import type { FsWatchResponse } from "../protocol/v2/FsWatchResponse";
 import type { FsWriteFileParams } from "../protocol/v2/FsWriteFileParams";
 import type { FsWriteFileResponse } from "../protocol/v2/FsWriteFileResponse";
 import type { FuzzyFileSearchParams } from "../protocol/FuzzyFileSearchParams";
 import type { FuzzyFileSearchResponse } from "../protocol/FuzzyFileSearchResponse";
 
 const UTF8_CHUNK_SIZE = 0x8000;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 /**
  * Encode a UTF-8 string into standard base64 in 32 KiB byte slices so large
@@ -100,6 +108,132 @@ export function getMetadata(params: FsGetMetadataParams): Promise<FsGetMetadataR
  */
 export function removePath(params: FsRemoveParams): Promise<FsRemoveResponse> {
   return rpcRequest<FsRemoveResponse>("fs/remove", params);
+}
+
+/**
+ * Copy a file or directory tree on the host filesystem.
+ */
+export function copyPath(params: FsCopyParams): Promise<FsCopyResponse> {
+  return rpcRequest<FsCopyResponse>("fs/copy", params);
+}
+
+/**
+ * Start filesystem watch notifications for an absolute path.
+ */
+export function watchPath(params: FsWatchParams): Promise<FsWatchResponse> {
+  return rpcRequest<FsWatchResponse>("fs/watch", params);
+}
+
+/**
+ * Stop filesystem watch notifications for a prior `fs/watch`.
+ */
+export function unwatchPath(params: FsUnwatchParams): Promise<FsUnwatchResponse> {
+  return rpcRequest<FsUnwatchResponse>("fs/unwatch", params);
+}
+
+/**
+ * Validate a relative workspace subpath (e.g. `src/notes.ts`) into clean path segments.
+ * Rejects empty input, NUL/control characters, leading slashes or drive prefixes,
+ * empty segments, segments with leading/trailing whitespace, and `.` / `..` traversal segments.
+ */
+export function validateRelativeWorkspaceSubpath(raw: string): string[] {
+  if (typeof raw !== "string") {
+    throw new Error("Path must be a non-empty relative path.");
+  }
+  if (raw.includes("\0") || CONTROL_CHARS_RE.test(raw)) {
+    throw new Error("Path cannot contain NUL or control characters.");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Path cannot be empty.");
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    throw new Error("Path must be relative to the workspace root.");
+  }
+  if (/^[A-Za-z]:/.test(trimmed)) {
+    throw new Error("Path cannot include a Windows drive prefix.");
+  }
+
+  const segments = trimmed.split(/[\\/]/);
+  for (const segment of segments) {
+    if (segment.length === 0 || segment.trim().length === 0) {
+      throw new Error("Path cannot contain empty segments or trailing slashes.");
+    }
+    if (segment.trim() !== segment) {
+      throw new Error("Path segments cannot contain leading or trailing whitespace.");
+    }
+    if (segment === "." || segment === "..") {
+      throw new Error("Path cannot contain '.' or '..' segments.");
+    }
+  }
+  return segments;
+}
+
+/**
+ * Validate a single directory or file entry name (used for inline rename).
+ * Rejects empty input, `.`, `..`, path separators, Windows drive prefixes,
+ * NUL bytes, and control characters.
+ */
+export function validateSingleEntryName(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new Error("Name must be a non-empty string.");
+  }
+  if (raw.includes("\0") || CONTROL_CHARS_RE.test(raw)) {
+    throw new Error("Name cannot contain NUL or control characters.");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Name cannot be empty.");
+  }
+  if (trimmed === "." || trimmed === "..") {
+    throw new Error("Name cannot be '.' or '..'.");
+  }
+  if (/^[A-Za-z]:/.test(trimmed)) {
+    throw new Error("Name cannot include a Windows drive prefix.");
+  }
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    throw new Error("Name cannot contain path separators ('/' or '\\').");
+  }
+  return trimmed;
+}
+
+/**
+ * Join validated relative path segments onto a base directory path, normalizing
+ * trailing separators and preserving `\` for Windows paths vs `/` otherwise.
+ */
+export function joinWorkspaceSubpath(baseDir: string, segments: string[]): string {
+  const trimmedBase = typeof baseDir === "string" ? baseDir.trim() : "";
+  const isWindowsBackslash =
+    trimmedBase.startsWith("\\\\") ||
+    (trimmedBase.includes("\\") && !trimmedBase.includes("/")) ||
+    /^[A-Za-z]:$/.test(trimmedBase);
+  const separator = isWindowsBackslash ? "\\" : "/";
+
+  let normalizedBase: string;
+  if (/^[\\/]+$/.test(trimmedBase)) {
+    normalizedBase = trimmedBase.startsWith("\\\\") ? "\\\\" : separator;
+  } else if (/^[A-Za-z]:[\\/]*$/.test(trimmedBase)) {
+    normalizedBase = `${trimmedBase.slice(0, 2)}${separator}`;
+  } else {
+    normalizedBase = trimmedBase.replace(/[\\/]+$/, "");
+  }
+
+  const cleanSegments = segments
+    .map((segment) => segment.replace(/^[\\/]+|[\\/]+$/g, ""))
+    .filter((segment) => segment.length > 0);
+
+  if (cleanSegments.length === 0) {
+    return normalizedBase;
+  }
+
+  const joined = cleanSegments.join(separator);
+  if (normalizedBase.length === 0) {
+    return joined;
+  }
+  if (normalizedBase.endsWith("/") || normalizedBase.endsWith("\\")) {
+    return `${normalizedBase}${joined}`;
+  }
+  return `${normalizedBase}${separator}${joined}`;
 }
 
 /**

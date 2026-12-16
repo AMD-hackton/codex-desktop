@@ -41,7 +41,7 @@
   border-top: 1px solid var(--border-sheet);
   border-left: 1px solid var(--border-sheet);
   overflow: hidden;
-  box-shadow: -1px 0 12px rgba(26, 28, 31, 0.025);
+  box-shadow: var(--shadow-sheet);
 }
 
 .app-workspace {
@@ -119,12 +119,78 @@
   display: flex;
   flex-direction: column;
   gap: 18px;
+  font-size: var(--ui-font-size);
 }
 
 .transcript--empty {
   min-height: 100%;
   justify-content: center;
   padding-bottom: 48px;
+}
+
+.transcript-window-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.transcript-window-bar__label {
+  color: var(--text-secondary);
+}
+
+.transcript-window-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.transcript-window-bar button,
+.transcript-window-bar__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.transcript-window-bar button:hover:not(:disabled),
+.transcript-window-bar__btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-input);
+  color: var(--text);
+}
+
+.transcript-window-bar button:active:not(:disabled),
+.transcript-window-bar__btn:active:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.transcript-window-bar button:disabled,
+.transcript-window-bar__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .transcript-entry {
@@ -162,6 +228,17 @@
   text-decoration-color: var(--border-input);
   text-underline-offset: 6px;
   text-decoration-thickness: 1.5px;
+}
+
+.lazy-pane-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-height: 120px;
+  padding: 24px;
+  color: var(--text-muted);
+  font-size: 13px;
 }
 
 @media (max-width: 1080px) {

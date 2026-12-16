@@ -1,10 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import type { ConfigReadResponse } from "../lib/protocol/v2/ConfigReadResponse";
+import {
+  getAppearanceSnapshot,
+  resetAppearance,
+  subscribeAppearance,
+} from "../lib/appearance";
+import { buildDiagnosticBundle } from "../lib/api/distribution";
+import type {
+  GuardianReviewRecord,
+  WindowsSandboxSetupMode,
+} from "../lib/api/security";
+import type { ConfigRequirements } from "../lib/protocol/v2/ConfigRequirements";
 import type { Model } from "../lib/protocol/v2/Model";
 import type { PermissionProfileSummary } from "../lib/protocol/v2/PermissionProfileSummary";
+import type { WindowsWorldWritableWarningNotification } from "../lib/protocol/v2/WindowsWorldWritableWarningNotification";
 import type { EngineProvider } from "../lib/rpc";
-import { readConfig } from "../lib/api/config";
 import { reasoningEffortsFor } from "../lib/api/models";
 import type { EngineInfo } from "../store/appStore";
 import { Icon } from "./icons";
@@ -16,7 +26,273 @@ import type { SettingsTabKey } from "./panels/SettingsTabs";
 import { SettingsPluginsPanel } from "./plugins/SettingsPluginsPanel";
 import { SettingsWebToolsPanel } from "./web-tools/SettingsWebToolsPanel";
 import { SettingsComputerUsePanel } from "./computer-use/SettingsComputerUsePanel";
+import {
+  GeneralSettingsPanel,
+  type ExternalImportStatusMap,
+} from "./settings/GeneralSettingsPanel";
+import {
+  ConfigSettingsPanel,
+  type ConfigWarningBanner,
+} from "./settings/ConfigSettingsPanel";
+import { ExperimentalSettingsPanel } from "./settings/ExperimentalSettingsPanel";
+import {
+  SecuritySettingsPanel,
+  type ManagedRequirementEntry,
+  type WindowsSandboxSetupState,
+} from "./settings/SecuritySettingsPanel";
 import "./settings.css";
+
+const RELEASE_TARGETS = [
+  "macOS arm64",
+  "macOS x64",
+  "Windows x64",
+  "Linux x64",
+] as const;
+
+const SHA256_VERIFICATION_COMMANDS = [
+  { id: "linux", label: "Linux", command: "sha256sum -c SHA256SUMS.txt" },
+  { id: "macos", label: "macOS", command: "shasum -a 256 -c SHA256SUMS.txt" },
+  {
+    id: "windows",
+    label: "Windows",
+    command: "certutil -hashfile <installer> SHA256",
+  },
+] as const;
+
+function formatRequirementToken(value: string): string {
+  if (value === "read-only") return "Read only";
+  if (value === "danger-full-access") return "Full access";
+  const normalized = value.replace(/[-_]+/g, " ").trim();
+  if (!normalized) return value;
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+function buildManagedRequirementEntries(
+  requirements: ConfigRequirements | null | undefined,
+): ManagedRequirementEntry[] | null {
+  if (!requirements) return null;
+  const entries: ManagedRequirementEntry[] = [];
+  if (Array.isArray(requirements.allowedApprovalPolicies)) {
+    entries.push({
+      key: "Allowed approval policies",
+      value:
+        requirements.allowedApprovalPolicies.length === 0
+          ? "None permitted (0)"
+          : requirements.allowedApprovalPolicies
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : "Custom policy",
+              )
+              .join(", "),
+      source: "managed",
+    });
+  }
+  if (Array.isArray(requirements.allowedSandboxModes)) {
+    entries.push({
+      key: "Allowed sandbox modes",
+      value:
+        requirements.allowedSandboxModes.length === 0
+          ? "None permitted (0)"
+          : requirements.allowedSandboxModes
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : String(item),
+              )
+              .join(", "),
+      source: "managed",
+    });
+  }
+  if (Array.isArray(requirements.allowedApprovalsReviewers)) {
+    entries.push({
+      key: "Allowed approval reviewers",
+      value:
+        requirements.allowedApprovalsReviewers.length === 0
+          ? "None permitted (0)"
+          : requirements.allowedApprovalsReviewers
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : String(item),
+              )
+              .join(", "),
+      source: "managed",
+    });
+  }
+  if (Array.isArray(requirements.allowedWindowsSandboxImplementations)) {
+    entries.push({
+      key: "Allowed Windows sandbox modes",
+      value:
+        requirements.allowedWindowsSandboxImplementations.length === 0
+          ? "None permitted (0)"
+          : requirements.allowedWindowsSandboxImplementations
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : String(item),
+              )
+              .join(", "),
+      source: "managed",
+    });
+  }
+  const rawPermissionProfiles: unknown = requirements.allowedPermissionProfiles;
+  if (Array.isArray(rawPermissionProfiles)) {
+    entries.push({
+      key: "Allowed permission profiles",
+      value:
+        rawPermissionProfiles.length === 0
+          ? "None permitted (0)"
+          : rawPermissionProfiles
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : String(item),
+              )
+              .join(", "),
+      source: "managed",
+    });
+  } else if (rawPermissionProfiles != null && typeof rawPermissionProfiles === "object") {
+    const profileEntries = Object.entries(
+      rawPermissionProfiles as Record<string, unknown>,
+    ).filter(([, allowed]) => typeof allowed === "boolean");
+    if (profileEntries.length > 0 || Object.keys(rawPermissionProfiles).length === 0) {
+      entries.push({
+        key: "Allowed permission profiles",
+        value:
+          profileEntries.length === 0
+            ? "None permitted (0)"
+            : profileEntries
+                .map(
+                  ([id, allowed]) =>
+                    `${formatRequirementToken(id)}: ${allowed ? "Allowed" : "Restricted"}`,
+                )
+                .join(", "),
+        source: "managed",
+      });
+    }
+  }
+  if (typeof requirements.defaultPermissions === "string" && requirements.defaultPermissions.trim()) {
+    entries.push({
+      key: "Default permission profile",
+      value: requirements.defaultPermissions.trim(),
+      source: "managed",
+    });
+  }
+  if (Array.isArray(requirements.allowedWebSearchModes)) {
+    entries.push({
+      key: "Allowed web search modes",
+      value:
+        requirements.allowedWebSearchModes.length === 0
+          ? "None permitted (0)"
+          : requirements.allowedWebSearchModes
+              .map((item) =>
+                typeof item === "string" ? formatRequirementToken(item) : String(item),
+              )
+              .join(", "),
+      source: "managed",
+    });
+  }
+  if (typeof requirements.allowRemoteControl === "boolean") {
+    entries.push({
+      key: "Remote control",
+      value: requirements.allowRemoteControl ? "Allowed" : "Restricted",
+      source: "managed",
+    });
+  }
+  if (typeof requirements.allowManagedHooksOnly === "boolean") {
+    entries.push({
+      key: "Managed hooks only",
+      value: requirements.allowManagedHooksOnly ? "Required" : "Optional",
+      source: "managed",
+    });
+  }
+  if (typeof requirements.allowAppshots === "boolean") {
+    entries.push({
+      key: "Appshots",
+      value: requirements.allowAppshots ? "Allowed" : "Restricted",
+      source: "managed",
+    });
+  }
+  if (typeof requirements.enforceResidency === "string" && requirements.enforceResidency.trim()) {
+    entries.push({
+      key: "Residency requirement",
+      value: requirements.enforceResidency.trim(),
+      source: "managed",
+    });
+  }
+  if (requirements.computerUse != null && typeof requirements.computerUse === "object") {
+    if (typeof requirements.computerUse.allowLockedComputerUse === "boolean") {
+      entries.push({
+        key: "Locked computer use",
+        value: requirements.computerUse.allowLockedComputerUse ? "Allowed" : "Restricted",
+        source: "managed",
+      });
+    }
+  }
+  if (
+    requirements.featureRequirements != null &&
+    typeof requirements.featureRequirements === "object"
+  ) {
+    const featureEntries = Object.entries(requirements.featureRequirements).filter(
+      ([, enabled]) => typeof enabled === "boolean",
+    );
+    if (featureEntries.length > 0) {
+      entries.push({
+        key: "Feature requirements",
+        value: featureEntries
+          .map(([name, enabled]) => `${name}: ${enabled ? "Enabled" : "Disabled"}`)
+          .join(", "),
+        source: "managed",
+      });
+    }
+  }
+  if (requirements.network != null && typeof requirements.network === "object") {
+    const net = requirements.network;
+    const parts: string[] = [];
+    if (typeof net.enabled === "boolean") {
+      parts.push(net.enabled ? "Enabled" : "Disabled");
+    }
+    if (net.managedAllowedDomainsOnly === true) {
+      parts.push("Managed allowlist only");
+    }
+    if (Array.isArray(net.allowedDomains)) {
+      parts.push(
+        net.allowedDomains.length === 0
+          ? "Allowed domains: None permitted (0)"
+          : `Allowed domains: ${net.allowedDomains.join(", ")}`,
+      );
+    }
+    if (Array.isArray(net.deniedDomains) && net.deniedDomains.length > 0) {
+      parts.push(`Denied domains: ${net.deniedDomains.join(", ")}`);
+    }
+    if (
+      net.domains != null &&
+      typeof net.domains === "object" &&
+      !Array.isArray(net.allowedDomains) &&
+      !Array.isArray(net.deniedDomains)
+    ) {
+      const domainRules = Object.entries(net.domains).filter(
+        ([, perm]) => perm === "allow" || perm === "deny",
+      );
+      if (domainRules.length > 0) {
+        parts.push(
+          `Domains: ${domainRules.map(([host, perm]) => `${host} (${perm})`).join(", ")}`,
+        );
+      }
+    }
+    if (typeof net.allowLocalBinding === "boolean") {
+      parts.push(`Local binding: ${net.allowLocalBinding ? "Allowed" : "Restricted"}`);
+    }
+    if (typeof net.allowUpstreamProxy === "boolean") {
+      parts.push(`Upstream proxy: ${net.allowUpstreamProxy ? "Allowed" : "Restricted"}`);
+    }
+    if (typeof net.httpPort === "number") {
+      parts.push(`HTTP port ${net.httpPort}`);
+    }
+    if (typeof net.socksPort === "number") {
+      parts.push(`SOCKS port ${net.socksPort}`);
+    }
+    if (parts.length > 0) {
+      entries.push({
+        key: "Network requirements",
+        value: parts.join(" · "),
+        source: "managed",
+      });
+    }
+  }
+  return entries;
+}
 
 export type SettingsDialogProps = {
   open: boolean;
@@ -38,26 +314,23 @@ export type SettingsDialogProps = {
   tabRequestKey?: number;
   onBrowsePlugins?: () => void;
   onTryPluginPrompt?: (prompt: string) => void;
+  threadId?: string | null;
+  threadCount?: number;
+  activeItemCount?: number;
+  configWarnings?: ConfigWarningBanner[];
+  externalImportStatus?: ExternalImportStatusMap;
+  onOpenCommandPalette?: () => void;
+  onOpenConfigFile?: (path: string) => void;
+  guardianReviews?: GuardianReviewRecord[];
+  worldWritableWarning?: WindowsWorldWritableWarningNotification | null;
+  sandboxSetupState?: WindowsSandboxSetupState | null;
+  onSandboxSetupStarted?: (mode: WindowsSandboxSetupMode) => void;
+  onSandboxSetupFailed?: (errorMessage: string | null) => void;
+  configRequirements?: ConfigRequirements | null;
+  managedRequirements?: ManagedRequirementEntry[] | null;
+  onInspectMcpServer?: (serverName: string) => void;
+  transportStatus?: string | null;
 };
-
-function formatValue(value: unknown): string {
-  if (value === null || value === undefined) return "—";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value);
-  }
-  try {
-    return JSON.stringify(value, (_key, inner) =>
-      typeof inner === "bigint" ? inner.toString() : inner,
-    );
-  } catch {
-    return String(value);
-  }
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -66,6 +339,18 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <dd>{children}</dd>
     </>
   );
+}
+
+function formatFontScaleLabel(scale: string): string {
+  if (scale === "sm") return "Small";
+  if (scale === "lg") return "Large";
+  return "Default";
+}
+
+function formatContentWidthLabel(width: string): string {
+  if (width === "wide") return "Wide";
+  if (width === "full") return "Full";
+  return "Standard";
 }
 
 export function SettingsDialog({
@@ -87,17 +372,46 @@ export function SettingsDialog({
   tabRequestKey,
   onBrowsePlugins,
   onTryPluginPrompt,
+  threadId = null,
+  threadCount,
+  activeItemCount,
+  configWarnings,
+  externalImportStatus,
+  onOpenCommandPalette,
+  onOpenConfigFile,
+  guardianReviews,
+  worldWritableWarning = null,
+  sandboxSetupState = null,
+  onSandboxSetupStarted,
+  onSandboxSetupFailed,
+  configRequirements = null,
+  managedRequirements,
+  onInspectMcpServer,
+  transportStatus = null,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab ?? "general");
   const [prevSync, setPrevSync] = useState({ initialTab, tabRequestKey });
+  const [copiedChecksumId, setCopiedChecksumId] = useState<string | null>(null);
+  const [bundleStatus, setBundleStatus] = useState<{
+    redactedCount: number;
+    filename: string;
+  } | null>(null);
+  const [bundleError, setBundleError] = useState<string | null>(null);
   if (prevSync.initialTab !== initialTab || prevSync.tabRequestKey !== tabRequestKey) {
     setPrevSync({ initialTab, tabRequestKey });
     setActiveTab(initialTab ?? "general");
   }
-  const [config, setConfig] = useState<ConfigReadResponse | null>(null);
-  const [configError, setConfigError] = useState<string | null>(null);
-  const [configLoading, setConfigLoading] = useState(false);
+  const appearance = useSyncExternalStore(subscribeAppearance, getAppearanceSnapshot);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Native <dialog> gives focus trapping, Escape handling and a top-layer
   // backdrop without a dependency.
@@ -108,31 +422,80 @@ export function SettingsDialog({
     if (!open && dialog.open) dialog.close();
   }, [open]);
 
-  useEffect(() => {
-    if (!open || !connected) return;
-    let cancelled = false;
-    setConfigLoading(true);
-    setConfigError(null);
-    readConfig({ cwd: cwd || null, includeLayers: false })
-      .then((response) => {
-        if (!cancelled) setConfig(response);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setConfigError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setConfigLoading(false);
+  const resolvedManagedRequirements = useMemo(
+    () => managedRequirements ?? buildManagedRequirementEntries(configRequirements),
+    [managedRequirements, configRequirements],
+  );
+
+  const handleCopyChecksumCommand = async (id: string, command: string) => {
+    try {
+      await navigator.clipboard?.writeText(command);
+    } catch {
+      // Clipboard may be unavailable in restricted webviews; still confirm selection.
+    }
+    setCopiedChecksumId(id);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedChecksumId(null);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleExportDiagnosticBundle = () => {
+    try {
+      setBundleError(null);
+      const result = buildDiagnosticBundle({
+        appVersion: "Desktop app v0.2.0",
+        osPlatform:
+          engine?.platformOs ??
+          (typeof navigator !== "undefined" ? navigator.platform : null),
+        transportStatus: transportStatus ?? (connected ? "connected" : "disconnected"),
+        activeThreadId: threadId ?? null,
+        diagnostics: {
+          engineUserAgent: engine?.userAgent ?? null,
+          codexHome: engine?.codexHome ?? null,
+          threadCount: threadCount ?? null,
+          activeItemCount: activeItemCount ?? null,
+          configWarnings: configWarnings ?? [],
+          guardianReviewsCount: guardianReviews?.length ?? 0,
+          worldWritableWarning: worldWritableWarning ?? null,
+          sandboxSetupState: sandboxSetupState ?? null,
+        },
+        redact: true,
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, connected, cwd]);
+      const blob = new Blob([result.content], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = result.suggestedFilename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        window.setTimeout(() => {
+          URL.revokeObjectURL(url);
+        }, 1000);
+      }
+      setBundleStatus({
+        redactedCount: result.redaction.count,
+        filename: result.suggestedFilename,
+      });
+    } catch (error) {
+      setBundleStatus(null);
+      setBundleError(
+        error instanceof Error ? error.message : "Failed to export diagnostic bundle",
+      );
+    }
+  };
 
   const selectedModel = models.find((entry) => entry.id === model) ?? null;
   const efforts = selectedModel ? reasoningEffortsFor(selectedModel) : [];
-  const configEntries = config
-    ? Object.entries(config.config).filter(([, value]) => value !== null && value !== undefined)
-    : [];
 
   return (
     <dialog
@@ -173,30 +536,14 @@ export function SettingsDialog({
             activeTab={activeTab}
             onTabChange={setActiveTab}
             general={
-              <div className="settings-section">
-                <h3 className="settings-section-title">Workspace</h3>
-                <dl className="settings-grid">
-                  <Field label="Working directory">
-                    <code>{cwd || "not started"}</code>
-                  </Field>
-                  <Field label="Engine">
-                    {connected ? "connected" : "disconnected"}
-                  </Field>
-                  <Field label="Platform">
-                    {engine ? `${engine.platformOs} (${engine.platformFamily})` : "unknown"}
-                  </Field>
-                  <Field label="Provider">
-                    {provider ? (
-                      <>
-                        {provider.name || provider.id}
-                        {provider.model ? ` · ${provider.model}` : ""}
-                      </>
-                    ) : (
-                      "OpenAI (default)"
-                    )}
-                  </Field>
-                </dl>
-              </div>
+              <GeneralSettingsPanel
+                connected={connected}
+                cwd={cwd}
+                engine={engine}
+                provider={provider}
+                externalImportStatus={externalImportStatus}
+                onOpenCommandPalette={onOpenCommandPalette}
+              />
             }
             model={
               <div className="settings-section">
@@ -243,113 +590,255 @@ export function SettingsDialog({
               </div>
             }
             permissions={
-              <div className="settings-section">
-                <h3 className="settings-section-title">Access profiles</h3>
-                <p className="muted">
-                  Named profiles come from the engine and can be restricted by
-                  managed requirements.
-                </p>
-                <PermissionPicker
-                  profiles={profiles
-                    .filter((profile) => profile.allowed)
-                    .map((profile) => ({
-                      id: profile.id,
-                      label: profile.id,
-                      description: profile.description ?? undefined,
-                    }))}
-                  selectedId={permissionProfile}
-                  onSelect={onSelectPermission}
-                  disabled={!connected}
-                />
-                <ul className="profile-list">
-                  {profiles.map((profile) => (
-                    <li key={profile.id} className="profile-item">
-                      <code>{profile.id}</code>
-                      <span className="muted">
-                        {profile.description ?? "No description"}
-                        {profile.allowed ? "" : " · blocked by requirements"}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+              <div className="settings-stack">
+                <div className="settings-section">
+                  <h3 className="settings-section-title">Access profiles</h3>
+                  <p className="muted">
+                    Named profiles come from the engine and can be restricted by
+                    managed requirements.
+                  </p>
+                  <PermissionPicker
+                    profiles={profiles
+                      .filter((profile) => profile.allowed)
+                      .map((profile) => ({
+                        id: profile.id,
+                        label: profile.id,
+                        description: profile.description ?? undefined,
+                      }))}
+                    selectedId={permissionProfile}
+                    onSelect={onSelectPermission}
+                    disabled={!connected}
+                  />
+                  <ul className="profile-list">
+                    {profiles.map((profile) => (
+                      <li key={profile.id} className="profile-item">
+                        <code>{profile.id}</code>
+                        <span className="muted">
+                          {profile.description ?? "No description"}
+                          {profile.allowed ? "" : " · blocked by requirements"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="settings-section settings-section--divided">
+                  <SecuritySettingsPanel
+                    guardianReviews={guardianReviews}
+                    worldWritableWarning={worldWritableWarning}
+                    sandboxSetupState={sandboxSetupState}
+                    onSandboxSetupStarted={onSandboxSetupStarted}
+                    onSandboxSetupFailed={onSandboxSetupFailed}
+                    managedRequirements={resolvedManagedRequirements}
+                    connected={connected}
+                    cwd={cwd}
+                  />
+                </div>
               </div>
             }
             account={<AccountPanel open={open} />}
             config={
-              <div className="settings-section">
-                <h3 className="settings-section-title">Effective configuration</h3>
-                {!connected && (
-                  <p className="muted">Connect to the engine to read config.</p>
-                )}
-                {connected && (configLoading || (!config && !configError)) && (
-                  <p className="muted">Reading config…</p>
-                )}
-                {configError && (
-                  <p role="alert" className="settings-error">
-                    {configError}
-                  </p>
-                )}
-                {config && !configLoading && configEntries.length === 0 && (
-                  <p className="muted">No config values are set.</p>
-                )}
-                {configEntries.length > 0 && (
-                  <table className="config-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Key</th>
-                        <th scope="col">Effective value</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {configEntries.map(([key, value]) => (
-                        <tr key={key}>
-                          <th scope="row">{key}</th>
-                          <td>{formatValue(value)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-                <p className="muted">
-                  Read-only in this build: edit <code>config.toml</code> directly.
-                </p>
-              </div>
+              <ConfigSettingsPanel
+                open={open}
+                active={activeTab === "config"}
+                connected={connected}
+                cwd={cwd}
+                codexHome={engine?.codexHome ?? null}
+                configWarnings={configWarnings}
+                onOpenConfigFile={onOpenConfigFile}
+              />
             }
             experimental={
-              <div className="settings-section">
-                <h3 className="settings-section-title">Experimental features</h3>
-                <p className="muted">
-                  No experimental toggles are exposed in this build. The engine
-                  still honours <code>experimental_*</code> keys in your config.
-                </p>
-              </div>
+              <ExperimentalSettingsPanel
+                open={open}
+                active={activeTab === "experimental"}
+                connected={connected}
+                threadId={threadId}
+              />
             }
             about={
-              <div className="settings-section">
-                <h3 className="settings-section-title">Build information</h3>
-                <dl className="settings-grid">
-                  <Field label="Codex Desktop">MVP — core chat</Field>
-                  <Field label="Engine">
-                    {engine?.userAgent || "not connected"}
-                  </Field>
-                  <Field label="CODEX_HOME">
-                    {engine?.codexHome || "unknown"}
-                  </Field>
-                  <Field label="Binary resolution">
-                    <code>CODEX_BIN</code> if set, otherwise <code>codex</code> on{" "}
-                    <code>PATH</code>.
-                  </Field>
-                  <Field label="Provider source">
-                    {provider ? (
-                      <>
-                        <code>$CODEX_HOME/desktop-provider.json</code> or{" "}
-                        <code>CODEX_DESKTOP_*</code> environment variables
-                      </>
-                    ) : (
-                      "built-in OpenAI backend"
+              <div className="settings-stack">
+                <section className="settings-section">
+                  <h3 className="settings-section-title">Build information</h3>
+                  <dl className="settings-grid">
+                    <Field label="Codex Desktop">Desktop app v0.2.0</Field>
+                    <Field label="Engine">
+                      {engine?.userAgent || "not connected"}
+                    </Field>
+                    <Field label="CODEX_HOME">
+                      {engine?.codexHome || "unknown"}
+                    </Field>
+                    <Field label="Binary resolution">
+                      <code>CODEX_BIN</code> if set, otherwise <code>codex</code> on{" "}
+                      <code>PATH</code>.
+                    </Field>
+                    <Field label="Provider source">
+                      {provider ? (
+                        <>
+                          <code>$CODEX_HOME/desktop-provider.json</code> or{" "}
+                          <code>CODEX_DESKTOP_*</code> environment variables
+                        </>
+                      ) : (
+                        "built-in OpenAI backend"
+                      )}
+                    </Field>
+                  </dl>
+                </section>
+
+                <section className="settings-section settings-section--divided">
+                  <div className="settings-section-header">
+                    <div>
+                      <h3 className="settings-section-title">
+                        Performance &amp; session diagnostics
+                      </h3>
+                      <p className="muted">
+                        Runtime session metrics and active appearance configuration.
+                      </p>
+                    </div>
+                    <div className="settings-actions">
+                      <button
+                        type="button"
+                        className="settings-btn settings-btn--secondary"
+                        disabled={!onOpenCommandPalette}
+                        onClick={() => onOpenCommandPalette?.()}
+                      >
+                        Open Command Palette
+                      </button>
+                      <button
+                        type="button"
+                        className="settings-btn settings-btn--secondary"
+                        onClick={() => resetAppearance()}
+                      >
+                        Reset appearance defaults
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-diagnostics-grid">
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Loaded threads</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {typeof threadCount === "number" ? threadCount : "—"}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">
+                        Active transcript items
+                      </span>
+                      <span className="settings-diagnostic-tile__value">
+                        {typeof activeItemCount === "number" ? activeItemCount : "—"}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Resolved theme</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {appearance.resolvedTheme === "dark" ? "Dark" : "Light"} ({appearance.theme})
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Font scale</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {formatFontScaleLabel(appearance.fontScale)}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">
+                        Conversation width
+                      </span>
+                      <span className="settings-diagnostic-tile__value">
+                        {formatContentWidthLabel(appearance.contentWidth)}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Motion preference</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {appearance.motion === "reduced" ? "Reduced motion" : "System"}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Transcript window</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {appearance.transcriptWindowLimit === 0
+                          ? "All messages"
+                          : `${appearance.transcriptWindowLimit} messages`}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-section settings-section--divided">
+                  <h3 className="settings-section-title">
+                    Distribution &amp; diagnostic bundle
+                  </h3>
+                  <p className="muted">
+                    Verify release artifacts against SHA-256 checksums or export a
+                    redacted diagnostic bundle for troubleshooting.
+                  </p>
+
+                  <div className="settings-badges" aria-label="Release target platforms">
+                    {RELEASE_TARGETS.map((target) => (
+                      <span key={target} className="settings-badge">
+                        {target}
+                      </span>
+                    ))}
+                  </div>
+
+                  <div className="settings-checksum-list">
+                    {SHA256_VERIFICATION_COMMANDS.map((entry) => {
+                      const copied = copiedChecksumId === entry.id;
+                      return (
+                        <div key={entry.id} className="settings-checksum-row">
+                          <div className="settings-checksum-row__meta">
+                            <span className="settings-checksum-row__label">
+                              {entry.label} SHA-256 verification
+                            </span>
+                            <code className="settings-checksum-row__cmd">
+                              {entry.command}
+                            </code>
+                          </div>
+                          <button
+                            type="button"
+                            className="settings-btn settings-btn--secondary"
+                            aria-label={`Copy ${entry.label} verification command`}
+                            onClick={() =>
+                              void handleCopyChecksumCommand(entry.id, entry.command)
+                            }
+                          >
+                            <Icon name={copied ? "check" : "copy"} size={12} />
+                            <span>{copied ? "Copied" : "Copy"}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="settings-bundle-actions">
+                    <button
+                      type="button"
+                      className="settings-btn settings-btn--primary"
+                      onClick={handleExportDiagnosticBundle}
+                    >
+                      <Icon name="documents" size={13} />
+                      <span>Export redacted diagnostic bundle</span>
+                    </button>
+                    {bundleStatus && (
+                      <span
+                        className="settings-badge settings-badge--success"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {bundleStatus.redactedCount > 0
+                          ? `Bundle downloaded · Redacted ${bundleStatus.redactedCount} secret(s)`
+                          : "Bundle downloaded · 0 secrets redacted"}
+                      </span>
                     )}
-                  </Field>
-                </dl>
+                  </div>
+                  {bundleError && (
+                    <p className="settings-error" role="alert">
+                      {bundleError}
+                    </p>
+                  )}
+                </section>
               </div>
             }
             plugins={
@@ -360,6 +849,7 @@ export function SettingsDialog({
                 connected={connected}
                 onBrowseDirectory={() => onBrowsePlugins?.()}
                 onTryPrompt={(prompt) => onTryPluginPrompt?.(prompt)}
+                onInspectMcpServer={onInspectMcpServer}
               />
             }
             webTools={

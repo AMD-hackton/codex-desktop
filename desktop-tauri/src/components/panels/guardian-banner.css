@@ -1,0 +1,588 @@
+/* ---------------------------------------------------------------------------
+   Guardian review banners and Security settings styles.
+   Every colour, radius, font and shadow comes strictly from src/styles/tokens.css.
+   --------------------------------------------------------------------------- */
+
+.guardian-banner-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(var(--content-max), 100%);
+  margin: 0 auto;
+  padding: 6px 24px 4px;
+}
+
+.guardian-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.guardian-banner--in-progress {
+  border-color: var(--accent-soft-hover);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-elevated));
+}
+
+.guardian-banner--denied {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+}
+
+.guardian-banner--overridden,
+.guardian-banner--approved {
+  border-color: color-mix(in srgb, var(--success) 38%, var(--border));
+  background: color-mix(in srgb, var(--success) 9%, var(--bg-elevated));
+}
+
+.guardian-banner--warning,
+.guardian-banner--timed-out,
+.guardian-banner--aborted {
+  border-color: var(--banner-warning-border);
+  background: var(--banner-warning-bg);
+}
+
+.guardian-banner__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.guardian-banner__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.guardian-banner__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.guardian-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.guardian-badge svg {
+  flex: 0 0 auto;
+}
+
+.guardian-badge--in-progress {
+  border-color: var(--accent-soft-hover);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.guardian-badge--denied,
+.guardian-badge--risk-high,
+.guardian-badge--risk-critical {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+  color: var(--banner-error-text);
+}
+
+.guardian-badge--risk-critical {
+  border-color: var(--banner-fatal-border);
+  background: var(--banner-fatal-bg);
+  color: var(--banner-fatal-text);
+}
+
+.guardian-badge--warning,
+.guardian-badge--risk-medium {
+  border-color: var(--banner-warning-border);
+  background: var(--banner-warning-bg);
+  color: var(--banner-warning-text);
+}
+
+.guardian-badge--approved,
+.guardian-badge--overridden,
+.guardian-badge--risk-low {
+  border-color: color-mix(in srgb, var(--success) 38%, var(--border));
+  background: color-mix(in srgb, var(--success) 12%, var(--bg));
+  color: var(--success);
+}
+
+.guardian-badge--auth {
+  border-color: var(--border-strong);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.guardian-badge--auth-high {
+  border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+  color: var(--success);
+}
+
+.guardian-badge--auth-medium {
+  border-color: var(--accent-soft-hover);
+  color: var(--accent);
+}
+
+.guardian-badge--auth-low,
+.guardian-badge--auth-unknown {
+  border-color: var(--banner-warning-border);
+  color: var(--banner-warning-text);
+}
+
+.guardian-banner__body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.guardian-banner__action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.guardian-banner__action-title {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.guardian-banner__action-summary {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.guardian-banner__code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.guardian-banner__rationale {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.guardian-banner__warning-text {
+  margin: 0;
+  color: var(--banner-warning-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.guardian-banner__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--banner-error-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.guardian-banner__confirm-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.guardian-banner__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.guardian-banner__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.guardian-banner__btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-input);
+}
+
+.guardian-banner__btn:active:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.guardian-banner__btn:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.guardian-banner__btn--danger-outline {
+  border-color: var(--banner-error-border);
+  background: var(--bg-elevated);
+  color: var(--banner-error-text);
+  font-weight: 600;
+}
+
+.guardian-banner__btn--danger-outline:hover:not(:disabled) {
+  background: var(--banner-error-bg);
+  border-color: var(--danger);
+}
+
+.guardian-banner__btn--danger-solid {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--text-inverse);
+  font-weight: 600;
+}
+
+.guardian-banner__btn--danger-solid:hover:not(:disabled) {
+  background: var(--banner-error-text);
+  border-color: var(--banner-error-text);
+}
+
+.guardian-banner__btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.guardian-banner__btn--ghost:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.guardian-banner__error {
+  margin: 0;
+  color: var(--banner-error-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.guardian-banner__success-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--success);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.guardian-banner__collapsed-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* ---------------------------------------------------------------------------
+   Security settings panel extensions
+   --------------------------------------------------------------------------- */
+
+.security-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.security-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.security-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.security-card__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.security-card__title {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.security-sandbox-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.security-sandbox-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 180px;
+  flex: 0 1 220px;
+}
+
+.security-sandbox-mode__label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.security-sandbox-mode__select {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+
+.security-warning-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--banner-warning-border);
+  border-radius: var(--radius-md);
+  background: var(--banner-warning-bg);
+  color: var(--banner-warning-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.security-warning-box__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.security-warning-box__desc {
+  margin: 0;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.security-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.security-path-list li {
+  overflow-wrap: anywhere;
+}
+
+.security-csp-grid {
+  display: grid;
+  grid-template-columns: minmax(145px, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 14px;
+  margin: 0;
+}
+
+.security-csp-grid dt {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.security-csp-grid dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.security-rule-list,
+.security-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.security-rule-item,
+.security-audit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.security-rule-item__top,
+.security-audit-item__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.security-rule-item__key {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.security-rule-item__value {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.security-audit-item__time {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.security-audit-item__action {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.security-audit-item__rationale {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.security-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  padding: 6px 10px;
+}
+
+.security-details summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.security-details__pre {
+  margin: 8px 0 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .guardian-banner-stack {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .security-csp-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .guardian-banner__btn {
+    transition: none;
+  }
+}

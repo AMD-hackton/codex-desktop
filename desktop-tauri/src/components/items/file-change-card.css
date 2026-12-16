@@ -1,6 +1,59 @@
 /* ---------------------------------------------------------------------------
    File change card — path lines and per-file diffs inside the tool-row panel.
+   Strictly uses tokens.css variables with zero hardcoded color literals.
 --------------------------------------------------------------------------- */
+
+.tool-row__detail .file-change__paths {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tool-row__detail .file-change__entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-row__detail .file-change__path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-row__detail .file-change__open-btn {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.tool-row__detail .file-change__open-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.tool-row__detail .file-change__open-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 
 .tool-row__detail .file-change__diff {
   margin-top: 6px;
@@ -11,10 +64,132 @@
   cursor: pointer;
 }
 
+.tool-row__detail .file-change__stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tool-row__detail .file-change__stat--add {
+  color: var(--success);
+}
+
+.tool-row__detail .file-change__stat--del {
+  color: var(--danger);
+}
+
 .tool-row__detail .file-change__pre {
   margin-top: 4px;
   max-height: 280px;
   overflow: auto;
+}
+
+.tool-row__detail .file-change__diff-wrap {
+  margin-top: 5px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.tool-row__detail .file-change__diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.tool-row__detail .file-change__diff-hunk {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-inset));
+}
+
+.tool-row__detail .file-change__diff-hunk-header {
+  padding: 2px 8px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tool-row__detail .file-change__diff-gutter {
+  width: 1%;
+  min-width: 34px;
+  padding: 0 6px;
+  border-right: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: 10.5px;
+  text-align: right;
+  vertical-align: top;
+  user-select: none;
+}
+
+.tool-row__detail .file-change__diff-sign {
+  width: 16px;
+  min-width: 16px;
+  padding: 0 3px;
+  color: var(--text-muted);
+  text-align: center;
+  vertical-align: top;
+  user-select: none;
+}
+
+.tool-row__detail .file-change__diff-code {
+  padding: 0 8px 0 3px;
+  color: var(--text);
+  vertical-align: top;
+  white-space: pre;
+}
+
+.tool-row__detail .file-change__diff-text:empty::before {
+  content: "\200b";
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="add"] {
+  background: color-mix(in srgb, var(--success) 11%, var(--bg));
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="add"] .file-change__diff-gutter {
+  background: color-mix(in srgb, var(--success) 18%, var(--bg));
+  color: var(--success);
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="add"] .file-change__diff-sign {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="del"] {
+  background: color-mix(in srgb, var(--danger) 11%, var(--bg));
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="del"] .file-change__diff-gutter {
+  background: color-mix(in srgb, var(--danger) 18%, var(--bg));
+  color: var(--danger);
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="del"] .file-change__diff-sign {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.tool-row__detail .file-change__diff-line[data-kind="meta"] {
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.tool-row__detail .file-change__diff-note {
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
 }
 
 .tool-row__detail .file-change__path[data-kind="add"] {
@@ -27,4 +202,10 @@
 
 .tool-row__detail .file-change__path[data-kind="update"] {
   color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-row__detail .file-change__open-btn {
+    transition: none;
+  }
 }

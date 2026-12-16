@@ -1,8 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+} from "../../lib/appearance";
 import { base64ToBytes } from "../../lib/api/files";
 import {
   onTerminalDisconnected,
@@ -43,6 +47,42 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+function isReducedMotion(motion: string): boolean {
+  if (motion === "reduced") return true;
+  return prefersReducedMotion();
+}
+
+function terminalFontSize(fontScale: string): number {
+  return fontScale === "sm" ? 11.5 : fontScale === "lg" ? 13.5 : 12.5;
+}
+
+function buildTerminalTheme(styles: CSSStyleDeclaration | null): ITheme {
+  return {
+    background: readCssToken(styles, "--bg-inset"),
+    foreground: readCssToken(styles, "--text"),
+    cursor: readCssToken(styles, "--accent"),
+    cursorAccent: readCssToken(styles, "--bg"),
+    selectionBackground: readCssToken(styles, "--bg-selected"),
+    selectionForeground: readCssToken(styles, "--text"),
+    black: readCssToken(styles, "--text"),
+    red: readCssToken(styles, "--danger"),
+    green: readCssToken(styles, "--success"),
+    yellow: readCssToken(styles, "--warning"),
+    blue: readCssToken(styles, "--accent"),
+    magenta: readCssToken(styles, "--banner-fatal-text"),
+    cyan: readCssToken(styles, "--accent-hover"),
+    white: readCssToken(styles, "--text-secondary"),
+    brightBlack: readCssToken(styles, "--text-muted"),
+    brightRed: readCssToken(styles, "--danger"),
+    brightGreen: readCssToken(styles, "--success"),
+    brightYellow: readCssToken(styles, "--banner-warning-text"),
+    brightBlue: readCssToken(styles, "--accent-hover"),
+    brightMagenta: readCssToken(styles, "--danger"),
+    brightCyan: readCssToken(styles, "--accent-hover"),
+    brightWhite: readCssToken(styles, "--text"),
+  };
+}
+
 export function TerminalPane({
   sessionKey,
   active,
@@ -55,6 +95,13 @@ export function TerminalPane({
   );
   const [restartSeq, setRestartSeq] = useState(0);
 
+  const appearanceSnapshot = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+  );
+  const appearanceRef = useRef(appearanceSnapshot);
+  appearanceRef.current = appearanceSnapshot;
+
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -62,6 +109,11 @@ export function TerminalPane({
   const activeRef = useRef(active);
   const everConnectedRef = useRef(connected);
   const resizeTimerRef = useRef<number | null>(null);
+  const lastAppliedAppearanceRef = useRef<{
+    resolvedTheme: string;
+    fontScale: string;
+    reducedMotion: boolean;
+  } | null>(null);
 
   useLayoutEffect(() => {
     activeRef.current = active;
@@ -74,40 +126,24 @@ export function TerminalPane({
 
     const styles =
       typeof window !== "undefined" ? window.getComputedStyle(document.documentElement) : null;
-    const reducedMotion = prefersReducedMotion();
+    const initialAppearance = appearanceRef.current;
+    const reducedMotion = isReducedMotion(initialAppearance.motion);
 
     const term = new Terminal({
       screenReaderMode: true,
       cursorBlink: !reducedMotion,
       scrollback: 5000,
       fontFamily: readCssToken(styles, "--font-mono") ?? "ui-monospace, monospace",
-      fontSize: 12.5,
+      fontSize: terminalFontSize(initialAppearance.fontScale),
       lineHeight: 1.4,
-      theme: {
-        background: readCssToken(styles, "--bg-inset"),
-        foreground: readCssToken(styles, "--text"),
-        cursor: readCssToken(styles, "--accent"),
-        cursorAccent: readCssToken(styles, "--bg"),
-        selectionBackground: readCssToken(styles, "--bg-selected"),
-        selectionForeground: readCssToken(styles, "--text"),
-        black: readCssToken(styles, "--text"),
-        red: readCssToken(styles, "--danger"),
-        green: readCssToken(styles, "--success"),
-        yellow: readCssToken(styles, "--warning"),
-        blue: readCssToken(styles, "--accent"),
-        magenta: readCssToken(styles, "--banner-fatal-text"),
-        cyan: readCssToken(styles, "--accent-hover"),
-        white: readCssToken(styles, "--text-secondary"),
-        brightBlack: readCssToken(styles, "--text-muted"),
-        brightRed: readCssToken(styles, "--danger"),
-        brightGreen: readCssToken(styles, "--success"),
-        brightYellow: readCssToken(styles, "--banner-warning-text"),
-        brightBlue: readCssToken(styles, "--accent-hover"),
-        brightMagenta: readCssToken(styles, "--danger"),
-        brightCyan: readCssToken(styles, "--accent-hover"),
-        brightWhite: readCssToken(styles, "--text"),
-      },
+      theme: buildTerminalTheme(styles),
     });
+
+    lastAppliedAppearanceRef.current = {
+      resolvedTheme: initialAppearance.resolvedTheme,
+      fontScale: initialAppearance.fontScale,
+      reducedMotion,
+    };
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -161,11 +197,63 @@ export function TerminalPane({
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
+      lastAppliedAppearanceRef.current = null;
       termRef.current = null;
       fitAddonRef.current = null;
       term.dispose();
     };
   }, [sessionKey]);
+
+  // Sync live theme, font scale and motion changes onto the mounted Terminal
+  // on the next animation frame (once root data-* CSS tokens have settled)
+  // without restarting the active PTY session.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const reducedMotion = isReducedMotion(appearanceSnapshot.motion);
+    const prev = lastAppliedAppearanceRef.current;
+    if (
+      prev &&
+      prev.resolvedTheme === appearanceSnapshot.resolvedTheme &&
+      prev.fontScale === appearanceSnapshot.fontScale &&
+      prev.reducedMotion === reducedMotion
+    ) {
+      return;
+    }
+
+    const raf = window.requestAnimationFrame(() => {
+      const mountedTerm = termRef.current;
+      if (!mountedTerm) return;
+      const styles =
+        typeof window !== "undefined" ? window.getComputedStyle(document.documentElement) : null;
+      mountedTerm.options.theme = buildTerminalTheme(styles);
+      mountedTerm.options.cursorBlink = !reducedMotion;
+      mountedTerm.options.fontSize = terminalFontSize(appearanceSnapshot.fontScale);
+      mountedTerm.options.fontFamily =
+        readCssToken(styles, "--font-mono") ?? "ui-monospace, monospace";
+      lastAppliedAppearanceRef.current = {
+        resolvedTheme: appearanceSnapshot.resolvedTheme,
+        fontScale: appearanceSnapshot.fontScale,
+        reducedMotion,
+      };
+
+      const hostEl = hostRef.current;
+      const fitAddon = fitAddonRef.current;
+      if (fitAddon && hostEl && activeRef.current && hostEl.clientWidth > 20 && hostEl.clientHeight > 20) {
+        try {
+          fitAddon.fit();
+          const pid = activeProcessIdRef.current;
+          if (pid) {
+            void resizeTerminal(pid, mountedTerm.cols, mountedTerm.rows).catch(() => undefined);
+          }
+        } catch {
+          // Ignore layout measurement failures while hidden.
+        }
+      }
+    });
+
+    return () => window.cancelAnimationFrame(raf);
+  }, [sessionKey, appearanceSnapshot]);
 
   // Re-fit when the tab becomes active.
   useEffect(() => {

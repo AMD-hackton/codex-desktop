@@ -23,6 +23,10 @@ export function mentionInput(name: string, path: string): UserInput {
   return { type: "mention", name, path };
 }
 
+export function skillInput(name: string, path: string): UserInput {
+  return { type: "skill", name, path };
+}
+
 export function startTurn(params: TurnStartParams): Promise<TurnStartResponse> {
   return rpcRequest<TurnStartResponse>("turn/start", params);
 }

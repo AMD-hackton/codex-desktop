@@ -24,7 +24,7 @@
   background: var(--user-bubble);
   color: var(--user-bubble-text);
   font-family: var(--font-ui);
-  font-size: 15px;
+  font-size: calc(var(--ui-font-size) + 1px);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
@@ -8,6 +9,7 @@ import {
   type RefObject,
 } from "react";
 import type { ComposerAttachment, ComposerAttachmentKind } from "../../lib/api/attachments";
+import type { QueuedTurnMessage } from "../../lib/turnQueue";
 import { Icon, type IconName } from "../icons";
 import "./composer.css";
 
@@ -22,17 +24,31 @@ const ATTACHMENT_KIND_ICONS: Record<ComposerAttachmentKind, IconName> = {
   doc: "file",
   code: "code",
   other: "file",
+  skill: "sparkle",
 };
 
 export interface ComposerInputProps {
   disabled?: boolean;
   running?: boolean;
   busy?: boolean;
+  readOnly?: boolean;
   placeholder?: string;
   value?: string;
   onChange?(value: string): void;
   onSubmit(value: string): void;
   onStop?(): void;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  onSelectionChange?(caret: number): void;
+  canSteer?: boolean;
+  onSteer?(value: string): void;
+  onQueue?(value: string): void;
+  queuedMessages?: ReadonlyArray<QueuedTurnMessage>;
+  onSteerQueued?(id: string): void;
+  onSendQueuedNow?(id: string): void;
+  onEditQueued?(id: string): void;
+  onRemoveQueued?(id: string): void;
+  /** Collaboration mode badge (e.g. Plan mode), mounted after permissionSlot. */
+  modePillSlot?: ReactNode;
   /** Permission picker ("Approve for me"), mounted on the toolbar. */
   permissionSlot?: ReactNode;
   /** Model + effort trigger, mounted at the right of the toolbar. */
@@ -71,11 +87,23 @@ export function ComposerInput({
   disabled = false,
   running = false,
   busy = false,
+  readOnly = false,
   placeholder = "Work with Codex",
   value,
   onChange,
   onSubmit,
   onStop,
+  textareaRef: externalTextareaRef,
+  onSelectionChange,
+  canSteer = false,
+  onSteer,
+  onQueue,
+  queuedMessages,
+  onSteerQueued,
+  onSendQueuedNow,
+  onEditQueued,
+  onRemoveQueued,
+  modePillSlot,
   permissionSlot,
   modelSlot,
   statusSlot,
@@ -104,14 +132,23 @@ export function ComposerInput({
   const [internalValue, setInternalValue] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const text = isControlled ? value : internalValue;
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const setTextareaRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      internalTextareaRef.current = node;
+      if (externalTextareaRef) {
+        (externalTextareaRef as { current: HTMLTextAreaElement | null }).current = node;
+      }
+    },
+    [externalTextareaRef],
+  );
   // WKWebView reports `isComposing === false` on the Enter that commits a
   // composition, so track the lifecycle explicitly as well.
   const composing = useRef(false);
   const composedAt = useRef(0);
 
   useLayoutEffect(() => {
-    const textarea = textareaRef.current;
+    const textarea = internalTextareaRef.current;
     if (!textarea) return;
 
     const resize = () => {
@@ -130,6 +167,7 @@ export function ComposerInput({
   }, [text]);
 
   const updateText = (next: string) => {
+    if (readOnly) return;
     if (!isControlled) setInternalValue(next);
     onChange?.(next);
   };
@@ -139,13 +177,31 @@ export function ComposerInput({
 
   const submit = () => {
     const trimmed = text.trim();
-    if ((!trimmed && !hasAttachments) || disabled || busy || running) return;
+    if ((!trimmed && !hasAttachments) || disabled || busy || readOnly || running) return;
     onSubmit(trimmed);
     if (!isControlled) setInternalValue("");
   };
 
+  const steer = () => {
+    const trimmed = text.trim();
+    if ((!trimmed && !hasAttachments) || disabled || busy || readOnly || !running || !canSteer || !onSteer) {
+      return;
+    }
+    onSteer(trimmed);
+    if (!isControlled) setInternalValue("");
+  };
+
+  const queue = () => {
+    const trimmed = text.trim();
+    if ((!trimmed && !hasAttachments) || disabled || busy || readOnly || !running || !onQueue) {
+      return;
+    }
+    onQueue(trimmed);
+    if (!isControlled) setInternalValue("");
+  };
+
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (disabled || busy || !onAttachFiles) return;
+    if (disabled || busy || readOnly || !onAttachFiles) return;
     const items = event.clipboardData?.items;
     if (!items || items.length === 0) return;
 
@@ -165,7 +221,7 @@ export function ComposerInput({
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (disabled || busy || !onAttachFiles) return;
+    if (disabled || busy || readOnly || !onAttachFiles) return;
     const types = event.dataTransfer?.types;
     if (!types || !Array.from(types).includes("Files")) return;
     event.preventDefault();
@@ -181,25 +237,111 @@ export function ComposerInput({
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     setDragOver(false);
-    if (disabled || busy || !onAttachFiles) return;
+    if (disabled || busy || readOnly || !onAttachFiles) return;
     const files = event.dataTransfer?.files;
     if (!files || files.length === 0) return;
     event.preventDefault();
     onAttachFiles(Array.from(files));
   };
 
-  const sendDisabled = disabled || busy || running || !hasSubmittableContent;
-  const attachDisabled = disabled || busy || !onToggleAttachMenu;
-  const micDisabled = disabled || busy || !onToggleDictation;
+  const sendDisabled = disabled || busy || readOnly || running || !hasSubmittableContent;
+  const attachDisabled = disabled || busy || readOnly || !onToggleAttachMenu;
+  const micDisabled = disabled || busy || readOnly || !onToggleDictation;
 
   return (
     <div
-      className={`composer${dragOver && !disabled && !busy ? " composer--dragover" : ""}`}
+      className={`composer${dragOver && !disabled && !busy && !readOnly ? " composer--dragover" : ""}`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {attachMenuSlot}
+
+      {queuedMessages && queuedMessages.length > 0 ? (
+        <div className="composer-queue">
+          <div className="composer-queue__header">
+            <span>Queued ({queuedMessages.length})</span>
+          </div>
+          <div
+            className="composer-queue__list"
+            role="list"
+            aria-label="Queued follow-up messages"
+          >
+            {queuedMessages.map((item) => {
+              const previewText = item.text.trim();
+              const attachmentCount = item.attachments.length;
+              return (
+                <div key={item.id} className="composer-queue__item" role="listitem">
+                  <div className="composer-queue__body">
+                    <span
+                      className={`composer-queue__text${previewText ? "" : " composer-queue__text--muted"}`}
+                      title={previewText || undefined}
+                    >
+                      {previewText || "(Attachment only)"}
+                    </span>
+                    {attachmentCount > 0 ? (
+                      <span className="composer-queue__meta">
+                        {attachmentCount === 1
+                          ? "1 attachment"
+                          : `${attachmentCount} attachments`}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="composer-queue__actions">
+                    {running && canSteer && onSteerQueued ? (
+                      <button
+                        type="button"
+                        className="composer-queue__btn composer-queue__btn--accent"
+                        aria-label="Steer queued message"
+                        title="Steer active turn with this message"
+                        disabled={disabled || busy || readOnly}
+                        onClick={() => onSteerQueued(item.id)}
+                      >
+                        Steer
+                      </button>
+                    ) : null}
+                    {!running && onSendQueuedNow ? (
+                      <button
+                        type="button"
+                        className="composer-queue__btn composer-queue__btn--accent"
+                        aria-label="Send queued message"
+                        title="Send now"
+                        disabled={disabled || busy || readOnly}
+                        onClick={() => onSendQueuedNow(item.id)}
+                      >
+                        Send
+                      </button>
+                    ) : null}
+                    {onEditQueued ? (
+                      <button
+                        type="button"
+                        className="composer-queue__btn"
+                        aria-label="Edit queued message"
+                        title="Edit queued message"
+                        disabled={disabled || busy || readOnly}
+                        onClick={() => onEditQueued(item.id)}
+                      >
+                        Edit
+                      </button>
+                    ) : null}
+                    {onRemoveQueued ? (
+                      <button
+                        type="button"
+                        className="composer-queue__btn composer-queue__btn--remove"
+                        aria-label="Remove queued message"
+                        title="Remove queued message"
+                        onClick={() => onRemoveQueued(item.id)}
+                      >
+                        <Icon name="x" size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
 
       {attachments && attachments.length > 0 ? (
         <div className="composer-attachments" role="list" aria-label={attachedListLabel}>
@@ -235,6 +377,7 @@ export function ComposerInput({
                   className="composer-attachment-chip__remove"
                   aria-label={`Remove ${attachment.name}`}
                   title={`Remove ${attachment.name}`}
+                  disabled={disabled || busy || readOnly}
                   onClick={() => onRemoveAttachment(attachment.id)}
                 >
                   <Icon name="x" size={12} />
@@ -246,7 +389,7 @@ export function ComposerInput({
       ) : null}
 
       <textarea
-        ref={textareaRef}
+        ref={setTextareaRef}
         className="composer-textarea"
         value={text}
         placeholder={placeholder}
@@ -258,8 +401,28 @@ export function ComposerInput({
         aria-activedescendant={popup?.activeDescendant}
         aria-autocomplete={popup?.role === "combobox" ? "list" : undefined}
         disabled={disabled}
+        readOnly={readOnly}
+        aria-readonly={readOnly || undefined}
         rows={1}
-        onChange={(event) => updateText(event.target.value)}
+        onChange={(event) => {
+          updateText(event.target.value);
+          onSelectionChange?.(event.target.selectionStart ?? event.target.value.length);
+        }}
+        onSelect={(event) => {
+          onSelectionChange?.(
+            event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+          );
+        }}
+        onKeyUp={(event) => {
+          onSelectionChange?.(
+            event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+          );
+        }}
+        onClick={(event) => {
+          onSelectionChange?.(
+            event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+          );
+        }}
         onPaste={handlePaste}
         onCompositionStart={() => {
           composing.current = true;
@@ -268,15 +431,30 @@ export function ComposerInput({
           composing.current = false;
           composedAt.current = performance.now();
         }}
+        onBlur={() => {
+          composing.current = false;
+        }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented) return;
           if (event.key !== "Enter" || event.shiftKey) return;
           if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
           // WebKit fires compositionend before keydown, so a timestamp is the
           // only reliable signal that this Enter committed a composition.
           if (performance.now() - composedAt.current < IME_ENTER_GRACE_MS) return;
-          // While a turn is running Enter must stay a newline, not a second send.
-          if (running || busy || disabled) return;
-          if (!hasSubmittableContent) return;
+          if (disabled || busy || readOnly || !hasSubmittableContent) return;
+          if (running) {
+            if ((event.ctrlKey || event.metaKey || event.altKey) && onQueue) {
+              event.preventDefault();
+              queue();
+            } else if (canSteer && onSteer) {
+              event.preventDefault();
+              steer();
+            } else if (onQueue) {
+              event.preventDefault();
+              queue();
+            }
+            return;
+          }
           event.preventDefault();
           submit();
         }}
@@ -335,45 +513,75 @@ export function ComposerInput({
           </button>
         )}
 
+        {modePillSlot}
+
         <span className="composer-spacer" aria-hidden="true" />
 
         {statusSlot}
         {modelSlot}
 
-        <button
-          type="button"
-          className={`composer-icon composer-mic${dictating ? " composer-mic--recording" : ""}`}
-          aria-label={dictating ? stopDictateLabel : dictateLabel}
-          aria-pressed={Boolean(dictating)}
-          title={dictating ? stopDictateLabel : dictateLabel}
-          disabled={micDisabled}
-          onClick={onToggleDictation}
-        >
-          <Icon name="mic" size={15} />
-        </button>
+        <div className="composer-actions">
+          <button
+            type="button"
+            className={`composer-icon composer-mic${dictating ? " composer-mic--recording" : ""}`}
+            aria-label={dictating ? stopDictateLabel : dictateLabel}
+            aria-pressed={Boolean(dictating)}
+            title={dictating ? stopDictateLabel : dictateLabel}
+            disabled={micDisabled}
+            onClick={onToggleDictation}
+          >
+            <Icon name="mic" size={15} />
+          </button>
 
-        {running && onStop ? (
-          <button
-            type="button"
-            className="composer-send composer-send-stop"
-            aria-label={stopLabel}
-            title={stopLabel}
-            onClick={() => onStop()}
-          >
-            <Icon name="stop" size={13} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="composer-send"
-            aria-label={sendLabel}
-            title={sendLabel}
-            disabled={sendDisabled}
-            onClick={submit}
-          >
-            <Icon name="arrow-up" size={16} />
-          </button>
-        )}
+          {running && hasSubmittableContent && canSteer && onSteer ? (
+            <button
+              type="button"
+              className="composer-action-pill composer-steer-btn"
+              aria-label="Steer active turn"
+              title="Steer active turn (Enter)"
+              disabled={disabled || busy || readOnly}
+              onClick={steer}
+            >
+              Steer
+            </button>
+          ) : null}
+
+          {running && hasSubmittableContent && onQueue ? (
+            <button
+              type="button"
+              className="composer-action-pill composer-queue-btn"
+              aria-label="Queue follow-up"
+              title="Queue follow-up (Ctrl/Cmd+Enter)"
+              disabled={disabled || busy || readOnly}
+              onClick={queue}
+            >
+              Queue
+            </button>
+          ) : null}
+
+          {running && onStop ? (
+            <button
+              type="button"
+              className="composer-send composer-send-stop"
+              aria-label={stopLabel}
+              title={stopLabel}
+              onClick={() => onStop()}
+            >
+              <Icon name="stop" size={13} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="composer-send"
+              aria-label={sendLabel}
+              title={sendLabel}
+              disabled={sendDisabled}
+              onClick={submit}
+            >
+              <Icon name="arrow-up" size={16} />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

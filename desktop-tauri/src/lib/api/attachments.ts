@@ -1,13 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { UserInput } from "../protocol/v2/UserInput";
-import { imageUrlInput, localImageInput, mentionInput, textInput } from "./turns";
+import { imageUrlInput, localImageInput, mentionInput, skillInput, textInput } from "./turns";
 
-export type ComposerAttachmentKind = "image" | "pdf" | "doc" | "code" | "other";
+export type FileAttachmentKind = "image" | "pdf" | "doc" | "code" | "other";
+export type ComposerAttachmentKind = FileAttachmentKind | "skill";
 
 export type ComposerAttachmentSource =
   | { type: "localImage"; path: string }
   | { type: "image"; url: string }
   | { type: "mention"; name: string; path: string }
+  | { type: "skill"; name: string; path: string }
   | { type: "inlineText"; name: string; text: string };
 
 export interface ComposerAttachment {
@@ -209,7 +211,7 @@ export function isRasterImagePath(path: string): boolean {
   return RASTER_IMAGE_EXTENSIONS.has(extensionOf(path));
 }
 
-export function classifyAttachmentKind(name: string): ComposerAttachmentKind {
+export function classifyAttachmentKind(name: string): FileAttachmentKind {
   const ext = extensionOf(name);
   if (RASTER_IMAGE_EXTENSIONS.has(ext)) {
     return "image";
@@ -260,6 +262,22 @@ export function attachmentFromPath(
     kind,
     subtitle,
     source: { type: "mention", name, path: cleanPath },
+  };
+}
+
+export function attachmentFromSkill(
+  name: string,
+  path: string,
+  subtitle?: string,
+): ComposerAttachment {
+  const cleanName = validateNonEmptyNoNul(name, "Skill name");
+  const cleanPath = validateNonEmptyNoNul(path, "Skill path");
+  return {
+    id: nextAttachmentId(),
+    name: cleanName,
+    kind: "skill",
+    subtitle: subtitle?.trim() || "Skill",
+    source: { type: "skill", name: cleanName, path: cleanPath },
   };
 }
 
@@ -341,6 +359,9 @@ export function buildTurnInputs(
         break;
       case "mention":
         inputs.push(mentionInput(attachment.source.name, attachment.source.path));
+        break;
+      case "skill":
+        inputs.push(skillInput(attachment.source.name, attachment.source.path));
         break;
       case "inlineText":
         inlineBlocks.push(

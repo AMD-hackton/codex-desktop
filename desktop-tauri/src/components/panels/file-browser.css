@@ -1,4 +1,4 @@
-/* New-tab file browser: a 38px search field, the three Open tiles, then the
+/* New-tab file browser: a 38px search field, the four Open tiles, then the
    Suggested / Results rows. Every selector is scoped under .file-browser. */
 
 .file-browser {
@@ -298,6 +298,272 @@ button.file-browser__row:focus-visible {
   color: var(--danger);
 }
 
+.file-browser__section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-browser__section-actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.file-browser__toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-secondary);
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.file-browser__toolbar-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.file-browser__toolbar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.file-browser__toolbar-btn:disabled {
+  opacity: 0.45;
+  color: var(--text-faint);
+}
+
+.file-browser__tree-item-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.file-browser__tree-item-row:hover {
+  background: var(--bg-hover);
+}
+
+.file-browser__tree-item-row > .file-browser__row {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.file-browser__tree-item-row > button.file-browser__row:hover {
+  background: transparent;
+}
+
+.file-browser__row-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.file-browser__row-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.file-browser__row-action-btn:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.file-browser__row-action-btn--danger:hover:not(:disabled) {
+  background: var(--banner-error-bg);
+  color: var(--danger);
+}
+
+.file-browser__row-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.file-browser__row-action-btn:disabled {
+  opacity: 0.45;
+  color: var(--text-faint);
+}
+
+.file-browser__inline-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.file-browser__inline-bar--nested {
+  margin: 2px 0 4px calc(8px + var(--file-tree-depth, 0) * 14px);
+}
+
+.file-browser__inline-bar--danger {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+}
+
+.file-browser__inline-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.file-browser__inline-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.file-browser__inline-input::placeholder {
+  color: var(--text-muted);
+}
+
+.file-browser__inline-input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.file-browser__inline-prompt {
+  flex: 1 1 140px;
+  min-width: 0;
+  color: var(--banner-error-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.file-browser__inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  text-align: center;
+  overflow-wrap: anywhere;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.file-browser__inline-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.file-browser__inline-btn--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--text-inverse);
+}
+
+.file-browser__inline-btn--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--text-inverse);
+}
+
+.file-browser__inline-btn--danger {
+  border-color: var(--banner-error-border);
+  background: var(--bg);
+  color: var(--danger);
+}
+
+.file-browser__inline-btn--danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--text-inverse);
+}
+
+.file-browser__inline-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.file-browser__inline-btn:disabled {
+  opacity: 0.45;
+  color: var(--text-faint);
+}
+
+.file-browser__inline-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--banner-warning-border);
+  border-radius: var(--radius-xs);
+  background: var(--banner-warning-bg);
+  color: var(--banner-warning-text);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.file-browser__inline-warning svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.file-browser__inline-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .app-browser__pane {
   display: flex;
   flex-direction: column;
@@ -313,7 +579,10 @@ button.file-browser__row:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .file-browser__search {
+  .file-browser__search,
+  .file-browser__toolbar-btn,
+  .file-browser__row-action-btn,
+  .file-browser__inline-btn {
     transition: none;
   }
 }

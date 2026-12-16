@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import {
   MAX_ATTACHMENTS,
   attachmentFromBrowserFile,
   attachmentFromPath,
+  attachmentFromSkill,
   buildTurnInputs,
   pickOsFiles,
   type ComposerAttachment,
@@ -12,28 +21,83 @@ import {
   isDictationSupported,
   type DictationController,
 } from "../lib/api/dictation";
+import { listCollaborationModes } from "../lib/api/interactions";
+import { runThreadShellCommand } from "../lib/api/advanced";
 import { compactThread } from "../lib/api/threads";
+import { interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
+import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
 import { validContextWindow } from "../lib/format/tokens";
-import { interruptTurn, startTurn } from "../lib/api/turns";
+import type { CollaborationMode } from "../lib/protocol/CollaborationMode";
+import type { ModeKind } from "../lib/protocol/ModeKind";
+import type { ReasoningEffort } from "../lib/protocol/ReasoningEffort";
+import type { CollaborationModeMask } from "../lib/protocol/v2/CollaborationModeMask";
+import {
+  MAX_QUEUED_MESSAGES,
+  createQueuedTurnMessage,
+  enqueueForThread,
+  getThreadQueue,
+  prependQueuedForThread,
+  removeQueuedForThread,
+  type QueuedTurnMessage,
+} from "../lib/turnQueue";
 import { store } from "../store/appStore";
 import { AttachPopover } from "./composer/AttachPopover";
 import { ComposerInput } from "./composer/ComposerInput";
 import { ContextWindowMeter } from "./composer/ContextWindowMeter";
-import { SlashCommandPalette } from "./composer/SlashCommandPalette";
-import type { SlashCommand } from "./composer/SlashCommandPalette";
+import { InlineMentionPalette, type InlineMentionSkill } from "./composer/InlineMentionPalette";
+import {
+  SlashCommandPalette,
+  findExactSlashCommand,
+  type SlashCommand,
+} from "./composer/SlashCommandPalette";
+import { Icon } from "./icons";
 
 /** Commands the shell can actually run; the palette never lists dead entries. */
 const SLASH_COMMANDS: SlashCommand[] = [
   { name: "new", description: "Start a new chat", category: "Session" },
+  { name: "fork", description: "Fork this conversation into a new thread", category: "Session" },
+  { name: "plan", description: "Toggle read-only Plan mode", category: "Mode" },
+  { name: "review", description: "Run a structured code review", category: "Session" },
+  { name: "diff", description: "Open Git diff viewer for this workspace", category: "Tools" },
+  { name: "skills", description: "Insert a skill via $ autocomplete", category: "Tools" },
+  { name: "settings", description: "Open application settings", category: "Settings" },
+  { name: "config", description: "Inspect and edit Codex configuration", category: "Settings" },
+  { name: "experimental", description: "Manage experimental engine features", category: "Settings" },
+  { name: "memories", description: "Configure thread memory or reset memories", category: "Settings" },
+  { name: "hooks", description: "Inspect workspace lifecycle hooks", category: "Settings" },
   { name: "model", description: "Pick the model and reasoning effort", category: "Settings" },
   { name: "approvals", description: "Change what the agent may run", category: "Settings" },
-  { name: "compact", description: "Summarize the conversation to free up context", category: "Session" },
   { name: "status", description: "Show workspace, engine and usage", category: "Settings" },
+  { name: "theme", description: "Switch between Light and Dark theme", category: "Appearance" },
+  { name: "compact", description: "Summarize the conversation to free up context", category: "Session" },
+  { name: "share", description: "Share or export this conversation", category: "Session" },
+  { name: "remote", description: "Open Remote Control pairing settings", category: "Tools" },
+  { name: "mcp", description: "Inspect MCP server tools and resources", category: "Tools" },
+  { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
+
+const AWAITING_TURN_START_TIMEOUT_MS = 600;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 /** Bridge to `App.tsx`, which owns thread and dialog state. */
 function runSlashCommand(name: string): void {
   window.dispatchEvent(new CustomEvent("codex:command", { detail: { name } }));
+}
+
+function stopKey(threadId: string, turnId: string): string {
+  return `${threadId}:${turnId}`;
+}
+
+function clearStoppedTurnsForThread(set: Set<string>, threadId: string): void {
+  const prefix = `${threadId}:`;
+  for (const entry of set) {
+    if (entry.startsWith(prefix)) {
+      set.delete(entry);
+    }
+  }
 }
 
 function attachmentDedupKey(attachment: ComposerAttachment): string | null {
@@ -42,9 +106,35 @@ function attachmentDedupKey(attachment: ComposerAttachment): string | null {
       return `localImage:${attachment.source.path}`;
     case "mention":
       return `mention:${attachment.source.path}`;
+    case "skill":
+      return `skill:${attachment.source.path}`;
     default:
       return null;
   }
+}
+
+function buildCollaborationMode(
+  mode: ModeKind,
+  modes: readonly CollaborationModeMask[],
+  activeModelId: string | null,
+  effort: string | null,
+  fallbackModel: string | null = null,
+): CollaborationMode {
+  const mask = modes.find((entry) => entry.mode === mode) ?? null;
+  return {
+    mode,
+    settings: {
+      model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
+      reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
+      developer_instructions: null,
+    },
+  };
+}
+
+export interface ComposerDraftSignal {
+  id: number;
+  text: string;
+  focus?: boolean;
 }
 
 export interface ComposerProps {
@@ -56,6 +146,24 @@ export interface ComposerProps {
   contextSlot?: ReactNode;
   /** True while a thread switch is in flight; the input stays disabled. */
   busy?: boolean;
+  /** True while a rollback/edit transition is in flight; locks draft editing without blocking running steer/queue. */
+  draftLocked?: boolean;
+  /** Open the Git diff viewer for the active workspace (e.g. from `/diff`). */
+  onOpenDiff?(): void;
+  /** Open the share/export dialog (e.g. from `/share`). */
+  onOpenShare?(): void;
+  /** Open the remote control dialog (e.g. from `/remote`). */
+  onOpenRemoteControl?(): void;
+  /** Open the MCP inspector dialog (e.g. from `/mcp`). */
+  onOpenMcpInspector?(): void;
+  /** Open Security & Sandbox settings tab (e.g. from `/security`). */
+  onOpenSecuritySettings?(): void;
+  /** One-shot draft injection (e.g. Reuse prompt / Edit & resend). */
+  draftSignal?: ComposerDraftSignal | null;
+  /** Called after `draftSignal` with `id` has been applied to the composer draft. */
+  onDraftApplied?(id: number): void;
+  /** Notifies callers when a turn dispatch is pending start/completion. */
+  onDispatchPendingChange?(pending: boolean): void;
 }
 
 export function Composer({
@@ -63,10 +171,41 @@ export function Composer({
   modelSlot,
   contextSlot,
   busy = false,
+  draftLocked = false,
+  onOpenDiff,
+  onOpenShare,
+  onOpenRemoteControl,
+  onOpenMcpInspector,
+  onOpenSecuritySettings,
+  draftSignal = null,
+  onDraftApplied,
+  onDispatchPendingChange,
 }: ComposerProps) {
   useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [text, setText] = useState("");
+  const textRef = useRef(text);
+  useLayoutEffect(() => {
+    textRef.current = text;
+  }, [text]);
+
+  const draftLockedRef = useRef(draftLocked);
+  useLayoutEffect(() => {
+    draftLockedRef.current = draftLocked;
+  }, [draftLocked]);
+
+  const onDispatchPendingChangeRef = useRef(onDispatchPendingChange);
+  useLayoutEffect(() => {
+    onDispatchPendingChangeRef.current = onDispatchPendingChange;
+  }, [onDispatchPendingChange]);
+
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [caret, setCaret] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [awaitingTurnStart, setAwaitingTurnStart] = useState(false);
+
+  const [queueByThread, setQueueByThread] = useState<Record<string, QueuedTurnMessage[]>>({});
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
@@ -78,26 +217,132 @@ export function Composer({
   const [dictationInterim, setDictationInterim] = useState("");
   const [dictationError, setDictationError] = useState<string | null>(null);
   const dictationRef = useRef<DictationController | null>(null);
+  const [pendingShellCommand, setPendingShellCommand] = useState<string | null>(null);
+  const [shellRunning, setShellRunning] = useState(false);
+  const [shellResult, setShellResult] = useState<{
+    ok: boolean;
+    command: string;
+    message: string;
+  } | null>(null);
+
+  // State updates are async; refs make double-submit and thread-switch guards airtight.
+  const inFlight = useRef(false);
+  const sendSeqRef = useRef(0);
+  const awaitingTurnStartThreadRef = useRef<string | null>(null);
+  const pendingDrainThreadRef = useRef<string | null>(null);
+  const lastProcessedCompletedSeqRef = useRef<number>(store.lastCompletedTurn?.seq ?? 0);
+  const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
 
   const seedNonce = store.composerSeed?.nonce ?? 0;
   const appliedSeed = useRef(seedNonce);
   useEffect(() => {
     if (seedNonce === appliedSeed.current) return;
     appliedSeed.current = seedNonce;
-    setText(store.composerSeed?.text ?? "");
-  }, [seedNonce]);
+    const seeded = store.composerSeed?.text ?? "";
+    setText(seeded);
+    setCaret(seeded.length);
+    setDismissedMentionKey(null);
+    setPendingShellCommand((curr) => (curr !== null && !shellRunning ? null : curr));
+  }, [seedNonce, shellRunning]);
 
-  // Cleanup attachments, popover, and dictation when switching threads.
+  const appliedDraftId = useRef<number | null>(null);
   useEffect(() => {
+    if (!draftSignal || draftLocked || draftSignal.id === appliedDraftId.current) return;
+    appliedDraftId.current = draftSignal.id;
+    const nextText = draftSignal.text;
+    setText(nextText);
+    setCaret(nextText.length);
+    setDismissedMentionKey(null);
+    setPendingShellCommand((curr) => (curr !== null && !shellRunning ? null : curr));
+    if (draftSignal.focus !== false) {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextText.length, nextText.length);
+        }
+      });
+    }
+    onDraftApplied?.(draftSignal.id);
+  }, [draftSignal, draftLocked, onDraftApplied, shellRunning]);
+
+  const handleTextChange = (nextText: string) => {
+    setText(nextText);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+  };
+
+  // Cancel popovers and dictation while a rollback/edit transition locks the draft.
+  useEffect(() => {
+    if (!draftLocked) return;
+    setAttachMenuOpen(false);
+    if (dictationRef.current?.isListening()) {
+      dictationRef.current.abort();
+      dictationRef.current = null;
+      setDictating(false);
+      setDictationInterim("");
+    }
+  }, [draftLocked]);
+
+  // Cleanup transient state when switching threads while preserving per-thread queues.
+  useEffect(() => {
+    const prevPendingThread = awaitingTurnStartThreadRef.current;
+    if (
+      prevPendingThread &&
+      prevPendingThread !== store.threadId &&
+      store.isTurnDispatchPending(prevPendingThread) &&
+      !store.isThreadRunning(prevPendingThread)
+    ) {
+      const seqAtSwitch = store.getThreadCompletionSeq(prevPendingThread);
+      window.setTimeout(() => {
+        if (
+          !store.isThreadRunning(prevPendingThread) &&
+          store.getThreadCompletionSeq(prevPendingThread) === seqAtSwitch
+        ) {
+          store.setTurnDispatchPending(prevPendingThread, false);
+        }
+      }, AWAITING_TURN_START_TIMEOUT_MS);
+    }
+    sendSeqRef.current += 1;
+    inFlight.current = false;
+    setSending(false);
+    awaitingTurnStartThreadRef.current = null;
+    setAwaitingTurnStart(false);
+    pendingDrainThreadRef.current = null;
+    lastProcessedCompletedSeqRef.current = store.lastCompletedTurn?.seq ?? 0;
     dictationRef.current?.abort();
     dictationRef.current = null;
     setDictating(false);
     setDictationInterim("");
     setDictationError(null);
+    setPendingShellCommand(null);
+    setShellRunning(false);
+    setShellResult(null);
     attachmentsRef.current = [];
     setAttachments([]);
     setAttachMenuOpen(false);
+    setCaret(0);
+    setDismissedMentionKey(null);
   }, [store.threadId]);
+
+  useEffect(() => {
+    return store.subscribeThreadRemoved((removedId) => {
+      clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
+      if (pendingDrainThreadRef.current === removedId) {
+        pendingDrainThreadRef.current = null;
+      }
+      if (awaitingTurnStartThreadRef.current === removedId) {
+        awaitingTurnStartThreadRef.current = null;
+        setAwaitingTurnStart(false);
+      }
+      setQueueByThread((prev) => {
+        if (!Object.hasOwn(prev, removedId)) return prev;
+        const { [removedId]: _removed, ...rest } = prev;
+        return rest;
+      });
+    });
+  }, []);
 
   // Track mounted state and abort active dictation on unmount.
   const mountedRef = useRef(true);
@@ -112,15 +357,80 @@ export function Composer({
 
   const closeAttachMenu = useCallback(() => setAttachMenuOpen(false), []);
 
-  // State updates are async; a ref makes the double-Enter guard airtight.
-  const inFlight = useRef(false);
-
   const disabled = store.connection !== "ready" || !store.threadId;
   const running = store.turnStatus === "inProgress";
+  const dispatchPending = store.isTurnDispatchPending(store.threadId);
+  const effectiveAwaitingTurnStart =
+    awaitingTurnStart &&
+    awaitingTurnStartThreadRef.current === store.threadId &&
+    store.connection === "ready" &&
+    !running;
+  const effectiveDispatchPending =
+    dispatchPending && store.connection === "ready" && !running;
+  const effectiveRunning =
+    running || effectiveAwaitingTurnStart || effectiveDispatchPending;
+  const blockedByApproval = store.hasPendingServerRequestForThread(store.threadId);
   const workspaceRoot = store.cwd.trim() ? store.cwd : null;
+  const queuedMessages = getThreadQueue(queueByThread, store.threadId);
 
-  // The palette owns the composer only while the draft is a bare command line.
-  const paletteOpen = !disabled && !busy && !sending && /^\/[^\s]*$/.test(text);
+  const anyDispatchPending = sending || awaitingTurnStart || dispatchPending;
+  const lastReportedDispatchRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (lastReportedDispatchRef.current === anyDispatchPending) return;
+    lastReportedDispatchRef.current = anyDispatchPending;
+    onDispatchPendingChangeRef.current?.(anyDispatchPending);
+  }, [anyDispatchPending]);
+
+  // The slash palette owns the composer while the draft is a bare command line.
+  const slashOpen = !disabled && !busy && !draftLocked && !sending && /^\/[^\s]*$/.test(text);
+  const rawMention =
+    !disabled && !busy && !draftLocked && !sending && !slashOpen
+      ? detectActiveMention(text, caret)
+      : null;
+  const mentionKey = rawMention
+    ? `${rawMention.kind}:${rawMention.start}:${rawMention.query}`
+    : null;
+  const mentionTrigger =
+    rawMention && mentionKey !== dismissedMentionKey ? rawMention : null;
+
+  useEffect(() => {
+    if (dismissedMentionKey !== null && mentionKey !== dismissedMentionKey) {
+      setDismissedMentionKey(null);
+    }
+  }, [dismissedMentionKey, mentionKey]);
+
+  useEffect(() => {
+    if (pendingShellCommand === null || slashOpen || Boolean(mentionTrigger) || shellRunning) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (attachMenuOpen) return;
+      if (document.querySelector("dialog[open]")) return;
+      const stackEl = stackRef.current;
+      if (
+        stackEl?.querySelector(
+          '.model-picker__panel, .permission-picker__popover, .composer-context-popover, .composer-attach-popover, [aria-expanded="true"].model-picker__trigger, [aria-expanded="true"].permission-picker__trigger, [aria-expanded="true"].composer-context--button, [aria-expanded="true"].composer-attach',
+        )
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        Boolean(target.closest(".composer-stack")) &&
+        !stackEl?.contains(target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setPendingShellCommand(null);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
 
   const [compacting, setCompacting] = useState(false);
   const compactInFlight = useRef(false);
@@ -129,7 +439,11 @@ export function Composer({
   const compactTurnSeen = useRef(false);
   const compactionsAtStart = useRef(0);
   const compactionCount = store.items.filter((item) => item.type === "contextCompaction").length;
-  const activeModelId = store.provider ? (store.model ?? store.provider.model ?? null) : null;
+  const effectiveModelId = store.model ?? store.provider?.model ?? null;
+  const fallbackModelId = store.provider
+    ? (store.routerModels[0]?.id ?? null)
+    : (store.models.find((entry) => entry.isDefault)?.id ?? store.models[0]?.id ?? null);
+  const activeModelId = store.provider ? effectiveModelId : null;
   const matchedRouterModel =
     store.provider && store.routerModels.length > 0 && activeModelId
       ? store.routerModels.find((m) => m.id === activeModelId)
@@ -178,9 +492,13 @@ export function Composer({
     const next = [...existing, ...accepted];
     attachmentsRef.current = next;
     setAttachments(next);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
   };
 
   const removeAttachment = (id: string) => {
+    if (draftLockedRef.current) return;
     const next = attachmentsRef.current.filter((item) => item.id !== id);
     attachmentsRef.current = next;
     setAttachments(next);
@@ -189,8 +507,9 @@ export function Composer({
   const handlePickFromComputer = async () => {
     const originThreadId = store.threadId;
     setAttachMenuOpen(false);
+    if (draftLockedRef.current) return;
     const picked = await pickOsFiles();
-    if (!mountedRef.current || store.threadId !== originThreadId) return;
+    if (!mountedRef.current || store.threadId !== originThreadId || draftLockedRef.current) return;
     if (picked === null) {
       fileInputRef.current?.click();
       return;
@@ -208,6 +527,7 @@ export function Composer({
 
   const handlePickWorkspaceFile = (path: string) => {
     setAttachMenuOpen(false);
+    if (draftLockedRef.current) return;
     try {
       addAttachments([attachmentFromPath(path, workspaceRoot)]);
     } catch (err) {
@@ -215,21 +535,69 @@ export function Composer({
     }
   };
 
+  const handlePickMentionFile = (path: string) => {
+    if (!mentionTrigger || draftLockedRef.current) return;
+    const removed = removeMentionToken(text, mentionTrigger);
+    setText(removed.text);
+    setCaret(removed.caret);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(removed.caret, removed.caret);
+      }
+    });
+    try {
+      addAttachments([attachmentFromPath(path, workspaceRoot)]);
+    } catch (err) {
+      store.pushError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePickMentionSkill = (skill: InlineMentionSkill) => {
+    if (!mentionTrigger || draftLockedRef.current) return;
+    const removed = removeMentionToken(text, mentionTrigger);
+    setText(removed.text);
+    setCaret(removed.caret);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(removed.caret, removed.caret);
+      }
+    });
+    try {
+      addAttachments([attachmentFromSkill(skill.name, skill.path, skill.description)]);
+    } catch (err) {
+      store.pushError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleBrowserFiles = async (files: File[]) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || draftLockedRef.current) return;
     const originThreadId = store.threadId;
     const built: ComposerAttachment[] = [];
     for (const file of files) {
       try {
         const attachment = await attachmentFromBrowserFile(file);
-        if (!mountedRef.current || store.threadId !== originThreadId) return;
+        if (!mountedRef.current || store.threadId !== originThreadId || draftLockedRef.current) {
+          return;
+        }
         built.push(attachment);
       } catch (err) {
         if (!mountedRef.current || store.threadId !== originThreadId) return;
         store.pushError(err instanceof Error ? err.message : String(err));
       }
     }
-    if (!mountedRef.current || store.threadId !== originThreadId) return;
+    if (!mountedRef.current || store.threadId !== originThreadId || draftLockedRef.current) return;
     addAttachments(built);
   };
 
@@ -238,6 +606,7 @@ export function Composer({
       dictationRef.current?.stop();
       return;
     }
+    if (draftLockedRef.current) return;
 
     setDictationError(null);
     if (!isDictationSupported()) {
@@ -248,6 +617,7 @@ export function Composer({
     dictationRef.current?.abort();
     const controller = createDictationController({
       onFinal(segment) {
+        if (!mountedRef.current || draftLockedRef.current) return;
         const trimmed = segment.trim();
         if (trimmed) {
           setText((prev) => {
@@ -258,15 +628,18 @@ export function Composer({
         setDictationInterim("");
       },
       onInterim(interim) {
+        if (!mountedRef.current) return;
         setDictationInterim(interim);
       },
       onStateChange(state) {
+        if (!mountedRef.current) return;
         setDictating(state === "listening");
         if (state !== "listening") {
           setDictationInterim("");
         }
       },
       onError(message) {
+        if (!mountedRef.current) return;
         setDictationError(message);
         setDictating(false);
         setDictationInterim("");
@@ -278,8 +651,19 @@ export function Composer({
 
   const compact = async () => {
     const threadId = store.threadId;
-    if (!threadId || disabled || busy || compacting || compactInFlight.current) return;
-    if (running) {
+    if (
+      !threadId ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      compacting ||
+      compactInFlight.current ||
+      store.isTurnDispatchPending(threadId) ||
+      store.isRollbackInFlight(threadId)
+    ) {
+      return;
+    }
+    if (effectiveRunning) {
       store.pushError("Can't compact while a turn is running. Wait for it to finish or stop it first.");
       return;
     }
@@ -290,10 +674,27 @@ export function Composer({
     try {
       await compactThread({ threadId });
     } catch (err) {
-      setCompacting(false);
-      store.pushError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setCompacting(false);
+        if (store.threadId === threadId) {
+          store.pushError(err instanceof Error ? err.message : String(err));
+        }
+      }
     } finally {
       compactInFlight.current = false;
+    }
+  };
+
+  const togglePlanMode = () => {
+    const next: ModeKind = store.collaborationMode === "plan" ? "default" : "plan";
+    store.setCollaborationMode(next);
+    if (next === "plan") {
+      void listCollaborationModes()
+        .then((res) => {
+          if (!mountedRef.current) return;
+          store.setCollaborationModes(res?.data ?? []);
+        })
+        .catch(() => undefined);
     }
   };
 
@@ -316,11 +717,198 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [compacting]);
 
+  const handleSlashCommand = (command: SlashCommand) => {
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    if (command.name === "skills") {
+      setText("$");
+      setCaret(1);
+      setDismissedMentionKey(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(1, 1);
+        }
+      });
+      return;
+    }
+    setText("");
+    setCaret(0);
+    setDismissedMentionKey(null);
+    if (command.name === "compact") {
+      void compact();
+    } else if (command.name === "plan") {
+      togglePlanMode();
+    } else if (command.name === "diff") {
+      if (onOpenDiff) {
+        onOpenDiff();
+      } else {
+        runSlashCommand("diff");
+      }
+    } else if (command.name === "share") {
+      if (onOpenShare) {
+        onOpenShare();
+      } else {
+        runSlashCommand("share");
+      }
+    } else if (command.name === "remote") {
+      if (onOpenRemoteControl) {
+        onOpenRemoteControl();
+      } else {
+        runSlashCommand("remote");
+      }
+    } else if (command.name === "mcp") {
+      if (onOpenMcpInspector) {
+        onOpenMcpInspector();
+      } else {
+        runSlashCommand("mcp");
+      }
+    } else if (command.name === "security") {
+      if (onOpenSecuritySettings) {
+        onOpenSecuritySettings();
+      } else {
+        runSlashCommand("security");
+      }
+    } else {
+      runSlashCommand(command.name);
+    }
+  };
+
+  const shellRejectionMessage = (
+    trimmed: string,
+    sentAttachments: readonly ComposerAttachment[],
+    isTurnBusy: boolean,
+  ): string => {
+    if (sentAttachments.length > 0) {
+      return "Remove file attachments before running a !shell command.";
+    }
+    if (trimmed.slice(1).trim().length === 0) {
+      return "Enter a shell command after ! (e.g. !git status).";
+    }
+    if (isTurnBusy) {
+      return "Finish or stop the current turn before running a !shell command.";
+    }
+    return "Enter a shell command after ! (e.g. !git status).";
+  };
+
+  const confirmShellCommand = async () => {
+    const command = pendingShellCommand;
+    if (!command || shellRunning) return;
+    const targetThreadId = store.threadId;
+    if (!targetThreadId) {
+      setShellResult({
+        ok: false,
+        command,
+        message: "Start or select a conversation before running a shell command.",
+      });
+      setPendingShellCommand(null);
+      return;
+    }
+    const seq = sendSeqRef.current;
+    setShellRunning(true);
+    try {
+      await runThreadShellCommand({ threadId: targetThreadId, command });
+      if (!mountedRef.current || sendSeqRef.current !== seq) return;
+      setPendingShellCommand(null);
+      const currentTrimmed = textRef.current.trim();
+      if (currentTrimmed.startsWith("!") && currentTrimmed.slice(1).trim() === command) {
+        setText("");
+        setCaret(0);
+        setDismissedMentionKey(null);
+      }
+      setShellResult({
+        ok: true,
+        command,
+        message: `Executed via thread/shellCommand: ${command}`,
+      });
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    } catch (error) {
+      if (!mountedRef.current || sendSeqRef.current !== seq) return;
+      setPendingShellCommand(null);
+      if (!textRef.current.trim()) {
+        const restored = `!${command}`;
+        setText(restored);
+        setCaret(restored.length);
+        setDismissedMentionKey(null);
+      }
+      setShellResult({
+        ok: false,
+        command,
+        message: errorMessage(error),
+      });
+    } finally {
+      if (mountedRef.current && sendSeqRef.current === seq) {
+        setShellRunning(false);
+      }
+    }
+  };
+
   const send = async () => {
     const value = text.trim();
     const sentAttachments = attachmentsRef.current;
-    const threadId = store.threadId;
-    if ((!value && sentAttachments.length === 0) || disabled || busy || inFlight.current || !threadId) {
+    if (
+      sentAttachments.length === 0 &&
+      !disabled &&
+      !busy &&
+      !draftLocked &&
+      !sending &&
+      !inFlight.current
+    ) {
+      const matched = findExactSlashCommand(value, SLASH_COMMANDS);
+      if (matched) {
+        handleSlashCommand(matched);
+        return;
+      }
+    }
+    const targetThreadId = store.threadId;
+    if (value.startsWith("!")) {
+      if (
+        disabled ||
+        busy ||
+        draftLocked ||
+        sending ||
+        inFlight.current ||
+        shellRunning ||
+        !targetThreadId ||
+        store.isRollbackInFlight(targetThreadId)
+      ) {
+        return;
+      }
+      const turnBusy =
+        effectiveRunning ||
+        running ||
+        awaitingTurnStart ||
+        store.isThreadRunning(targetThreadId) ||
+        store.isTurnDispatchPending(targetThreadId);
+      const shellCandidate = value.slice(1).trim();
+      if (sentAttachments.length > 0 || shellCandidate.length === 0 || turnBusy) {
+        setPendingShellCommand(null);
+        setShellResult({
+          ok: false,
+          command: value,
+          message: shellRejectionMessage(value, sentAttachments, turnBusy),
+        });
+        return;
+      }
+      setPendingShellCommand(shellCandidate);
+      setShellResult(null);
+      return;
+    }
+    if (
+      (!value && sentAttachments.length === 0) ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      running ||
+      awaitingTurnStart ||
+      sending ||
+      inFlight.current ||
+      !targetThreadId ||
+      store.isTurnDispatchPending(targetThreadId) ||
+      store.isRollbackInFlight(targetThreadId)
+    ) {
       return;
     }
 
@@ -332,13 +920,71 @@ export function Composer({
     }
     setAttachMenuOpen(false);
 
+    clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, targetThreadId);
+    if (pendingDrainThreadRef.current === targetThreadId) {
+      pendingDrainThreadRef.current = null;
+    }
+
+    const sendingMode: ModeKind = store.collaborationMode;
+    const needExplicitMode =
+      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          effectiveModelId,
+          store.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = store.getThreadCompletionSeq(targetThreadId);
+    const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    store.setTurnDispatchPending(targetThreadId, true);
     try {
-      await startTurn({ threadId, input });
+      await startTurn({
+        threadId: targetThreadId,
+        input,
+        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      });
+      if (
+        needExplicitMode &&
+        (store.threadId === targetThreadId ||
+          store.threads.some((entry) => entry.id === targetThreadId))
+      ) {
+        store.markCollaborationModeSent(targetThreadId, sendingMode);
+      }
+      const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
+      const activeNow = store.isThreadRunning(targetThreadId);
+      if (alreadyCompleted || activeNow) {
+        store.setTurnDispatchPending(targetThreadId, false);
+      }
+      if (!mountedRef.current || seq !== sendSeqRef.current || store.threadId !== targetThreadId) {
+        if (!alreadyCompleted && !activeNow) {
+          window.setTimeout(() => {
+            if (
+              !store.isThreadRunning(targetThreadId) &&
+              store.getThreadCompletionSeq(targetThreadId) === completionSeqAtStart
+            ) {
+              store.setTurnDispatchPending(targetThreadId, false);
+            }
+          }, AWAITING_TURN_START_TIMEOUT_MS);
+        }
+        return;
+      }
+      if (!activeNow && !alreadyCompleted) {
+        awaitingTurnStartThreadRef.current = targetThreadId;
+        setAwaitingTurnStart(true);
+      }
       // Only clear what was actually sent; text typed or files attached while
       // the request was in flight must survive.
-      setText((current) => (current.trim() === value ? "" : current));
+      if (textRef.current.trim() === value) {
+        setText("");
+        setCaret(0);
+        setDismissedMentionKey(null);
+      }
       if (sentAttachments.length > 0) {
         const sentIds = new Set(sentAttachments.map((item) => item.id));
         const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
@@ -346,26 +992,570 @@ export function Composer({
         setAttachments(remaining);
       }
     } catch (err) {
-      store.pushError(err instanceof Error ? err.message : String(err));
+      store.setTurnDispatchPending(targetThreadId, false);
+      if (mountedRef.current && seq === sendSeqRef.current && store.threadId === targetThreadId) {
+        store.pushError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      inFlight.current = false;
-      setSending(false);
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
     }
+  };
+
+  const steer = async () => {
+    const value = text.trim();
+    const sentAttachments = attachmentsRef.current;
+    const threadId = store.threadId;
+    const expectedTurnId = store.activeTurnId;
+    if (
+      (!value && sentAttachments.length === 0) ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      !running ||
+      !threadId ||
+      !expectedTurnId ||
+      sending ||
+      inFlight.current
+    ) {
+      return;
+    }
+    if (value.startsWith("!")) {
+      setPendingShellCommand(null);
+      setShellResult({
+        ok: false,
+        command: value,
+        message: shellRejectionMessage(value, sentAttachments, true),
+      });
+      return;
+    }
+
+    const input = buildTurnInputs(text, sentAttachments);
+    if (input.length === 0) return;
+
+    if (dictating) {
+      dictationRef.current?.stop();
+    }
+    setAttachMenuOpen(false);
+
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    try {
+      await steerTurn({ threadId, expectedTurnId, input });
+      if (!mountedRef.current || seq !== sendSeqRef.current || store.threadId !== threadId) {
+        return;
+      }
+      if (textRef.current.trim() === value) {
+        setText("");
+        setCaret(0);
+        setDismissedMentionKey(null);
+      }
+      if (sentAttachments.length > 0) {
+        const sentIds = new Set(sentAttachments.map((item) => item.id));
+        const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
+        attachmentsRef.current = remaining;
+        setAttachments(remaining);
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === sendSeqRef.current && store.threadId === threadId) {
+        store.pushError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const queueFollowUp = () => {
+    const value = text.trim();
+    const sentAttachments = attachmentsRef.current;
+    const threadId = store.threadId;
+    if (
+      (!value && sentAttachments.length === 0) ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      sending ||
+      !threadId
+    ) {
+      return;
+    }
+    if (value.startsWith("!")) {
+      setPendingShellCommand(null);
+      setShellResult({
+        ok: false,
+        command: value,
+        message: shellRejectionMessage(value, sentAttachments, true),
+      });
+      return;
+    }
+
+    const existing = getThreadQueue(queueByThread, threadId);
+    if (existing.length >= MAX_QUEUED_MESSAGES) {
+      store.pushError(`You can queue up to ${MAX_QUEUED_MESSAGES} follow-up messages per thread.`);
+      return;
+    }
+
+    if (dictating) {
+      dictationRef.current?.stop();
+    }
+    setAttachMenuOpen(false);
+
+    const item = createQueuedTurnMessage(text, sentAttachments);
+    setQueueByThread((prev) => enqueueForThread(prev, threadId, item));
+
+    setText("");
+    setCaret(0);
+    setDismissedMentionKey(null);
+    attachmentsRef.current = [];
+    setAttachments([]);
+  };
+
+  const steerQueued = async (id: string) => {
+    const threadId = store.threadId;
+    const expectedTurnId = store.activeTurnId;
+    if (
+      !threadId ||
+      !expectedTurnId ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      sending ||
+      inFlight.current
+    ) {
+      return;
+    }
+
+    const currentQueue = getThreadQueue(queueByThread, threadId);
+    const item = currentQueue.find((entry) => entry.id === id);
+    if (!item) return;
+
+    setQueueByThread((prev) => removeQueuedForThread(prev, threadId, id));
+
+    const input = buildTurnInputs(item.text, item.attachments);
+    if (input.length === 0) return;
+
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    try {
+      await steerTurn({ threadId, expectedTurnId, input });
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        (store.threadId === threadId || store.threads.some((entry) => entry.id === threadId))
+      ) {
+        setQueueByThread((prev) => prependQueuedForThread(prev, threadId, item));
+      }
+      if (mountedRef.current && seq === sendSeqRef.current && store.threadId === threadId) {
+        store.pushError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const sendQueuedNow = async (id: string) => {
+    const targetThreadId = store.threadId;
+    if (
+      !targetThreadId ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      running ||
+      awaitingTurnStart ||
+      sending ||
+      inFlight.current ||
+      store.isTurnDispatchPending(targetThreadId) ||
+      store.isRollbackInFlight(targetThreadId)
+    ) {
+      return;
+    }
+
+    const currentQueue = getThreadQueue(queueByThread, targetThreadId);
+    const item = currentQueue.find((entry) => entry.id === id);
+    if (!item) return;
+
+    setQueueByThread((prev) => removeQueuedForThread(prev, targetThreadId, id));
+
+    const input = buildTurnInputs(item.text, item.attachments);
+    if (input.length === 0) return;
+
+    clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, targetThreadId);
+    if (pendingDrainThreadRef.current === targetThreadId) {
+      pendingDrainThreadRef.current = null;
+    }
+
+    const sendingMode: ModeKind = store.collaborationMode;
+    const needExplicitMode =
+      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          effectiveModelId,
+          store.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = store.getThreadCompletionSeq(targetThreadId);
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    store.setTurnDispatchPending(targetThreadId, true);
+    try {
+      await startTurn({
+        threadId: targetThreadId,
+        input,
+        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      });
+      if (
+        needExplicitMode &&
+        (store.threadId === targetThreadId ||
+          store.threads.some((entry) => entry.id === targetThreadId))
+      ) {
+        store.markCollaborationModeSent(targetThreadId, sendingMode);
+      }
+      const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
+      const activeNow = store.isThreadRunning(targetThreadId);
+      if (alreadyCompleted || activeNow) {
+        store.setTurnDispatchPending(targetThreadId, false);
+      }
+      if (!mountedRef.current || seq !== sendSeqRef.current || store.threadId !== targetThreadId) {
+        if (!alreadyCompleted && !activeNow) {
+          window.setTimeout(() => {
+            if (
+              !store.isThreadRunning(targetThreadId) &&
+              store.getThreadCompletionSeq(targetThreadId) === completionSeqAtStart
+            ) {
+              store.setTurnDispatchPending(targetThreadId, false);
+            }
+          }, AWAITING_TURN_START_TIMEOUT_MS);
+        }
+        return;
+      }
+      if (!activeNow && !alreadyCompleted) {
+        awaitingTurnStartThreadRef.current = targetThreadId;
+        setAwaitingTurnStart(true);
+      }
+    } catch (err) {
+      store.setTurnDispatchPending(targetThreadId, false);
+      if (
+        mountedRef.current &&
+        (store.threadId === targetThreadId ||
+          store.threads.some((entry) => entry.id === targetThreadId))
+      ) {
+        setQueueByThread((prev) => prependQueuedForThread(prev, targetThreadId, item));
+      }
+      if (mountedRef.current && seq === sendSeqRef.current && store.threadId === targetThreadId) {
+        store.pushError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === sendSeqRef.current) {
+        inFlight.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
+      }
+    }
+  };
+
+  const editQueued = (id: string) => {
+    const threadId = store.threadId;
+    if (!threadId || disabled || busy || draftLocked || sending) return;
+
+    const currentQueue = getThreadQueue(queueByThread, threadId);
+    const item = currentQueue.find((entry) => entry.id === id);
+    if (!item) return;
+
+    setQueueByThread((prev) => removeQueuedForThread(prev, threadId, id));
+
+    const clonedAttachments = item.attachments.map((att) => ({
+      ...att,
+      source: { ...att.source },
+    }));
+    attachmentsRef.current = clonedAttachments;
+    setAttachments(clonedAttachments);
+
+    setText(item.text);
+    setCaret(item.text.length);
+    setDismissedMentionKey(null);
+    if (pendingShellCommand !== null && !shellRunning) {
+      setPendingShellCommand(null);
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(item.text.length, item.text.length);
+      }
+    });
+  };
+
+  const removeQueued = (id: string) => {
+    const threadId = store.threadId;
+    if (!threadId) return;
+    setQueueByThread((prev) => removeQueuedForThread(prev, threadId, id));
   };
 
   const stop = async () => {
     const threadId = store.threadId;
     const turnId = store.activeTurnId;
     if (!threadId || !turnId) return;
+    const seq = sendSeqRef.current;
+    const key = stopKey(threadId, turnId);
+    stoppedByUserTurnsRef.current.add(key);
+    if (pendingDrainThreadRef.current === threadId) {
+      pendingDrainThreadRef.current = null;
+    }
     try {
       await interruptTurn({ threadId, turnId });
     } catch (err) {
-      store.pushError(err instanceof Error ? err.message : String(err));
+      stoppedByUserTurnsRef.current.delete(key);
+      if (mountedRef.current && seq === sendSeqRef.current && store.threadId === threadId) {
+        store.pushError(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
+  // Clear awaitingTurnStart once turn/started arrives, connection drops, or thread switches.
+  useEffect(() => {
+    if (!awaitingTurnStart) return;
+    if (
+      store.connection !== "ready" ||
+      !store.threadId ||
+      awaitingTurnStartThreadRef.current !== store.threadId ||
+      running
+    ) {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+    }
+  }, [awaitingTurnStart, store.connection, store.threadId, running]);
+
+  // Safety timeout fallback in case turn/started and turn/completed are coalesced or dropped.
+  useEffect(() => {
+    if (!awaitingTurnStart) return;
+    const pendingThreadId = awaitingTurnStartThreadRef.current;
+    const seqAtStart = pendingThreadId ? store.getThreadCompletionSeq(pendingThreadId) : 0;
+    const timer = window.setTimeout(() => {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+      if (
+        pendingThreadId &&
+        !store.isThreadRunning(pendingThreadId) &&
+        store.getThreadCompletionSeq(pendingThreadId) === seqAtStart
+      ) {
+        store.setTurnDispatchPending(pendingThreadId, false);
+      }
+    }, AWAITING_TURN_START_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [awaitingTurnStart]);
+
+  // Watch monotonic turn completion records so <16ms rAF-coalesced turns are never
+  // missed and pending drains survive temporary blockers (e.g. an in-flight steer or approval).
+  useEffect(() => {
+    const completed = store.lastCompletedTurn;
+    if (!completed || completed.seq === lastProcessedCompletedSeqRef.current) {
+      return;
+    }
+    lastProcessedCompletedSeqRef.current = completed.seq;
+
+    const completedThreadId = completed.threadId;
+    if (
+      awaitingTurnStartThreadRef.current !== null &&
+      (completedThreadId === null || awaitingTurnStartThreadRef.current === completedThreadId)
+    ) {
+      awaitingTurnStartThreadRef.current = null;
+      setAwaitingTurnStart(false);
+    }
+
+    const stoppedKey =
+      completedThreadId && completed.turnId
+        ? stopKey(completedThreadId, completed.turnId)
+        : null;
+    const stopped = stoppedKey ? stoppedByUserTurnsRef.current.has(stoppedKey) : false;
+    if (stoppedKey) {
+      stoppedByUserTurnsRef.current.delete(stoppedKey);
+    }
+    if (completedThreadId && (completed.status === "interrupted" || !stopped)) {
+      clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
+    }
+
+    const failedOrStopped =
+      stopped ||
+      completed.status === "failed" ||
+      completed.status === "interrupted" ||
+      store.quotaExhausted;
+
+    if (failedOrStopped) {
+      if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
+        pendingDrainThreadRef.current = null;
+      }
+      return;
+    }
+
+    if (
+      completedThreadId &&
+      completedThreadId === store.threadId &&
+      getThreadQueue(queueByThread, completedThreadId).length > 0
+    ) {
+      pendingDrainThreadRef.current = completedThreadId;
+    }
+  }, [store.lastCompletedTurn, store.threadId, store.quotaExhausted, queueByThread]);
+
+  // Auto-dispatch the next queued message once any temporary blockers clear.
+  useEffect(() => {
+    const targetThreadId = store.threadId;
+    if (!targetThreadId) return;
+    if (queuedMessages.length === 0) {
+      if (pendingDrainThreadRef.current === targetThreadId) {
+        pendingDrainThreadRef.current = null;
+      }
+      return;
+    }
+    if (
+      pendingDrainThreadRef.current !== targetThreadId ||
+      disabled ||
+      busy ||
+      draftLocked ||
+      sending ||
+      inFlight.current ||
+      running ||
+      awaitingTurnStart ||
+      dispatchPending ||
+      store.isRollbackInFlight(targetThreadId) ||
+      store.quotaExhausted ||
+      blockedByApproval
+    ) {
+      return;
+    }
+
+    const head = queuedMessages[0];
+    if (!head) {
+      pendingDrainThreadRef.current = null;
+      return;
+    }
+
+    pendingDrainThreadRef.current = null;
+    setQueueByThread((prev) => removeQueuedForThread(prev, targetThreadId, head.id));
+
+    const input = buildTurnInputs(head.text, head.attachments);
+    if (input.length === 0) return;
+
+    const sendingMode: ModeKind = store.collaborationMode;
+    const needExplicitMode =
+      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+    const collaborationModePayload = needExplicitMode
+      ? buildCollaborationMode(
+          sendingMode,
+          store.collaborationModes,
+          effectiveModelId,
+          store.effort,
+          fallbackModelId,
+        )
+      : undefined;
+
+    const completionSeqAtStart = store.getThreadCompletionSeq(targetThreadId);
+    const seq = ++sendSeqRef.current;
+    inFlight.current = true;
+    setSending(true);
+    store.setTurnDispatchPending(targetThreadId, true);
+    void startTurn({
+      threadId: targetThreadId,
+      input,
+      ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+    })
+      .then(() => {
+        if (
+          needExplicitMode &&
+          (store.threadId === targetThreadId ||
+            store.threads.some((entry) => entry.id === targetThreadId))
+        ) {
+          store.markCollaborationModeSent(targetThreadId, sendingMode);
+        }
+        const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
+        const activeNow = store.isThreadRunning(targetThreadId);
+        if (alreadyCompleted || activeNow) {
+          store.setTurnDispatchPending(targetThreadId, false);
+        }
+        if (!mountedRef.current || seq !== sendSeqRef.current || store.threadId !== targetThreadId) {
+          if (!alreadyCompleted && !activeNow) {
+            window.setTimeout(() => {
+              if (
+                !store.isThreadRunning(targetThreadId) &&
+                store.getThreadCompletionSeq(targetThreadId) === completionSeqAtStart
+              ) {
+                store.setTurnDispatchPending(targetThreadId, false);
+              }
+            }, AWAITING_TURN_START_TIMEOUT_MS);
+          }
+          return;
+        }
+        if (!activeNow && !alreadyCompleted) {
+          awaitingTurnStartThreadRef.current = targetThreadId;
+          setAwaitingTurnStart(true);
+        }
+      })
+      .catch((err: unknown) => {
+        store.setTurnDispatchPending(targetThreadId, false);
+        if (
+          mountedRef.current &&
+          (store.threadId === targetThreadId ||
+            store.threads.some((entry) => entry.id === targetThreadId))
+        ) {
+          setQueueByThread((curr) => prependQueuedForThread(curr, targetThreadId, head));
+        }
+        if (mountedRef.current && seq === sendSeqRef.current && store.threadId === targetThreadId) {
+          store.pushError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (seq === sendSeqRef.current) {
+          inFlight.current = false;
+          if (mountedRef.current) {
+            setSending(false);
+          }
+        }
+      });
+  }, [
+    store.connection,
+    store.threadId,
+    disabled,
+    running,
+    awaitingTurnStart,
+    dispatchPending,
+    store.rollbackInFlightByThread,
+    busy,
+    draftLocked,
+    sending,
+    store.quotaExhausted,
+    blockedByApproval,
+    queuedMessages,
+    store.collaborationMode,
+    store.collaborationModes,
+    effectiveModelId,
+    store.effort,
+    fallbackModelId,
+    store.lastCompletedTurn,
+  ]);
+
   return (
-    <div className="composer-stack">
+    <div className="composer-stack" ref={stackRef}>
       <input
         ref={fileInputRef}
         type="file"
@@ -379,28 +1569,108 @@ export function Composer({
           void handleBrowserFiles(picked);
         }}
       />
+      <InlineMentionPalette
+        trigger={mentionTrigger}
+        workspaceRoot={workspaceRoot}
+        listId="inline-mention-list"
+        onPickFile={handlePickMentionFile}
+        onPickSkill={handlePickMentionSkill}
+        onManageSkills={() => runSlashCommand("skills-settings")}
+        onClose={() => {
+          if (mentionKey) setDismissedMentionKey(mentionKey);
+          requestAnimationFrame(() => {
+            textareaRef.current?.focus();
+          });
+        }}
+      />
       <SlashCommandPalette
-        open={paletteOpen}
+        open={slashOpen}
         query={text}
         commands={SLASH_COMMANDS}
-        onPick={(command) => {
+        onPick={handleSlashCommand}
+        onClose={() => {
           setText("");
-          if (command.name === "compact") void compact();
-          else runSlashCommand(command.name);
+          setCaret(0);
+          if (pendingShellCommand !== null && !shellRunning) {
+            setPendingShellCommand(null);
+          }
         }}
-        onClose={() => setText("")}
       />
+      {pendingShellCommand !== null && (
+        <div
+          className="composer-shell-confirm"
+          role="region"
+          aria-label="Direct shell command confirmation"
+        >
+          <div className="composer-shell-confirm__head">
+            <Icon name="terminal" size={14} />
+            <span>Confirm direct shell command</span>
+          </div>
+          <p className="composer-shell-confirm__note">
+            Invokes <code>thread/shellCommand</code> directly in the active workspace without starting an agent turn.
+          </p>
+          <code className="composer-shell-confirm__cmd">{pendingShellCommand}</code>
+          <div className="composer-shell-confirm__actions">
+            <button
+              type="button"
+              className="composer-shell-confirm__btn composer-shell-confirm__btn--secondary"
+              disabled={shellRunning}
+              onClick={() => setPendingShellCommand(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="composer-shell-confirm__btn composer-shell-confirm__btn--primary"
+              disabled={shellRunning}
+              onClick={() => void confirmShellCommand()}
+            >
+              {shellRunning ? "Running…" : "Confirm run shell"}
+            </button>
+          </div>
+        </div>
+      )}
+      {shellResult !== null && (
+        <div
+          className={`composer-shell-result ${
+            shellResult.ok ? "composer-shell-result--ok" : "composer-shell-result--error"
+          }`}
+          role={shellResult.ok ? "status" : "alert"}
+          aria-live="polite"
+        >
+          <span className="composer-shell-result__text">{shellResult.message}</span>
+          <button
+            type="button"
+            className="composer-shell-result__dismiss"
+            aria-label="Dismiss shell result"
+            onClick={() => setShellResult(null)}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
       {contextSlot}
       <ComposerInput
+        textareaRef={textareaRef}
+        onSelectionChange={setCaret}
         value={text}
-        onChange={setText}
+        onChange={handleTextChange}
         onSubmit={() => void send()}
         // No active turn id yet: the engine accepted the turn but has not
         // announced it, so hide Stop rather than expose a dead button.
         onStop={store.activeTurnId ? () => void stop() : undefined}
+        canSteer={Boolean(store.activeTurnId)}
+        onSteer={() => void steer()}
+        onQueue={queueFollowUp}
+        queuedMessages={queuedMessages}
+        onSteerQueued={(id) => void steerQueued(id)}
+        onSendQueuedNow={(id) => void sendQueuedNow(id)}
+        onEditQueued={editQueued}
+        onRemoveQueued={removeQueued}
         disabled={disabled}
         busy={busy || sending}
-        running={running}
+        readOnly={draftLocked}
+        running={effectiveRunning}
         attachments={attachments}
         onRemoveAttachment={removeAttachment}
         onAttachFiles={(files) => void handleBrowserFiles(files)}
@@ -424,10 +1694,30 @@ export function Composer({
         onToggleDictation={handleToggleDictation}
         popup={{
           role: "combobox",
-          expanded: paletteOpen,
-          controls: paletteOpen ? "slash-command-list" : undefined,
+          expanded: slashOpen || Boolean(mentionTrigger),
+          controls: slashOpen
+            ? "slash-command-list"
+            : mentionTrigger
+              ? "inline-mention-list"
+              : undefined,
         }}
         placeholder={disabled ? "Waiting for engine…" : "Do anything"}
+        modePillSlot={
+          store.collaborationMode === "plan" ? (
+            <span className="composer-mode-pill" role="status">
+              <span>Plan mode</span>
+              <button
+                type="button"
+                className="composer-mode-pill__exit"
+                aria-label="Exit plan mode"
+                title="Exit plan mode"
+                onClick={() => store.setCollaborationMode("default")}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </span>
+          ) : undefined
+        }
         permissionSlot={permissionSlot}
         modelSlot={modelSlot}
         statusSlot={
@@ -439,10 +1729,16 @@ export function Composer({
             modelName={store.model ?? store.provider?.model ?? null}
             compacting={compacting}
             canCompact={Boolean(
-              store.threadId && store.usage && !disabled && !busy && !running && !compacting,
+              store.threadId &&
+                store.usage &&
+                !disabled &&
+                !busy &&
+                !draftLocked &&
+                !effectiveRunning &&
+                !compacting,
             )}
             compactDisabledReason={
-              running
+              effectiveRunning
                 ? "Finish the current turn before compacting."
                 : !store.usage
                   ? "Context usage appears after the first turn."

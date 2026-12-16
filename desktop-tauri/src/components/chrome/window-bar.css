@@ -259,13 +259,13 @@
 
 .window-bar__caption-btn--close:hover,
 .window-bar__caption-btn--close:focus-visible {
-  background: #e81123;
-  color: #ffffff;
+  background: var(--win-close-hover-bg);
+  color: var(--win-close-text);
 }
 
 .window-bar__caption-btn--close:active {
-  background: #c50f1f;
-  color: #ffffff;
+  background: var(--win-close-active-bg);
+  color: var(--win-close-text);
 }
 
 @media (prefers-reduced-motion: reduce) {

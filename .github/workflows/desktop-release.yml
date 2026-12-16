@@ -6,8 +6,8 @@ on:
       tag:
         type: string
         required: false
-        default: "v0.1.1"
-        description: "Git tag & release version (e.g. v0.1.1)"
+        default: "v0.2.0"
+        description: "Git tag & release version (e.g. v0.2.0)"
       codex_engine_tag:
         type: string
         required: false
@@ -69,7 +69,7 @@ jobs:
             sidecar_dest: codex-x86_64-apple-darwin
             run_cargo_test: false
     env:
-      INPUT_TAG: ${{ inputs.tag || 'v0.1.1' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
@@ -78,7 +78,7 @@ jobs:
         id: validate
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag || 'v0.1.1' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
           INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
@@ -165,11 +165,22 @@ jobs:
           workspaces: "desktop-tauri/src-tauri -> target"
           key: ${{ matrix.platform }}
 
-      - name: Install frontend dependencies and build
+      - name: Install frontend dependencies
         shell: bash
         run: |
           set -euo pipefail
           pnpm --dir desktop-tauri install --frozen-lockfile
+
+      - name: Audit frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri audit --audit-level high
+
+      - name: Build frontend
+        shell: bash
+        run: |
+          set -euo pipefail
           pnpm --dir desktop-tauri build
 
       - name: Run Rust tests
@@ -285,7 +296,7 @@ jobs:
           CI: "true"
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          INPUT_TAG: ${{ inputs.tag || 'v0.1.1' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
@@ -416,7 +427,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      INPUT_TAG: ${{ inputs.tag || 'v0.1.1' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
@@ -431,7 +442,7 @@ jobs:
           path: dist-release
           merge-multiple: true
 
-      - name: Validate inputs, generate SHA256SUMS.txt and RELEASE_NOTES.md
+      - name: Validate inputs, generate release-manifest.json, SHA256SUMS.txt and RELEASE_NOTES.md
         shell: bash
         run: |
           set -euo pipefail
@@ -468,12 +479,54 @@ jobs:
               ;;
           esac
 
+          rm -f dist-release/SHA256SUMS.txt dist-release/release-manifest.json
+
           shopt -s nullglob
           files=(dist-release/*)
           if (( ${#files[@]} == 0 )); then
             echo "Error: no installer artifacts found in dist-release/" >&2
             exit 1
           fi
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          dist_dir = Path("dist-release")
+          artifacts = []
+          for path in sorted((p for p in dist_dir.iterdir() if p.is_file()), key=lambda p: p.name):
+              if path.name in {"SHA256SUMS.txt", "release-manifest.json"}:
+                  continue
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              artifacts.append(
+                  {
+                      "name": path.name,
+                      "size": path.stat().st_size,
+                      "sha256": h.hexdigest().lower(),
+                  }
+              )
+
+          if not artifacts:
+              raise SystemExit("Error: no release artifacts found to include in release-manifest.json")
+
+          manifest = {
+              "tag": os.environ["INPUT_TAG"],
+              "codex_engine_tag": os.environ["INPUT_ENGINE_TAG"],
+              "prerelease": os.environ["INPUT_PRERELEASE"].strip().lower() == "true",
+              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+
+          manifest_path = dist_dir / "release-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Generated {manifest_path} with {len(artifacts)} artifact(s)")
+          PY
 
           (
             cd dist-release
@@ -529,6 +582,7 @@ jobs:
           grouped = sorted(
               (*classify(name), name, size_bytes)
               for name, _digest, size_bytes in checksums
+              if name != "release-manifest.json"
           )
           installer_rows = [
               f"| {os_label} | `{name}` | {kind} | {fmt_size(size_bytes)} |"
@@ -585,7 +639,7 @@ jobs:
                   "",
                   "## SHA-256 Checksums",
                   "",
-                  "Full checksums are attached in `SHA256SUMS.txt`.",
+                  "Full checksums are attached in `SHA256SUMS.txt` and `release-manifest.json`.",
                   "",
                   "| File | SHA-256 |",
                   "| --- | --- |",
