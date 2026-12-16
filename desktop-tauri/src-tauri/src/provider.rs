@@ -21,8 +21,9 @@
 //! An API key supplied here is passed to the child through the environment — it
 //! never appears in the command line or in the engine's config file.
 
-use crate::router::{mask_key, positive_context_window, DEFAULT_BASE_URL};
+use crate::router::{mask_key, positive_context_window, RouterModel, DEFAULT_BASE_URL};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
@@ -30,6 +31,10 @@ use tokio::process::Command;
 const APP_IDENTIFIER: &str = "com.codex.desktop";
 const FALLBACK_HOME_DIRNAME: &str = "codex-home";
 const PROVIDER_FILENAME: &str = "desktop-provider.json";
+const ROUTER_CATALOG_FILENAME: &str = "desktop-router-catalog.json";
+const DEFAULT_ROUTER_CONTEXT_WINDOW: u64 = 200_000;
+const MAX_SKILLS_CONTEXT_TOKENS: usize = 10_000;
+const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/models-manager/prompt.md");
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +233,33 @@ impl ProviderConfig {
             command.env("CODEX_PROVIDER_API_KEY_ENV", &env_key);
             if let Some(api_key) = self.api_key.as_ref() {
                 command.env(env_key, api_key);
+            }
+        }
+    }
+
+    /// Applies baseline provider overrides plus extended router catalog and
+    /// skills metadata token budget flags for newer `codex` CLI builds.
+    pub fn apply_extended(&self, command: &mut Command, catalog_path: Option<&Path>) {
+        self.apply(command);
+        command
+            .arg("-c")
+            .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"));
+        if !self.context_from_env && self.model.is_some() && self.context_length.is_none() {
+            let auto_limit = ((DEFAULT_ROUTER_CONTEXT_WINDOW as u128 * 9) / 10) as u64;
+            command
+                .arg("-c")
+                .arg(format!("model_context_window={DEFAULT_ROUTER_CONTEXT_WINDOW}"));
+            if auto_limit > 0 {
+                command
+                    .arg("-c")
+                    .arg(format!("model_auto_compact_token_limit={auto_limit}"));
+            }
+        }
+        if let Some(path) = catalog_path.and_then(Path::to_str) {
+            if !path.contains('\0') {
+                command
+                    .arg("-c")
+                    .arg(format!("model_catalog_json={}", toml_string(path)));
             }
         }
     }
@@ -559,6 +591,7 @@ pub fn clear_login() -> Result<(), String> {
 fn clear_login_in(candidates: &[PathBuf], explicit_override: bool) -> Result<(), String> {
     if explicit_override {
         if let Some(dir) = candidates.first() {
+            let _ = std::fs::remove_file(dir.join(ROUTER_CATALOG_FILENAME));
             return clear_login_at_unlocked(&dir.join(PROVIDER_FILENAME));
         }
         return Ok(());
@@ -583,6 +616,7 @@ fn clear_login_in(candidates: &[PathBuf], explicit_override: bool) -> Result<(),
     let mut fallback_cleared = false;
 
     for (idx, dir) in candidates.iter().enumerate() {
+        let _ = std::fs::remove_file(dir.join(ROUTER_CATALOG_FILENAME));
         let path = dir.join(PROVIDER_FILENAME);
         if !path.exists() {
             continue;
@@ -700,6 +734,265 @@ fn resolve_engine_codex_home_in(
         .cloned()
 }
 
+fn active_writable_codex_home_dir_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
+) -> Option<PathBuf> {
+    if explicit_override {
+        let dir = candidates.first()?;
+        return ensure_dir_writable(dir).ok().map(|()| dir.clone());
+    }
+    if let Some(fallback) = resolve_engine_codex_home_in(candidates, false) {
+        return Some(fallback);
+    }
+    candidates
+        .iter()
+        .find(|dir| ensure_dir_writable(dir).is_ok())
+        .cloned()
+}
+
+fn build_catalog_model_entry(
+    slug: &str,
+    owned_by: Option<&str>,
+    context_length: Option<u64>,
+    priority: usize,
+) -> Value {
+    let resolved_ctx =
+        positive_context_window(context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let max_ctx = resolved_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let description = owned_by
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .map(|owner| format!("Router model ({owner})"))
+        .unwrap_or_else(|| "Router model".to_string());
+    let capped_priority = i32::try_from(priority).unwrap_or(i32::MAX);
+    json!({
+        "slug": slug,
+        "display_name": slug,
+        "description": description,
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [
+            { "effort": "low", "description": "Fast responses with lighter reasoning" },
+            { "effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks" },
+            { "effort": "high", "description": "Greater reasoning depth for complex problems" }
+        ],
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": capped_priority,
+        "additional_speed_tiers": [],
+        "service_tiers": [],
+        "default_service_tier": null,
+        "available_access_programs": null,
+        "availability_nux": null,
+        "upgrade": null,
+        "base_instructions": ROUTER_MODEL_BASE_INSTRUCTIONS,
+        "model_messages": {
+            "instructions_template": ROUTER_MODEL_BASE_INSTRUCTIONS,
+            "approvals": null,
+            "collaboration_modes": null,
+            "auto_review": null,
+            "permissions": null,
+            "multi_agent": null
+        },
+        "skill_catalog_layout": null,
+        "include_skills_usage_instructions": true,
+        "include_plugin_usage_instructions": false,
+        "include_apps_usage_instructions": true,
+        "supports_reasoning_summary_parameter": true,
+        "default_reasoning_summary": "auto",
+        "support_verbosity": false,
+        "default_verbosity": null,
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text",
+        "truncation_policy": {
+            "mode": "tokens",
+            "limit": 10_000
+        },
+        "supports_image_detail_original": false,
+        "context_window": resolved_ctx,
+        "max_context_window": max_ctx,
+        "auto_compact_token_limit": null,
+        "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
+        "input_modalities": ["text", "image"],
+        "supports_search_tool": false,
+        "deferred_message_user_tools": false,
+        "supports_experimental_context": false,
+        "use_responses_lite": false,
+        "supports_reasoning_effort_updates": false,
+        "compress_skill_paths": true
+    })
+}
+
+fn read_existing_catalog_entries(path: &Path) -> Vec<Value> {
+    let Ok(raw) = read_to_string_resilient(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(Value::Array(items)) = map.get("models") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .cloned()
+        .collect()
+}
+
+fn write_catalog_entries(path: &Path, entries: &[Value]) -> Result<(), String> {
+    let payload = json!({ "models": entries });
+    let text = serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?;
+    write_text_atomic(path, "desktop-router-catalog", &text)
+}
+
+/// Persists discovered router models as a local `ModelsResponse` catalog so
+/// `codex` resolves router slugs (`auto`, third-party models) natively without
+/// falling back to generic `ModelOrigin::Synthetic` metadata.
+pub fn sync_router_catalog(models: &[RouterModel]) -> Option<PathBuf> {
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    let dir = active_writable_codex_home_dir_in(&candidates, explicit_override)?;
+
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for model in models {
+        let slug = model.id.trim();
+        if slug.is_empty() || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        entries.push(build_catalog_model_entry(
+            slug,
+            model.owned_by.as_deref(),
+            model.context_length,
+            entries.len(),
+        ));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    let target = dir.join(ROUTER_CATALOG_FILENAME);
+    if let Err(err) = write_catalog_entries(&target, &entries) {
+        eprintln!(
+            "[provider] cannot write router model catalog {}: {err}",
+            target.display()
+        );
+        return None;
+    }
+    Some(target)
+}
+
+/// Ensures `model` is present in `desktop-router-catalog.json` with an updated
+/// context window when switched dynamically in the webview.
+pub fn ensure_model_in_router_catalog(
+    model: &str,
+    context_length: Option<u64>,
+) -> Option<PathBuf> {
+    let slug = model.trim();
+    if slug.is_empty() || slug.contains('\0') {
+        return None;
+    }
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    let dir = active_writable_codex_home_dir_in(&candidates, explicit_override)?;
+    let target = dir.join(ROUTER_CATALOG_FILENAME);
+
+    let mut entries = read_existing_catalog_entries(&target);
+    let resolved_ctx =
+        positive_context_window(context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let max_ctx = resolved_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
+    {
+        let current_ctx = existing.get("context_window").and_then(Value::as_u64);
+        if current_ctx == Some(resolved_ctx) {
+            return Some(target);
+        }
+        if let Some(obj) = existing.as_object_mut() {
+            obj.insert("context_window".to_string(), json!(resolved_ctx));
+            obj.insert("max_context_window".to_string(), json!(max_ctx));
+        }
+    } else {
+        entries.push(build_catalog_model_entry(
+            slug,
+            None,
+            context_length,
+            entries.len(),
+        ));
+    }
+
+    if let Err(err) = write_catalog_entries(&target, &entries) {
+        eprintln!(
+            "[provider] cannot update router model catalog {}: {err}",
+            target.display()
+        );
+        return None;
+    }
+    Some(target)
+}
+
+/// Ensures `desktop-router-catalog.json` exists and covers the configured
+/// startup model before `codex app-server` spawns.
+pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBuf> {
+    let slug = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto");
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    let dir = active_writable_codex_home_dir_in(&candidates, explicit_override)?;
+    let target = dir.join(ROUTER_CATALOG_FILENAME);
+
+    let mut entries = read_existing_catalog_entries(&target);
+    let requested_ctx = positive_context_window(config.context_length);
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
+    {
+        if let Some(ctx) = requested_ctx {
+            if existing.get("context_window").and_then(Value::as_u64) == Some(ctx) {
+                return Some(target);
+            }
+            if let Some(obj) = existing.as_object_mut() {
+                obj.insert("context_window".to_string(), json!(ctx));
+                obj.insert(
+                    "max_context_window".to_string(),
+                    json!(ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW)),
+                );
+            }
+        } else if !entries.is_empty() {
+            return Some(target);
+        }
+    } else {
+        entries.push(build_catalog_model_entry(
+            slug,
+            None,
+            requested_ctx,
+            entries.len(),
+        ));
+    }
+
+    if let Err(err) = write_catalog_entries(&target, &entries) {
+        eprintln!(
+            "[provider] cannot write startup router catalog {}: {err}",
+            target.display()
+        );
+        return None;
+    }
+    Some(target)
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn create_unique_temp(parent: &Path, prefix: &str) -> Result<(PathBuf, std::fs::File), String> {
@@ -767,15 +1060,12 @@ fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Atomically writes the file with owner-only permissions (0600 on unix; on
-/// Windows the user profile's ACL applies). The key is **not encrypted**.
-fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), String> {
+fn write_text_atomic(path: &std::path::Path, tmp_prefix: &str, text: &str) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("invalid provider file path")?;
     std::fs::create_dir_all(parent)
         .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-    let text = serde_json::to_string_pretty(file).map_err(|err| err.to_string())?;
-    let (tmp, mut handle) = create_unique_temp(parent, "desktop-provider")?;
+    let (tmp, mut handle) = create_unique_temp(parent, tmp_prefix)?;
     if let Err(err) = handle
         .write_all(text.as_bytes())
         .and_then(|_| handle.sync_all())
@@ -799,6 +1089,13 @@ fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), Stri
         return Err(format!("cannot replace {}: {err}", path.display()));
     }
     Ok(())
+}
+
+/// Atomically writes the file with owner-only permissions (0600 on unix; on
+/// Windows the user profile's ACL applies). The key is **not encrypted**.
+fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(file).map_err(|err| err.to_string())?;
+    write_text_atomic(path, "desktop-provider", &text)
 }
 
 fn trim_non_empty(value: String) -> Option<String> {

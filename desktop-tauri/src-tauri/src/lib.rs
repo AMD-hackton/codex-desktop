@@ -118,7 +118,9 @@ async fn provider_list_models(
         .filter(|value| !value.trim().is_empty())
         .or_else(provider::stored_api_key)
         .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
-    router::fetch_models(&base, &key).await
+    let models = router::fetch_models(&base, &key).await?;
+    let _ = provider::sync_router_catalog(&models);
+    Ok(models)
 }
 
 /// `GET {base}/models/web` against the router to discover enabled webSearch and webFetch models.
@@ -152,6 +154,7 @@ async fn provider_login(api_key: String) -> Result<Value, RouterError> {
     let base = router::validate_base_url(&base)?;
     provider::save_login(&base, &key, &default_model, default_context_length)
         .map_err(|message| RouterError::new("storage", message))?;
+    let _ = provider::sync_router_catalog(&models);
     Ok(json!({ "status": provider::status(), "models": models }))
 }
 
@@ -175,6 +178,7 @@ fn provider_select_model(
     }
     provider::save_selected_model(trimmed, context_length)
         .map_err(|message| RouterError::new("storage", message))?;
+    let _ = provider::ensure_model_in_router_catalog(trimmed, context_length);
     Ok(provider::status())
 }
 

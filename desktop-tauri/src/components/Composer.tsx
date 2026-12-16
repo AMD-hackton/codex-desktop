@@ -473,9 +473,8 @@ export function Composer({
   const providerWindow = store.provider
     ? store.provider.contextFromEnv
       ? validContextWindow(store.provider.contextLength)
-      : store.routerModels.length > 0
-        ? validContextWindow(matchedRouterModel?.contextLength)
-        : validContextWindow(store.provider.contextLength)
+      : (validContextWindow(matchedRouterModel?.contextLength) ??
+        validContextWindow(store.provider.contextLength))
     : null;
 
   const addAttachments = (incoming: ComposerAttachment[]) => {

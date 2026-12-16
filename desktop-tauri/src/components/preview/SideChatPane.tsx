@@ -597,9 +597,8 @@ export function SideChatPane({
   const providerWindow = provider
     ? provider.contextFromEnv
       ? validContextWindow(provider.contextLength)
-      : store.routerModels.length > 0
-        ? validContextWindow(matchedRouterModel?.contextLength)
-        : validContextWindow(provider.contextLength)
+      : (validContextWindow(matchedRouterModel?.contextLength) ??
+        validContextWindow(provider.contextLength))
     : null;
 
   const openThreadIdSet = new Set(sideChatRegistry.openThreadIds());

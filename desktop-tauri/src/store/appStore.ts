@@ -1,10 +1,12 @@
 import type { RouterModel } from "../lib/api/provider";
 import {
   formatModelRerouteReason,
+  normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
   normalizeThreadGoal,
   normalizeTurnPlanNotification,
+  warningDismissalKeys,
   type HookRunRecord,
   type McpStartupStatusRecord,
   type RealtimeSignal,
@@ -362,6 +364,7 @@ class AppStore {
   private rollbackSeq = 0;
   private goalSeqByThread = new Map<string, number>();
   private goalMutationInFlight = new Set<string>();
+  private dismissedWarningKeys = new Set<string>();
   private suppressAutoClaimCount = 0;
   private listeners = new Set<Listener>();
   private threadRemovedListeners = new Set<ThreadRemovedListener>();
@@ -1080,9 +1083,12 @@ class AppStore {
   }
 
   dismissRealtimeSignal(signalId: string): void {
-    const next = this.realtimeSignals.filter((sig) => sig.id !== signalId);
-    if (next.length === this.realtimeSignals.length) return;
-    this.realtimeSignals = next;
+    const target = this.realtimeSignals.find((sig) => sig.id === signalId);
+    if (!target) return;
+    for (const key of warningDismissalKeys(target)) {
+      this.dismissedWarningKeys.add(key);
+    }
+    this.realtimeSignals = this.realtimeSignals.filter((sig) => sig.id !== signalId);
     this.bump();
   }
 
@@ -1658,6 +1664,7 @@ class AppStore {
     this.hookRunsByThread = {};
     this.mcpStartupByName = {};
     this.realtimeSignals = [];
+    this.dismissedWarningKeys.clear();
     this.setUsageInternal(null);
     this.bump();
   }
@@ -2287,28 +2294,25 @@ class AppStore {
       if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
         return;
       }
-      const message =
-        typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
-      if (message) {
-        const id = `warning:${eventThreadId ?? ""}:${message}`;
-        this.upsertRealtimeSignal(
-          {
-            id,
-            kind: "warning",
-            threadId: eventThreadId,
-            turnId: null,
-            title: message,
-            detail: null,
-            tone: "warning",
-            createdAt: Date.now(),
-          },
-          (existing) =>
-            existing.kind === "warning" &&
-            existing.threadId === eventThreadId &&
-            existing.title === message,
-        );
-        this.bump();
+      const signal = normalizeEngineWarningSignal({
+        message: params.message,
+        threadId: eventThreadId,
+        hasCustomProvider: Boolean(this.provider),
+      });
+      if (!signal) {
+        return;
       }
+      if (warningDismissalKeys(signal).some((key) => this.dismissedWarningKeys.has(key))) {
+        return;
+      }
+      this.upsertRealtimeSignal(
+        signal,
+        (existing) =>
+          existing.kind === "warning" &&
+          existing.threadId === eventThreadId &&
+          existing.title === signal.title,
+      );
+      this.bump();
       return;
     }
 

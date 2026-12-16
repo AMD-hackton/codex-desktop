@@ -292,6 +292,53 @@ export function formatModelRerouteReason(
   return "Policy reroute";
 }
 
+const SYNTHETIC_MODEL_METADATA_WARNING_RE =
+  /^Model metadata for `[^`]+` not found\. Defaulting to fallback metadata\b/i;
+const SKILLS_BUDGET_WARNING_RE = /^Exceeded skills context budget\b/i;
+
+export function isSyntheticModelMetadataWarning(message: string): boolean {
+  return SYNTHETIC_MODEL_METADATA_WARNING_RE.test(message.trim());
+}
+
+export function normalizeEngineWarningSignal(params: {
+  message: unknown;
+  threadId: string | null;
+  hasCustomProvider: boolean;
+}): RealtimeSignal | null {
+  const cleaned =
+    typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+  if (!cleaned) return null;
+
+  if (params.hasCustomProvider && isSyntheticModelMetadataWarning(cleaned)) {
+    return null;
+  }
+
+  const isSkillsBudget = SKILLS_BUDGET_WARNING_RE.test(cleaned);
+  return {
+    id: `warning:${params.threadId ?? ""}:${cleaned}`,
+    kind: "warning",
+    threadId: params.threadId,
+    turnId: null,
+    title: cleaned,
+    detail: isSkillsBudget
+      ? "Tip: Disable unused skills in Settings → Integrations → Plugins → Skills, or invoke any skill on demand with $skill-name."
+      : null,
+    tone: isSkillsBudget ? "info" : "warning",
+    createdAt: Date.now(),
+  };
+}
+
+export function warningDismissalKeys(signal: Pick<RealtimeSignal, "id" | "kind" | "title">): string[] {
+  if (signal.kind !== "warning" && !signal.id.startsWith("warning:")) {
+    return [];
+  }
+  const keys = [signal.id];
+  if (SKILLS_BUDGET_WARNING_RE.test(signal.title)) {
+    keys.push(`warning::${signal.title}`);
+  }
+  return keys;
+}
+
 export function computePlanProgress(plan: TurnPlanStep[]): {
   completed: number;
   inProgress: number;

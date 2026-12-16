@@ -82,14 +82,29 @@ impl Hub {
                 let _ = channel.send(line);
             }
         });
-        self.start_inner(bin, cwd, provider, sink).await
+        let has_provider = provider.is_some();
+        match self
+            .start_inner(bin, cwd, provider.as_ref(), has_provider, sink.clone())
+            .await
+        {
+            Ok(init) => Ok(init),
+            Err(err) if has_provider => {
+                eprintln!(
+                    "[engine] extended provider spawn failed ({err}); retrying with baseline overrides"
+                );
+                self.start_inner(bin, cwd, provider.as_ref(), false, sink)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn start_inner(
         &self,
         bin: &str,
         cwd: &str,
-        provider: Option<ProviderConfig>,
+        provider: Option<&ProviderConfig>,
+        include_extended: bool,
         sink: UnboundedSender<String>,
     ) -> Result<Value, String> {
         // `app_start` is also the explicit restart path: the frontend calls it
@@ -104,8 +119,13 @@ impl Hub {
         }
         // `-c` globals must precede the subcommand; `app-server` then runs with
         // the selected provider for every thread it manages.
-        if let Some(provider) = provider.as_ref() {
-            provider.apply(&mut command);
+        if let Some(provider) = provider {
+            if include_extended {
+                let catalog_path = crate::provider::ensure_router_catalog_for_spawn(provider);
+                provider.apply_extended(&mut command, catalog_path.as_deref());
+            } else {
+                provider.apply(&mut command);
+            }
         }
         command
             .arg("app-server")

@@ -483,6 +483,9 @@ async function refreshModels(generation: number = bootGeneration): Promise<void>
   }
 }
 
+const DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000;
+const MAX_SKILLS_CONTEXT_TOKENS = 10_000;
+
 async function syncProviderContextWindow(
   modelId: string | null | undefined,
   models: RouterModel[],
@@ -498,16 +501,17 @@ async function syncProviderContextWindow(
   }
 
   const entry = models.length > 0 ? (models.find((m) => m.id === modelId) ?? null) : null;
-  const ctx =
+  const reportedCtx =
     models.length > 0
       ? entry
         ? validContextWindow(entry.contextLength)
         : null
       : validContextWindow(provider.contextLength);
-  const autoLimit = ctx !== null && ctx >= 2 ? Math.floor((ctx * 9) / 10) : null;
+  const effectiveEngineCtx = reportedCtx ?? DEFAULT_ROUTER_CONTEXT_WINDOW;
+  const effectiveAutoLimit = Math.floor((effectiveEngineCtx * 9) / 10);
 
   const syncSeq = ++contextWindowSyncSeq;
-  store.setProvider({ ...provider, model: modelId, contextLength: ctx });
+  store.setProvider({ ...provider, model: modelId, contextLength: effectiveEngineCtx });
 
   const prev = activeContextSyncPromise;
   let p!: Promise<void>;
@@ -515,17 +519,38 @@ async function syncProviderContextWindow(
     try {
       await prev;
       if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
-      await providerSelectModel(modelId, ctx).catch((err) => {
+      await providerSelectModel(modelId, reportedCtx).catch((err) => {
         console.warn("provider_select_model failed:", err);
       });
       if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
+      const contextEdits = [
+        {
+          keyPath: "model_context_window",
+          value: effectiveEngineCtx,
+          mergeStrategy: "replace" as const,
+        },
+        {
+          keyPath: "model_auto_compact_token_limit",
+          value: effectiveAutoLimit,
+          mergeStrategy: "replace" as const,
+        },
+      ];
       await batchWriteConfig({
         reloadUserConfig: true,
         edits: [
-          { keyPath: "model_context_window", value: ctx, mergeStrategy: "replace" },
-          { keyPath: "model_auto_compact_token_limit", value: autoLimit, mergeStrategy: "replace" },
+          ...contextEdits,
+          {
+            keyPath: "skills.max_context_tokens",
+            value: MAX_SKILLS_CONTEXT_TOKENS,
+            mergeStrategy: "replace",
+          },
         ],
-      });
+      }).catch(() =>
+        batchWriteConfig({
+          reloadUserConfig: true,
+          edits: contextEdits,
+        }),
+      );
     } catch (err) {
       console.warn("config/batchWrite context window failed:", err);
     } finally {
@@ -620,6 +645,19 @@ async function boot(
         console.warn("batchWriteConfig failed:", err);
       });
     }
+    if (generation !== bootGeneration) return null;
+  }
+  if (provider && (provider.contextFromEnv || !provider.model)) {
+    await batchWriteConfig({
+      reloadUserConfig: true,
+      edits: [
+        {
+          keyPath: "skills.max_context_tokens",
+          value: MAX_SKILLS_CONTEXT_TOKENS,
+          mergeStrategy: "replace",
+        },
+      ],
+    }).catch(() => {});
     if (generation !== bootGeneration) return null;
   }
   // `ephemeral` stays false: the desktop client must persist and resume

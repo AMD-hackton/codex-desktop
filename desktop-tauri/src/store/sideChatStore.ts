@@ -1,9 +1,11 @@
 import {
   formatModelRerouteReason,
+  normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
   normalizeThreadGoal,
   normalizeTurnPlanNotification,
+  warningDismissalKeys,
   type HookRunRecord,
   type McpStartupStatusRecord,
   type RealtimeSignal,
@@ -325,6 +327,7 @@ export class SideChatRegistry {
   private rollbackSeq = 0;
   private goalSeqBySession = new Map<string, number>();
   private goalMutationInFlight = new Set<string>();
+  private dismissedWarningKeys = new Set<string>();
   private opSeq = new Map<string, number>();
   private opCounter = 0;
   private registryGen = 0;
@@ -790,9 +793,12 @@ export class SideChatRegistry {
   dismissRealtimeSignal(sessionId: string, signalId: string): void {
     const session = this.sessions.get(sessionId);
     if (!session || session.realtimeSignals.length === 0) return;
-    const next = session.realtimeSignals.filter((sig) => sig.id !== signalId);
-    if (next.length === session.realtimeSignals.length) return;
-    session.realtimeSignals = next;
+    const target = session.realtimeSignals.find((sig) => sig.id === signalId);
+    if (!target) return;
+    for (const key of warningDismissalKeys(target)) {
+      this.dismissedWarningKeys.add(key);
+    }
+    session.realtimeSignals = session.realtimeSignals.filter((sig) => sig.id !== signalId);
     this.bump();
   }
 
@@ -869,6 +875,7 @@ export class SideChatRegistry {
     this.rollbackTokenByThread.clear();
     this.goalSeqBySession.clear();
     this.goalMutationInFlight.clear();
+    this.dismissedWarningKeys.clear();
     this.lastTurnDiffByThread = {};
     this.opSeq.clear();
     this.bumpImmediate();
@@ -1652,26 +1659,22 @@ export class SideChatRegistry {
         break;
       }
       case "warning": {
-        const message =
-          typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
-        if (!message) return;
-        const id = `warning:${threadId}:${message}`;
+        const signal = normalizeEngineWarningSignal({
+          message: params.message,
+          threadId,
+          hasCustomProvider: Boolean(store.provider),
+        });
+        if (!signal) return;
+        if (warningDismissalKeys(signal).some((key) => this.dismissedWarningKeys.has(key))) {
+          return;
+        }
         this.upsertSessionRealtimeSignal(
           session,
-          {
-            id,
-            kind: "warning",
-            threadId,
-            turnId: null,
-            title: message,
-            detail: null,
-            tone: "warning",
-            createdAt: Date.now(),
-          },
+          signal,
           (existing) =>
             existing.kind === "warning" &&
             existing.threadId === threadId &&
-            existing.title === message,
+            existing.title === signal.title,
         );
         break;
       }
