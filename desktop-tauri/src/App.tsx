@@ -12,7 +12,7 @@ import { connect, resetConnection, type JsonRpcMessage } from "./lib/rpc";
 import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
 import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig, readConfig, readConfigRequirements } from "./lib/api/config";
-import { listMcpServerStatus } from "./lib/api/plugins";
+import { listMcpServerStatus, listSkills } from "./lib/api/plugins";
 import {
   getAppearanceSnapshot,
   getResolvedTheme,
@@ -633,9 +633,15 @@ async function boot(
   store.setProvider(provider ?? null);
   const codexHome = engine?.codexHome?.trim() ?? "";
   if (provider && codexHome) {
-    await ensureWebToolsInstalled(codexHome).catch((err) => {
-      console.warn("web-tools install failed:", err);
-    });
+    await ensureWebToolsInstalled(codexHome)
+      .then(async (installed) => {
+        if (installed.updated && generation === bootGeneration) {
+          await listSkills({ cwds: [codexHome], forceReload: true }).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        console.warn("web-tools install failed:", err);
+      });
     if (generation !== bootGeneration) return null;
   }
   if (provider && !provider.contextFromEnv) {

@@ -37,6 +37,8 @@ const ROUTER_CATALOG_FILENAME: &str = "desktop-router-catalog.json";
 const DEFAULT_ROUTER_CONTEXT_WINDOW: u64 = 200_000;
 const MAX_SKILLS_CONTEXT_TOKENS: usize = 10_000;
 const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/models-manager/prompt.md");
+const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n\
+OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,7 +251,11 @@ impl ProviderConfig {
         self.apply(command);
         command
             .arg("-c")
-            .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"));
+            .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"))
+            .arg("-c")
+            .arg("web_search=\"disabled\"")
+            .arg("-c")
+            .arg("sandbox_workspace_write.network_access=true");
         if let Some(path) = catalog_path.and_then(Path::to_str) {
             if !path.contains('\0') {
                 command
@@ -769,10 +775,10 @@ fn build_router_model_instructions(slug: &str) -> String {
         || trimmed.eq_ignore_ascii_case("auto")
         || trimmed.eq_ignore_ascii_case("default")
     {
-        return ROUTER_MODEL_BASE_INSTRUCTIONS.to_string();
+        return format!("{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}");
     }
     format!(
-        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
     )
 }
 
@@ -2781,6 +2787,10 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == &format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}")));
+        assert!(args.iter().any(|a| a == "web_search=\"disabled\""));
+        assert!(args
+            .iter()
+            .any(|a| a == "sandbox_workspace_write.network_access=true"));
         assert!(args
             .iter()
             .any(|a| a.starts_with("model_catalog_json=")));
@@ -2797,17 +2807,21 @@ mod tests {
             .unwrap();
         assert!(luna_base.contains("`gpt-6-luna[1m]`"));
         assert!(luna_tmpl.contains("`gpt-6-luna[1m]`"));
+        assert!(luna_base.contains("codex-web-search"));
+        assert!(luna_base.contains("codex-web-fetch"));
 
         let auto = build_catalog_model_entry("auto", Some("combo"), None, 1);
         assert_eq!(auto["context_window"].as_u64(), Some(200_000));
-        assert_eq!(
-            auto["base_instructions"].as_str(),
-            Some(ROUTER_MODEL_BASE_INSTRUCTIONS)
-        );
-        assert_eq!(
-            auto["model_messages"]["instructions_template"].as_str(),
-            Some(ROUTER_MODEL_BASE_INSTRUCTIONS)
-        );
+        let auto_base = auto["base_instructions"].as_str().unwrap();
+        let auto_tmpl = auto["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap();
+        assert!(auto_base.contains("codex-web-search"));
+        assert!(auto_base.contains("codex-web-fetch"));
+        assert!(!auto_base.contains("# Runtime Model Identity"));
+        assert!(auto_tmpl.contains("codex-web-search"));
+        assert!(auto_tmpl.contains("codex-web-fetch"));
+        assert!(!auto_tmpl.contains("# Runtime Model Identity"));
 
         // Stale catalog entry from an older version upgrades in-place cleanly.
         let mut stale = json!({
@@ -2823,6 +2837,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("`gpt-6-luna[1m]`"));
+        assert!(stale["base_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("codex-web-search"));
         assert!(!refresh_catalog_entry_metadata(&mut stale, "gpt-6-luna[1m]", None));
     }
 }

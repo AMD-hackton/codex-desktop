@@ -1,5 +1,6 @@
-export const WEB_TOOLS_VERSION = "0.1.0";
+export const WEB_TOOLS_VERSION = "0.2.0";
 export const WEB_TOOLS_HELPER_FILENAME = "web_tools.py";
+export const WEB_TOOLS_PS1_FILENAME = "web_tools.ps1";
 export const WEB_SEARCH_SKILL_NAME = "codex-web-search";
 export const WEB_FETCH_SKILL_NAME = "codex-web-fetch";
 
@@ -642,10 +643,793 @@ if __name__ == "__main__":
 }
 
 /**
+ * Generates a self-contained Windows PowerShell 5.1+ CLI helper (`web_tools.ps1`)
+ * so Web Search and Web Fetch work on Windows machines without Python installed.
+ *
+ * Security invariants match `web_tools.py`:
+ * - Uses `curl.exe -q -sS -m 25 --proto =https -K -` with stdin config (fallback
+ *   to .NET `HttpWebRequest` only if `curl.exe` is missing); API key never enters argv.
+ * - Redacts the API key in all errors and outputs.
+ */
+export function buildWebToolsHelperPs1(): string {
+  return String.raw`# codex-web-tools-version: ${WEB_TOOLS_VERSION}
+$ErrorActionPreference = "Stop"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+} catch {
+}
+
+function Emit-Json {
+    param(
+        $Payload,
+        [int]$ExitCode = 0
+    )
+    $json = $Payload | ConvertTo-Json -Depth 16 -Compress
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+    exit $ExitCode
+}
+
+function Redact-Text {
+    param(
+        [string]$Text,
+        [string]$Secret
+    )
+    if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($Secret)) {
+        return $Text
+    }
+    return $Text.Replace($Secret, "[REDACTED]")
+}
+
+function Test-HasControlChars {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) {
+        return $false
+    }
+    foreach ($ch in $Value.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 32 -or ($code -ge 127 -and $code -le 159)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-ValidEnvKey {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $false
+    }
+    if ($Value.Contains("=") -or [regex]::IsMatch($Value, "\s") -or (Test-HasControlChars $Value)) {
+        return $false
+    }
+    return $true
+}
+
+function Test-LoopbackHost {
+    param([string]$HostName)
+    $lower = $HostName.ToLowerInvariant()
+    return ($lower -eq "localhost" -or $lower -eq "127.0.0.1" -or $lower -eq "[::1]")
+}
+
+function Resolve-ValidatedBaseUrl {
+    param([string]$Raw)
+    $url = if ($null -eq $Raw) { "" } else { $Raw.Trim() }
+    if ([string]::IsNullOrEmpty($url)) {
+        throw "Router base URL is not configured."
+    }
+    if ([regex]::IsMatch($url, "\s") -or (Test-HasControlChars $url)) {
+        throw "Router base URL contains whitespace or control characters."
+    }
+    if ($url.Contains("?") -or $url.Contains("#")) {
+        throw "Router base URL must not contain a query or fragment."
+    }
+    $lower = $url.ToLowerInvariant()
+    if ($lower.StartsWith("https://")) {
+        $secure = $true
+        $rest = $url.Substring(8)
+    } elseif ($lower.StartsWith("http://")) {
+        $secure = $false
+        $rest = $url.Substring(7)
+    } else {
+        throw "Router base URL must use https://."
+    }
+    $authority = ($rest -split "/", 2)[0]
+    if ([string]::IsNullOrEmpty($authority) -or $authority.Contains("@")) {
+        throw "Router base URL needs a host and must not embed credentials."
+    }
+    if ($authority.StartsWith("[")) {
+        $endIdx = $authority.IndexOf("]")
+        $hostName = if ($endIdx -ge 0) { $authority.Substring(0, $endIdx + 1) } else { $authority }
+    } else {
+        $hostName = ($authority -split ":", 2)[0]
+    }
+    if ([string]::IsNullOrEmpty($hostName)) {
+        throw "Router base URL needs a host."
+    }
+    if (-not $secure -and -not (Test-LoopbackHost $hostName)) {
+        throw "Router base URL must use https:// (http:// is only allowed for localhost)."
+    }
+    $base = $url.TrimEnd("/")
+    if ($base.EndsWith("/v1")) {
+        return $base
+    }
+    return "$base/v1"
+}
+
+function Resolve-ValidatedTargetUrl {
+    param([string]$Raw)
+    $url = if ($null -eq $Raw) { "" } else { $Raw.Trim() }
+    if ([string]::IsNullOrEmpty($url)) {
+        throw "Target URL is required."
+    }
+    if (Test-HasControlChars $url) {
+        throw "Target URL contains control characters."
+    }
+    $lower = $url.ToLowerInvariant()
+    if (-not ($lower.StartsWith("http://") -or $lower.StartsWith("https://"))) {
+        throw "Target URL must start with http:// or https://."
+    }
+    return $url
+}
+
+function Get-EnvVar {
+    param([string]$Name)
+    if (-not (Test-ValidEnvKey $Name)) {
+        return ""
+    }
+    $val = [Environment]::GetEnvironmentVariable($Name)
+    if ($null -eq $val) {
+        return ""
+    }
+    return $val.Trim()
+}
+
+function Get-ProviderJson {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCandidate = {
+        param([string]$Candidate)
+        if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
+            if ($seen.Add($Candidate)) {
+                $candidates.Add($Candidate)
+            }
+        }
+    }
+
+    $codexHome = Get-EnvVar "CODEX_HOME"
+    if (-not [string]::IsNullOrEmpty($codexHome)) {
+        & $addCandidate (Join-Path $codexHome "desktop-provider.json")
+    }
+
+    if (-not [string]::IsNullOrEmpty($PSCommandPath)) {
+        try {
+            $binDir = Split-Path -Parent $PSCommandPath
+            $webToolsDir = Split-Path -Parent $binDir
+            $homeFromScript = Split-Path -Parent $webToolsDir
+            if (-not [string]::IsNullOrEmpty($homeFromScript)) {
+                & $addCandidate (Join-Path $homeFromScript "desktop-provider.json")
+            }
+        } catch {
+        }
+    }
+
+    $userHome = [Environment]::GetFolderPath("UserProfile")
+    if ([string]::IsNullOrEmpty($userHome)) {
+        $userHome = $HOME
+    }
+    if (-not [string]::IsNullOrEmpty($userHome)) {
+        & $addCandidate (Join-Path (Join-Path $userHome ".codex") "desktop-provider.json")
+    }
+
+    $appData = Get-EnvVar "APPDATA"
+    if (-not [string]::IsNullOrEmpty($appData)) {
+        & $addCandidate (Join-Path (Join-Path (Join-Path $appData "com.codex.desktop") "codex-home") "desktop-provider.json")
+    }
+
+    $localAppData = Get-EnvVar "LOCALAPPDATA"
+    if (-not [string]::IsNullOrEmpty($localAppData)) {
+        & $addCandidate (Join-Path (Join-Path (Join-Path $localAppData "com.codex.desktop") "codex-home") "desktop-provider.json")
+    }
+
+    foreach ($cand in $candidates) {
+        try {
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                $raw = [System.IO.File]::ReadAllText($cand, $utf8NoBom)
+                $parsed = $raw | ConvertFrom-Json
+                if ($null -ne $parsed) {
+                    return $parsed
+                }
+            }
+        } catch {
+        }
+    }
+    return $null
+}
+
+function Resolve-RouterCredentials {
+    $providerJson = Get-ProviderJson
+    $envBase = Get-EnvVar "NINEROUTER_URL"
+    if ([string]::IsNullOrEmpty($envBase)) { $envBase = Get-EnvVar "CODEX_PROVIDER_BASE_URL" }
+    if ([string]::IsNullOrEmpty($envBase)) { $envBase = Get-EnvVar "CODEX_DESKTOP_BASE_URL" }
+
+    $fileBase = ""
+    if ($null -ne $providerJson -and $null -ne $providerJson.PSObject.Properties["baseUrl"] -and $null -ne $providerJson.baseUrl) {
+        $fileBase = ([string]$providerJson.baseUrl).Trim()
+    }
+
+    $baseOverridden = $false
+    if (-not [string]::IsNullOrEmpty($envBase)) {
+        $v1Base = Resolve-ValidatedBaseUrl $envBase
+        if ([string]::IsNullOrEmpty($fileBase)) {
+            $baseOverridden = $true
+        } else {
+            try {
+                $baseOverridden = ((Resolve-ValidatedBaseUrl $fileBase) -ne $v1Base)
+            } catch {
+                $baseOverridden = $true
+            }
+        }
+    } elseif (-not [string]::IsNullOrEmpty($fileBase)) {
+        $v1Base = Resolve-ValidatedBaseUrl $fileBase
+    } else {
+        throw "Router base URL not found. Sign in with a router provider in Codex Desktop or set NINEROUTER_URL."
+    }
+
+    $apiKey = Get-EnvVar "NINEROUTER_KEY"
+    if ([string]::IsNullOrEmpty($apiKey)) {
+        $providerEnvName = Get-EnvVar "CODEX_PROVIDER_API_KEY_ENV"
+        if (-not [string]::IsNullOrEmpty($providerEnvName)) { $apiKey = Get-EnvVar $providerEnvName }
+    }
+    if ([string]::IsNullOrEmpty($apiKey)) {
+        $desktopEnvName = Get-EnvVar "CODEX_DESKTOP_API_KEY_ENV"
+        if (-not [string]::IsNullOrEmpty($desktopEnvName)) { $apiKey = Get-EnvVar $desktopEnvName }
+    }
+    if ([string]::IsNullOrEmpty($apiKey)) { $apiKey = Get-EnvVar "CODEX_PROVIDER_API_KEY" }
+    if ([string]::IsNullOrEmpty($apiKey)) { $apiKey = Get-EnvVar "CODEX_DESKTOP_API_KEY" }
+
+    if ([string]::IsNullOrEmpty($apiKey) -and -not $baseOverridden -and $null -ne $providerJson) {
+        $fileEnvName = ""
+        if ($null -ne $providerJson.PSObject.Properties["envKey"] -and $null -ne $providerJson.envKey) {
+            $fileEnvName = ([string]$providerJson.envKey).Trim()
+        }
+        if (-not [string]::IsNullOrEmpty($fileEnvName)) {
+            $apiKey = Get-EnvVar $fileEnvName
+        }
+        if ([string]::IsNullOrEmpty($apiKey) -and $null -ne $providerJson.PSObject.Properties["apiKey"] -and $null -ne $providerJson.apiKey) {
+            $apiKey = ([string]$providerJson.apiKey).Trim()
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($apiKey)) {
+        throw "Router API key not found. Sign in with a router provider in Codex Desktop or set NINEROUTER_KEY."
+    }
+    if (Test-HasControlChars $apiKey) {
+        throw "Router API key contains control characters."
+    }
+
+    return @{
+        BaseUrl = $v1Base
+        ApiKey  = $apiKey
+    }
+}
+
+function Format-CurlValue {
+    param([string]$Value)
+    if (Test-HasControlChars $Value) {
+        throw "Configuration value contains control characters."
+    }
+    return $Value.Replace("\", "\\").Replace('"', '\"')
+}
+
+function Find-CurlExe {
+    if (-not [string]::IsNullOrEmpty($env:SystemRoot)) {
+        $sysCurl = Join-Path (Join-Path $env:SystemRoot "System32") "curl.exe"
+        if (Test-Path -LiteralPath $sysCurl -PathType Leaf) {
+            return $sysCurl
+        }
+    }
+    $cmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and -not [string]::IsNullOrEmpty($cmd.Source)) {
+        return $cmd.Source
+    }
+    return $null
+}
+
+function Invoke-RouterJson {
+    param(
+        [string]$Method,
+        [string]$Url,
+        [string]$ApiKey,
+        $Body = $null
+    )
+
+    $bodyBytes = $null
+    if ($null -ne $Body) {
+        $jsonBody = $Body | ConvertTo-Json -Depth 16 -Compress
+        $bodyBytes = $utf8NoBom.GetBytes($jsonBody)
+    }
+
+    $curlExe = Find-CurlExe
+    if (-not [string]::IsNullOrEmpty($curlExe)) {
+        $proto = if ($Url.ToLowerInvariant().StartsWith("https://")) { "=https" } else { "=http" }
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add(('request = "{0}"' -f (Format-CurlValue $Method)))
+        $lines.Add(('url = "{0}"' -f (Format-CurlValue $Url)))
+        $lines.Add(('header = "Authorization: Bearer {0}"' -f (Format-CurlValue $ApiKey)))
+        $lines.Add('header = "Accept: application/json"')
+        $lines.Add('write-out = "\n%{http_code}"')
+
+        $tmpPath = $null
+        try {
+            if ($null -ne $bodyBytes) {
+                $tmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-web-tools-" + [System.Guid]::NewGuid().ToString("N") + ".json")
+                [System.IO.File]::WriteAllBytes($tmpPath, $bodyBytes)
+                $lines.Add('header = "Content-Type: application/json"')
+                $lines.Add(('data-binary = "@{0}"' -f (Format-CurlValue $tmpPath)))
+            }
+
+            $configText = ([string]::Join([char]10, $lines)) + ([char]10)
+            $configBytes = $utf8NoBom.GetBytes($configText)
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $curlExe
+            $psi.Arguments = "-q -sS -m 25 --proto $proto -K -"
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = $utf8NoBom
+            $psi.StandardErrorEncoding = $utf8NoBom
+            $psi.CreateNoWindow = $true
+
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $proc.StandardInput.BaseStream.Write($configBytes, 0, $configBytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
+            $proc.StandardInput.Close()
+
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $stdoutText = $stdoutTask.GetAwaiter().GetResult()
+            $stderrText = (Redact-Text $stderrTask.GetAwaiter().GetResult() $ApiKey).Trim()
+
+            if ($proc.ExitCode -ne 0) {
+                $msg = if ([string]::IsNullOrEmpty($stderrText)) { "curl exited with status $($proc.ExitCode)" } else { $stderrText }
+                throw "Request failed: $msg"
+            }
+
+            $lf = [char]10
+            $lastLf = $stdoutText.LastIndexOf($lf)
+            if ($lastLf -ge 0) {
+                $bodyText = $stdoutText.Substring(0, $lastLf)
+                $statusStr = $stdoutText.Substring($lastLf + 1).Trim()
+            } else {
+                $bodyText = ""
+                $statusStr = $stdoutText.Trim()
+            }
+
+            [int]$statusCode = 0
+            if (-not [int]::TryParse($statusStr, [ref]$statusCode)) {
+                throw "Router returned an unreadable HTTP status."
+            }
+
+            $bodyTrimmed = if ($null -eq $bodyText) { "" } else { $bodyText.Trim() }
+            $parsed = $null
+            if (-not [string]::IsNullOrEmpty($bodyTrimmed)) {
+                try {
+                    $parsed = $bodyTrimmed | ConvertFrom-Json
+                } catch {
+                    $parsed = $null
+                }
+            }
+            return @{
+                Status  = $statusCode
+                Parsed  = $parsed
+                RawBody = (Redact-Text $bodyTrimmed $ApiKey)
+            }
+        } finally {
+            if (-not [string]::IsNullOrEmpty($tmpPath)) {
+                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    }
+
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = $Method
+    $req.Timeout = 25000
+    $req.ReadWriteTimeout = 25000
+    $req.Accept = "application/json"
+    $req.Headers.Add("Authorization", "Bearer $ApiKey")
+    if ($null -ne $bodyBytes) {
+        $req.ContentType = "application/json"
+        $req.ContentLength = $bodyBytes.Length
+        $reqStream = $req.GetRequestStream()
+        try {
+            $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
+        } finally {
+            $reqStream.Dispose()
+        }
+    }
+
+    [int]$statusCode = 0
+    $bodyText = ""
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        try {
+            $statusCode = [int]$resp.StatusCode
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), $utf8NoBom)
+            try { $bodyText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally {
+            $resp.Dispose()
+        }
+    } catch [System.Net.WebException] {
+        $errResp = $_.Exception.Response
+        if ($null -eq $errResp) {
+            throw (Redact-Text $_.Exception.Message $ApiKey)
+        }
+        $httpErr = [System.Net.HttpWebResponse]$errResp
+        try {
+            $statusCode = [int]$httpErr.StatusCode
+            $reader = New-Object System.IO.StreamReader($httpErr.GetResponseStream(), $utf8NoBom)
+            try { $bodyText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally {
+            $httpErr.Dispose()
+        }
+    }
+
+    $bodyTrimmed = if ($null -eq $bodyText) { "" } else { $bodyText.Trim() }
+    $parsed = $null
+    if (-not [string]::IsNullOrEmpty($bodyTrimmed)) {
+        try {
+            $parsed = $bodyTrimmed | ConvertFrom-Json
+        } catch {
+            $parsed = $null
+        }
+    }
+    return @{
+        Status  = $statusCode
+        Parsed  = $parsed
+        RawBody = (Redact-Text $bodyTrimmed $ApiKey)
+    }
+}
+
+function Format-RouterErrorMessage {
+    param(
+        [int]$Status,
+        $Parsed,
+        [string]$RawBody,
+        [string]$ApiKey
+    )
+    $message = ""
+    if ($null -ne $Parsed) {
+        $errProp = $Parsed.PSObject.Properties["error"]
+        if ($null -ne $errProp -and $null -ne $errProp.Value) {
+            if ($errProp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($errProp.Value)) {
+                $message = "HTTP $($Status): $($errProp.Value.Trim())"
+            } elseif ($null -ne $errProp.Value.PSObject.Properties["message"] -and -not [string]::IsNullOrWhiteSpace([string]$errProp.Value.message)) {
+                $message = "HTTP $($Status): $([string]$errProp.Value.message)"
+            }
+        }
+        if ([string]::IsNullOrEmpty($message) -and $null -ne $Parsed.PSObject.Properties["message"] -and -not [string]::IsNullOrWhiteSpace([string]$Parsed.message)) {
+            $message = "HTTP $($Status): $($Parsed.message.Trim())"
+        }
+    }
+    if ([string]::IsNullOrEmpty($message)) {
+        $snippet = if ([string]::IsNullOrEmpty($RawBody)) {
+            "Empty error response"
+        } elseif ($RawBody.Length -gt 300) {
+            $RawBody.Substring(0, 300)
+        } else {
+            $RawBody
+        }
+        $message = "HTTP $($Status): $snippet"
+    }
+    return Redact-Text $message $ApiKey
+}
+
+function Get-WebModels {
+    param(
+        [string]$V1Base,
+        [string]$ApiKey
+    )
+    $resp = Invoke-RouterJson -Method "GET" -Url "$V1Base/models/web" -ApiKey $ApiKey
+    if ($resp.Status -lt 200 -or $resp.Status -ge 300) {
+        throw (Format-RouterErrorMessage -Status $resp.Status -Parsed $resp.Parsed -RawBody $resp.RawBody -ApiKey $ApiKey)
+    }
+
+    $entries = @()
+    if ($resp.Parsed -is [System.Array]) {
+        $entries = $resp.Parsed
+    } elseif ($null -ne $resp.Parsed) {
+        if ($null -ne $resp.Parsed.PSObject.Properties["data"] -and $null -ne $resp.Parsed.data) {
+            $entries = @($resp.Parsed.data)
+        } elseif ($null -ne $resp.Parsed.PSObject.Properties["models"] -and $null -ne $resp.Parsed.models) {
+            $entries = @($resp.Parsed.models)
+        }
+    }
+
+    $webSearch = New-Object System.Collections.Generic.List[object]
+    $webFetch = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $entries) {
+        if ($null -eq $item) { continue }
+        $modelId = if ($null -ne $item.PSObject.Properties["id"] -and $null -ne $item.id) { ([string]$item.id).Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($modelId)) { continue }
+
+        $rawKind = ""
+        if ($null -ne $item.PSObject.Properties["kind"] -and $null -ne $item.kind) {
+            $rawKind = ([string]$item.kind).Trim()
+        } elseif ($null -ne $item.PSObject.Properties["type"] -and $null -ne $item.type) {
+            $rawKind = ([string]$item.type).Trim()
+        }
+
+        $ownedBy = $null
+        if ($null -ne $item.PSObject.Properties["owned_by"] -and $null -ne $item.owned_by) {
+            $ownedBy = [string]$item.owned_by
+        } elseif ($null -ne $item.PSObject.Properties["ownedBy"] -and $null -ne $item.ownedBy) {
+            $ownedBy = [string]$item.ownedBy
+        }
+
+        $kindLower = $rawKind.ToLowerInvariant()
+        if ($kindLower -in @("websearch", "web_search", "search")) {
+            $webSearch.Add([ordered]@{ id = $modelId; kind = "webSearch"; owned_by = $ownedBy })
+        } elseif ($kindLower -in @("webfetch", "web_fetch", "fetch")) {
+            $webFetch.Add([ordered]@{ id = $modelId; kind = "webFetch"; owned_by = $ownedBy })
+        }
+    }
+
+    return @{
+        WebSearch = $webSearch
+        WebFetch  = $webFetch
+    }
+}
+
+function Pick-DefaultWebModel {
+    param(
+        $Models,
+        [string]$PreferredId = ""
+    )
+    if ($null -eq $Models -or $Models.Count -eq 0) {
+        return $null
+    }
+    $prefLower = if ($null -eq $PreferredId) { "" } else { $PreferredId.Trim().ToLowerInvariant() }
+    if (-not [string]::IsNullOrEmpty($prefLower)) {
+        foreach ($entry in $Models) {
+            if (([string]$entry.id).ToLowerInvariant() -eq $prefLower) {
+                return [string]$entry.id
+            }
+        }
+    }
+    foreach ($entry in $Models) {
+        $owned = if ($null -eq $entry.owned_by) { "" } else { ([string]$entry.owned_by).ToLowerInvariant() }
+        $mid = [string]$entry.id
+        if (-not $mid.Contains("/") -and ($owned -eq "combo" -or $mid.ToLowerInvariant().Contains("combo"))) {
+            return $mid
+        }
+    }
+    foreach ($entry in $Models) {
+        $mid = [string]$entry.id
+        if (-not $mid.Contains("/")) {
+            return $mid
+        }
+    }
+    foreach ($entry in $Models) {
+        $owned = if ($null -eq $entry.owned_by) { "" } else { ([string]$entry.owned_by).ToLowerInvariant() }
+        $mid = [string]$entry.id
+        if ($owned -eq "combo" -or $mid.ToLowerInvariant().Contains("combo")) {
+            return $mid
+        }
+    }
+    return [string]$Models[0].id
+}
+
+function Parse-DomainFilter {
+    param([string]$Raw)
+    $text = if ($null -eq $Raw) { "" } else { $Raw.Trim() }
+    if ([string]::IsNullOrEmpty($text)) {
+        return @()
+    }
+    if ($text.StartsWith("[") -or $text.StartsWith("{")) {
+        try {
+            return ($text | ConvertFrom-Json)
+        } catch {
+            throw "Invalid --domain-filter JSON: $($_.Exception.Message)"
+        }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($part in ($text -split ",")) {
+        $trimmed = $part.Trim()
+        if (-not [string]::IsNullOrEmpty($trimmed)) {
+            $parts.Add($trimmed)
+        }
+    }
+    return ,$parts.ToArray()
+}
+
+function Parse-Flags {
+    param([string[]]$Tail)
+    $flags = @{}
+    $i = 0
+    while ($i -lt $Tail.Count) {
+        $token = [string]$Tail[$i]
+        if (-not $token.StartsWith("--")) {
+            throw "Unexpected argument: $token"
+        }
+        $eq = $token.IndexOf("=")
+        if ($eq -gt 2) {
+            $name = $token.Substring(2, $eq - 2)
+            $value = $token.Substring($eq + 1)
+            $flags[$name] = $value
+            $i += 1
+        } else {
+            $name = $token.Substring(2)
+            if (($i + 1) -ge $Tail.Count) {
+                throw "Missing value for flag --$name"
+            }
+            $flags[$name] = [string]$Tail[$i + 1]
+            $i += 2
+        }
+    }
+    return $flags
+}
+
+try {
+    if ($args.Count -lt 1) {
+        throw "Subcommand is required (models | search | fetch)."
+    }
+    $subcmd = [string]$args[0]
+    $tail = if ($args.Count -gt 1) { [string[]]$args[1..($args.Count - 1)] } else { [string[]]@() }
+    $flags = Parse-Flags $tail
+
+    $creds = Resolve-RouterCredentials
+    $v1Base = $creds.BaseUrl
+    $apiKey = $creds.ApiKey
+
+    if ($subcmd -eq "models") {
+        $kind = if ($flags.ContainsKey("kind")) { [string]$flags["kind"] } else { "" }
+        if ($kind -and $kind -notin @("webSearch", "webFetch")) {
+            throw "Invalid --kind value: $kind (expected webSearch or webFetch)."
+        }
+        $discovered = Get-WebModels -V1Base $v1Base -ApiKey $apiKey
+        if ($kind -eq "webSearch") {
+            Emit-Json ([ordered]@{ ok = $true; webSearch = @($discovered.WebSearch.ToArray()); webFetch = @() }) 0
+        }
+        if ($kind -eq "webFetch") {
+            Emit-Json ([ordered]@{ ok = $true; webSearch = @(); webFetch = @($discovered.WebFetch.ToArray()) }) 0
+        }
+        Emit-Json ([ordered]@{ ok = $true; webSearch = @($discovered.WebSearch.ToArray()); webFetch = @($discovered.WebFetch.ToArray()) }) 0
+    } elseif ($subcmd -eq "search") {
+        $query = if ($flags.ContainsKey("query")) { ([string]$flags["query"]).Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($query)) {
+            Emit-Json ([ordered]@{ ok = $false; error = "Query must not be empty." }) 2
+        }
+
+        $model = if ($flags.ContainsKey("model")) { ([string]$flags["model"]).Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($model)) {
+            $discovered = Get-WebModels -V1Base $v1Base -ApiKey $apiKey
+            $picked = Pick-DefaultWebModel -Models $discovered.WebSearch -PreferredId "search-combo"
+            if ([string]::IsNullOrEmpty($picked)) {
+                Emit-Json ([ordered]@{ ok = $false; error = "No web search provider is enabled on the router. Enable a search provider (e.g. Tavily, Brave, Exa, or search-combo) in router settings." }) 2
+            }
+            $model = $picked
+        }
+
+        $payload = [ordered]@{
+            query = $query
+            model = $model
+        }
+        if ($flags.ContainsKey("max-results") -and -not [string]::IsNullOrWhiteSpace($flags["max-results"])) {
+            $payload["max_results"] = [int]$flags["max-results"]
+        }
+        if ($flags.ContainsKey("search-type") -and -not [string]::IsNullOrWhiteSpace($flags["search-type"])) {
+            $st = [string]$flags["search-type"]
+            if ($st -notin @("web", "news", "x")) { throw "Invalid --search-type value: $st" }
+            $payload["search_type"] = $st
+        }
+        if ($flags.ContainsKey("country") -and -not [string]::IsNullOrWhiteSpace($flags["country"])) {
+            $payload["country"] = [string]$flags["country"]
+        }
+        if ($flags.ContainsKey("language") -and -not [string]::IsNullOrWhiteSpace($flags["language"])) {
+            $payload["language"] = [string]$flags["language"]
+        }
+        if ($flags.ContainsKey("time-range") -and -not [string]::IsNullOrWhiteSpace($flags["time-range"])) {
+            $payload["time_range"] = [string]$flags["time-range"]
+        }
+        if ($flags.ContainsKey("domain-filter") -and -not [string]::IsNullOrWhiteSpace($flags["domain-filter"])) {
+            $payload["domain_filter"] = (Parse-DomainFilter $flags["domain-filter"])
+        }
+        if ($flags.ContainsKey("provider-options") -and -not [string]::IsNullOrWhiteSpace($flags["provider-options"])) {
+            $payload["provider_options"] = ($flags["provider-options"] | ConvertFrom-Json)
+        }
+
+        $resp = Invoke-RouterJson -Method "POST" -Url "$v1Base/search" -ApiKey $apiKey -Body $payload
+        if ($resp.Status -lt 200 -or $resp.Status -ge 300) {
+            $errMsg = Format-RouterErrorMessage -Status $resp.Status -Parsed $resp.Parsed -RawBody $resp.RawBody -ApiKey $apiKey
+            Emit-Json ([ordered]@{ ok = $false; status = $resp.Status; error = $errMsg }) 1
+        }
+        if ($null -ne $resp.Parsed -and $resp.RawBody.TrimStart().StartsWith("{")) {
+            [Console]::Out.WriteLine($resp.RawBody)
+            [Console]::Out.Flush()
+            exit 0
+        }
+        $dataVal = if ($null -ne $resp.Parsed) { $resp.Parsed } else { $resp.RawBody }
+        Emit-Json ([ordered]@{ ok = $true; model = $model; data = $dataVal }) 0
+    } elseif ($subcmd -eq "fetch") {
+        $rawUrl = if ($flags.ContainsKey("url")) { [string]$flags["url"] } else { "" }
+        $targetUrl = Resolve-ValidatedTargetUrl $rawUrl
+
+        $model = if ($flags.ContainsKey("model")) { ([string]$flags["model"]).Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($model)) {
+            $discovered = Get-WebModels -V1Base $v1Base -ApiKey $apiKey
+            $picked = Pick-DefaultWebModel -Models $discovered.WebFetch -PreferredId "fetch-combo"
+            if ([string]::IsNullOrEmpty($picked)) {
+                Emit-Json ([ordered]@{ ok = $false; error = "No web fetch provider is enabled on the router. Enable a fetch provider (e.g. Jina Reader, Firecrawl, or fetch-combo) in router settings." }) 2
+            }
+            $model = $picked
+        }
+
+        $payload = [ordered]@{
+            url   = $targetUrl
+            model = $model
+        }
+        if ($flags.ContainsKey("format") -and -not [string]::IsNullOrWhiteSpace($flags["format"])) {
+            $fmt = [string]$flags["format"]
+            if ($fmt -notin @("markdown", "text", "html")) { throw "Invalid --format value: $fmt" }
+            $payload["format"] = $fmt
+        }
+        if ($flags.ContainsKey("max-characters") -and -not [string]::IsNullOrWhiteSpace($flags["max-characters"])) {
+            $payload["max_characters"] = [int]$flags["max-characters"]
+        }
+
+        $resp = Invoke-RouterJson -Method "POST" -Url "$v1Base/web/fetch" -ApiKey $apiKey -Body $payload
+        if ($resp.Status -lt 200 -or $resp.Status -ge 300) {
+            $errMsg = Format-RouterErrorMessage -Status $resp.Status -Parsed $resp.Parsed -RawBody $resp.RawBody -ApiKey $apiKey
+            Emit-Json ([ordered]@{ ok = $false; status = $resp.Status; error = $errMsg }) 1
+        }
+        if ($null -ne $resp.Parsed -and $resp.RawBody.TrimStart().StartsWith("{")) {
+            [Console]::Out.WriteLine($resp.RawBody)
+            [Console]::Out.Flush()
+            exit 0
+        }
+        $dataVal = if ($null -ne $resp.Parsed) { $resp.Parsed } else { $resp.RawBody }
+        Emit-Json ([ordered]@{ ok = $true; model = $model; data = $dataVal }) 0
+    } else {
+        throw "Unknown subcommand '$subcmd' (expected models | search | fetch)."
+    }
+} catch {
+    Emit-Json ([ordered]@{ ok = $false; error = $_.Exception.Message }) 1
+}
+`;
+}
+
+function isWindowsHostPath(helperPath: string): boolean {
+  return /^[A-Za-z]:/.test(helperPath) || helperPath.includes("\\");
+}
+
+function escapeDoubleQuotedArg(value: string): string {
+  return value.replace(/"/g, '\\"');
+}
+
+/**
  * Generates the `SKILL.md` for `codex-web-search`.
  */
-export function buildWebSearchSkillMd(helperPath: string): string {
-  const escaped = helperPath.replace(/"/g, '\\"');
+export function buildWebSearchSkillMd(helperPath: string, ps1HelperPath?: string): string {
+  const escapedPy = escapeDoubleQuotedArg(helperPath);
+  const windows = isWindowsHostPath(helperPath);
+  const ps1Path = ps1HelperPath || helperPath.replace(/\.py$/i, ".ps1");
+  const escapedPs1 = escapeDoubleQuotedArg(ps1Path);
+  const searchCmd = windows
+    ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" search --query "your search query"`
+    : `python3 -B "${escapedPy}" search --query "your search query"`;
+  const modelsCmd = windows
+    ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" models --kind webSearch`
+    : `python3 -B "${escapedPy}" models --kind webSearch`;
+
   return [
     "---",
     `name: ${WEB_SEARCH_SKILL_NAME}`,
@@ -659,17 +1443,20 @@ export function buildWebSearchSkillMd(helperPath: string): string {
     "",
     "## Commands",
     "",
-    "Run with `python3 -B` (or `python -B` on Windows):",
+    windows ? "Run via Windows PowerShell:" : "Run with `python3 -B`:",
     "",
     "```bash",
-    `python3 -B "${escaped}" search --query "your search query"`,
+    searchCmd,
     "```",
     "",
     "List available router search providers:",
     "",
     "```bash",
-    `python3 -B "${escaped}" models --kind webSearch`,
+    modelsCmd,
     "```",
+    ...(windows
+      ? ["", `(Python fallback if installed: \`python -B "${escapedPy}" search --query "..."\`)`]
+      : []),
     "",
     "## Optional Flags",
     "",
@@ -686,8 +1473,18 @@ export function buildWebSearchSkillMd(helperPath: string): string {
 /**
  * Generates the `SKILL.md` for `codex-web-fetch`.
  */
-export function buildWebFetchSkillMd(helperPath: string): string {
-  const escaped = helperPath.replace(/"/g, '\\"');
+export function buildWebFetchSkillMd(helperPath: string, ps1HelperPath?: string): string {
+  const escapedPy = escapeDoubleQuotedArg(helperPath);
+  const windows = isWindowsHostPath(helperPath);
+  const ps1Path = ps1HelperPath || helperPath.replace(/\.py$/i, ".ps1");
+  const escapedPs1 = escapeDoubleQuotedArg(ps1Path);
+  const fetchCmd = windows
+    ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" fetch --url "https://example.com"`
+    : `python3 -B "${escapedPy}" fetch --url "https://example.com"`;
+  const modelsCmd = windows
+    ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" models --kind webFetch`
+    : `python3 -B "${escapedPy}" models --kind webFetch`;
+
   return [
     "---",
     `name: ${WEB_FETCH_SKILL_NAME}`,
@@ -701,17 +1498,20 @@ export function buildWebFetchSkillMd(helperPath: string): string {
     "",
     "## Commands",
     "",
-    "Run with `python3 -B` (or `python -B` on Windows):",
+    windows ? "Run via Windows PowerShell:" : "Run with `python3 -B`:",
     "",
     "```bash",
-    `python3 -B "${escaped}" fetch --url "https://example.com"`,
+    fetchCmd,
     "```",
     "",
     "List available router fetch providers:",
     "",
     "```bash",
-    `python3 -B "${escaped}" models --kind webFetch`,
+    modelsCmd,
     "```",
+    ...(windows
+      ? ["", `(Python fallback if installed: \`python -B "${escapedPy}" fetch --url "https://example.com"\`)`]
+      : []),
     "",
     "## Optional Flags",
     "",

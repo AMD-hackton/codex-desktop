@@ -6,12 +6,12 @@ on:
       tag:
         type: string
         required: false
-        default: "v0.2.0"
-        description: "Git tag & release version (e.g. v0.2.0)"
+        default: "v0.2.1"
+        description: "Git tag & release version (e.g. v0.2.1)"
       codex_engine_tag:
         type: string
         required: false
-        default: "rust-v0.177.4"
+        default: "rust-v0.178.0"
         description: "Upstream openai/codex release tag for bundled sidecar"
       bundle_sidecar:
         type: boolean
@@ -69,8 +69,8 @@ jobs:
             sidecar_dest: codex-x86_64-apple-darwin
             run_cargo_test: false
     env:
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
-      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.1' }}
+      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
     steps:
@@ -78,8 +78,8 @@ jobs:
         id: validate
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
-          INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.1' }}
+          INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
         run: |
@@ -199,13 +199,19 @@ jobs:
             -o "$standalone_bin"
           "$standalone_bin"
           rm -f "$standalone_bin"
+          browser_standalone_bin="desktop-tauri/src-tauri/target/browser_standalone_test${exe_suffix}"
+          rustc --edition 2021 --test --cfg browser_standalone \
+            desktop-tauri/src-tauri/src/browser.rs \
+            -o "$browser_standalone_bin"
+          "$browser_standalone_bin"
+          rm -f "$browser_standalone_bin"
 
       - name: Stage and SHA-256 verify upstream codex sidecar
         if: inputs.bundle_sidecar != false
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+          ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
           UPSTREAM_ASSET: ${{ matrix.upstream_asset }}
           UPSTREAM_MEMBER: ${{ matrix.upstream_member }}
           SIDECAR_DEST: ${{ matrix.sidecar_dest }}
@@ -296,7 +302,7 @@ jobs:
           CI: "true"
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.1' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
@@ -427,8 +433,8 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.0' }}
-      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.177.4' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.1' }}
+      INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
     steps:

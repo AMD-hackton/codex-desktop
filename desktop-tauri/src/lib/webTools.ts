@@ -16,8 +16,10 @@ import {
   WEB_FETCH_SKILL_NAME,
   WEB_SEARCH_SKILL_NAME,
   WEB_TOOLS_HELPER_FILENAME,
+  WEB_TOOLS_PS1_FILENAME,
   buildWebFetchSkillMd,
   buildWebSearchSkillMd,
+  buildWebToolsHelperPs1,
   buildWebToolsHelperPy,
 } from "./webToolsAssets";
 
@@ -37,6 +39,7 @@ export type WebToolsState = {
 
 export type EnsureWebToolsInstalledResult = {
   helperPath: string;
+  ps1HelperPath: string;
   searchSkillPath: string;
   fetchSkillPath: string;
   updated: boolean;
@@ -68,6 +71,7 @@ function requireCodexHome(codexHome: string): string {
 function webToolsPaths(codexHome: string): {
   binDir: string;
   helperPath: string;
+  ps1HelperPath: string;
   searchSkillDir: string;
   searchSkillPath: string;
   fetchSkillDir: string;
@@ -77,6 +81,7 @@ function webToolsPaths(codexHome: string): {
     return {
       binDir: "",
       helperPath: "",
+      ps1HelperPath: "",
       searchSkillDir: "",
       searchSkillPath: "",
       fetchSkillDir: "",
@@ -85,6 +90,7 @@ function webToolsPaths(codexHome: string): {
   }
   const binDir = joinHostPath(codexHome, "web-tools", "bin");
   const helperPath = joinHostPath(binDir, WEB_TOOLS_HELPER_FILENAME);
+  const ps1HelperPath = joinHostPath(binDir, WEB_TOOLS_PS1_FILENAME);
   const searchSkillDir = joinHostPath(codexHome, "skills", WEB_SEARCH_SKILL_NAME);
   const searchSkillPath = joinHostPath(searchSkillDir, "SKILL.md");
   const fetchSkillDir = joinHostPath(codexHome, "skills", WEB_FETCH_SKILL_NAME);
@@ -92,6 +98,7 @@ function webToolsPaths(codexHome: string): {
   return {
     binDir,
     helperPath,
+    ps1HelperPath,
     searchSkillDir,
     searchSkillPath,
     fetchSkillDir,
@@ -157,9 +164,9 @@ function runSerializedByHome<T>(codexHome: string, task: () => Promise<T>): Prom
 }
 
 /**
- * Ensures the router-backed web tools helper (`web_tools.py`) and both skills
- * (`codex-web-search`, `codex-web-fetch`) exist and match the current version.
- * Serialized per `codexHome` and idempotent.
+ * Ensures the router-backed web tools helpers (`web_tools.py`, `web_tools.ps1`)
+ * and both skills (`codex-web-search`, `codex-web-fetch`) exist and match the
+ * current version. Serialized per `codexHome` and idempotent.
  */
 export function ensureWebToolsInstalled(
   codexHome: string,
@@ -175,20 +182,25 @@ export function ensureWebToolsInstalled(
       paths.helperPath,
       buildWebToolsHelperPy(),
     );
+    const ps1Changed = await writeTextFileIfChanged(
+      paths.ps1HelperPath,
+      buildWebToolsHelperPs1(),
+    );
     const searchChanged = await writeTextFileIfChanged(
       paths.searchSkillPath,
-      buildWebSearchSkillMd(paths.helperPath),
+      buildWebSearchSkillMd(paths.helperPath, paths.ps1HelperPath),
     );
     const fetchChanged = await writeTextFileIfChanged(
       paths.fetchSkillPath,
-      buildWebFetchSkillMd(paths.helperPath),
+      buildWebFetchSkillMd(paths.helperPath, paths.ps1HelperPath),
     );
 
     return {
       helperPath: paths.helperPath,
+      ps1HelperPath: paths.ps1HelperPath,
       searchSkillPath: paths.searchSkillPath,
       fetchSkillPath: paths.fetchSkillPath,
-      updated: helperChanged || searchChanged || fetchChanged,
+      updated: helperChanged || ps1Changed || searchChanged || fetchChanged,
     };
   });
 }
