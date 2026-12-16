@@ -15,10 +15,14 @@ import {
 } from "../../lib/preview/fileTypes";
 import { Icon } from "../icons";
 import { CodeEditor } from "./CodeEditor";
-import { CodePreview } from "./CodePreview";
-import { MarkdownPreview } from "./MarkdownPreview";
 import "./preview.css";
 
+const CodePreview = lazy(() =>
+  import("./CodePreview").then((m) => ({ default: m.CodePreview })),
+);
+const MarkdownPreview = lazy(() =>
+  import("./MarkdownPreview").then((m) => ({ default: m.MarkdownPreview })),
+);
 const DocxPreview = lazy(() =>
   import("./DocxPreview").then((m) => ({ default: m.DocxPreview })),
 );
@@ -808,7 +812,15 @@ export function FilePreviewPane({
                 />
               </div>
               <div className="preview-editor__split-pane preview-editor__split-pane--preview">
-                <MarkdownPreview text={draftText} fileName={fileName} />
+                <Suspense
+                  fallback={
+                    <div className="preview-state" role="status">
+                      Loading viewer…
+                    </div>
+                  }
+                >
+                  <MarkdownPreview text={draftText} fileName={fileName} />
+                </Suspense>
               </div>
             </div>
           ) : (
@@ -848,13 +860,29 @@ export function FilePreviewPane({
             )}
           </Suspense>
         ) : classification.kind === "markdown" ? (
-          <MarkdownPreview text={savedText} fileName={fileName} />
+          <Suspense
+            fallback={
+              <div className="preview-state" role="status">
+                Loading viewer…
+              </div>
+            }
+          >
+            <MarkdownPreview text={savedText} fileName={fileName} />
+          </Suspense>
         ) : classification.kind === "code" ? (
-          <CodePreview
-            code={savedText}
-            language={classification.language}
-            fileName={fileName}
-          />
+          <Suspense
+            fallback={
+              <div className="preview-state" role="status">
+                Loading viewer…
+              </div>
+            }
+          >
+            <CodePreview
+              code={savedText}
+              language={classification.language}
+              fileName={fileName}
+            />
+          </Suspense>
         ) : classification.kind === "image" ? (
           <ImagePreviewSurface
             bytes={loadState.bytes}

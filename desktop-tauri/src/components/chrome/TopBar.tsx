@@ -10,6 +10,7 @@ export type TopBarProps = {
   quietTitle?: boolean;
   rightPanelOpen: boolean;
   splitOpen: boolean;
+  hideSplitButton?: boolean;
   onToggleRightPanel(): void;
   onToggleSplit(): void;
   onOpenSettings(): void;
@@ -25,6 +26,7 @@ export function TopBar({
   quietTitle = false,
   rightPanelOpen,
   splitOpen,
+  hideSplitButton = false,
   onToggleRightPanel,
   onToggleSplit,
   onOpenSettings,
@@ -147,7 +149,7 @@ export function TopBar({
   };
 
   return (
-    <header className="top-bar">
+    <header className="top-bar" data-split-open={splitOpen ? "true" : undefined}>
       <span
         className={quietTitle ? "top-bar__dot top-bar__dot--quiet" : "top-bar__dot"}
         data-connected={connected ? "true" : "false"}
@@ -290,16 +292,18 @@ export function TopBar({
           <Icon name="panel-right" size={16} />
         </button>
 
-        <button
-          type="button"
-          className="top-bar__btn"
-          aria-label="Split view"
-          title="Split view"
-          aria-pressed={splitOpen}
-          onClick={onToggleSplit}
-        >
-          <Icon name="split" size={16} />
-        </button>
+        {!hideSplitButton ? (
+          <button
+            type="button"
+            className="top-bar__btn"
+            aria-label="Split view"
+            title="Split view"
+            aria-pressed={splitOpen}
+            onClick={onToggleSplit}
+          >
+            <Icon name="split" size={16} />
+          </button>
+        ) : null}
       </div>
     </header>
   );

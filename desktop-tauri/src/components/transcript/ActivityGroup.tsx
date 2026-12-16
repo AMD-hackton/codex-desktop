@@ -1,6 +1,7 @@
-import { memo, useEffect, useId, useState } from "react";
+import { memo, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { JSX } from "react";
 import type { UiItem } from "../../store/appStore";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { formatDurationAlways } from "../../lib/format/duration";
 import { Icon } from "../icons";
 import { ThreadItemView } from "../items/registry";
@@ -60,16 +61,41 @@ export const ActivityGroup = memo(function ActivityGroup({
   running,
   turnStartedAt = null,
 }: ActivityGroupProps): JSX.Element {
-  // Default open = running. A manual toggle survives re-renders, but the
-  // summary follows the turn lifecycle: it opens when work starts and folds
-  // away when the turn completes.
-  const [open, setOpen] = useState(running);
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+  // Default open = running in code mode, collapsed by default in work mode.
+  // A manual toggle in work mode survives re-renders and turn completion until
+  // the interface mode changes.
+  const prevWorkModeRef = useRef(isWorkMode);
+  const manualWorkToggleRef = useRef(false);
+  const [open, setOpen] = useState(() => (isWorkMode ? false : running));
   const [, setTick] = useState(0);
   const bodyId = useId();
 
   useEffect(() => {
-    setOpen(running);
-  }, [running]);
+    const switchedToWorkMode = !prevWorkModeRef.current && isWorkMode;
+    prevWorkModeRef.current = isWorkMode;
+
+    if (!isWorkMode) {
+      manualWorkToggleRef.current = false;
+      setOpen(running);
+      return;
+    }
+
+    if (switchedToWorkMode) {
+      manualWorkToggleRef.current = false;
+      setOpen(false);
+      return;
+    }
+
+    if (!manualWorkToggleRef.current) {
+      setOpen(false);
+    }
+  }, [running, isWorkMode]);
 
   const hasLiveTimer = running && turnStartedAt !== null && turnStartedAt !== undefined;
   useEffect(() => {
@@ -95,7 +121,12 @@ export const ActivityGroup = memo(function ActivityGroup({
         className="activity-group-header"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          if (isWorkMode) {
+            manualWorkToggleRef.current = true;
+          }
+          setOpen((value) => !value);
+        }}
       >
         <span className="activity-group-label">{label}</span>
         {running ? <span className="activity-group-dot" aria-hidden="true" /> : null}

@@ -168,6 +168,20 @@ function findFallbackFocusTarget(
   return null;
 }
 
+function isActiveFocusInOtherModal(currentDialog: HTMLDialogElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (active instanceof Element) {
+    const modal = active.closest('dialog[open], :not(dialog)[aria-modal="true"]');
+    if (modal && modal !== currentDialog) return true;
+  }
+  const openModals = document.querySelectorAll('dialog[open], :not(dialog)[aria-modal="true"]');
+  for (const modal of openModals) {
+    if (modal !== currentDialog) return true;
+  }
+  return false;
+}
+
 export function CommandPalette({ open, onClose, items }: CommandPaletteProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -175,6 +189,7 @@ export function CommandPalette({ open, onClose, items }: CommandPaletteProps) {
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pointerDownInsideRef = useRef(false);
   const closingProgrammaticallyRef = useRef(false);
+  const focusRafRef = useRef<number | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
 
@@ -239,27 +254,60 @@ export function CommandPalette({ open, onClose, items }: CommandPaletteProps) {
     setActiveIndex(-1);
   };
 
+  const focusElement = (target: HTMLElement | null) => {
+    if (!target) return;
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  };
+
+  const hasValidPostCloseFocus = (dialog: HTMLDialogElement | null): boolean => {
+    if (typeof document === "undefined") return true;
+    if (isActiveFocusInOtherModal(dialog)) return true;
+    return isElementFocusableOutsideDialog(document.activeElement, dialog);
+  };
+
+  const cancelPendingFocusCheck = () => {
+    if (focusRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+  };
+
   const restoreFocus = () => {
     const dialog = dialogRef.current;
     const candidate = priorFocusRef.current;
     priorFocusRef.current = null;
+    if (hasValidPostCloseFocus(dialog)) return;
     const target = isElementFocusableOutsideDialog(candidate, dialog)
       ? candidate
       : findFallbackFocusTarget(dialog);
-    if (target) {
-      try {
-        target.focus({ preventScroll: true });
-      } catch {
-        target.focus();
-      }
-    }
+    focusElement(target);
   };
+
+  const schedulePostSelectFocusCheck = () => {
+    cancelPendingFocusCheck();
+    if (typeof requestAnimationFrame !== "function") return;
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      if (openRef.current) return;
+      const dialog = dialogRef.current;
+      if (!dialog?.isConnected) return;
+      if (hasValidPostCloseFocus(dialog)) return;
+      focusElement(findFallbackFocusTarget(dialog));
+    });
+  };
+
+  useEffect(() => () => cancelPendingFocusCheck(), []);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     pointerDownInsideRef.current = false;
 
     if (open) {
+      cancelPendingFocusCheck();
       closingProgrammaticallyRef.current = false;
       if (dialog && !dialog.open) {
         const active = document.activeElement;
@@ -325,6 +373,10 @@ export function CommandPalette({ open, onClose, items }: CommandPaletteProps) {
     restoreFocus();
     onClose();
     item.onSelect();
+    if (!hasValidPostCloseFocus(dialogRef.current)) {
+      focusElement(findFallbackFocusTarget(dialogRef.current));
+    }
+    schedulePostSelectFocusCheck();
   };
 
   const moveSelection = (step: 1 | -1 | "first" | "last") => {

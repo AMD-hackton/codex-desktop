@@ -27,6 +27,7 @@ import { runThreadShellCommand } from "../../lib/api/advanced";
 import { reasoningEffortsFor } from "../../lib/api/models";
 import { compactThread, forkThread, updateThreadSettings } from "../../lib/api/threads";
 import { interruptTurn, startTurn, steerTurn } from "../../lib/api/turns";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../../lib/composerMentions";
 import { formatTokens, validContextWindow } from "../../lib/format/tokens";
 import type { CollaborationMode } from "../../lib/protocol/CollaborationMode";
@@ -53,6 +54,7 @@ import {
   type SlashCommand,
 } from "../composer/SlashCommandPalette";
 import { Icon } from "../icons";
+import { GoalTrackerStrip, LiveProgressDock } from "../panels/LiveProgressDock";
 import { ModelPicker, type ModelOption } from "../panels/ModelPicker";
 import { PermissionPicker } from "../panels/PermissionPicker";
 import type { SettingsTabKey } from "../panels/SettingsTabs";
@@ -102,6 +104,8 @@ const SIDE_SLASH_COMMANDS: SlashCommand[] = [
   { name: "mcp", description: "Inspect MCP server tools and resources", category: "Tools" },
   { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
+
+const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set(["diff", "review", "hooks"]);
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -179,6 +183,21 @@ export function SideChatPane({
   onOpenMcpInspector,
 }: SideChatPaneProps): ReactElement {
   useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+  const sideSlashCommands = useMemo(
+    () =>
+      isWorkMode
+        ? SIDE_SLASH_COMMANDS.filter(
+            (command) => !WORK_MODE_HIDDEN_SLASH_COMMANDS.has(command.name),
+          )
+        : SIDE_SLASH_COMMANDS,
+    [isWorkMode],
+  );
   const sideRevision = useSyncExternalStore(
     sideChatRegistry.subscribe,
     sideChatRegistry.getSnapshot,
@@ -202,6 +221,13 @@ export function SideChatPane({
   const permissionProfile = session?.permissionProfile ?? null;
   const collaborationMode: ModeKind = session?.collaborationMode ?? "default";
   const errorText = session?.errorText ?? "";
+  const turnPlan = session?.turnPlan ?? null;
+  const goal = session?.goal ?? null;
+  const hookRuns = session?.hookRuns ?? [];
+  const realtimeSignals = session?.realtimeSignals ?? [];
+  const mcpStartup = session?.mcpStartupByName
+    ? Object.values(session.mcpStartupByName)
+    : [];
 
   const [text, setText] = useState("");
   const textRef = useRef(text);
@@ -235,6 +261,11 @@ export function SideChatPane({
     command: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!isWorkMode) return;
+    setPendingShellCommand(null);
+  }, [isWorkMode]);
 
   const [compacting, setCompacting] = useState(false);
   const compactInFlight = useRef(false);
@@ -503,6 +534,7 @@ export function SideChatPane({
   useEffect(() => {
     if (
       !active ||
+      isWorkMode ||
       pendingShellCommand === null ||
       slashOpen ||
       Boolean(mentionTrigger) ||
@@ -537,7 +569,7 @@ export function SideChatPane({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [active, pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
+  }, [active, isWorkMode, pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
 
   // Cancel popovers and dictation while rollback/edit locks the side chat composer.
   useEffect(() => {
@@ -1348,6 +1380,10 @@ export function SideChatPane({
   };
 
   const confirmShellCommand = async () => {
+    if (isWorkMode) {
+      setPendingShellCommand(null);
+      return;
+    }
     const command = pendingShellCommand;
     if (!command || shellRunning) return;
     const activeThreadId = threadIdRef.current;
@@ -1412,13 +1448,13 @@ export function SideChatPane({
       !sending &&
       !inFlight.current
     ) {
-      const matched = findExactSlashCommand(value, SIDE_SLASH_COMMANDS);
+      const matched = findExactSlashCommand(value, sideSlashCommands);
       if (matched) {
         handleSlashCommand(matched);
         return;
       }
     }
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       if (
         composerDisabled ||
         actionInFlightRef.current ||
@@ -1733,7 +1769,7 @@ export function SideChatPane({
     ) {
       return;
     }
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       setPendingShellCommand(null);
       setShellResult({
         ok: false,
@@ -1816,7 +1852,7 @@ export function SideChatPane({
     ) {
       return;
     }
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       setPendingShellCommand(null);
       setShellResult({
         ok: false,
@@ -2354,6 +2390,9 @@ export function SideChatPane({
   ]);
 
   const handleSlashCommand = (command: SlashCommand) => {
+    if (isWorkMode && WORK_MODE_HIDDEN_SLASH_COMMANDS.has(command.name)) {
+      return;
+    }
     const activeThreadId = threadIdRef.current;
     if (
       composerDisabled ||
@@ -2567,6 +2606,14 @@ export function SideChatPane({
         </div>
       ) : null}
 
+      <GoalTrackerStrip
+        compact
+        scopePrefix="Side chat"
+        goal={goal}
+        onToggleStatus={() => sideChatRegistry.toggleSessionGoalStatus(sessionId)}
+        onClear={() => sideChatRegistry.clearSessionGoal(sessionId)}
+      />
+
       <div className="side-chat__transcript">
         <TranscriptView
           active={active}
@@ -2579,6 +2626,7 @@ export function SideChatPane({
           ready={connected && !loading}
           revision={sideRevision}
           workspaceName={workspaceLabel || null}
+          cwd={workspaceRoot}
           emptyHeading="Ask anything in side chat"
           compact
           actionBusy={effectiveActionBusy}
@@ -2595,6 +2643,23 @@ export function SideChatPane({
           </div>
         ) : null}
       </div>
+
+      <LiveProgressDock
+        compact
+        scopePrefix="Side chat"
+        turnPlan={turnPlan}
+        hookRuns={hookRuns}
+        signals={realtimeSignals}
+        mcpStartup={mcpStartup}
+        onDismissPlan={() => sideChatRegistry.dismissTurnPlan(sessionId)}
+        onDismissHook={(runId) => sideChatRegistry.dismissHookRun(sessionId, runId)}
+        onDismissSignal={(signalId) =>
+          sideChatRegistry.dismissRealtimeSignal(sessionId, signalId)
+        }
+        onDismissMcpStartup={(name) =>
+          sideChatRegistry.dismissMcpStartupStatus(sessionId, name)
+        }
+      />
 
       <div className="side-chat__composer-slot">
         <div className="composer-stack" ref={stackRef}>
@@ -2628,7 +2693,7 @@ export function SideChatPane({
           <SlashCommandPalette
             open={slashOpen}
             query={text}
-            commands={SIDE_SLASH_COMMANDS}
+            commands={sideSlashCommands}
             listId={slashListId}
             onPick={handleSlashCommand}
             onClose={() => {
@@ -2639,7 +2704,7 @@ export function SideChatPane({
               }
             }}
           />
-          {pendingShellCommand !== null && (
+          {!isWorkMode && pendingShellCommand !== null && (
             <div
               className="composer-shell-confirm"
               role="region"

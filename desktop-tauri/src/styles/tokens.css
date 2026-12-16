@@ -64,6 +64,31 @@
   --banner-fatal-border: #ebb3b3;
   --banner-fatal-text: #8a1616;
 
+  /* Document file cards (PDF red, Excel green, Docs blue, PPT orange) */
+  --doc-pdf-accent: #bd2c24;
+  --doc-pdf-bg: #fdf2f2;
+  --doc-pdf-plate-bg: #fae1e0;
+  --doc-pdf-border: #f3c4c2;
+  --doc-pdf-text: #9e1f19;
+
+  --doc-excel-accent: #187a3b;
+  --doc-excel-bg: #eff9f2;
+  --doc-excel-plate-bg: #d9f1e1;
+  --doc-excel-border: #b5e0c3;
+  --doc-excel-text: #115e2c;
+
+  --doc-word-accent: #1d5ccf;
+  --doc-word-bg: #eff5fe;
+  --doc-word-plate-bg: #dceafd;
+  --doc-word-border: #b9d4fb;
+  --doc-word-text: #1647a3;
+
+  --doc-ppt-accent: #b0450f;
+  --doc-ppt-bg: #fef4ee;
+  --doc-ppt-plate-bg: #fce3d4;
+  --doc-ppt-border: #f5c9ae;
+  --doc-ppt-text: #983a0b;
+
   /* Geometry */
   --radius-xs: 5px;
   --radius-sm: 7px;
@@ -153,6 +178,31 @@
   --banner-fatal-bg: #351518;
   --banner-fatal-border: #782b30;
   --banner-fatal-text: #ffb0ab;
+
+  /* Document file cards (PDF red, Excel green, Docs blue, PPT orange) */
+  --doc-pdf-accent: #f5766e;
+  --doc-pdf-bg: #2a1719;
+  --doc-pdf-plate-bg: #3e2023;
+  --doc-pdf-border: #632b30;
+  --doc-pdf-text: #ffb4ae;
+
+  --doc-excel-accent: #3fb969;
+  --doc-excel-bg: #14261b;
+  --doc-excel-plate-bg: #1d3a28;
+  --doc-excel-border: #2a593c;
+  --doc-excel-text: #92e6ae;
+
+  --doc-word-accent: #6ba3ff;
+  --doc-word-bg: #152136;
+  --doc-word-plate-bg: #1e3252;
+  --doc-word-border: #2e4c7c;
+  --doc-word-text: #b2d0ff;
+
+  --doc-ppt-accent: #f28a4b;
+  --doc-ppt-bg: #2b1c13;
+  --doc-ppt-plate-bg: #42291a;
+  --doc-ppt-border: #6b4126;
+  --doc-ppt-text: #ffc59e;
 
   --scrollbar-thumb: #343844;
   --scrollbar-thumb-hover: #464c5c;

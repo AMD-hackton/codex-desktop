@@ -7,6 +7,7 @@ import {
   updateAppearance,
   type ContentWidth,
   type FontScale,
+  type InterfaceMode,
   type MotionMode,
   type ThemeMode,
   type TranscriptWindowLimit,
@@ -29,6 +30,11 @@ export interface GeneralSettingsPanelProps {
   externalImportStatus?: ExternalImportStatusMap;
   onOpenCommandPalette?: () => void;
 }
+
+const INTERFACE_MODE_OPTIONS: ReadonlyArray<{ value: InterfaceMode; label: string }> = [
+  { value: "code", label: "Code" },
+  { value: "work", label: "Work" },
+];
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: "light", label: "Light" },
@@ -282,6 +288,36 @@ export function GeneralSettingsPanel({
         </div>
 
         <div className="settings-control-list">
+          <div className="settings-control-row">
+            <div className="settings-control-row__label">
+              <span className="settings-control-row__title">Interface mode</span>
+              <span className="settings-control-row__hint">
+                Code shows developer tools, diffs, terminal, and worktrees; Work focuses on documents and chat.
+              </span>
+            </div>
+            <div className="settings-segmented" role="radiogroup" aria-label="Interface mode">
+              {INTERFACE_MODE_OPTIONS.map((option) => {
+                const checked = appearance.interfaceMode === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    className={
+                      checked
+                        ? "settings-segment settings-segment--active"
+                        : "settings-segment"
+                    }
+                    onClick={() => updateAppearance({ interfaceMode: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="settings-control-row">
             <div className="settings-control-row__label">
               <span className="settings-control-row__title">Color theme</span>

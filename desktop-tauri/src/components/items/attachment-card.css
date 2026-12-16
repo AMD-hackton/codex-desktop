@@ -152,6 +152,86 @@
   display: none;
 }
 
+/* Color-coded document kinds (PDF, Excel, Docs, PPT). */
+.attachment-card[data-doc-kind="pdf"] {
+  --doc-accent: var(--doc-pdf-accent);
+  border-color: var(--doc-pdf-border);
+  background: var(--doc-pdf-bg);
+}
+
+.attachment-card[data-doc-kind="pdf"]:hover {
+  border-color: var(--doc-pdf-accent);
+}
+
+.attachment-card[data-doc-kind="pdf"] .attachment-card__plate {
+  background: var(--doc-pdf-plate-bg);
+  color: var(--doc-pdf-text);
+}
+
+.attachment-card[data-doc-kind="excel"] {
+  --doc-accent: var(--doc-excel-accent);
+  border-color: var(--doc-excel-border);
+  background: var(--doc-excel-bg);
+}
+
+.attachment-card[data-doc-kind="excel"]:hover {
+  border-color: var(--doc-excel-accent);
+}
+
+.attachment-card[data-doc-kind="excel"] .attachment-card__plate {
+  background: var(--doc-excel-plate-bg);
+  color: var(--doc-excel-text);
+}
+
+.attachment-card[data-doc-kind="word"] {
+  --doc-accent: var(--doc-word-accent);
+  border-color: var(--doc-word-border);
+  background: var(--doc-word-bg);
+}
+
+.attachment-card[data-doc-kind="word"]:hover {
+  border-color: var(--doc-word-accent);
+}
+
+.attachment-card[data-doc-kind="word"] .attachment-card__plate {
+  background: var(--doc-word-plate-bg);
+  color: var(--doc-word-text);
+}
+
+.attachment-card[data-doc-kind="ppt"] {
+  --doc-accent: var(--doc-ppt-accent);
+  border-color: var(--doc-ppt-border);
+  background: var(--doc-ppt-bg);
+}
+
+.attachment-card[data-doc-kind="ppt"]:hover {
+  border-color: var(--doc-ppt-accent);
+}
+
+.attachment-card[data-doc-kind="ppt"] .attachment-card__plate {
+  background: var(--doc-ppt-plate-bg);
+  color: var(--doc-ppt-text);
+}
+
+.attachment-card--clickable {
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.attachment-card--clickable:hover {
+  border-color: var(--border-strong);
+}
+
+[data-doc-kind].attachment-card--clickable:hover {
+  border-color: var(--doc-accent);
+}
+
+.attachment-card--clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .attachment-card,
   .attachment-card__open,

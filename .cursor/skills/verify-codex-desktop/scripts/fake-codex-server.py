@@ -24,6 +24,7 @@ import termios
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5755,6 +5756,583 @@ class FakeCodexServer:
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
                     final_status = "interrupted"
+
+        elif "document cards showcase" in low_prompt:
+            outputs_dir = Path(cwd) / "outputs"
+            outputs_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Valid minimal PDF 1.4 with proper byte-accurate xref table
+            pdf_text = "Quarterly Report 2026"
+            pdf_stream = f"BT /F1 18 Tf 72 720 Td ({pdf_text}) Tj ET\n".encode("ascii")
+            pdf_objects = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                (
+                    f"5 0 obj\n<< /Length {len(pdf_stream)} >>\nstream\n".encode("ascii")
+                    + pdf_stream
+                    + b"endstream\nendobj\n"
+                ),
+            ]
+            pdf_buf = bytearray(b"%PDF-1.4\n")
+            pdf_offsets: list[int] = [0]
+            for pdf_obj in pdf_objects:
+                pdf_offsets.append(len(pdf_buf))
+                pdf_buf.extend(pdf_obj)
+            xref_offset = len(pdf_buf)
+            xref_parts = [f"xref\n0 {len(pdf_objects) + 1}\n0000000000 65535 f \n".encode("ascii")]
+            for obj_off in pdf_offsets[1:]:
+                xref_parts.append(f"{obj_off:010d} 00000 n \n".encode("ascii"))
+            pdf_buf.extend(b"".join(xref_parts))
+            pdf_buf.extend(
+                (
+                    f"trailer\n<< /Size {len(pdf_objects) + 1} /Root 1 0 R >>\n"
+                    f"startxref\n{xref_offset}\n%%EOF\n"
+                ).encode("ascii")
+            )
+            (outputs_dir / "quarterly-report.pdf").write_bytes(bytes(pdf_buf))
+
+            # 2. Valid minimal OOXML XLSX with inline string cells
+            with zipfile.ZipFile(
+                outputs_dir / "budget-2026.xlsx", "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                    '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr(
+                    "_rels/.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr(
+                    "xl/workbook.xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets><sheet name="Budget 2026" sheetId="1" r:id="rId1"/></sheets>'
+                    "</workbook>",
+                )
+                zf.writestr(
+                    "xl/_rels/workbook.xml.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    "<sheetData>"
+                    '<row r="1">'
+                    '<c r="A1" t="inlineStr"><is><t>Department</t></is></c>'
+                    '<c r="B1" t="inlineStr"><is><t>Budget</t></is></c>'
+                    "</row>"
+                    '<row r="2">'
+                    '<c r="A2" t="inlineStr"><is><t>Engineering</t></is></c>'
+                    '<c r="B2" t="inlineStr"><is><t>120000</t></is></c>'
+                    "</row>"
+                    "</sheetData>"
+                    "</worksheet>",
+                )
+
+            # 3. Valid minimal OOXML DOCX
+            with zipfile.ZipFile(
+                outputs_dir / "project-proposal.docx", "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr(
+                    "_rels/.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr(
+                    "word/document.xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    "<w:body>"
+                    "<w:p><w:r><w:t>Project Proposal 2026</w:t></w:r></w:p>"
+                    "</w:body>"
+                    "</w:document>",
+                )
+
+            # 4. Valid minimal OOXML PPTX
+            with zipfile.ZipFile(
+                outputs_dir / "product-pitch.pptx", "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+                    '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+                    "</Types>",
+                )
+                zf.writestr(
+                    "_rels/.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr(
+                    "ppt/presentation.xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                    '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+                    '<p:sldSz cx="9144000" cy="5143500"/>'
+                    "</p:presentation>",
+                )
+                zf.writestr(
+                    "ppt/_rels/presentation.xml.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+                    "</Relationships>",
+                )
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                    "<p:cSld><p:spTree>"
+                    '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                    "<p:grpSpPr/>"
+                    "<p:sp>"
+                    '<p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/>'
+                    '<p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+                    "<p:spPr/>"
+                    "<p:txBody><a:bodyPr/><a:lstStyle/>"
+                    "<a:p><a:r><a:t>Product Pitch Deck</a:t></a:r></a:p>"
+                    "</p:txBody>"
+                    "</p:sp>"
+                    "</p:spTree></p:cSld>"
+                    "</p:sld>",
+                )
+
+            reply_text = "\n".join(
+                [
+                    "I generated the four requested deliverables in your workspace:",
+                    "",
+                    "- PDF report: `outputs/quarterly-report.pdf`",
+                    "- Excel budget: `outputs/budget-2026.xlsx`",
+                    "- Word proposal: `outputs/project-proposal.docx`",
+                    "- PowerPoint deck: `outputs/product-pitch.pptx`",
+                    "",
+                    "Click any document card below to open it directly in the in-app preview pane.",
+                ]
+            )
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
+        elif "side live progress" in low_prompt:
+            now_sec = int(time.time())
+            side_goal = {
+                "threadId": thread_id,
+                "objective": "Audit side-chat telemetry pipeline",
+                "status": "active",
+                "tokenBudget": 25000,
+                "tokensUsed": 9200,
+                "timeUsedSeconds": 19,
+                "createdAt": now_sec,
+                "updatedAt": now_sec,
+            }
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    record["goal"] = copy.deepcopy(side_goal)
+                    self._write_state_unlocked(self.state)
+            self._notify(
+                "thread/goal/updated",
+                {"threadId": thread_id, "turnId": turn_id, "goal": copy.deepcopy(side_goal)},
+            )
+            self._notify(
+                "turn/plan/updated",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "explanation": "Inspecting side-chat telemetry",
+                    "plan": [
+                        {"step": "Verify side-chat stream", "status": "completed"},
+                        {"step": "Report telemetry summary", "status": "inProgress"},
+                    ],
+                },
+            )
+            hook_started_at = int(time.time())
+            side_hook_base = {
+                "id": f"hook-{turn_id}-1",
+                "eventName": "PostToolUse",
+                "handlerType": "command",
+                "executionMode": "sync",
+                "scope": "project",
+                "sourcePath": f"{cwd}/.codex/hooks.json",
+                "source": "project",
+                "displayOrder": 0,
+                "startedAt": hook_started_at,
+                "entries": [],
+            }
+            self._notify(
+                "hook/started",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "run": {
+                        **side_hook_base,
+                        "status": "running",
+                        "statusMessage": "Running side hook",
+                        "completedAt": None,
+                        "durationMs": None,
+                    },
+                },
+            )
+            self._notify(
+                "hook/completed",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "run": {
+                        **side_hook_base,
+                        "status": "completed",
+                        "statusMessage": "Side hook verified",
+                        "completedAt": hook_started_at,
+                        "durationMs": 24,
+                    },
+                },
+            )
+            self._notify(
+                "warning",
+                {
+                    "threadId": thread_id,
+                    "message": "Side chat telemetry buffer reached 80%.",
+                },
+            )
+            self._notify(
+                "turn/plan/updated",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "explanation": "Inspecting side-chat telemetry",
+                    "plan": [
+                        {"step": "Verify side-chat stream", "status": "completed"},
+                        {"step": "Report telemetry summary", "status": "completed"},
+                    ],
+                },
+            )
+            agent_item = self._stream_agent_message(
+                thread_id,
+                turn_id,
+                _format_reply("Side live progress run completed."),
+                interrupt_ev=interrupt_ev,
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
+        elif "live progress" in low_prompt:
+            now_sec = int(time.time())
+            main_goal = {
+                "threadId": thread_id,
+                "objective": "Harden Protocol v2 live telemetry & UI",
+                "status": "active",
+                "tokenBudget": 50000,
+                "tokensUsed": 18500,
+                "timeUsedSeconds": 42,
+                "createdAt": now_sec,
+                "updatedAt": now_sec,
+            }
+            with self.state_lock:
+                record = self.state["threads"].get(thread_id)
+                if record is not None:
+                    record["goal"] = copy.deepcopy(main_goal)
+                    self._write_state_unlocked(self.state)
+            self._notify(
+                "thread/goal/updated",
+                {"threadId": thread_id, "turnId": turn_id, "goal": copy.deepcopy(main_goal)},
+            )
+            self._notify(
+                "turn/plan/updated",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "explanation": "Executing multi-step verification plan",
+                    "plan": [
+                        {"step": "Inspect workspace hooks", "status": "completed"},
+                        {"step": "Query MCP code search", "status": "inProgress"},
+                        {"step": "Run verification check", "status": "pending"},
+                    ],
+                },
+            )
+            hook_started_at = int(time.time())
+            main_hook_base = {
+                "id": f"hook-{turn_id}-1",
+                "eventName": "PreToolUse",
+                "handlerType": "command",
+                "executionMode": "sync",
+                "scope": "project",
+                "sourcePath": f"{cwd}/.codex/hooks.json",
+                "source": "project",
+                "displayOrder": 0,
+                "startedAt": hook_started_at,
+                "entries": [],
+            }
+            self._notify(
+                "hook/started",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "run": {
+                        **main_hook_base,
+                        "status": "running",
+                        "statusMessage": "Running policy checks",
+                        "completedAt": None,
+                        "durationMs": None,
+                    },
+                },
+            )
+            self._notify(
+                "hook/completed",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "run": {
+                        **main_hook_base,
+                        "status": "completed",
+                        "statusMessage": "Policy checks passed",
+                        "completedAt": hook_started_at,
+                        "durationMs": 38,
+                    },
+                },
+            )
+            mcp_id = f"item-{turn_id}-mcp{self._next_num('item')}"
+            mcp_item = {
+                "type": "mcpToolCall",
+                "id": mcp_id,
+                "server": "github",
+                "tool": "search_code",
+                "status": "inProgress",
+                "arguments": {"query": "liveProgress"},
+                "appContext": None,
+                "pluginId": None,
+                "result": None,
+                "error": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, mcp_item)
+            self._notify(
+                "item/mcpToolCall/progress",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": mcp_id,
+                    "message": "Indexing repository tree…",
+                },
+            )
+            self._notify(
+                "item/mcpToolCall/progress",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": mcp_id,
+                    "message": "Matched 4 files",
+                },
+            )
+            mcp_item["status"] = "completed"
+            mcp_item["result"] = {"content": [{"type": "text", "text": "4 matches"}]}
+            mcp_item["durationMs"] = 52
+            self._item_completed(thread_id, turn_id, mcp_item)
+            turn_items.append(mcp_item)
+
+            cmd_id = f"item-{turn_id}-cmd{self._next_num('item')}"
+            cmd_str = "python3 -B check.py"
+            cmd_item = {
+                "type": "commandExecution",
+                "id": cmd_id,
+                "command": cmd_str,
+                "cwd": cwd,
+                "processId": "proc-live-1",
+                "source": "agent",
+                "status": "inProgress",
+                "commandActions": [{"type": "unknown", "command": cmd_str}],
+                "aggregatedOutput": "",
+                "exitCode": None,
+                "durationMs": None,
+            }
+            self._item_started(thread_id, turn_id, cmd_item)
+            self._notify(
+                "item/commandExecution/terminalInteraction",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": cmd_id,
+                    "processId": "proc-live-1",
+                    "stdin": "y\n",
+                },
+            )
+            cmd_item["status"] = "completed"
+            cmd_item["exitCode"] = 0
+            cmd_item["aggregatedOutput"] = "checks passed\n"
+            cmd_item["durationMs"] = 65
+            self._item_completed(thread_id, turn_id, cmd_item)
+            turn_items.append(cmd_item)
+
+            self._notify(
+                "model/rerouted",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "fromModel": "gpt-5.3-codex",
+                    "toModel": "gpt-5.3-codex-safe",
+                    "reason": "highRiskCyberActivity",
+                },
+            )
+            self._notify(
+                "mcpServer/startupStatus/updated",
+                {
+                    "threadId": thread_id,
+                    "name": "linear-mcp",
+                    "status": "failed",
+                    "error": "OAuth token expired",
+                },
+            )
+            self._notify(
+                "warning",
+                {
+                    "threadId": thread_id,
+                    "message": "Context nearing threshold; auto-compaction armed.",
+                },
+            )
+            self._notify(
+                "thread/compacted",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                },
+            )
+            self._notify(
+                "turn/plan/updated",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "explanation": "All verification steps completed",
+                    "plan": [
+                        {"step": "Inspect workspace hooks", "status": "completed"},
+                        {"step": "Query MCP code search", "status": "completed"},
+                        {"step": "Run verification check", "status": "completed"},
+                    ],
+                },
+            )
+            agent_item = self._stream_agent_message(
+                thread_id,
+                turn_id,
+                _format_reply(
+                    "Live progress showcase completed with plan, goal, hook, tool progress, and real-time signals."
+                ),
+                interrupt_ev=interrupt_ev,
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
+        elif "side markdown showcase" in low_prompt:
+            reply_text = "\n".join(
+                [
+                    "#### Side Chat Audit Summary",
+                    "",
+                    "| Module | Return Type | Latency | Status |",
+                    "| :--- | :--- | :---: | ---: |",
+                    "| `AuthBridge` | `Result<Token | null, RpcError>` | 12ms | Ready |",
+                    "| `StreamParser` | `Promise<State | undefined>` | 4ms | **Pass** |",
+                    "",
+                    "```rust",
+                    "// Verify side-chat token bridge",
+                    "pub fn check_latency(ms: u32) -> &'static str {",
+                    '    if ms <= 15 { "ok" } else { "slow" }',
+                    "}",
+                    "```",
+                    "",
+                    "```sql",
+                    "-- Inspect recent side-chat audit metrics",
+                    "SELECT module_name, latency_ms",
+                    "FROM audit_metrics",
+                    "WHERE latency_ms <= 15",
+                    "ORDER BY latency_ms ASC;",
+                    "```",
+                ]
+            )
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
+        elif "markdown showcase" in low_prompt:
+            reply_text = "\n".join(
+                [
+                    "#### Markdown Rendering & Syntax Showcase",
+                    "",
+                    "> **Note:** Syntax highlighting uses design tokens across Light and Dark themes.",
+                    "",
+                    "| Feature | Type Signature | Align | Ready |",
+                    "| :--- | :--- | :---: | ---: |",
+                    "| Code Highlight | `string | null` | Center | 100% |",
+                    "| Markdown Guide | **GFM Table** | Center | [docs](https://example.com/docs) |",
+                    "",
+                    "- [x] Highlight fenced code blocks",
+                    "- [ ] Overflow page layout",
+                    "",
+                    "```tsx",
+                    "// Format badge label safely",
+                    "export function formatBadge(value: string | null): string {",
+                    "  const count = 2;",
+                    "  if (!value) return `empty-${count}`;",
+                    "  return value.trim();",
+                    "}",
+                    "```",
+                    "",
+                    "```python",
+                    "# Summarize rendered markdown rows",
+                    "def summarize_rows(count: int = 2) -> str:",
+                    '    status = "ready"',
+                    '    return f"rows={count} ({status})"',
+                    "```",
+                ]
+            )
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
 
         else:
             reason_id = f"item-{turn_id}-r{self._next_num('item')}"

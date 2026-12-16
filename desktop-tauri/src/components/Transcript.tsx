@@ -178,6 +178,7 @@ export interface TranscriptActionProps {
 type TranscriptItemRowProps = {
   item: UiItem;
   streaming: boolean;
+  cwd?: string | null;
   showMessageActions: boolean;
   showUserPromptActions: boolean;
   threadId: string | null;
@@ -195,6 +196,7 @@ const TranscriptItemRow = memo(
   function TranscriptItemRow({
     item,
     streaming,
+    cwd,
     showMessageActions,
     showUserPromptActions,
     threadId,
@@ -213,7 +215,7 @@ const TranscriptItemRow = memo(
 
     return (
       <div className="transcript-entry" data-item-type={item.type}>
-        <ThreadItemView item={item.raw} streaming={streaming} />
+        <ThreadItemView item={item.raw} streaming={streaming} cwd={cwd} />
         {showMessageActions ? (
           <MessageActions
             text={item.agentText}
@@ -252,6 +254,7 @@ const TranscriptItemRow = memo(
       prev.item.agentText !== next.item.agentText ||
       prev.item.turnId !== next.item.turnId ||
       prev.streaming !== next.streaming ||
+      prev.cwd !== next.cwd ||
       prev.showMessageActions !== next.showMessageActions ||
       prev.showUserPromptActions !== next.showUserPromptActions
     ) {
@@ -295,6 +298,7 @@ export interface TranscriptViewProps extends TranscriptActionProps {
   ready: boolean;
   revision?: number;
   workspaceName?: string | null;
+  cwd?: string | null;
   emptyHeading?: string | null;
   compact?: boolean;
   active?: boolean;
@@ -311,6 +315,7 @@ export function TranscriptView({
   ready,
   revision,
   workspaceName = null,
+  cwd = null,
   emptyHeading = null,
   compact = false,
   active = true,
@@ -598,6 +603,7 @@ export function TranscriptView({
               key={segment.key}
               item={item}
               streaming={!item.completed && running}
+              cwd={cwd}
               showMessageActions={showMessageActions}
               showUserPromptActions={showUserPromptActions}
               threadId={threadId}
@@ -649,6 +655,7 @@ export function Transcript({
       ready={store.connection === "ready"}
       revision={revision}
       workspaceName={workspaceName}
+      cwd={store.cwd}
       active={active}
       windowLimitOverride={windowLimitOverride}
       actionBusy={actionBusy}

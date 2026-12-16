@@ -1,6 +1,11 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, FormEvent, ReactElement } from "react";
 
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+  type InterfaceMode,
+} from "../../lib/appearance";
 import {
   copyPath,
   createDirectory,
@@ -39,6 +44,7 @@ export type FileBrowserProps = {
   onOpenGitDiff?(): void;
   onPathRenamed?(oldPath: string, newPath: string): void;
   onPathRemoved?(removedPath: string): void;
+  interfaceMode?: InterfaceMode;
 };
 
 const SEARCH_DEBOUNCE_MS = 180;
@@ -238,7 +244,14 @@ export function FileBrowser({
   onOpenGitDiff,
   onPathRenamed,
   onPathRemoved,
+  interfaceMode,
 }: FileBrowserProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = (interfaceMode ?? appearance.interfaceMode) === "work";
   const instanceId = useId();
   const sequenceRef = useRef(0);
   const treeSeqRef = useRef(0);
@@ -1082,20 +1095,22 @@ export function FileBrowser({
       <div className="file-browser__section">
         <h3 className="file-browser__label">Open</h3>
         <div className="file-browser__tiles">
-          <button
-            type="button"
-            className="file-browser__tile"
-            title={
-              onOpenTerminal
-                ? "Open integrated terminal in this workspace"
-                : "The terminal is not wired to this tab yet."
-            }
-            disabled={!onOpenTerminal}
-            onClick={onOpenTerminal}
-          >
-            <Icon name="terminal" size={20} />
-            <span className="file-browser__tile-label">Terminal</span>
-          </button>
+          {!isWorkMode ? (
+            <button
+              type="button"
+              className="file-browser__tile"
+              title={
+                onOpenTerminal
+                  ? "Open integrated terminal in this workspace"
+                  : "The terminal is not wired to this tab yet."
+              }
+              disabled={!onOpenTerminal}
+              onClick={onOpenTerminal}
+            >
+              <Icon name="terminal" size={20} />
+              <span className="file-browser__tile-label">Terminal</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="file-browser__tile"
@@ -1124,20 +1139,22 @@ export function FileBrowser({
             <Icon name="globe" size={20} />
             <span className="file-browser__tile-label">Page</span>
           </button>
-          <button
-            type="button"
-            className="file-browser__tile"
-            title={
-              onOpenGitDiff
-                ? "Inspect workspace git diff and changes"
-                : "Git diff is not wired to this tab yet."
-            }
-            disabled={!onOpenGitDiff}
-            onClick={onOpenGitDiff}
-          >
-            <Icon name="git-branch" size={20} />
-            <span className="file-browser__tile-label">Git diff</span>
-          </button>
+          {!isWorkMode ? (
+            <button
+              type="button"
+              className="file-browser__tile"
+              title={
+                onOpenGitDiff
+                  ? "Inspect workspace git diff and changes"
+                  : "Git diff is not wired to this tab yet."
+              }
+              disabled={!onOpenGitDiff}
+              onClick={onOpenGitDiff}
+            >
+              <Icon name="git-branch" size={20} />
+              <span className="file-browser__tile-label">Git diff</span>
+            </button>
+          ) : null}
         </div>
       </div>
 

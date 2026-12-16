@@ -7,6 +7,7 @@ export type FontScale = "sm" | "md" | "lg";
 export type ContentWidth = "standard" | "wide" | "full";
 export type MotionMode = "system" | "reduced";
 export type TranscriptWindowLimit = 40 | 80 | 200 | 0;
+export type InterfaceMode = "code" | "work";
 
 export type AppearanceSettings = {
   theme: ThemeMode;
@@ -14,6 +15,7 @@ export type AppearanceSettings = {
   contentWidth: ContentWidth;
   motion: MotionMode;
   transcriptWindowLimit: TranscriptWindowLimit;
+  interfaceMode: InterfaceMode;
 };
 
 export type AppearanceSnapshot = AppearanceSettings & {
@@ -26,6 +28,7 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = Object.freeze({
   contentWidth: "standard",
   motion: "system",
   transcriptWindowLimit: 80,
+  interfaceMode: "code",
 });
 
 const STORAGE_KEY = "codex.desktop.appearance.v1";
@@ -35,6 +38,7 @@ const FONT_SCALES = new Set<FontScale>(["sm", "md", "lg"]);
 const CONTENT_WIDTHS = new Set<ContentWidth>(["standard", "wide", "full"]);
 const MOTION_MODES = new Set<MotionMode>(["system", "reduced"]);
 const TRANSCRIPT_LIMITS = new Set<TranscriptWindowLimit>([40, 80, 200, 0]);
+const INTERFACE_MODES = new Set<InterfaceMode>(["code", "work"]);
 
 const THEME_CYCLE: readonly ThemeMode[] = ["light", "dark", "system"];
 const FONT_SCALE_ORDER: readonly FontScale[] = ["sm", "md", "lg"];
@@ -97,12 +101,19 @@ function sanitizeAppearance(
       ? (raw.transcriptWindowLimit as TranscriptWindowLimit)
       : fallback.transcriptWindowLimit;
 
+  const interfaceMode =
+    typeof raw.interfaceMode === "string" &&
+    INTERFACE_MODES.has(raw.interfaceMode as InterfaceMode)
+      ? (raw.interfaceMode as InterfaceMode)
+      : fallback.interfaceMode;
+
   return {
     theme,
     fontScale,
     contentWidth,
     motion,
     transcriptWindowLimit,
+    interfaceMode,
   };
 }
 
@@ -116,7 +127,9 @@ function hasRecognizedAppearanceField(raw: unknown): boolean {
       CONTENT_WIDTHS.has(raw.contentWidth as ContentWidth)) ||
     (typeof raw.motion === "string" && MOTION_MODES.has(raw.motion as MotionMode)) ||
     (typeof raw.transcriptWindowLimit === "number" &&
-      TRANSCRIPT_LIMITS.has(raw.transcriptWindowLimit as TranscriptWindowLimit))
+      TRANSCRIPT_LIMITS.has(raw.transcriptWindowLimit as TranscriptWindowLimit)) ||
+    (typeof raw.interfaceMode === "string" &&
+      INTERFACE_MODES.has(raw.interfaceMode as InterfaceMode))
   );
 }
 
@@ -190,6 +203,7 @@ function applyAppearanceToDom(
   root.setAttribute("data-font-scale", settings.fontScale);
   root.setAttribute("data-content-width", settings.contentWidth);
   root.setAttribute("data-motion", resolveMotionFor(settings.motion));
+  root.setAttribute("data-interface-mode", settings.interfaceMode);
 }
 
 function snapshotsEqual(
@@ -202,6 +216,7 @@ function snapshotsEqual(
     a.contentWidth === b.contentWidth &&
     a.motion === b.motion &&
     a.transcriptWindowLimit === b.transcriptWindowLimit &&
+    a.interfaceMode === b.interfaceMode &&
     a.resolvedTheme === b.resolvedTheme
   );
 }
@@ -307,6 +322,7 @@ function persistRemoteAppearance(settings: AppearanceSettings): void {
       contentWidth: settings.contentWidth,
       motion: settings.motion,
       transcriptWindowLimit: settings.transcriptWindowLimit,
+      interfaceMode: settings.interfaceMode,
     };
     void writeConfigValue({
       keyPath: "desktop.appearance",

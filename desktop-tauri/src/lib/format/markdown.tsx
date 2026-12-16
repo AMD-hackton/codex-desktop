@@ -36,7 +36,7 @@ type InlineToken =
   | { type: "code"; value: string }
   | { type: "link"; label: string; url: string };
 
-const FENCE_OPEN = /^\s*```([A-Za-z0-9_+-]*)/;
+const FENCE_OPEN = /^\s*```([A-Za-z0-9_+#.-]*)(?:[^A-Za-z0-9_+#.-`\n][^`]*)?$/;
 const FENCE_CLOSE = /^\s*```\s*$/;
 const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 const RULE = /^\s*-{3,}\s*$/;
@@ -85,48 +85,73 @@ function indentDepth(spaces: string): number {
 
 function hasUnescapedPipe(line: string): boolean {
   for (let i = 0; i < line.length; i += 1) {
-    if (line[i] === "\\") {
-      i += 1;
+    const ch = line[i];
+    if (ch === "\\") {
+      if (i + 1 < line.length) {
+        i += 1;
+      }
       continue;
     }
-    if (line[i] === "|") return true;
+    if (ch === "`") {
+      const close = line.indexOf("`", i + 1);
+      if (close > i + 1) {
+        i = close;
+        continue;
+      }
+    }
+    if (ch === "|") return true;
   }
   return false;
 }
 
 function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) {
-    trimmed = trimmed.slice(1);
-  }
-  if (trimmed.endsWith("|")) {
-    let slashCount = 0;
-    for (let i = trimmed.length - 2; i >= 0 && trimmed[i] === "\\"; i -= 1) {
-      slashCount += 1;
-    }
-    if (slashCount % 2 === 0) {
-      trimmed = trimmed.slice(0, -1);
-    }
-  }
-
-  const cells: string[] = [];
+  const raw = line.trim();
+  const segments: string[] = [];
   let current = "";
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
-      current += "|";
-      i += 1;
+  let startedWithPipe = false;
+  let endedWithPipe = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "\\") {
+      if (i + 1 < raw.length) {
+        const next = raw[i + 1];
+        current += next === "|" ? "|" : `${ch}${next}`;
+        i += 1;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      const close = raw.indexOf("`", i + 1);
+      if (close > i + 1) {
+        current += raw.slice(i, close + 1);
+        i = close;
+        continue;
+      }
+      current += ch;
       continue;
     }
     if (ch === "|") {
-      cells.push(current.trim());
+      if (i === 0) startedWithPipe = true;
+      if (i === raw.length - 1) endedWithPipe = true;
+      segments.push(current);
       current = "";
       continue;
     }
     current += ch;
   }
-  cells.push(current.trim());
-  return cells;
+  segments.push(current);
+
+  if (startedWithPipe && segments.length > 0 && segments[0] === "") {
+    segments.shift();
+  }
+  if (endedWithPipe && segments.length > 0 && segments[segments.length - 1] === "") {
+    segments.pop();
+  }
+
+  return segments.map((cell) => cell.trim());
 }
 
 function parseTableAlignment(line: string, expectedCols: number): TableAlign[] | null {
@@ -159,7 +184,9 @@ function tryParseTableStart(
     FENCE_OPEN.test(headerLine) ||
     HEADING.test(headerLine) ||
     RULE.test(headerLine) ||
-    BLOCKQUOTE.test(headerLine)
+    BLOCKQUOTE.test(headerLine) ||
+    BULLET.test(headerLine) ||
+    ORDERED.test(headerLine)
   ) {
     return null;
   }
@@ -586,44 +613,46 @@ function renderBlocks(
         );
       case "table":
         return (
-          <table key={key}>
-            <thead>
-              <tr>
-                {block.headers.map((header, colIndex) => {
-                  const cellKey = `${key}-h-${colIndex}`;
-                  const align = block.align[colIndex];
-                  return (
-                    <th
-                      key={cellKey}
-                      style={align ? { textAlign: align } : undefined}
-                    >
-                      {renderInline(header, cellKey)}
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            {block.rows.length > 0 ? (
-              <tbody>
-                {block.rows.map((row, rowIndex) => (
-                  <tr key={`${key}-r-${rowIndex}`}>
-                    {row.map((cell, colIndex) => {
-                      const cellKey = `${key}-r-${rowIndex}-${colIndex}`;
-                      const align = block.align[colIndex];
-                      return (
-                        <td
-                          key={cellKey}
-                          style={align ? { textAlign: align } : undefined}
-                        >
-                          {renderInline(cell, cellKey)}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            ) : null}
-          </table>
+          <div key={key} className="md-table-wrap">
+            <table className="md-table">
+              <thead>
+                <tr>
+                  {block.headers.map((header, colIndex) => {
+                    const cellKey = `${key}-h-${colIndex}`;
+                    const align = block.align[colIndex];
+                    return (
+                      <th
+                        key={cellKey}
+                        style={align ? { textAlign: align } : undefined}
+                      >
+                        {renderInline(header, cellKey)}
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              {block.rows.length > 0 ? (
+                <tbody>
+                  {block.rows.map((row, rowIndex) => (
+                    <tr key={`${key}-r-${rowIndex}`}>
+                      {row.map((cell, colIndex) => {
+                        const cellKey = `${key}-r-${rowIndex}-${colIndex}`;
+                        const align = block.align[colIndex];
+                        return (
+                          <td
+                            key={cellKey}
+                            style={align ? { textAlign: align } : undefined}
+                          >
+                            {renderInline(cell, cellKey)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              ) : null}
+            </table>
+          </div>
         );
       case "list": {
         const items = block.items.map((item, itemIndex) => {
@@ -655,6 +684,26 @@ function renderBlocks(
       }
     }
   });
+}
+
+function trailingBlocksNeedCursor(blocks: Block[]): boolean {
+  if (!blocks.length) return true;
+  const block = blocks[blocks.length - 1];
+  if (block.kind === "rule") return true;
+  if (block.kind === "blockquote") {
+    return block.blocks.length === 0 || trailingBlocksNeedCursor(block.blocks);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when the trailing parsed block cannot display a CSS `::after`
+ * streaming caret on its own (empty document, void `<hr>` rule, or an empty
+ * `<blockquote>` whose inner block list is empty or ends in a void block).
+ */
+export function needsTrailingBlockCursor(source: string): boolean {
+  const normalized = typeof source === "string" ? source : "";
+  return trailingBlocksNeedCursor(parseBlocks(normalized));
 }
 
 /**

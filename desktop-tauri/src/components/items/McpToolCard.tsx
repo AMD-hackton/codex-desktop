@@ -1,4 +1,5 @@
 import type { ReactElement } from "react";
+import { stripControlChars } from "../../lib/format/safeText";
 import type { ThreadItem } from "../../lib/protocol/v2";
 import { ToolRow } from "./ToolRow";
 import "./mcp-tool-card.css";
@@ -50,6 +51,18 @@ function statusOf(status: unknown): { status: RowStatus; label: string } {
   }
 }
 
+function progressMessagesOf(item: McpToolCallItem): string[] {
+  const raw = (item as { progressMessages?: unknown })?.progressMessages;
+  if (!Array.isArray(raw)) return [];
+  const messages: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const cleaned = stripControlChars(entry).trim();
+    if (cleaned.length > 0) messages.push(cleaned);
+  }
+  return messages;
+}
+
 function Block({
   label,
   tone,
@@ -75,6 +88,14 @@ export function McpToolCard({ item }: { item: McpToolCallItem }): ReactElement {
   const tool =
     typeof item?.tool === "string" && item.tool.length > 0 ? item.tool : "tool";
   const { status, label: statusLabel } = statusOf(item?.status);
+  const progressMessages = progressMessagesOf(item);
+  const latestProgress =
+    progressMessages.length > 0 ? progressMessages[progressMessages.length - 1] : "";
+
+  const meta =
+    item?.status === "inProgress" && latestProgress.length > 0
+      ? `${statusLabel} · ${latestProgress}`
+      : statusLabel;
 
   const error =
     item?.error && typeof item.error.message === "string"
@@ -89,13 +110,15 @@ export function McpToolCard({ item }: { item: McpToolCallItem }): ReactElement {
   const resultText = item?.result != null ? safeStringify(item.result) : "";
 
   const hasError = error.length > 0;
+  const hasProgress = progressMessages.length > 0;
   const hasArguments = argumentsText.length > 0;
   const hasResult = resultText.length > 0;
 
   const detail =
-    hasError || hasArguments || hasResult ? (
+    hasError || hasProgress || hasArguments || hasResult ? (
       <div className="mcp-tool__stack">
         {hasError ? <Block label="error" tone="error" value={error} /> : null}
+        {hasProgress ? <Block label="progress" value={progressMessages.join("\n")} /> : null}
         {hasArguments ? <Block label="arguments" value={argumentsText} /> : null}
         {hasResult ? <Block label="result" value={resultText} /> : null}
       </div>
@@ -107,7 +130,7 @@ export function McpToolCard({ item }: { item: McpToolCallItem }): ReactElement {
       verb="Called"
       label={`${server}.${tool}`}
       status={status}
-      meta={statusLabel}
+      meta={meta}
       detail={detail}
     />
   );

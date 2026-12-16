@@ -1,0 +1,184 @@
+/* Color-coded document cards for PDF, Excel, Docs, and PPT files. */
+
+.doc-card-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.doc-card {
+  --doc-accent: var(--accent);
+  --doc-bg: var(--bg-elevated);
+  --doc-plate-bg: var(--bg-inset);
+  --doc-border: var(--border);
+  --doc-text: var(--text-secondary);
+
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--doc-border);
+  border-left: 3px solid var(--doc-accent);
+  border-radius: var(--radius-md);
+  background: var(--doc-bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.doc-card:hover {
+  border-color: var(--doc-accent);
+}
+
+.doc-card:focus-visible {
+  outline: 2px solid var(--doc-accent);
+  outline-offset: 1px;
+}
+
+.doc-card[data-doc-kind="pdf"] {
+  --doc-accent: var(--doc-pdf-accent);
+  --doc-bg: var(--doc-pdf-bg);
+  --doc-plate-bg: var(--doc-pdf-plate-bg);
+  --doc-border: var(--doc-pdf-border);
+  --doc-text: var(--doc-pdf-text);
+}
+
+.doc-card[data-doc-kind="excel"] {
+  --doc-accent: var(--doc-excel-accent);
+  --doc-bg: var(--doc-excel-bg);
+  --doc-plate-bg: var(--doc-excel-plate-bg);
+  --doc-border: var(--doc-excel-border);
+  --doc-text: var(--doc-excel-text);
+}
+
+.doc-card[data-doc-kind="word"] {
+  --doc-accent: var(--doc-word-accent);
+  --doc-bg: var(--doc-word-bg);
+  --doc-plate-bg: var(--doc-word-plate-bg);
+  --doc-border: var(--doc-word-border);
+  --doc-text: var(--doc-word-text);
+}
+
+.doc-card[data-doc-kind="ppt"] {
+  --doc-accent: var(--doc-ppt-accent);
+  --doc-bg: var(--doc-ppt-bg);
+  --doc-plate-bg: var(--doc-ppt-plate-bg);
+  --doc-border: var(--doc-ppt-border);
+  --doc-text: var(--doc-ppt-text);
+}
+
+.doc-card__plate {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 42px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--doc-plate-bg);
+  color: var(--doc-text);
+}
+
+.doc-card__plate svg {
+  display: block;
+}
+
+.doc-card__ext {
+  display: inline-block;
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  background: var(--doc-accent);
+  color: var(--text-inverse);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.doc-card__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.doc-card__name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-card__meta {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.doc-card__type {
+  flex: 0 0 auto;
+  color: var(--doc-text);
+  font-weight: 600;
+}
+
+.doc-card__dir {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-card__preview-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.doc-card__preview-icon svg {
+  display: block;
+}
+
+.doc-card:hover .doc-card__preview-icon {
+  background: var(--doc-plate-bg);
+  color: var(--doc-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-card,
+  .doc-card__preview-icon {
+    transition: none;
+  }
+}

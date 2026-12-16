@@ -750,11 +750,22 @@
   color: var(--text-secondary);
 }
 
+.preview-md__prose .md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  margin: 14px 0;
+  overflow-x: auto;
+}
+
 .preview-md__prose table {
   width: 100%;
   margin: 14px 0;
   border-collapse: collapse;
   font-size: 13px;
+}
+
+.preview-md__prose .md-table-wrap table {
+  margin: 0;
 }
 
 .preview-md__prose th,
@@ -767,7 +778,20 @@
 
 .preview-md__prose th {
   background: var(--bg-inset);
+  color: var(--text);
   font-weight: 600;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.preview-md__prose td {
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.preview-md__prose td code,
+.preview-md__prose th code {
+  white-space: nowrap;
 }
 
 .preview-md__codeblock {

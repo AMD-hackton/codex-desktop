@@ -38,6 +38,53 @@ hljs.registerLanguage("markdown", markdown);
 hljs.registerLanguage("ini", ini);
 hljs.registerLanguage("diff", diff);
 
+export const LANGUAGE_ALIASES: Record<string, string> = {
+  ts: "typescript",
+  tsx: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  py: "python",
+  py3: "python",
+  rs: "rust",
+  golang: "go",
+  cs: "csharp",
+  "c#": "csharp",
+  "c++": "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  hxx: "cpp",
+  h: "c",
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+  console: "bash",
+  terminal: "bash",
+  yml: "yaml",
+  jsonc: "json",
+  json5: "json",
+  html: "xml",
+  htm: "xml",
+  svg: "xml",
+  xhtml: "xml",
+  md: "markdown",
+  mdx: "markdown",
+  toml: "ini",
+  conf: "ini",
+  cfg: "ini",
+  properties: "ini",
+  patch: "diff",
+  udiff: "diff",
+  postgres: "sql",
+  postgresql: "sql",
+  mysql: "sql",
+  sqlite: "sql",
+};
+
 const MAX_HIGHLIGHT_CHARS = 250_000;
 const ENTITY_RE = /&(#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos);/gi;
 
@@ -173,6 +220,27 @@ function parseHighlightedHtmlLines(html: string): ReactNode[] {
 }
 
 /**
+ * Normalize a fenced code block language label for display.
+ * Returns trimmed lowercase when non-empty, or `"text"` otherwise.
+ */
+export function normalizeFenceLanguage(language?: string | null): string {
+  const trimmed = typeof language === "string" ? language.trim().toLowerCase() : "";
+  return trimmed || "text";
+}
+
+/**
+ * Resolve a fence tag or language name to a registered highlight.js grammar.
+ */
+export function resolveHighlightGrammar(language?: string | null): string | null {
+  const trimmed = typeof language === "string" ? language.trim().toLowerCase() : "";
+  if (!trimmed) return null;
+  const candidate = Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, trimmed)
+    ? LANGUAGE_ALIASES[trimmed]
+    : trimmed;
+  return hljs.getLanguage(candidate) ? candidate : null;
+}
+
+/**
  * Highlight source code into per-line React nodes without `dangerouslySetInnerHTML`.
  * Falls back to plain string lines when `code` exceeds 250k chars or `language` is unknown.
  */
@@ -185,15 +253,15 @@ export function highlightCodeLines(
     return source.split(/\r?\n/);
   }
 
-  const trimmedLanguage = typeof language === "string" ? language.trim().toLowerCase() : "";
-  if (!trimmedLanguage || !hljs.getLanguage(trimmedLanguage)) {
+  const grammar = resolveHighlightGrammar(language);
+  if (!grammar) {
     return source.split(/\r?\n/);
   }
 
   try {
     const normalized = source.replace(/\r\n?/g, "\n");
     const highlighted = hljs.highlight(normalized, {
-      language: trimmedLanguage,
+      language: grammar,
       ignoreIllegals: true,
     }).value;
     return parseHighlightedHtmlLines(highlighted);

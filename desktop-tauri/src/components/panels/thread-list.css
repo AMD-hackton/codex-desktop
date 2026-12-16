@@ -99,6 +99,24 @@
   flex: 0 0 auto;
   color: var(--text-muted);
   margin-top: 1px;
+  transition:
+    color 120ms ease,
+    transform 120ms ease;
+}
+
+.thread-list-workspace:hover:not(:disabled) svg,
+.thread-list-workspace[aria-expanded="true"] svg {
+  color: var(--text-secondary);
+}
+
+.thread-list-workspace[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thread-list-workspace svg {
+    transition: none;
+  }
 }
 
 .thread-list-header-actions {

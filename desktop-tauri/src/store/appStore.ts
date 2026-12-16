@@ -1,12 +1,31 @@
 import type { RouterModel } from "../lib/api/provider";
 import {
+  formatModelRerouteReason,
+  normalizeHookRunNotification,
+  normalizeMcpStartupStatus,
+  normalizeThreadGoal,
+  normalizeTurnPlanNotification,
+  type HookRunRecord,
+  type McpStartupStatusRecord,
+  type RealtimeSignal,
+  type TerminalInteractionEntry,
+  type ThreadGoal,
+  type TurnPlanState,
+} from "../lib/api/liveProgress";
+import {
   approveGuardianDeniedAction,
   buildGuardianEventPayload,
   type GuardianReviewRecord,
   type GuardianWarningRecord,
 } from "../lib/api/security";
+import {
+  clearThreadGoal as clearThreadGoalRpc,
+  getThreadGoal,
+  setThreadGoal,
+} from "../lib/api/tasks";
 import { emitTerminalDisconnected, emitTerminalOutputDelta } from "../lib/api/terminal";
 import { rollbackThread } from "../lib/api/threads";
+import { stripControlChars } from "../lib/format/safeText";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ThreadMemoryMode } from "../lib/protocol/ThreadMemoryMode";
@@ -324,6 +343,12 @@ class AppStore {
   sandboxSetupState: SandboxSetupState | null = null;
   remoteControlStatus: RemoteControlStatusReadResponse | null = null;
   configRequirements: ConfigRequirements | null = null;
+  turnPlanByThread: Record<string, TurnPlanState> = {};
+  goalsByThread: Record<string, ThreadGoal> = {};
+  goalsSupported = true;
+  hookRunsByThread: Record<string, HookRunRecord[]> = {};
+  mcpStartupByName: Record<string, McpStartupStatusRecord> = {};
+  realtimeSignals: RealtimeSignal[] = [];
 
   private byId = new Map<string, UiItem>();
   private indexById = new Map<string, number>();
@@ -335,6 +360,8 @@ class AppStore {
   private runningThreadIds = new Set<string>();
   private rollbackTokenByThread = new Map<string, number>();
   private rollbackSeq = 0;
+  private goalSeqByThread = new Map<string, number>();
+  private goalMutationInFlight = new Set<string>();
   private suppressAutoClaimCount = 0;
   private listeners = new Set<Listener>();
   private threadRemovedListeners = new Set<ThreadRemovedListener>();
@@ -343,6 +370,12 @@ class AppStore {
   private notifyScheduled = false;
   private completedTurnSeq = 0;
   private engineEpoch = 0;
+
+  private bumpGoalSeq(threadId: string): number {
+    const next = (this.goalSeqByThread.get(threadId) ?? 0) + 1;
+    this.goalSeqByThread.set(threadId, next);
+    return next;
+  }
 
   beginBackgroundThreadStart(): void {
     this.suppressAutoClaimCount += 1;
@@ -600,6 +633,31 @@ class AppStore {
           nextRaw = { ...nextRaw, changes: prevChanges };
         }
       }
+      if (nextType === "mcpToolCall" && nextRaw && typeof nextRaw === "object") {
+        const incomingProgress = (nextRaw as { progressMessages?: unknown }).progressMessages;
+        const prevProgress = (existing.raw as { progressMessages?: unknown } | undefined)
+          ?.progressMessages;
+        if (
+          (!Array.isArray(incomingProgress) || incomingProgress.length === 0) &&
+          Array.isArray(prevProgress) &&
+          prevProgress.length > 0
+        ) {
+          nextRaw = { ...nextRaw, progressMessages: prevProgress };
+        }
+      }
+      if (nextType === "commandExecution" && nextRaw && typeof nextRaw === "object") {
+        const incomingInteractions = (nextRaw as { terminalInteractions?: unknown })
+          .terminalInteractions;
+        const prevInteractions = (existing.raw as { terminalInteractions?: unknown } | undefined)
+          ?.terminalInteractions;
+        if (
+          (!Array.isArray(incomingInteractions) || incomingInteractions.length === 0) &&
+          Array.isArray(prevInteractions) &&
+          prevInteractions.length > 0
+        ) {
+          nextRaw = { ...nextRaw, terminalInteractions: prevInteractions };
+        }
+      }
       const seeded = computeSeededFields(id, nextType, existing, nextRaw, this.truncatedItems);
       Object.assign(patch, seeded);
       changed = true;
@@ -721,6 +779,52 @@ class AppStore {
     this.bump();
   }
 
+  private clearThreadProgressOnRollback(threadId: string): void {
+    if (Object.hasOwn(this.turnPlanByThread, threadId)) {
+      const { [threadId]: _removedPlan, ...restPlans } = this.turnPlanByThread;
+      this.turnPlanByThread = restPlans;
+    }
+    if (Object.hasOwn(this.hookRunsByThread, threadId)) {
+      const { [threadId]: _removedHooks, ...restHooks } = this.hookRunsByThread;
+      this.hookRunsByThread = restHooks;
+    }
+    this.clearSafetyBufferingSignals(threadId);
+  }
+
+  private abortLiveProgressOnEngineDisconnect(): void {
+    let hooksChanged = false;
+    const nextHooksByThread: Record<string, HookRunRecord[]> = Object.create(null);
+    for (const [threadId, runs] of Object.entries(this.hookRunsByThread)) {
+      let threadChanged = false;
+      const nextRuns = runs.map((run) => {
+        if (run.status === "running") {
+          threadChanged = true;
+          return { ...run, status: "stopped" as const };
+        }
+        return run;
+      });
+      if (threadChanged) hooksChanged = true;
+      nextHooksByThread[threadId] = threadChanged ? nextRuns : runs;
+    }
+    if (hooksChanged) {
+      this.hookRunsByThread = nextHooksByThread;
+    }
+
+    let mcpChanged = false;
+    const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+    for (const [key, rec] of Object.entries(this.mcpStartupByName)) {
+      if (rec.status === "starting") {
+        mcpChanged = true;
+        nextMcp[key] = { ...rec, status: "cancelled" };
+      } else {
+        nextMcp[key] = rec;
+      }
+    }
+    if (mcpChanged) {
+      this.mcpStartupByName = nextMcp;
+    }
+  }
+
   syncThreadAfterRollback(thread: Thread, previousThreadId?: string): void {
     if (!thread || typeof thread.id !== "string") return;
     this.upsertThreadInternal(thread);
@@ -729,12 +833,14 @@ class AppStore {
     this.pruneThreadRequests(thread.id);
     this.pruneFileChanges(thread.id);
     this.clearTurnDispatchPending(thread.id);
+    this.clearThreadProgressOnRollback(thread.id);
     if (previousThreadId && previousThreadId !== thread.id) {
       this.runningThreadIds.delete(previousThreadId);
       this.clearLastTurnDiff(previousThreadId);
       this.pruneThreadRequests(previousThreadId);
       this.pruneFileChanges(previousThreadId);
       this.clearTurnDispatchPending(previousThreadId);
+      this.clearThreadProgressOnRollback(previousThreadId);
     }
     if (this.threadId === thread.id || (previousThreadId && this.threadId === previousThreadId)) {
       this.turnStatus = "idle";
@@ -775,6 +881,7 @@ class AppStore {
     this.clearThreadCompletionSeq(id);
     this.rollbackTokenByThread.delete(id);
     this.clearRollbackInFlight(id);
+    this.bumpGoalSeq(id);
     if (Object.hasOwn(this.guardianReviewsByThread, id)) {
       const { [id]: _removedReviews, ...restReviews } = this.guardianReviewsByThread;
       this.guardianReviewsByThread = restReviews;
@@ -783,10 +890,227 @@ class AppStore {
       const { [id]: _removedWarnings, ...restWarnings } = this.guardianWarningsByThread;
       this.guardianWarningsByThread = restWarnings;
     }
+    this.pruneThreadLiveProgress(id);
     this.bump();
     for (const listener of [...this.threadRemovedListeners]) {
       listener(id, wasActive);
     }
+  }
+
+  private pruneThreadLiveProgress(threadId: string): void {
+    if (Object.hasOwn(this.turnPlanByThread, threadId)) {
+      const { [threadId]: _removedPlan, ...restPlans } = this.turnPlanByThread;
+      this.turnPlanByThread = restPlans;
+    }
+    if (Object.hasOwn(this.goalsByThread, threadId)) {
+      const { [threadId]: _removedGoal, ...restGoals } = this.goalsByThread;
+      this.goalsByThread = restGoals;
+    }
+    if (Object.hasOwn(this.hookRunsByThread, threadId)) {
+      const { [threadId]: _removedHooks, ...restHooks } = this.hookRunsByThread;
+      this.hookRunsByThread = restHooks;
+    }
+    if (this.realtimeSignals.some((sig) => sig.threadId === threadId)) {
+      this.realtimeSignals = this.realtimeSignals.filter((sig) => sig.threadId !== threadId);
+    }
+    let mcpChanged = false;
+    const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+    for (const [key, rec] of Object.entries(this.mcpStartupByName)) {
+      if (rec.threadId === threadId) {
+        mcpChanged = true;
+      } else {
+        nextMcp[key] = rec;
+      }
+    }
+    if (mcpChanged) {
+      this.mcpStartupByName = nextMcp;
+    }
+  }
+
+  private upsertRealtimeSignal(
+    signal: RealtimeSignal,
+    isSame: (existing: RealtimeSignal) => boolean,
+  ): void {
+    const filtered = this.realtimeSignals.filter((existing) => !isSame(existing));
+    this.realtimeSignals = [...filtered, signal].slice(-20);
+  }
+
+  private clearSafetyBufferingSignals(threadId: string | null, turnId?: string | null): boolean {
+    const prevLen = this.realtimeSignals.length;
+    this.realtimeSignals = this.realtimeSignals.filter((sig) => {
+      if (sig.kind !== "safetyBuffering") return true;
+      if (threadId !== null && sig.threadId !== threadId) return true;
+      if (turnId !== undefined && turnId !== null && sig.turnId !== turnId) return true;
+      return false;
+    });
+    return this.realtimeSignals.length !== prevLen;
+  }
+
+  private clearThreadLiveProgressOnTurnStart(threadId: string, newTurnId: string | null): boolean {
+    let changed = this.clearSafetyBufferingSignals(threadId);
+    const existingHooks = Object.hasOwn(this.hookRunsByThread, threadId)
+      ? this.hookRunsByThread[threadId]
+      : undefined;
+    if (existingHooks && existingHooks.length > 0) {
+      const kept = existingHooks.filter(
+        (hook) =>
+          hook.status === "running" ||
+          (newTurnId !== null && hook.turnId === newTurnId),
+      );
+      if (kept.length !== existingHooks.length) {
+        if (kept.length === 0) {
+          const { [threadId]: _removed, ...rest } = this.hookRunsByThread;
+          this.hookRunsByThread = rest;
+        } else {
+          this.hookRunsByThread = { ...this.hookRunsByThread, [threadId]: kept };
+        }
+        changed = true;
+      }
+    }
+    const existingPlan = Object.hasOwn(this.turnPlanByThread, threadId)
+      ? this.turnPlanByThread[threadId]
+      : undefined;
+    if (existingPlan && existingPlan.turnId !== (newTurnId ?? "")) {
+      const { [threadId]: _removed, ...rest } = this.turnPlanByThread;
+      this.turnPlanByThread = rest;
+      changed = true;
+    }
+    return changed;
+  }
+
+  async refreshThreadGoal(threadId: string): Promise<void> {
+    if (!threadId) return;
+    const epochAtStart = this.engineEpoch;
+    const seq = this.bumpGoalSeq(threadId);
+    try {
+      const res = await getThreadGoal(threadId);
+      if (this.engineEpoch !== epochAtStart || this.goalSeqByThread.get(threadId) !== seq) return;
+      if (!res.supported) {
+        if (this.goalsSupported) {
+          this.goalsSupported = false;
+          this.bump();
+        }
+        return;
+      }
+      if (!this.goalsSupported) {
+        this.goalsSupported = true;
+      }
+      const normalized = res.goal ? normalizeThreadGoal(res.goal) : null;
+      if (normalized) {
+        this.goalsByThread = {
+          ...this.goalsByThread,
+          [threadId]: normalized,
+        };
+        this.bump();
+      } else if (Object.hasOwn(this.goalsByThread, threadId)) {
+        const { [threadId]: _removed, ...rest } = this.goalsByThread;
+        this.goalsByThread = rest;
+        this.bump();
+      }
+    } catch {
+      // Degrade silently so UI never crashes on transient goal RPC errors.
+    }
+  }
+
+  async toggleThreadGoalStatus(threadId: string): Promise<void> {
+    if (!threadId || this.goalMutationInFlight.has(threadId)) return;
+    const current = Object.hasOwn(this.goalsByThread, threadId)
+      ? this.goalsByThread[threadId]
+      : undefined;
+    if (!current) return;
+    const nextStatus = current.status === "paused" ? "active" : "paused";
+    const epochAtStart = this.engineEpoch;
+    const seq = this.bumpGoalSeq(threadId);
+    this.goalMutationInFlight.add(threadId);
+    try {
+      const updated = await setThreadGoal({ threadId, status: nextStatus });
+      if (this.engineEpoch !== epochAtStart || this.goalSeqByThread.get(threadId) !== seq) return;
+      const normalized = normalizeThreadGoal(updated);
+      if (normalized && normalized.threadId === threadId) {
+        this.goalsByThread = {
+          ...this.goalsByThread,
+          [normalized.threadId]: normalized,
+        };
+        this.bump();
+      }
+    } finally {
+      this.goalMutationInFlight.delete(threadId);
+    }
+  }
+
+  async clearThreadGoal(threadId: string): Promise<void> {
+    if (!threadId || this.goalMutationInFlight.has(threadId)) return;
+    const epochAtStart = this.engineEpoch;
+    const seq = this.bumpGoalSeq(threadId);
+    this.goalMutationInFlight.add(threadId);
+    try {
+      await clearThreadGoalRpc(threadId);
+      if (this.engineEpoch !== epochAtStart || this.goalSeqByThread.get(threadId) !== seq) return;
+      if (Object.hasOwn(this.goalsByThread, threadId)) {
+        const { [threadId]: _removed, ...rest } = this.goalsByThread;
+        this.goalsByThread = rest;
+        this.bump();
+      }
+    } finally {
+      this.goalMutationInFlight.delete(threadId);
+    }
+  }
+
+  dismissTurnPlan(threadId: string): void {
+    if (!threadId || !Object.hasOwn(this.turnPlanByThread, threadId)) return;
+    const { [threadId]: _removed, ...rest } = this.turnPlanByThread;
+    this.turnPlanByThread = rest;
+    this.bump();
+  }
+
+  dismissHookRun(threadId: string, runId: string): void {
+    const current = Object.hasOwn(this.hookRunsByThread, threadId)
+      ? this.hookRunsByThread[threadId]
+      : undefined;
+    if (!current || current.length === 0) return;
+    const next = current.filter((entry) => entry.id !== runId);
+    if (next.length === current.length) return;
+    if (next.length === 0) {
+      const { [threadId]: _removed, ...rest } = this.hookRunsByThread;
+      this.hookRunsByThread = rest;
+    } else {
+      this.hookRunsByThread = { ...this.hookRunsByThread, [threadId]: next };
+    }
+    this.bump();
+  }
+
+  dismissRealtimeSignal(signalId: string): void {
+    const next = this.realtimeSignals.filter((sig) => sig.id !== signalId);
+    if (next.length === this.realtimeSignals.length) return;
+    this.realtimeSignals = next;
+    this.bump();
+  }
+
+  dismissMcpStartupStatus(name: string, threadId?: string | null): void {
+    if (!name) return;
+    if (threadId !== undefined) {
+      const key = `${threadId ?? ""}:${name}`;
+      if (!Object.hasOwn(this.mcpStartupByName, key)) return;
+      const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+      for (const [k, rec] of Object.entries(this.mcpStartupByName)) {
+        if (k !== key) nextMcp[k] = rec;
+      }
+      this.mcpStartupByName = nextMcp;
+      this.bump();
+      return;
+    }
+    let changed = false;
+    const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+    for (const [k, rec] of Object.entries(this.mcpStartupByName)) {
+      if (rec.name === name && (rec.threadId === null || rec.threadId === this.threadId)) {
+        changed = true;
+      } else {
+        nextMcp[k] = rec;
+      }
+    }
+    if (!changed) return;
+    this.mcpStartupByName = nextMcp;
+    this.bump();
   }
 
   private upsertGuardianReview(record: GuardianReviewRecord): void {
@@ -1270,9 +1594,13 @@ class AppStore {
     this.lastCompletedSeqByThread = {};
     this.runningThreadIds.clear();
     this.rollbackTokenByThread.clear();
+    this.goalSeqByThread.clear();
+    this.goalMutationInFlight.clear();
     this.configWarnings = [];
     this.externalImportStatus = {};
     this.remoteControlStatus = null;
+    this.clearSafetyBufferingSignals(null);
+    this.abortLiveProgressOnEngineDisconnect();
     this.abortInProgressGuardianReviews();
     if (this.sandboxSetupState?.inProgress) {
       this.sandboxSetupState = {
@@ -1300,6 +1628,8 @@ class AppStore {
     this.lastCompletedSeqByThread = {};
     this.runningThreadIds.clear();
     this.rollbackTokenByThread.clear();
+    this.goalSeqByThread.clear();
+    this.goalMutationInFlight.clear();
     this.quotaExhausted = false;
     this.rateLimitResetAt = null;
     this.serverRequests = [];
@@ -1322,6 +1652,12 @@ class AppStore {
     this.sandboxSetupState = null;
     this.remoteControlStatus = null;
     this.configRequirements = null;
+    this.turnPlanByThread = {};
+    this.goalsByThread = {};
+    this.goalsSupported = true;
+    this.hookRunsByThread = {};
+    this.mcpStartupByName = {};
+    this.realtimeSignals = [];
     this.setUsageInternal(null);
     this.bump();
   }
@@ -1376,9 +1712,13 @@ class AppStore {
       this.lastCompletedSeqByThread = {};
       this.runningThreadIds.clear();
       this.rollbackTokenByThread.clear();
+      this.goalSeqByThread.clear();
+      this.goalMutationInFlight.clear();
       this.configWarnings = [];
       this.externalImportStatus = {};
       this.remoteControlStatus = null;
+      this.clearSafetyBufferingSignals(null);
+      this.abortLiveProgressOnEngineDisconnect();
       this.abortInProgressGuardianReviews();
       if (this.sandboxSetupState?.inProgress) {
         this.sandboxSetupState = {
@@ -1770,6 +2110,235 @@ class AppStore {
     // transcript (the authoritative copy is refetched on resume).
     const eventThreadId =
       typeof params.threadId === "string" && params.threadId ? params.threadId : null;
+
+    if (method === "thread/goal/updated") {
+      const goal = normalizeThreadGoal(params.goal);
+      if (goal) {
+        this.bumpGoalSeq(goal.threadId);
+        this.goalsByThread = {
+          ...this.goalsByThread,
+          [goal.threadId]: goal,
+        };
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "thread/goal/cleared") {
+      const targetId =
+        typeof params.threadId === "string" && params.threadId.trim()
+          ? params.threadId.trim()
+          : null;
+      if (targetId) {
+        this.bumpGoalSeq(targetId);
+        if (Object.hasOwn(this.goalsByThread, targetId)) {
+          const { [targetId]: _removed, ...rest } = this.goalsByThread;
+          this.goalsByThread = rest;
+          this.bump();
+        }
+      }
+      return;
+    }
+
+    if (method === "turn/plan/updated") {
+      const plan = normalizeTurnPlanNotification(params, this.threadId);
+      if (plan) {
+        this.turnPlanByThread = {
+          ...this.turnPlanByThread,
+          [plan.threadId]: plan,
+        };
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "hook/started" || method === "hook/completed") {
+      const run = normalizeHookRunNotification(params, this.threadId);
+      if (run) {
+        const current = Object.hasOwn(this.hookRunsByThread, run.threadId)
+          ? this.hookRunsByThread[run.threadId]
+          : [];
+        const idx = current.findIndex((entry) => entry.id === run.id);
+        const next =
+          idx >= 0
+            ? current.map((entry, i) => (i === idx ? run : entry))
+            : [...current, run].slice(-12);
+        this.hookRunsByThread = {
+          ...this.hookRunsByThread,
+          [run.threadId]: next,
+        };
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "mcpServer/startupStatus/updated") {
+      if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const rec = normalizeMcpStartupStatus(params);
+      if (rec) {
+        if (rec.threadId !== null && this.backgroundThreadIds.has(rec.threadId)) {
+          return;
+        }
+        const key = `${rec.threadId ?? ""}:${rec.name}`;
+        this.mcpStartupByName = {
+          ...this.mcpStartupByName,
+          [key]: rec,
+        };
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "model/rerouted") {
+      if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const fromModel =
+        typeof params.fromModel === "string" ? stripControlChars(params.fromModel).trim() : "";
+      const toModel =
+        typeof params.toModel === "string" ? stripControlChars(params.toModel).trim() : "";
+      if (fromModel || toModel) {
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+        const signalThreadId = eventThreadId ?? this.threadId;
+        const title = `Model rerouted: ${fromModel || "unknown"} → ${toModel || "unknown"}`;
+        const detail = formatModelRerouteReason(
+          typeof params.reason === "string" ? params.reason : null,
+        );
+        const id = `reroute:${signalThreadId ?? ""}:${turnId ?? ""}:${toModel}`;
+        this.upsertRealtimeSignal(
+          {
+            id,
+            kind: "modelRerouted",
+            threadId: signalThreadId,
+            turnId,
+            title,
+            detail,
+            tone: "warning",
+            createdAt: Date.now(),
+          },
+          (existing) => existing.id === id,
+        );
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "model/safetyBuffering/updated") {
+      if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const signalThreadId = eventThreadId ?? this.threadId;
+      const turnId =
+        typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+      const key = `safety:${signalThreadId ?? ""}:${turnId ?? ""}`;
+      if (params.showBufferingUi === true) {
+        const modelName =
+          typeof params.model === "string" && params.model.trim()
+            ? stripControlChars(params.model).trim()
+            : "model";
+        const reasons = Array.isArray(params.reasons)
+          ? params.reasons
+              .filter((r: unknown): r is string => typeof r === "string")
+              .map((r: string) => stripControlChars(r).trim())
+              .filter(Boolean)
+          : [];
+        const fasterModel =
+          typeof params.fasterModel === "string" && params.fasterModel.trim()
+            ? stripControlChars(params.fasterModel).trim()
+            : null;
+        const detailParts: string[] = [];
+        if (reasons.length > 0) detailParts.push(reasons.join(", "));
+        if (fasterModel) detailParts.push(`Faster option: ${fasterModel}`);
+        this.upsertRealtimeSignal(
+          {
+            id: key,
+            kind: "safetyBuffering",
+            threadId: signalThreadId,
+            turnId,
+            title: `Safety check in progress (${modelName})`,
+            detail: detailParts.length > 0 ? detailParts.join(" · ") : null,
+            tone: "info",
+            createdAt: Date.now(),
+          },
+          (existing) => existing.id === key,
+        );
+        this.bump();
+      } else if (params.showBufferingUi === false) {
+        const prevLen = this.realtimeSignals.length;
+        this.realtimeSignals = this.realtimeSignals.filter(
+          (sig) =>
+            !(
+              sig.kind === "safetyBuffering" &&
+              (sig.id === key ||
+                (sig.threadId === signalThreadId && (turnId === null || sig.turnId === turnId)))
+            ),
+        );
+        if (this.realtimeSignals.length !== prevLen) {
+          this.bump();
+        }
+      }
+      return;
+    }
+
+    if (method === "warning") {
+      if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const message =
+        typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+      if (message) {
+        const id = `warning:${eventThreadId ?? ""}:${message}`;
+        this.upsertRealtimeSignal(
+          {
+            id,
+            kind: "warning",
+            threadId: eventThreadId,
+            turnId: null,
+            title: message,
+            detail: null,
+            tone: "warning",
+            createdAt: Date.now(),
+          },
+          (existing) =>
+            existing.kind === "warning" &&
+            existing.threadId === eventThreadId &&
+            existing.title === message,
+        );
+        this.bump();
+      }
+      return;
+    }
+
+    if (method === "thread/compacted") {
+      if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const turnId =
+        typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+      const id = `compacted:${eventThreadId ?? ""}:${turnId ?? ""}`;
+      this.upsertRealtimeSignal(
+        {
+          id,
+          kind: "contextCompacted",
+          threadId: eventThreadId,
+          turnId,
+          title: "Context compacted",
+          detail: "Earlier conversation turns were summarized to free context window.",
+          tone: "info",
+          createdAt: Date.now(),
+        },
+        (existing) =>
+          existing.kind === "contextCompacted" &&
+          existing.threadId === eventThreadId &&
+          existing.turnId === turnId,
+      );
+      this.bump();
+      return;
+    }
+
     const foreignThread =
       eventThreadId !== null && eventThreadId !== this.threadId;
     const transcriptScoped =
@@ -1840,7 +2409,12 @@ class AppStore {
           const prunedRequests = this.pruneThreadRequests(eventThreadId);
           const prunedPatches = this.pruneFileChanges(eventThreadId);
           const clearedDispatch = this.clearTurnDispatchPending(eventThreadId);
-          if (!wasRunning || prunedRequests || prunedPatches || clearedDispatch) this.bump();
+          const newTurnId =
+            typeof params.turn?.id === "string" && params.turn.id ? params.turn.id : null;
+          const clearedLive = this.clearThreadLiveProgressOnTurnStart(eventThreadId, newTurnId);
+          if (!wasRunning || prunedRequests || prunedPatches || clearedDispatch || clearedLive) {
+            this.bump();
+          }
         } else if (method === "turn/completed") {
           this.runningThreadIds.delete(eventThreadId);
           this.threads = this.threads.map((entry) =>
@@ -1852,6 +2426,7 @@ class AppStore {
           this.pruneThreadRequests(eventThreadId);
           this.pruneFileChanges(eventThreadId);
           this.clearTurnDispatchPending(eventThreadId);
+          this.clearSafetyBufferingSignals(eventThreadId);
           this.threadsStale = true;
           this.bump();
         } else if (method === "error" && params.willRetry === false) {
@@ -1907,14 +2482,16 @@ class AppStore {
         // A turn that the engine accepted proves the quota block is gone.
         this.quotaExhausted = false;
         this.rateLimitResetAt = null;
+        const turnId = params.turn?.id;
+        const resolvedNewTurnId = typeof turnId === "string" && turnId ? turnId : null;
         const targetThreadId = eventThreadId ?? this.threadId;
         if (targetThreadId !== null) {
           this.runningThreadIds.add(targetThreadId);
           this.clearTurnDispatchPending(targetThreadId);
           this.pruneThreadRequests(targetThreadId);
           this.pruneFileChanges(targetThreadId);
+          this.clearThreadLiveProgressOnTurnStart(targetThreadId, resolvedNewTurnId);
         }
-        const turnId = params.turn?.id;
         if (typeof turnId === "string") this.activeTurnId = turnId;
         this.turnStartedAt = Date.now();
         break;
@@ -1950,6 +2527,7 @@ class AppStore {
           );
           this.clearTurnDispatchPending(targetThreadId);
           this.pruneThreadRequests(targetThreadId);
+          this.clearSafetyBufferingSignals(targetThreadId);
         }
         this.pruneFileChanges(targetThreadId);
         const turn = params.turn;
@@ -2094,6 +2672,63 @@ class AppStore {
         if (!this.applyTextDelta(params, "fileChange", "outputText", null)) {
           return;
         }
+        break;
+      }
+      case "item/mcpToolCall/progress": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        const message =
+          typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+        if (!itemId || !message) return;
+        const existing = this.byId.get(itemId);
+        if (existing?.completed) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const target = existing ?? this.upsert(itemId, "mcpToolCall", undefined, undefined, turnId);
+        if (!target || target.completed) return;
+        const prevMessages = Array.isArray(target.raw?.progressMessages)
+          ? (target.raw.progressMessages as string[])
+          : [];
+        const nextMessages = [...prevMessages, message].slice(-10);
+        const patch: Partial<UiItem> = {
+          raw: {
+            ...(target.raw ?? syntheticItem(target.id, "mcpToolCall")),
+            progressMessages: nextMessages,
+          },
+        };
+        if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
+        if (existing && existing.type === "unknown") patch.type = "mcpToolCall";
+        this.updateItemRef(target, patch);
+        break;
+      }
+      case "item/commandExecution/terminalInteraction": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        const processId =
+          typeof params.processId === "string" ? stripControlChars(params.processId) : "";
+        const stdin = typeof params.stdin === "string" ? stripControlChars(params.stdin) : "";
+        if (!itemId || (!processId && !stdin)) return;
+        const existing = this.byId.get(itemId);
+        if (existing?.completed) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const target =
+          existing ?? this.upsert(itemId, "commandExecution", undefined, undefined, turnId);
+        if (!target || target.completed) return;
+        const prevInteractions = Array.isArray(target.raw?.terminalInteractions)
+          ? (target.raw.terminalInteractions as TerminalInteractionEntry[])
+          : [];
+        const nextInteractions: TerminalInteractionEntry[] = [
+          ...prevInteractions,
+          { processId, stdin },
+        ].slice(-10);
+        const patch: Partial<UiItem> = {
+          raw: {
+            ...(target.raw ?? syntheticItem(target.id, "commandExecution")),
+            terminalInteractions: nextInteractions,
+          },
+        };
+        if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
+        if (existing && existing.type === "unknown") patch.type = "commandExecution";
+        this.updateItemRef(target, patch);
         break;
       }
       case "thread/name/updated": {

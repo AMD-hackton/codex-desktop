@@ -1,4 +1,5 @@
 import type { ReactElement } from "react";
+import { classifyDocumentKind } from "../../lib/format/documentFiles";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
 import "./attachment-card.css";
@@ -15,6 +16,7 @@ export type Attachment = {
 export type AttachmentCardProps = {
   attachment: Attachment;
   onOpen?(): void;
+  onPreview?(): void;
   onRemove?(): void;
   compact?: boolean;
 };
@@ -51,24 +53,24 @@ function extensionOf(name: string): string {
 /**
  * One attached file shown above a user message or inside a side panel: a
  * rounded chip with a kind icon plate, a single-line ellipsized file name and
- * an optional subtitle. `onOpen` adds the trailing "Open" pill and `onRemove`
- * adds a close button; both are real buttons labelled with the file name.
+ * an optional subtitle. `onOpen` adds the trailing "Open" pill, `onRemove`
+ * adds a close button, and `onPreview` (when neither `onOpen` nor `onRemove`
+ * is present) makes the whole chip a preview button.
  */
 export function AttachmentCard({
   attachment,
   onOpen,
+  onPreview,
   onRemove,
   compact = false,
 }: AttachmentCardProps): ReactElement {
   const name = safeName(attachment.name);
   const icon = KIND_ICONS[attachment.kind] ?? "file";
   const subtitle = (attachment.subtitle?.trim() || extensionOf(name)).trim();
+  const docKind = classifyDocumentKind(name);
 
-  return (
-    <div
-      className={`attachment-card${compact ? " attachment-card--compact" : ""}`}
-      data-attachment-id={attachment.id}
-    >
+  const cardBody = (
+    <>
       <span className="attachment-card__plate" aria-hidden="true">
         <Icon name={icon} size={compact ? 14 : 17} />
       </span>
@@ -83,6 +85,32 @@ export function AttachmentCard({
           </span>
         ) : null}
       </span>
+    </>
+  );
+
+  if (onPreview && !onOpen && !onRemove) {
+    return (
+      <button
+        type="button"
+        className={`attachment-card attachment-card--clickable${compact ? " attachment-card--compact" : ""}`}
+        data-attachment-id={attachment.id}
+        data-doc-kind={docKind?.kind}
+        aria-label={`Preview ${name}`}
+        title={`Preview ${name}`}
+        onClick={onPreview}
+      >
+        {cardBody}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className={`attachment-card${compact ? " attachment-card--compact" : ""}`}
+      data-attachment-id={attachment.id}
+      data-doc-kind={docKind?.kind}
+    >
+      {cardBody}
 
       {onOpen ? (
         <button

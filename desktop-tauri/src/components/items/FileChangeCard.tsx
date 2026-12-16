@@ -1,4 +1,5 @@
-import { useMemo, type ReactElement } from "react";
+import { useMemo, useSyncExternalStore, type ReactElement } from "react";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { parseUnifiedDiff, type DiffLineKind } from "../../lib/preview/diffParser";
 import type { FileUpdateChange } from "../../lib/protocol/v2/FileUpdateChange";
 import type { PatchApplyStatus } from "../../lib/protocol/v2/PatchApplyStatus";
@@ -112,9 +113,9 @@ function diffSign(kind: DiffLineKind): string {
   }
 }
 
-function openInEditor(path: string): void {
+function openChangedFile(path: string, edit: boolean): void {
   window.dispatchEvent(
-    new CustomEvent("codex:open-file", { detail: { path, edit: true } }),
+    new CustomEvent("codex:open-file", { detail: { path, edit } }),
   );
 }
 
@@ -240,6 +241,12 @@ function FragmentBlock({
 }
 
 export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
   const changes = Array.isArray(item.changes) ? item.changes.filter(isChange) : [];
   const byPath = collect(changes);
   const paths = [...byPath.keys()].sort((a, b) => a.localeCompare(b));
@@ -258,6 +265,10 @@ export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement
             const movedTo =
               entry?.kind?.type === "update" ? entry.kind.move_path?.trim() : "";
             const openTargetPath = movedTo || path;
+            const actionLabel = isWorkMode ? "Preview" : "Open in editor";
+            const actionAriaLabel = isWorkMode
+              ? `Preview ${openTargetPath}`
+              : `Open ${openTargetPath} in editor`;
             return (
               <div key={path} className="file-change__entry">
                 <span className="file-change__path" data-kind={kindFor(entry?.kind)}>
@@ -268,21 +279,23 @@ export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement
                   <button
                     type="button"
                     className="file-change__open-btn"
-                    aria-label={`Open ${openTargetPath} in editor`}
-                    onClick={() => openInEditor(openTargetPath)}
+                    aria-label={actionAriaLabel}
+                    onClick={() => openChangedFile(openTargetPath, !isWorkMode)}
                   >
-                    Open in editor
+                    {actionLabel}
                   </button>
                 ) : null}
               </div>
             );
           })}
         </div>
-        {paths.map((path) => {
-          const entry = byPath.get(path);
-          if (!entry || entry.diffs.length === 0) return null;
-          return <DiffDetail key={path} path={path} diffs={entry.diffs} />;
-        })}
+        {!isWorkMode
+          ? paths.map((path) => {
+              const entry = byPath.get(path);
+              if (!entry || entry.diffs.length === 0) return null;
+              return <DiffDetail key={path} path={path} diffs={entry.diffs} />;
+            })
+          : null}
       </div>
     );
 

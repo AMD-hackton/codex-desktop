@@ -1,6 +1,6 @@
 # Threads and projects
 
-Threads and projects let a user create, search, sort, rename, archive, and delete chats in the sidebar, switch active workspace destinations from the composer project chip or sidebar menu, and group folders into named user projects.
+Threads and projects let a user create, search, sort, rename, archive, and delete chats in the sidebar, switch active workspace destinations from the composer project chip or sidebar `Projects` list, and group folders into named user projects.
 
 ## Sub-features
 
@@ -14,7 +14,7 @@ Threads and projects let a user create, search, sort, rename, archive, and delet
 - Click `New chat` in the sidebar, choose `WindowBar` `File → New Chat`, or activate `File → New Chat` (`CmdOrCtrl+N`).
 - Click `Sort chats` (`filter` icon) in the sidebar header to toggle `Newest first` / `Oldest first` or open `Search chats…`, or click `Search chats` (`search` icon) directly to filter threads.
 - Hover/focus a chat row, click `Thread options for <title>`, and choose `Rename`, `Archive`, or `Delete`.
-- Click the project chip (`workspace`) above the composer (or the `Codex` workspace switcher in the sidebar header) to switch folders, or click `New project` (`+` next to `Projects` in the sidebar or inside the chip popover).
+- Click a folder in the sidebar `Projects` list or the project chip (`workspace`) in Composer `ProjectBar` above the composer to switch folders (the sidebar header `"Codex ⌄"` / `"Work ⌄"` button has accessible name `Interface mode`, tested in [Interface mode](./interface-mode.md)), or click `New project` (`+` next to `Projects` in the sidebar or inside the chip popover).
 
 ## Driving it with control-desktop
 
@@ -31,8 +31,8 @@ Preconditions:
 
 ## Gotchas
 
-- There is now a single `New chat` button in `ThreadList` (the top button in `IconRail` is `Chats`, which reveals the sidebar rather than starting a new chat). Meanwhile, the sidebar header's `Codex` workspace switcher keeps accessible name `Projects` / `Projects (<path>)`, and both `IconRail` (disabled) and `TopBar` (active menu) still expose `More` (use `--nth 1` when targeting `TopBar`).
+- There is now a single `New chat` button in `ThreadList` (the top button in `IconRail` is `Chats`, which reveals the sidebar rather than starting a new chat). Folder switching lives in the sidebar `Projects` list and Composer `ProjectBar` (`ProjectPicker`), while the sidebar header `"Codex ⌄"` / `"Work ⌄"` button has accessible name `Interface mode` and opens `#interface-mode-menu` (tested in [Interface mode](./interface-mode.md)). Meanwhile, both `IconRail` (`--nth 0`) and `TopBar` (`--nth 1`) expose `More`.
 - Two buttons carry `Add` substrings in `Create project` (`Add a folder on this computer` vs `Add`); always pass `--exact` with `--name "Add"`.
 - In `ThreadList.tsx`, the inline rename input cancels on blur (`onBlur={cancelRename}`); press `Enter` without clicking away first to commit the rename.
 - Creating a project groups existing folders in `localStorage` (`codex.desktop.projects`) without creating directories on disk.
-- Scrolling inside `ProjectPicker`, `WorkspaceMenu`, or the thread row menu preserves the open popover while external page/sidebar scrolls dismiss it, and picking `Search chats…` while search is already open refocuses the search field.
+- Scrolling inside `ProjectPicker`, `#interface-mode-menu`, or the thread row menu preserves the open popover while external page/sidebar scrolls dismiss it, and picking `Search chats…` while search is already open refocuses the search field.

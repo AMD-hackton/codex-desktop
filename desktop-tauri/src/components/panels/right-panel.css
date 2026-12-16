@@ -185,6 +185,30 @@
   color: var(--text-secondary);
 }
 
+.right-panel-icon-plate[data-doc-kind="pdf"] {
+  border-color: var(--doc-pdf-border);
+  background: var(--doc-pdf-plate-bg);
+  color: var(--doc-pdf-text);
+}
+
+.right-panel-icon-plate[data-doc-kind="excel"] {
+  border-color: var(--doc-excel-border);
+  background: var(--doc-excel-plate-bg);
+  color: var(--doc-excel-text);
+}
+
+.right-panel-icon-plate[data-doc-kind="word"] {
+  border-color: var(--doc-word-border);
+  background: var(--doc-word-plate-bg);
+  color: var(--doc-word-text);
+}
+
+.right-panel-icon-plate[data-doc-kind="ppt"] {
+  border-color: var(--doc-ppt-border);
+  background: var(--doc-ppt-plate-bg);
+  color: var(--doc-ppt-text);
+}
+
 .right-panel-row-text {
   display: flex;
   flex: 1 1 auto;

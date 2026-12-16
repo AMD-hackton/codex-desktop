@@ -49,19 +49,19 @@ From `src/styles/tokens.css` (`color-scheme: light`):
 | Token | Value | Use |
 |---|---|---|
 | `--bg` | `#ffffff` | floating main workspace sheet, transcript, chat pane, right panel, file browser |
-| `--bg-chrome` | `#fcf8f1` | outer window chrome (`WindowBar`, `TabBar`, settings tab rail) |
+| `--bg-chrome` | `#fcf8f1` | outer window chrome (`WindowBar`, settings tab rail) |
 | `--bg-rail` | `#fcf8f1` | icon rail |
 | `--bg-sidebar` | `#fcf8f1` | sidebar (`ThreadList`) |
 | `--bg-elevated` | `#ffffff` | composer card, usage limit card, attachment cards, dialogs, sidebar search |
 | `--bg-inset` | `#f6f4f1` | recessed project tray, search fields, code blocks, icon plates, dialog inputs |
 | `--bg-hover` | `#f2efe9` | row and button hover |
 | `--bg-active` | `#e8e4dc` | pressed/active control state |
-| `--bg-selected` | `#efece5` | selected thread, active rail/topbar/tab item, selected picker/palette row |
+| `--bg-selected` | `#efece5` | selected thread, active split-view tab, active rail/topbar/tab action item, selected picker/palette row |
 | `--bg-overlay` | `#ffffff` | menus, popovers, slash command palette |
 | `--bg-backdrop` | `rgba(26, 28, 31, 0.28)` | modal dialog and approval overlay backdrop (paired with `blur(2px)`) |
 | `--border` | `#ebe7df` | separators, card borders, popover borders |
 | `--border-sheet` | `#ece8e0` | top and left border of the floating main workspace sheet |
-| `--border-strong` | `#ded9cf` | stronger borders (ghost pills, dialog dashed/name rows, search input) |
+| `--border-strong` | `#ded9cf` | stronger borders (active split-view tab, ghost pills, dialog dashed/name rows, search input) |
 | `--border-input` | `#d4cfc5` | focused composer border, settings inputs, empty-hero project underline |
 | `--text` | `#1a1c1f` | primary ink |
 | `--text-secondary` | `#524e47` | body text, labels |
@@ -89,8 +89,8 @@ From `src/styles/tokens.css` (`color-scheme: light`):
 | `--windowbar-h` | `36px` | top window bar height |
 | `--rail-w` | `52px` | icon rail width |
 | `--sidebar-w` | `266px` | sidebar width |
-| `--topbar-h` | `52px` | thread top bar height |
-| `--tabbar-h` | `44px` | split-view tab strip height |
+| `--topbar-h` | `52px` | thread `TopBar` and aligned split `TabBar` header height |
+| `--tabbar-h` | `44px` | legacy tab strip height token (`TabBar` aligns to `--topbar-h`) |
 | `--content-max` | `700px` | conversation column max width |
 | `--panel-w` | `300px` | right panel width |
 | `--font-ui` | `"Segoe UI Variable Text", "Segoe UI", …` | UI & prose font stack |
@@ -110,20 +110,21 @@ monospace `12–12.5px` (inline code `13px`).
 
 ## Icons
 
-`src/components/icons.tsx` exports 58 icons (`IconName`) plus `Icon` and `CodexMark`:
+`src/components/icons.tsx` exports 67 icons (`IconName`) plus `Icon` and `CodexMark`:
 
 ```ts
 type IconName =
   | "new-chat" | "chat" | "agent" | "folder" | "folder-plus" | "plus" | "ban"
   | "monitor" | "more" | "plug" | "grid" | "help" | "sliders" | "search"
   | "chevron-down" | "chevron-up" | "chevron-right" | "chevron-left"
-  | "panel-left" | "panel-right" | "split" | "share" | "copy"
+  | "panel-left" | "panel-right" | "split" | "expand" | "collapse" | "share" | "copy"
   | "thumb-up" | "thumb-down" | "speaker" | "terminal" | "file" | "documents"
   | "image" | "globe" | "paperclip" | "mic" | "arrow-up" | "stop" | "x"
   | "check" | "alert" | "gear" | "trash" | "archive" | "refresh" | "clock"
-  | "code" | "link" | "file-plus" | "home-filled" | "home" | "pages"
+  | "code" | "external" | "link" | "file-plus" | "home-filled" | "home" | "pages"
   | "calendar-check" | "history-cycle" | "git-branch" | "filter" | "sparkle"
-  | "quota-gauge" | "window-minimize" | "window-maximize" | "window-close";
+  | "quota-gauge" | "user" | "shield" | "flask" | "info" | "cursor" | "eye"
+  | "window-minimize" | "window-maximize" | "window-close";
 
 <Icon name="search" size={16} />              // decorative (aria-hidden)
 <Icon name="search" size={16} title="Search" /> // labelled (role="img")
@@ -149,12 +150,11 @@ in `src-tauri/tauri.conf.json`) with window drag and caption permissions
 │ WindowBar 36px (--bg-chrome #fcf8f1: toggle, Back/Fwd, menu, drag, ──▢✕)│
 ├──────┬──────────┬───────────────────────────────────────────────────────┤
 │ rail │ sidebar  │ ╭─ .app-main (--bg #ffffff, top-left radius 14px) ────│
-│ 52px │ 266px    │ │ TopBar 52px                                         │
-│      │ (opt)    │ ├──────────────────────────────────────────┬──────────┤
-│      │          │ │ TabBar 44px (--bg-chrome, when split)    │ Right    │
-│      │          │ ├────────────────────────┬─────────────────┤ Panel    │
-│      │          │ │ Transcript (700px col) │ FileBrowser     │ 300px    │
-│      │          │ │   or empty hero        │ (split pane,    │ (opt)    │
+│ 52px │ 266px    │ │ TopBar 52px            │ TabBar 52px     │ Right    │
+│      │ (opt)    │ │ (inside .app-chat)     │ (in .app-browser│ Panel    │
+│      │          │ ├────────────────────────┤  when split)    │ 300px    │
+│      │          │ │ Transcript (700px col) │ FileBrowser     │ (opt)    │
+│      │          │ │   or empty hero        │ (split pane,    │          │
 │      │          │ │ UsageLimitCard (opt)   │  min 320px)     │          │
 │      │          │ │ ProjectBar + Composer  │                 │          │
 └──────┴──────────┴─┴────────────────────────┴─────────────────┴──────────┘
@@ -166,11 +166,16 @@ in `src-tauri/tauri.conf.json`) with window drag and caption permissions
   and `.app-main` (floating `#ffffff` sheet with `border-top-left-radius: 14px`, `1px`
   `--border-sheet` top and left borders, `box-shadow: -1px 0 12px rgba(26, 28, 31, 0.025)`,
   and `overflow: hidden`).
-- Inside `.app-main`: `TopBar` (`52px`), conditional slim `ErrorBanner` directly beneath it,
-  and `.app-workspace` (`.app-center` alongside optional `RightPanel`). When `splitOpen` is
-  active, `.app-center` stacks `TabBar` (`44px`) over `.app-panes` (`.app-chat` beside
-  `.app-browser` `min-width: 320px`, `260px` at `<=860px`). Below `1280px`, opening split
-  view automatically closes `RightPanel` so the panes fit.
+- Inside `.app-main`: conditional slim `ErrorBanner` at the top, followed by `.app-workspace`
+  (`.app-center` alongside optional `RightPanel`). `.app-center` owns `.app-panes`
+  (`.app-chat` beside conditional `.app-browser`, `min-width: 320px`, `260px` at
+  `<=860px`). `TopBar` (`52px`) renders as the first child of `.app-chat` (with `border-bottom:
+  1px solid var(--border)` when `splitOpen` is true); when `splitOpen` is active,
+  `.app-browser` renders `TabBar` (`52px`, `--topbar-h`, `background: var(--bg)`, `border-bottom:
+  1px solid var(--border)`) as its first child aligned seamlessly with `TopBar` right at the
+  left split boundary. Clicking `Expand preview` sets `splitExpanded` (`hidden` on `.app-chat`,
+  `.app-browser--expanded` with `border-left: 0`). Below `1280px`, opening split view
+  automatically closes `RightPanel` so the panes fit.
 - There is **no** bottom status bar.
 - Empty hero (`Transcript.tsx` + `app.css`): when `store.items.length === 0 &&
   store.connection === "ready"`, `.transcript.transcript--empty` vertically centers
@@ -211,7 +216,7 @@ in `src-tauri/tauri.conf.json`) with window drag and caption permissions
 | 23 | `src/components/items/SleepRow.tsx`, `src/components/items/HookPrompt.tsx`, `src/components/items/ReviewBanner.tsx`, `src/components/items/CompactionDivider.tsx`, `src/components/items/DynamicToolCard.tsx`, `src/components/items/ImageGenerationCard.tsx`, `src/components/items/UnknownItem.tsx` |
 | 24 | `src-tauri/src/menu.rs` only (Rust menu definition; the integrator wires it) |
 | 25 | `src/components/composer/SlashCommandPalette.tsx`, `src/components/composer/slash-palette.css` |
-| 26 | `src/components/panels/WorkspaceMenu.tsx`, `src/components/panels/workspace-menu.css`, `src/lib/workspaces.ts`, `src/lib/api/workspaces.ts`, `src-tauri/src/projects.rs` |
+| 26 | `src/components/panels/InterfaceModeMenu.tsx`, `src/components/panels/interface-mode-menu.css` (§47), `src/lib/workspaces.ts`, `src/lib/api/workspaces.ts`, `src-tauri/src/projects.rs` |
 
 Shared components other owners may import (do not create them):
 
@@ -342,6 +347,7 @@ export type IconRailProps = {
   onOpenSettings(): void;
   badgeCount?: number;                  // badge on the Chats item, hidden when 0 (caps at "99+")
   initials?: string;                    // default "AS"
+  interfaceMode?: InterfaceMode;        // defaults to appearance.interfaceMode; hides Worktrees when "work"
 };
 ```
 
@@ -375,7 +381,8 @@ active (`aria-current="page"` or `aria-pressed="true"`) `--bg-selected` + `--tex
     `moreActions` are `null` or omitted).
 - Middle group (`.icon-rail__group--mid`, `margin-top: 14px`):
   - **Worktrees** (`git-branch`): `aria-current="page"` while `active === "worktrees"`;
-    toggles between `WorktreesPage` (§30) and the chat (`onSelect("worktrees")`).
+    toggles between `WorktreesPage` (§30) and the chat (`onSelect("worktrees")`; omitted when
+    `interfaceMode === "work"`, §47).
   - **Apps** (`grid`): `aria-current="page"` while `active === "apps"`; toggles between
     `AppsPage` (§30) and the chat (`onSelect("apps")`).
 - Bottom group (`.icon-rail__group--bottom`, `margin-top: auto`):
@@ -403,7 +410,6 @@ export interface ThreadListProps {
   activeWorkspace?: string | null;
   onActivateWorkspace?(path: string): void;
   onNewChatIn?(path: string): void;
-  onBrowseWorkspace?(): void;
   onNewProject?(): void;
 }
 ```
@@ -413,12 +419,14 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
 - `padding: 8px 10px 0`, `background: var(--bg-sidebar)` (`#fcf8f1`), `border-right: 0`,
   column.
 - Header row (`44px`, `padding: 0 8px 0 10px`): left button (`.thread-list-workspace`,
-  `32px` height, `padding: 0 6px`, `margin-left: -6px`, radius 8, hover/expanded
-  `--bg-hover`) displays **`Codex`** (`17px 700`, `letter-spacing: -0.02em`) +
-  `chevron-down` (`13px` `--text-muted`) and opens `WorkspaceMenu`; right cluster holds two
-  `28×28` icon buttons (`--radius-sm`, `--text-secondary`, hover `--bg-hover` + `--text`,
-  open/pressed `--bg-selected` + `--text`): `filter` `16px` (sort menu) and `search`
-  `16px` (toggles search row).
+  `aria-label="Interface mode"`, `title="Switch interface mode"`, `32px` height,
+  `padding: 0 6px`, `margin-left: -6px`, radius 8, hover/expanded `--bg-hover`) displays
+  **`Codex`** or **`Work`** (`17px 700`, `letter-spacing: -0.02em`) + `chevron-down`
+  (`13px` `--text-muted`) and opens `InterfaceModeMenu` (`#interface-mode-menu`, §47;
+  also opens via `ArrowDown` / `ArrowUp`); right cluster holds two `28×28` icon buttons
+  (`--radius-sm`, `--text-secondary`, hover `--bg-hover` + `--text`, open/pressed
+  `--bg-selected` + `--text`): `filter` `16px` (sort menu) and `search` `16px` (toggles
+  search row).
 - Sort menu (`.thread-list-sort`): `position: absolute; top: 40px; right: 32px`, `168px`,
   `--bg-overlay`, `border: 1px solid var(--border)`, `radius: 12px`, `--shadow-menu`,
   `padding: 4px`. Items `30px` `--radius-sm`: `Search chats…`, then `Newest first` /
@@ -436,20 +444,22 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
 - Section header (`.thread-list-section-head`, `28px`, `margin-top: 10px`,
   `padding: 0 8px 0 10px`): `Projects` (`12px 500` `--text-muted`) + `24×24` `plus`
   (`14px`) button (`New project`, calls `onNewProject`).
-- `WorkspaceMenu` (`WorkspaceMenu.tsx`): fixed popover anchored to the trigger,
-  `min-width: 248px`, `max-height: min(420px, calc(100vh - 16px))`, `--bg-overlay`,
-  `border: 1px solid var(--border)`, `radius: 14px`, `--shadow-menu`, `padding: 6px`. One
-  `role="menuitemradio"` row per workspace (`folder` 14, name + 11px parent path, active row
-  `--bg-selected` + `check` 13 in `--accent`); separator; `Open folder…` (`folder-plus`
-  14). Escape/Tab return focus to the trigger, outside click/scroll/resize dismiss,
-  arrows/Home/End move.
+- `InterfaceModeMenu` (`InterfaceModeMenu.tsx`, `interface-mode-menu.css`, §47): fixed
+  popover (`#interface-mode-menu`, `role="menu"`, `aria-label="Interface mode"`) anchored
+  to `.thread-list-workspace`, `min-width: 292px`, `max-height: min(420px, calc(100vh - 16px))`,
+  `--bg-overlay`, `border: 1px solid var(--border)`, `radius: 14px`, `--shadow-menu`,
+  `padding: 6px`. Renders two `role="menuitemradio"` rows (`code` / `documents` icon `15px`,
+  `13px` label + `11.5px` subtitle, active row `--bg-selected` + `check` `13px` in
+  `--accent`): **`Codex`** and **`Work`**. Escape/Tab return focus to the trigger,
+  outside click/scroll/resize dismiss without stealing focus, `ArrowDown`/`ArrowUp`/
+  `Home`/`End` move.
 - Scope: a **workspace** is the thread `cwd`. The **project** above it is, in order: a
   user-created project claiming the folder, else the nearest ancestor holding a `.git`
   entry (Rust `workspace_projects`, `src-tauri/src/projects.rs`); a folder outside any
   repository is its own project. `App` resolves this once into `projectInfo`. User projects
   live in localStorage (`codex.desktop.projects`, `src/lib/projects.ts`) and only group
-  existing folders. Picking a workspace changes where `New chat` / `thread/start` run
-  without touching the open transcript.
+  existing folders. Picking a workspace in the `Projects` tree (or Composer `ProjectBar`)
+  changes where `New chat` / `thread/start` run without touching the open transcript.
 - Chats are listed **project → workspace → chat**:
   - Project row (`.thread-list-project-row`): `30px`, `13.5px 500` `--text`, `folder` 15,
     `padding: 0 6px 0 7px`, `radius: 8px`, hover `--bg-hover`, `.is-active` `--bg-selected`
@@ -488,6 +498,7 @@ export type TopBarProps = {
   quietTitle?: boolean;
   rightPanelOpen: boolean;
   splitOpen: boolean;
+  hideSplitButton?: boolean;
   onToggleRightPanel(): void;
   onToggleSplit(): void;
   onOpenSettings(): void;
@@ -497,23 +508,27 @@ export type TopBarProps = {
 };
 ```
 
-52px (`--topbar-h`), `padding: 0 12px 0 20px`, `gap: 8px`, no bottom border,
-`background: var(--bg)` (`#ffffff`). A small `7px` dot before the title indicates
-connection (`--success` ready, `--danger` dead). When `quietTitle` is true (e.g., empty
-`"New chat"` view), `.top-bar__dot--quiet` shrinks the dot to `6px` at `opacity: 0.45`
-(kept at `opacity: 1` when disconnected) and hides `<h1 className="top-bar__title">` with
-`.visually-hidden` so the blank hero surface stays clean while preserving the accessible
-heading. Title `14px 600`, truncate, `max-width: 46ch`; optional `providerName` renders a
-`11.5px` `--text-muted` pill (`padding: 1px 7px; border: 1px solid var(--border);
-border-radius: 999px; max-width: 160px`). Right cluster (`margin-left: auto`, `gap: 2px`):
-four `28×28` icon buttons (`16px` icons, `--radius-sm`, `--text-muted`, hover `--bg-hover`
-+ `--text`, `aria-pressed="true"` `--bg-selected` + `--text`): `more`, `share`,
-`panel-right` (toggles `rightPanelOpen`), and `split` (toggles `splitOpen`). `more` opens
-a `160px` menu (`--bg-overlay`, `border: 1px solid var(--border)`, `radius: 12px`,
-`--shadow-menu`): `Settings`, `Restart` (enabled whenever `onRestart` is provided, even
-when `!connected`), and `About Codex` (opens Settings `About` tab when `onOpenAbout` is
-provided, disabled when omitted; `SettingsDialog` / `SettingsTabs` accept
-`tabRequestKey?: number` so repeated requests re-select `initialTab`).
+52px (`--topbar-h`), `padding: 0 12px 0 20px`, `gap: 8px`, no bottom border at rest (when
+`splitOpen` is true, `data-split-open="true"` applies `border-bottom: 1px solid var(--border)`
+so it aligns continuously with `TabBar` across the split pane), `background: var(--bg)`
+(`#ffffff`). `App` mounts `TopBar` as the first child of `<section className="app-chat">`
+with `hideSplitButton={splitOpen}`, so the `Split view` button transfers cleanly to `TabBar`
+while split view is open and strictly one `Split view` button renders at any time. A small
+`7px` dot before the title indicates connection (`--success` ready, `--danger` dead). When
+`quietTitle` is true (e.g., empty `"New chat"` view), `.top-bar__dot--quiet` shrinks the dot
+to `6px` at `opacity: 0.45` (kept at `opacity: 1` when disconnected) and hides `<h1
+className="top-bar__title">` with `.visually-hidden` so the blank hero surface stays clean
+while preserving the accessible heading. Title `14px 600`, truncate, `max-width: 46ch`;
+optional `providerName` renders a `11.5px` `--text-muted` pill (`padding: 1px 7px; border:
+1px solid var(--border); border-radius: 999px; max-width: 160px`). Right cluster
+(`margin-left: auto`, `gap: 2px`): `28×28` icon buttons (`16px` icons, `--radius-sm`,
+`--text-muted`, hover `--bg-hover` + `--text`, `aria-pressed="true"` `--bg-selected` +
+`--text`): `more`, `share`, `panel-right` (toggles `rightPanelOpen`), and `split` (toggles
+`splitOpen` when `!hideSplitButton`). `more` opens a `160px` menu (`--bg-overlay`,
+`border: 1px solid var(--border)`, `radius: 12px`, `--shadow-menu`): `Settings`, `Restart`
+(enabled whenever `onRestart` is provided, even when `!connected`), and `About Codex` (opens
+Settings `About` tab when `onOpenAbout` is provided, disabled when omitted; `SettingsDialog`
+/ `SettingsTabs` accept `tabRequestKey?: number` so repeated requests re-select `initialTab`).
 
 ### 4. UserMessage
 
@@ -889,16 +904,20 @@ is longer than 6. Scroll the body.
 ### 17. TabBar + FileBrowser
 
 `TabBar` props: `{ tabs: { id: string; title: string }[]; activeTabId: string;
-onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
+onSelect(id): void; onClose?(id): void; onNewTab(): void; splitOpen?: boolean;
+onToggleSplit?(): void; splitExpanded?: boolean; onToggleExpand?(): void }`.
 
-- `44px` (`--tabbar-h`), `background: var(--bg-chrome)` (`#fcf8f1`), `border-bottom: 1px
-  solid var(--border)`, `padding: 0 8px`, `gap: 4px`, `align-items: center`.
-- Tab list scrolls horizontally with hidden scrollbars (`gap: 4px`).
+- Mounted as the first child of `<aside className="app-browser">` so it sits directly to the
+  right of the split boundary aligned flush with `TopBar` inside `.app-chat`: `52px`
+  (`--topbar-h`), `background: var(--bg)`, `border-bottom: 1px solid var(--border)`,
+  `padding: 0 12px 0 10px`, `gap: 4px`, `align-items: center`.
+- Tab list (`.tab-bar__tabs`) uses `flex: 0 1 auto; min-width: 0` so `+` (`New tab`) sits
+  immediately beside open tabs rather than pushed to the far right, while shrinking and
+  scrolling horizontally with hidden scrollbars (`gap: 4px`) when many tabs are open.
 - Tab (`.tab-bar__tab`): `height: 30px`, `flex: 0 1 240px`, `min-width: 120px; max-width:
   240px`, `border: 1px solid transparent`, `border-radius: 8px`, `13px`, `--text-muted`,
-  hover `--bg-hover` + `--text-secondary`. Active tab (`[data-active="true"]`): floating
-  pure-white pill (`background: var(--bg)` `#ffffff`, `border-color: var(--border)`,
-  `box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 6%, transparent)`, `color:
+  hover `--bg-hover` + `--text-secondary`. Active tab (`[data-active="true"]`): selected
+  pill (`background: var(--bg-selected)`, `border-color: var(--border-strong)`, `color:
   var(--text)`, `font-weight: 500`, no accent underline).
 - Close `x` (`12px` inside `22×22`, `aria-label="Close <title>"`) appears on
   hover/focus-within/active (`--bg-selected` on hover) whenever `onClose` is provided.
@@ -907,12 +926,20 @@ onSelect(id): void; onClose?(id): void; onNewTab(): void }`.
   `"New tab"` launcher tab (opening a file, browser, terminal, or side chat replaces the active
   launcher tab or appends otherwise; closing the last content tab resets to `"New tab"`,
   and closing the last `"New tab"` closes the split pane).
+- Trailing header actions (`.tab-bar__actions`, `margin-left: auto; display: flex;
+  align-items: center; gap: 2px; flex: 0 0 auto`): rendered when `onToggleExpand` or
+  `onToggleSplit` is provided using `28×28` `.tab-bar__action` buttons matching `.top-bar__btn`
+  (`--radius-sm`, `--text-muted`, hover/focus `--bg-hover` + `--text`, `aria-pressed="true"`
+  `--bg-selected` + `--text`):
+  - **Expand preview / Restore split view** (`onToggleExpand`): `expand` `15px` (`aria-label="Expand preview"`) when collapsed, `collapse` `15px` (`aria-label="Restore split view"`, `aria-pressed="true"`) when expanded (`App` hides `.app-chat` and applies `.app-browser--expanded` with `border-left: 0`).
+  - **Split view** (`onToggleSplit`): `split` `16px` (`aria-label="Split view"`, `aria-pressed={Boolean(splitOpen)}`), closing split view and resetting `splitExpanded` to `false`.
 
 `FileBrowser` props: `{ cwd: string; suggested: { id: string; name: string; path: string;
 kind?: "file" | "image" | "pdf" }[]; isPathDirty?: (path: string) => boolean;
 onOpenFile?(path: string, options?: { edit?: boolean }): void; onOpenTerminal?(): void;
 onOpenSideChat?(): void; onOpenBrowser?(): void; onOpenGitDiff?(): void;
-onPathRenamed?(oldPath: string, newPath: string): void; onPathRemoved?(path: string): void }`. It performs fuzzy search
+onPathRenamed?(oldPath: string, newPath: string): void; onPathRemoved?(path: string): void;
+interfaceMode?: InterfaceMode }`. It performs fuzzy search
 (`fuzzyFileSearch`) and directory browsing (`fs/readDirectory`) over `cwd`:
 
 ```ts
@@ -931,11 +958,12 @@ column, `gap: 18px`, `background: var(--bg)` (`#ffffff`), overflow auto. Search 
 (`New file`, `New folder`, `Refresh workspace files`, §36). Open tiles: row `gap: 10px`;
 tile `108×76`, `border: 1px solid var(--border)`, `radius: 12px`, column, centred, `gap: 8px`,
 icon `20px` (`terminal` **Terminal**, `chat` **Side chat**, `globe` **Page**, `git-branch`
-**Git diff**), label `13px`; **Terminal** (`onOpenTerminal`), **Side chat** (`onOpenSideChat`,
-enabled when wired with `title="Open a parallel conversation in this workspace"` and disabled
-with `title="Side chat is not wired to this tab yet."` when omitted), **Page**
-(`onOpenBrowser`), and **Git diff** (`onOpenGitDiff`, §35) open split-view Terminal, Side chat
-(§31), Browser preview, and Git diff tabs (§29) when wired. Directory rows
+**Git diff**), label `13px`; **Terminal** (`onOpenTerminal`, hidden when `interfaceMode ===
+"work"`, §47), **Side chat** (`onOpenSideChat`, enabled when wired with `title="Open a
+parallel conversation in this workspace"` and disabled with `title="Side chat is not wired
+to this tab yet."` when omitted), **Page** (`onOpenBrowser`), and **Git diff**
+(`onOpenGitDiff`, §35, hidden when `interfaceMode === "work"`, §47) open split-view
+Terminal, Side chat (§31), Browser preview, and Git diff tabs (§29) when wired. Directory rows
 (`fs/readDirectory`, expandable folders with `aria-expanded`, file rows with
 `aria-label={relative}` plus extension badge, and per-row **Rename** / **Delete** controls, §36)
 allow navigating and managing workspace folders and files alongside **Suggested** (`38px`,
@@ -1364,14 +1392,19 @@ exclusively with `tokens.css` variables (light shell surfaces `--bg`, `--bg-chro
   - `highlight.js@11.12.0` for syntax highlighting source code and raw markdown views (mapped
     to light-mode `tokens.css`-aligned classes; never injects unescaped HTML or scripts).
 - **Split-view tabs & workspace discovery (`TabBar`, `FileBrowser`, `RightPanel`)**:
-  - Toggling `Workspace files` (`IconRail` `pages`) or `Split view` (`TopBar` `split`) opens
-    `.app-browser` (`min-width: 320px`, `260px` at `<=860px`; below `1280px`, opening split
-    view closes `RightPanel`).
+  - Toggling `Workspace files` (`IconRail` `pages`) or `Split view` (`TopBar` `split` when
+    closed, `TabBar` `split` when open) opens `.app-browser` (`min-width: 320px`, `260px` at
+    `<=860px`; below `1280px`, opening split view closes `RightPanel`). `TopBar` stays inside
+    `.app-chat` with a `1px solid var(--border)` bottom rule while `splitOpen` is true, and
+    `TabBar` mounts as the first child inside `.app-browser` (`52px` `--topbar-h`, aligned
+    flush across the split boundary) with trailing **Expand preview** / **Restore split view**
+    (hiding `.app-chat` and applying `.app-browser--expanded`) and **Split view** controls.
   - `TabBar` switches between `New tab` launcher tabs and opened preview, git diff, browser,
     terminal, or side chat tabs; `New tab` (`+`) appends a `"New tab"` launcher tab, opening a
     file/git-diff/browser/terminal/side chat replaces an active launcher tab or appends
     otherwise, and every tab exposes `Close <title>` (closing the last content tab resets to
-    `"New tab"`, and closing the last `"New tab"` closes the split pane).
+    `"New tab"`, and closing the last `"New tab"` closes the split pane and resets
+    `splitExpanded`).
   - `FileBrowser` combines fuzzy search (`fuzzyFileSearch`), live directory browsing
     (`Workspace files` via `fs/readDirectory`, expandable folders with `aria-expanded`, file
     rows with `aria-label={relative}`, and workspace CRUD controls §36), **Suggested** recent
@@ -2125,3 +2158,324 @@ into `$CODEX_HOME/skills/`:
     `InlineMentionPalette` (`role="listbox" aria-label="Skills"`), displaying `$<name>` plus
     `interface.shortDescription` / `shortDescription` and attaching `{ type: "skill", name, path }`
     onto `turn/start`.
+
+### 44. Chat Syntax-Highlighted Code Blocks, Per-Block Copy & GFM Markdown Tables
+
+Assistant responses in both Main Chat (`AgentMessage.tsx`) and `SideChatPane` share upgraded
+Markdown code block rendering, per-block copy controls, backtick-aware GFM table parsing, and
+token-driven styling across Light and Dark themes:
+
+- **Lazy Syntax-Highlighted Chat Code Blocks (`components/items/ChatCodeBlock.tsx`, `components/items/AgentMessage.tsx`, `App.tsx`, `components/preview/FilePreviewPane.tsx`, `vite.config.ts`)**:
+  - `AgentMessage.tsx` passes a `renderCodeBlock` callback into `renderMarkdown(text, { renderCodeBlock })`
+    so every fenced code block inside Main Chat and `SideChatPane` renders via `ChatCodeBlock.tsx`.
+  - `ChatCodeBlock.tsx` resolves `highlightCodeLines` via a **module-cached lazy dynamic `import`**
+    of `lib/preview/syntaxHighlight.ts`, while `App.tsx` lazy-loads `FilePreviewPane` and
+    `FilePreviewPane.tsx` lazy-loads `CodePreview` and `MarkdownPreview`; together this keeps
+    `highlight.js` isolated inside Vite's `vendor-hljs` chunk without eager `modulepreload` or
+    static startup imports. Plain lines render immediately and upgrade in place once `vendor-hljs`
+    resolves, with **zero `dangerouslySetInnerHTML`** anywhere in the pipeline.
+  - **Code Block Header & Per-Block Copy**: `.md-codeblock` (`data-language={displayLanguage}`)
+    renders `.md-codeblock__header` containing `.md-codeblock__lang` (trimmed lowercase fence label,
+    or `"text"` when unlabeled) and `.md-codeblock__copy` (`data-copied="true"|"false"`) with
+    accessible `aria-label="Copy <lang> code"` (for example `"Copy tsx code"`, `"Copy python
+    code"`, `"Copy rust code"`, `"Copy sql code"`, `"Copy text code"`), toggling visible text
+    `"Copy"` → `"Copied"` for `1,800 ms` without colliding with `MessageActions` (`"Copy"`) or
+    Split View `CodePreview` (`"Copy code"`).
+  - **400-Line Collapse Guard**: blocks exceeding `400` lines (`INITIAL_CHAT_CODE_LINES = 400`)
+    truncate initial rendering to `400` lines and render `.md-codeblock__expand` (`"Show all <N>
+    lines"`) to reveal all lines on demand.
+- **Language Alias Normalization & Expanded Fence Header (`lib/preview/syntaxHighlight.ts`, `lib/format/markdown.tsx`)**:
+  - `FENCE_OPEN` in `lib/format/markdown.tsx` expands to
+    `/^\s*```([A-Za-z0-9_+#.-]*)(?:[^A-Za-z0-9_+#.-`\n][^`]*)?$/` so real-world fence labels
+    containing `#` or `.` (such as `c#`, `c++`, dotted identifiers) parse cleanly while inline
+    triple-backtick spans (such as ```` ```foo``` ````) are rejected per CommonMark §4.5 instead of
+    swallowing trailing paragraphs.
+  - `lib/preview/syntaxHighlight.ts` exports `normalizeFenceLanguage()`,
+    `resolveHighlightGrammar()`, and `LANGUAGE_ALIASES`, mapping common aliases onto the 18
+    registered `highlight.js` grammars (`ts`/`tsx`/`mts`/`cts` → `typescript`,
+    `js`/`jsx`/`mjs`/`cjs` → `javascript`, `py`/`py3` → `python`, `rs` → `rust`, `golang` → `go`,
+    `cs`/`c#` → `csharp`, `c++`/`cc`/`cxx`/`hpp`/`hxx` → `cpp`, `h` → `c`,
+    `sh`/`shell`/`zsh`/`console`/`terminal` → `bash`, `yml` → `yaml`, `jsonc`/`json5` → `json`,
+    `html`/`htm`/`svg`/`xhtml` → `xml`, `md`/`mdx` → `markdown`,
+    `toml`/`conf`/`cfg`/`properties` → `ini`, `patch`/`udiff` → `diff`,
+    `postgres`/`postgresql`/`mysql`/`sqlite` → `sql`) while keeping the original fence tag visible
+    in `.md-codeblock__lang` and `"Copy <lang> code"`.
+- **Backtick-Aware GFM Pipe Tables & `.md-table-wrap` Overflow Containment (`lib/format/markdown.tsx`, `AgentMessage.tsx`, `MarkdownPreview.tsx`, `components/preview/preview.css`)**:
+  - `hasUnescapedPipe()` and `splitTableRow()` in `lib/format/markdown.tsx` skip inline `` `...` ``
+    backtick spans (and `tryParseTableStart()` excludes bullet/ordered list markers) so pipe
+    characters inside inline code (for example `` `string | null` `` or
+    `` `Result<Token | null, RpcError>` ``) stay intact within a single cell instead of splitting
+    columns or triggering false table starts, while preserving `:---` / `:---:` / `---:`
+    alignments and safe inline formatting (`**bold**`, `*italic*`, `` `code` ``,
+    `http(s):`/`mailto:` links).
+  - Rendered `<table className="md-table">` blocks are wrapped in `<div className="md-table-wrap">`
+    across both `AgentMessage` (Main Chat and `SideChatPane`) and `MarkdownPreview` (`preview.css`
+    also applies single-line `th` wrapping and `td` word wrapping), containing wide tables within
+    horizontal scroll rather than expanding `.app-chat`, `.app-browser` (~320px `SideChatPane`), or
+    causing page-level horizontal overflow.
+- **Token-Driven `agent-message.css` Styling & Streaming Caret Coverage (`components/items/agent-message.css`)**:
+  - Zero hardcoded color literals: every rule reads from `src/styles/tokens.css` (`--bg-elevated`,
+    `--bg-inset`, `--bg-hover`, `--border`, `--border-strong`, `--text`, `--text-secondary`,
+    `--text-muted`, `--accent`, `--accent-hover`, `--accent-soft`, `--danger`, `--warning`,
+    `--success`, `--banner-error-bg`) in both `:root` (Light) and `:root[data-theme="dark"]`
+    (Dark). Heading scales remain strictly monotonic (`h1` > `h2` > `h3` > `h4` > `h5`/`h6`)
+    relative to `var(--ui-font-size)` across `sm`, default, and `lg` display scales.
+  - Adds `.agent-message .hljs-*` syntax token rules matching `preview.css`, `.md-codeblock` /
+    `.md-codeblock__header` / `.md-codeblock__lang` / `.md-codeblock__copy` / `.md-codeblock__pre` /
+    `.md-codeblock__expand`, `.md-table-wrap` / `table` / `th` / `td`, `blockquote`, `h4`–`h6`,
+    and task list checkboxes (`li:has(> input[type="checkbox"])`, `accent-color: var(--accent)`).
+  - Updates `.agent-message--streaming` proportional (`1.1em`) caret selectors (and its
+    `prefers-reduced-motion: reduce` companion) to cover `h4`–`h6`,
+    `.md-codeblock:last-child .md-codeblock__pre > code::after`, `blockquote:last-child` leaf
+    blocks up to depth 3 (`p`, `h1`–`h6`, `ul`/`ol > li`, `pre`, `.md-codeblock`, `.md-table-wrap`),
+    `.md-table-wrap:last-child thead:last-child > tr:last-child > th:last-child::after`, and
+    `.md-table-wrap:last-child tbody > tr:last-child > td:last-child::after`, while
+    `AgentMessage.tsx` (`needsTrailingBlockCursor`) emits `.agent-message__cursor` directly when
+    a streaming message ends on a void `<hr>` or empty `<blockquote>`.
+
+### 45. Live Agent Progress, Thread Goal Tracker & Protocol v2 Real-Time Signals
+
+Main Chat and `SideChatPane` surface live Protocol v2 execution telemetry—active thread goals,
+multi-step turn plans, hook runs, inline tool progress/terminal interactions, and dismissible
+engine signals—using `tokens.css` variables exclusively across Light and Dark themes (WCAG AA
+contrast, zero hardcoded color literals, zero horizontal overflow in narrow ~320px split panes):
+
+- **Shared Live Progress API & State Helpers (`lib/api/liveProgress.ts`, `lib/api/tasks.ts`)**:
+  - Thread-goal RPC wrappers (`getThreadGoal` → `thread/goal/get`, `setThreadGoal` →
+    `thread/goal/set`, `clearThreadGoal` → `thread/goal/clear`) live in `lib/api/tasks.ts`.
+  - `lib/api/liveProgress.ts` exports pure normalizers, progress calculators, and formatters for
+    `TurnPlanState`, `HookRunRecord`, `McpStartupStatusRecord`, `RealtimeSignal`, and
+    `TerminalInteractionEntry`.
+- **Protocol v2 Notification Routing (`store/appStore.ts`, `store/sideChatStore.ts`)**:
+  - Both Main Chat (`appStore.ts`) and Side Chat (`sideChatStore.ts`) subscribe to and route
+    per-thread Protocol v2 notifications without cross-talk between the main thread and side-chat
+    thread, using `${threadId ?? ""}:${name}` keying for `mcpStartupByName`, per-thread goal
+    sequence/in-flight guards against stale async hydration or mutations, and full telemetry cleanup
+    on disconnect and thread rollback:
+    - **`turn/plan/updated`** (`TurnPlanUpdatedNotification`): updates the thread's live checklist
+      (`explanation`, `plan: Array<{ step, status }>` with `pending` / `inProgress` / `completed`).
+    - **`thread/goal/updated` & `thread/goal/cleared`** (`ThreadGoalUpdatedNotification`,
+      `ThreadGoalClearedNotification`): synchronizes the persisted `ThreadGoal` (`objective`,
+      `status`, `tokenBudget`, `tokensUsed`, `timeUsedSeconds`) in real time and hydrates on thread
+      switch via `thread/goal/get`.
+    - **`hook/started` & `hook/completed`** (`HookStartedNotification`, `HookCompletedNotification`):
+      upserts `HookRunRecord` entries (`id`, `eventName`, `status`, `statusMessage`, `durationMs`,
+      `scope`, `sourcePath`) in display order.
+    - **`item/mcpToolCall/progress`** (`McpToolCallProgressNotification`): appends live progress
+      messages keyed by `itemId` for inline rendering on `McpToolCard`.
+    - **`item/commandExecution/terminalInteraction`** (`TerminalInteractionNotification`): records
+      interactive PTY stdin events (`processId`, `stdin`) keyed by `itemId` for inline rendering on
+      `CommandCard`.
+    - **`model/rerouted`**, **`model/safetyBuffering/updated`**,
+      **`mcpServer/startupStatus/updated`**, **`warning`**, and **`thread/compacted`**: append
+      concise, dismissible `RealtimeSignal` or `McpStartupStatusRecord` entries scoped to
+      `threadId` (or broadcast to active panes when `threadId` is `null`).
+- **Thread Goal Tracker Strip (`GoalTrackerStrip` exported from `components/panels/LiveProgressDock.tsx`, `components/panels/live-progress.css`)**:
+  - Mounted above the transcript in both Main Chat (`role="region" aria-label="Thread goal tracker"`)
+    and `SideChatPane` (`role="region" aria-label="Side chat thread goal tracker"`), resetting local
+    `busyAction` state on thread switch.
+  - Displays the goal `objective`, status pill (`Active`, `Paused`, `Blocked`, `Usage limited`,
+    `Budget limited`, `Complete`), formatted token budget progress (`tokensUsed / tokenBudget`) and
+    elapsed duration (`timeUsedSeconds`), plus interactive actions: **`Pause thread goal`** /
+    **`Resume thread goal`** (`thread/goal/set`) and **`Clear thread goal`** (`thread/goal/clear`).
+- **Live Progress Dock (`components/panels/LiveProgressDock.tsx`, `components/panels/live-progress.css`)**:
+  - Mounted between the transcript and composer in both Main Chat and `SideChatPane` (resetting
+    local `planCollapsed` state on thread switch) with distinct accessible region names:
+    - **Execution Plan**: `role="region" aria-label="Agent execution plan"` (Side Chat:
+      `"Side chat agent plan"`), showing step completion badge (`"<done>/<total> steps"`),
+      optional `explanation`, ordered step statuses, collapse/expand toggle (`Collapse plan` /
+      `Expand plan`), and **`Dismiss plan`** (Side Chat: **`Side chat Dismiss plan`**).
+    - **Hook Activity**: `role="region" aria-label="Hook activity"` (Side Chat:
+      `"Side chat hook activity"`), showing active/completed hook event badges (`PreToolUse`,
+      `PostToolUse`), `statusMessage`, `durationMs`, and per-hook dismiss control
+      (`Dismiss hook <eventName>`).
+    - **Real-Time Engine Signals**: `role="region" aria-label="Real-time engine signals"` (Side
+      Chat: `"Side chat engine signals"`), rendering tone-coded signal chips (`Model rerouted:
+      <from> → <to>`, safety buffering notice, MCP server startup state/error such as
+      `MCP · linear-mcp`, `warning` messages, and `Context compacted`) with per-item dismiss
+      buttons (`Dismiss signal: <title>` and `Dismiss MCP status for <name>`).
+  - `live-progress.css` uses `src/styles/tokens.css` variables exclusively (`--bg-elevated`,
+    `--bg-inset`, `--bg-hover`, `--border`, `--border-strong`, `--text`, `--text-secondary`,
+    `--text-muted`, `--accent`, `--accent-soft`, `--success`, `--warning`, `--danger`) with
+    `min-width: 0` wrapping so narrow ~320px `SideChatPane` layouts never trigger horizontal
+    overflow.
+- **Inline Tool Telemetry (`components/items/McpToolCard.tsx`, `components/items/CommandCard.tsx`)**:
+  - `McpToolCard` renders live `item/mcpToolCall/progress` step lines (and latest progress status
+    summary while `inProgress`) inline inside the tool card.
+  - `CommandCard` renders `item/commandExecution/terminalInteraction` stdin telemetry as
+    `stdin · <count>` in the row meta and `stdin (<count>): <preview>` in the expanded detail
+    alongside command output.
+
+### 46. Color-Coded Document File Cards (PDF, Excel, Docs, PPT)
+
+Assistant responses, sent `UserMessage` attachments, and `RightPanel` outputs surface rich
+office and PDF deliverables with consistent, color-coded icon plates and single-click in-app Split
+View previews across Light and Dark themes:
+
+- **Document Color Design Tokens (`src/styles/tokens.css`)**:
+  - Defines semantic `--doc-{pdf,excel,word,ppt}-{accent,bg,plate-bg,border,text}` token families
+    in both `:root` (Light) and `:root[data-theme="dark"]` (Dark) meeting WCAG AA contrast with
+    zero hardcoded component color literals:
+    - **PDF (`--doc-pdf-*`)**: red (`#bd2c24` Light accent, `#f5766e` Dark accent) plate
+      background, border, icon/accent, and badge ink.
+    - **Excel (`--doc-excel-*`)**: green (`#187a3b` Light accent, `#3fb969` Dark accent) plate
+      background, border, icon/accent, and badge ink.
+    - **Docs / Word (`--doc-word-*`)**: blue (`#1d5ccf` Light accent, `#6ba3ff` Dark accent) plate
+      background, border, icon/accent, and badge ink.
+    - **PPT / PowerPoint (`--doc-ppt-*`)**: orange (`#b0450f` Light accent, `#f28a4b` Dark accent)
+      plate background, border, icon/accent, and badge ink.
+- **Document Classifier & Hardened Markdown Path Extractor (`src/lib/format/documentFiles.ts`)**:
+  - `classifyDocumentKind(pathOrName)` maps file extensions to canonical document kinds (`pdf` for
+    `.pdf`, `excel` for `.xlsx`/`.xls`/`.xlsm`/`.xlsb`/`.csv`/`.tsv`, `word` for
+    `.docx`/`.doc`/`.odt`/`.rtf`, `ppt` for `.pptx`/`.ppt`/`.odp`/`.key`) along with uppercase
+    `ext` badge, display `label`, and color token kind.
+  - `extractDocumentPathsFromMarkdown(markdown)` strips fenced ```` ``` ```` / `~~~` code blocks
+    using a CommonMark-compliant fence guard (backtick fences reject backticks in the info string;
+    closing fences require at least the opening length and only optional trailing whitespace, while
+    unclosed streaming fences suppress trailing lines), then runs a **linear balanced backtick-span
+    and Markdown link scanner** (matching multi-backtick inline spans before `[label](target)` links
+    with balanced parentheses so filenames containing parentheses are not truncated and link
+    labels/syntax cannot leak into candidates) before scanning remaining non-URL prose for bare
+    path/filename tokens. It returns deduplicated workspace-relative or absolute entries (capped at
+    12) while rejecting fenced code blocks, external/non-local URIs (`http://`, `https://`, `ftp:`,
+    `mailto:`, `data:`, `javascript:`, non-Windows-drive schemes, and `file://` URIs whose authority
+    is neither empty nor `localhost` — across both links and bare `file://` tokens), `..` traversal
+    segments, `\u0000-\u001f` and `\u007f-\u009f` control characters (including DEL and NUL, raw or
+    percent-decoded), and shell/CLI command strings caught by an expanded CLI verb guard.
+- **Single-Action Whole-Card `DocumentCard` & `cwd` Propagation (`components/items/DocumentCard.tsx`, `components/items/document-card.css`)**:
+  - `DocumentCardList` mounts beneath rendered Markdown inside `AgentMessage`
+    (`components/items/AgentMessage.tsx`) for both Main Chat and `SideChatPane` whenever
+    `extractDocumentPathsFromMarkdown` finds one or more supported deliverables, exposed inside
+    `<div role="region" aria-label="Document files">`.
+  - Each `DocumentCard` renders as a **single full-card `<button>`** (`data-doc-kind`,
+    `aria-label="Preview <fileName>"`) containing its color-coded icon plate + uppercase format
+    badge, file name, document type label + truncated relative directory, and a subtle trailing
+    `eye` preview icon (`<Icon name="eye" />`), with **no separate external-open button** inside
+    the chat card.
+  - Workspace `cwd` is propagated through `Transcript` / `SideChatPane` → `TranscriptItemRow` →
+    `ThreadItemView` → `AgentMessage` & `UserMessage` so clicking any card dispatches
+    `codex:open-file` with `{ path: entry.path, cwd }` (`App.tsx` resolves relative paths against
+    `detail.cwd`) and directly opens the matching in-app Split View viewer (`PdfPreview`,
+    `XlsxPreview`, `DocxPreview`, or `PptxPreview`). External OS opening (`openPath` / `open_path`)
+    stays in `RightPanel` file rows and `FilePreviewPane`'s `Open externally` toolbar button.
+  - Uses `min-width: 0` wrapping and flex/grid truncation so narrow ~320px `SideChatPane` layouts
+    stay free of horizontal overflow.
+- **`UserMessage` `AttachmentCard` Preview & Consistent Color-Coded Plates (`UserMessage.tsx`, `AttachmentCard.tsx`, `RightPanel.tsx`)**:
+  - `AttachmentCard` (`components/items/AttachmentCard.tsx`, `components/items/attachment-card.css`)
+    sets `data-doc-kind` via `classifyDocumentKind` and renders as a clickable `<button>`
+    (`.attachment-card--clickable`, `aria-label="Preview <name>"`) when `onPreview` is passed
+    without `onOpen` or `onRemove`.
+  - `UserMessage` (`components/items/UserMessage.tsx`) passes `onPreview` (without `onOpen` or
+    `onRemove`) for sent attachments carrying a local `mention` or `localImage` `path`, dispatching
+    `codex:open-file` with `{ path, cwd }` so attached local files and images open directly in
+    Split View (`FilePreviewPane`).
+  - `AttachmentCard` `data-doc-kind` styling and `.attachment-card--clickable` are strictly scoped
+    to sent `UserMessage` items (alongside `DocumentCard` lists in `AgentMessage` and `RightPanel`
+    Outputs icon plates `.right-panel-icon-plate[data-doc-kind]` in
+    `components/panels/RightPanel.tsx` / `components/panels/right-panel.css`), reusing
+    `classifyDocumentKind` and the same `--doc-{pdf,excel,word,ppt}-*` plate tokens so PDF (red),
+    Excel (green), Docs (blue), and PPT (orange) files stay visually unified across sent user
+    messages, assistant document cards, and the right inspector. Pending draft attachments in
+    Composer (`ComposerInput.tsx` / `composer.css`) render `.composer-attachment-chip` rather than
+    `AttachmentCard` or `--doc-*` tokens.
+
+### 47. Interface Mode (`Code` ↔ `Work`)
+
+Interface Mode lets users toggle Codex Desktop between full developer tooling (`"code"`, labeled
+`Codex` in the sidebar header) and a streamlined non-developer workspace (`"work"`, labeled `Work`),
+synchronizing the sidebar dropdown, `Settings > General`, and `CommandPalette` while hiding
+developer-only surfaces, pruning developer views/tabs on entry to `Work`, keeping transcript
+activity collapsed during active turns, and persisting across restarts under Light and Dark themes:
+
+- **State Model & Persistence (`lib/appearance.ts`, `App.tsx`)**:
+  - Defines `InterfaceMode = "code" | "work"` inside `AppearanceSettings` (`DEFAULT_APPEARANCE`
+    sets `interfaceMode: "code"`), persisted under `localStorage` key
+    `codex.desktop.appearance.v1` and mirrored to `config.toml` under
+    `desktop.appearance.interfaceMode` via `writeConfigValue` (`keyPath: "desktop.appearance"`,
+    `mergeStrategy: "replace"`).
+  - Applies `data-interface-mode="code" | "work"` synchronously before paint on
+    `document.documentElement` alongside `data-theme`, `data-font-scale`, `data-content-width`, and
+    `data-motion`, and hydrates from `config/read` (`syncDesktopAppearanceFromConfig` /
+    `syncAppearanceFromDesktopConfig`) when no local override is set.
+  - `sanitizeAppearance()` validates `"code"` / `"work"` (falling back safely to `"code"`), and
+    `resetAppearance()` restores `interfaceMode: "code"`.
+- **Sidebar `"Interface mode"` Popover (`components/panels/ThreadList.tsx`, `components/panels/thread-list.css`, `components/panels/InterfaceModeMenu.tsx`, `components/panels/interface-mode-menu.css`)**:
+  - Replaces the legacy sidebar-header workspace picker trigger on `.thread-list-workspace` with a
+    dedicated mode trigger carrying `aria-label="Interface mode"`, `aria-haspopup="menu"`,
+    `aria-expanded`, `aria-controls={open ? "interface-mode-menu" : undefined}`, and `title`.
+    Visible button text reads **`Codex`** when `interfaceMode === "code"` and **`Work`** when
+    `interfaceMode === "work"`, paired with `chevron-down` (`13px` `--text-muted`). Folder
+    switching remains in the sidebar `Projects` tree and Composer `ProjectBar` (`ProjectPicker`).
+  - Clicking `.thread-list-workspace` (or pressing `ArrowDown` / `ArrowUp` on the focused
+    `.thread-list-workspace` trigger) opens `#interface-mode-menu` (`id="interface-mode-menu"`,
+    `role="menu"`, `aria-label="Interface mode"`), anchored beneath (or flipped above)
+    `.thread-list-workspace` inside viewport bounds with two `role="menuitemradio"` options
+    (`aria-checked` + `--accent` `check` glyph):
+    - **`Codex`** (`interfaceMode === "code"` — full coding tools, Git diff, terminal, worktrees).
+    - **`Work`** (`interfaceMode === "work"` — focused chat, files, previews, and document workflows).
+  - Keyboard & dismissal behavior: pressing `ArrowDown` / `ArrowUp` on `.thread-list-workspace` opens
+    `#interface-mode-menu` with focus on the first/last option (while click / `Enter` / `Space`
+    focuses the active `menuitemradio`); inside the menu, `ArrowDown` / `ArrowUp` cycle options,
+    `Home` / `End` jump to first/last, `Enter` / `Space` / click selects the mode, closes
+    `#interface-mode-menu`, and returns focus to `button[aria-label="Interface mode"]`; `Escape` /
+    `Tab` dismiss returning focus, while outside pointerdown, window resize, and external scroll
+    dismiss without stealing focus (internal menu scroll stays open).
+- **Work-Mode Cleanup & Split-Tab Pruning (`App.tsx`)**:
+  - Whenever `interfaceMode` transitions to `"work"` (from `#interface-mode-menu`,
+    `Settings > General`, `CommandPalette`, or `config/read` hydration), `App.tsx` automatically:
+    - Switches `view` from `"worktrees"` back to `"chat"`.
+    - Closes `ReviewDialog` (`reviewOpen` → `false`) and `HooksDialog` (`hooksOpen` → `false`).
+    - Prunes all `"gitDiff"` and `"terminal"` entries from `splitTabs` while preserving `"file"`,
+      `"sideChat"`, `"browser"`, and `"launcher"` tabs (updating `activeSplitTabId` to a remaining
+      tab or closing Split View cleanly when no tabs remain).
+  - Guards `codex:command` and menu/shortcut handlers so `"review"`, `"hooks"`, and `"diff"` are
+    ignored in `"work"` mode.
+- **Work-Mode Surface Hiding Across Shell & Navigation**:
+  - **`IconRail` (`components/chrome/IconRail.tsx`)**: omits the `Worktrees` rail button
+    (`aria-label="Worktrees"`) when `interfaceMode === "work"` while preserving `Chats`,
+    `Workspace files`, `Plugins`, `Tasks`, `History`, `More`, `Apps`, `Settings`, and avatar.
+  - **`RailMoreMenu` (`components/chrome/RailMoreMenu.tsx`)**: omits `Open Git diff` and
+    `Open terminal` (`onOpenGitDiff` / `onOpenTerminal` omitted/hidden) when
+    `interfaceMode === "work"` while preserving `New chat`, `New project…`, `Open folder…`,
+    `Open side chat`, `Open browser preview`, `Outputs and sources`, `Web tools`, `Computer use`,
+    and `Restart engine`.
+  - **`FileBrowser` (`components/panels/FileBrowser.tsx`)**: hides the `Terminal` and `Git diff`
+    tiles under `Open` when `interfaceMode === "work"` while keeping `Side chat`, `Page`, search,
+    and workspace file operations intact.
+  - **`AppsPage` (`components/rail/AppsPage.tsx`)**: hides `Integrated Terminal` (and `Git Diff
+    Viewer` when `onLaunchGitDiff` is omitted) from `Workspace Tools` and updates category tab
+    counts cleanly in `"work"` mode while keeping `Side Chat`, `Remote Control`, `Browser Preview`,
+    `Document & Code Viewer`, `Desktop & Browser`, `Web & Router`, and `MCP Servers`.
+  - **`CommandPalette` (`App.tsx`, `components/panels/CommandPalette.tsx`)**: hides developer-only
+    items (`Open Git diff`, `Open Terminal`, `Start code review`, `Workspace hooks`) when
+    `interfaceMode === "work"`, and always exposes **`Interface mode: Code`** and
+    **`Interface mode: Work`** (with `active` badge on the selected mode) across both modes.
+- **Composer & `SideChatPane` Guards (`components/Composer.tsx`, `components/preview/SideChatPane.tsx`)**:
+  - When `interfaceMode === "work"`, `/diff`, `/review`, and `/hooks` are filtered out of
+    `SLASH_COMMANDS` / `SIDE_SLASH_COMMANDS` in `SlashCommandPalette` and excluded from
+    `findExactSlashCommand` dispatch.
+  - Direct host shell mode (`!<cmd>`) is disabled in `"work"` mode: messages beginning with `!`
+    (including bare `!` and `!<cmd>`) are treated as ordinary chat text and sent via normal
+    `turn/start` without rendering `"Enter a shell command after !..."`, opening `role="region"
+    aria-label="Direct shell command confirmation"`, or calling `thread/shellCommand`.
+- **Transcript Simplification (`components/transcript/ActivityGroup.tsx`, `components/items/FileChangeCard.tsx`)**:
+  - **`ActivityGroup`**: in `"code"` mode, defaults `open` to `running` and folds when the turn
+    completes; in `"work"` mode, starts and remains collapsed by default (`open === false`,
+    `aria-expanded="false"`) even while `running === true`, while remaining manually clickable via
+    `.activity-group-header` to expand and collapse at any time.
+  - **`FileChangeCard`**: in `"work"` mode, hides `<DiffDetail>` (`diff · <path>` `<details>` block)
+    and renders per-file action button **`Preview`** (`aria-label="Preview <path>"`, dispatching
+    `codex:open-file` with `{ path, edit: false }`) instead of **`Open in editor`**
+    (`aria-label="Open <path> in editor"`, `{ path, edit: true }`).
+- **`Settings > General` Control (`components/settings/GeneralSettingsPanel.tsx`)**:
+  - Adds an `"Interface mode"` control row inside the `Appearance` section containing
+    `<div className="settings-segmented" role="radiogroup" aria-label="Interface mode">` with
+    `<button role="radio">` options **`Code`** and **`Work`**, synchronized bidirectionally with
+    `#interface-mode-menu` and `CommandPalette`.
+- **Light & Dark CSS Token Compliance (`styles/tokens.css`, `thread-list.css`, `interface-mode-menu.css`, `settings.css`)**:
+  - Zero hardcoded color literals: `#interface-mode-menu`, `.thread-list-workspace`,
+    `.settings-segmented`, and Work-mode transcript rows consume `tokens.css` variables exclusively
+    (`--bg-overlay`, `--bg-hover`, `--bg-selected`, `--bg-active`, `--border`, `--text`,
+    `--text-secondary`, `--text-muted`, `--accent`, `--shadow-menu`), preserving WCAG AA contrast
+    in both `:root` (Light `#fcf8f1` / `#ffffff`) and `:root[data-theme="dark"]` (Dark `#101114` /
+    `#17181c` / `#1e2026`).

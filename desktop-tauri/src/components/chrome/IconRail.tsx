@@ -1,4 +1,15 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+} from "react";
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+  type InterfaceMode,
+} from "../../lib/appearance";
 import { Icon } from "../icons";
 import {
   RailMoreMenu,
@@ -29,6 +40,7 @@ export type IconRailProps = {
   onOpenSettings(): void;
   badgeCount?: number;
   initials?: string;
+  interfaceMode?: InterfaceMode;
 };
 
 const MORE_MENU_ID = "icon-rail-more-menu";
@@ -55,7 +67,15 @@ export function IconRail({
   onOpenSettings,
   badgeCount = 0,
   initials = "AS",
+  interfaceMode,
 }: IconRailProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const resolvedInterfaceMode = interfaceMode ?? appearance.interfaceMode;
+  const isWorkMode = resolvedInterfaceMode === "work";
   const unread = normaliseCount(badgeCount);
   const badgeText = unread > 99 ? "99+" : String(unread);
   const runningTasks = normaliseCount(tasksBadgeCount);
@@ -201,17 +221,19 @@ export function IconRail({
       </div>
 
       <div className="icon-rail__group icon-rail__group--mid">
-        <button
-          type="button"
-          className="icon-rail__btn"
-          aria-label="Worktrees"
-          title="Worktrees"
-          aria-current={active === "worktrees" ? "page" : undefined}
-          disabled={!onSelect}
-          onClick={() => onSelect?.("worktrees")}
-        >
-          <Icon name="git-branch" size={18} />
-        </button>
+        {!isWorkMode ? (
+          <button
+            type="button"
+            className="icon-rail__btn"
+            aria-label="Worktrees"
+            title="Worktrees"
+            aria-current={active === "worktrees" ? "page" : undefined}
+            disabled={!onSelect}
+            onClick={() => onSelect?.("worktrees")}
+          >
+            <Icon name="git-branch" size={18} />
+          </button>
+        ) : null}
 
         <button
           type="button"
@@ -252,6 +274,7 @@ export function IconRail({
           id={MORE_MENU_ID}
           anchor={moreState.anchor}
           actions={resolvedMoreActions}
+          interfaceMode={resolvedInterfaceMode}
           trigger={moreButtonRef.current}
           initialFocus={moreState.initialFocus}
           onDismiss={(restoreFocus) => {

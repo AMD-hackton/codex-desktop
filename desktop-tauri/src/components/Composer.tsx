@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -25,6 +26,7 @@ import { listCollaborationModes } from "../lib/api/interactions";
 import { runThreadShellCommand } from "../lib/api/advanced";
 import { compactThread } from "../lib/api/threads";
 import { interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
+import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
 import { validContextWindow } from "../lib/format/tokens";
 import type { CollaborationMode } from "../lib/protocol/CollaborationMode";
@@ -75,6 +77,8 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "mcp", description: "Inspect MCP server tools and resources", category: "Tools" },
   { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
+
+const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set(["diff", "review", "hooks"]);
 
 const AWAITING_TURN_START_TIMEOUT_MS = 600;
 
@@ -182,6 +186,19 @@ export function Composer({
   onDispatchPendingChange,
 }: ComposerProps) {
   useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+  const slashCommands = useMemo(
+    () =>
+      isWorkMode
+        ? SLASH_COMMANDS.filter((command) => !WORK_MODE_HIDDEN_SLASH_COMMANDS.has(command.name))
+        : SLASH_COMMANDS,
+    [isWorkMode],
+  );
   const [text, setText] = useState("");
   const textRef = useRef(text);
   useLayoutEffect(() => {
@@ -224,6 +241,11 @@ export function Composer({
     command: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!isWorkMode) return;
+    setPendingShellCommand(null);
+  }, [isWorkMode]);
 
   // State updates are async; refs make double-submit and thread-switch guards airtight.
   const inFlight = useRef(false);
@@ -400,7 +422,7 @@ export function Composer({
   }, [dismissedMentionKey, mentionKey]);
 
   useEffect(() => {
-    if (pendingShellCommand === null || slashOpen || Boolean(mentionTrigger) || shellRunning) {
+    if (isWorkMode || pendingShellCommand === null || slashOpen || Boolean(mentionTrigger) || shellRunning) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -430,7 +452,7 @@ export function Composer({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
+  }, [isWorkMode, pendingShellCommand, slashOpen, mentionTrigger, shellRunning, attachMenuOpen]);
 
   const [compacting, setCompacting] = useState(false);
   const compactInFlight = useRef(false);
@@ -718,6 +740,9 @@ export function Composer({
   }, [compacting]);
 
   const handleSlashCommand = (command: SlashCommand) => {
+    if (isWorkMode && WORK_MODE_HIDDEN_SLASH_COMMANDS.has(command.name)) {
+      return;
+    }
     if (pendingShellCommand !== null && !shellRunning) {
       setPendingShellCommand(null);
     }
@@ -794,6 +819,10 @@ export function Composer({
   };
 
   const confirmShellCommand = async () => {
+    if (isWorkMode) {
+      setPendingShellCommand(null);
+      return;
+    }
     const command = pendingShellCommand;
     if (!command || shellRunning) return;
     const targetThreadId = store.threadId;
@@ -856,14 +885,14 @@ export function Composer({
       !sending &&
       !inFlight.current
     ) {
-      const matched = findExactSlashCommand(value, SLASH_COMMANDS);
+      const matched = findExactSlashCommand(value, slashCommands);
       if (matched) {
         handleSlashCommand(matched);
         return;
       }
     }
     const targetThreadId = store.threadId;
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       if (
         disabled ||
         busy ||
@@ -1024,7 +1053,7 @@ export function Composer({
     ) {
       return;
     }
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       setPendingShellCommand(null);
       setShellResult({
         ok: false,
@@ -1089,7 +1118,7 @@ export function Composer({
     ) {
       return;
     }
-    if (value.startsWith("!")) {
+    if (!isWorkMode && value.startsWith("!")) {
       setPendingShellCommand(null);
       setShellResult({
         ok: false,
@@ -1586,7 +1615,7 @@ export function Composer({
       <SlashCommandPalette
         open={slashOpen}
         query={text}
-        commands={SLASH_COMMANDS}
+        commands={slashCommands}
         onPick={handleSlashCommand}
         onClose={() => {
           setText("");
@@ -1596,7 +1625,7 @@ export function Composer({
           }
         }}
       />
-      {pendingShellCommand !== null && (
+      {!isWorkMode && pendingShellCommand !== null && (
         <div
           className="composer-shell-confirm"
           role="region"

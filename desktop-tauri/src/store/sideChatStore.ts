@@ -1,6 +1,20 @@
+import {
+  formatModelRerouteReason,
+  normalizeHookRunNotification,
+  normalizeMcpStartupStatus,
+  normalizeThreadGoal,
+  normalizeTurnPlanNotification,
+  type HookRunRecord,
+  type McpStartupStatusRecord,
+  type RealtimeSignal,
+  type TerminalInteractionEntry,
+  type ThreadGoal,
+  type TurnPlanState,
+} from "../lib/api/liveProgress";
 import { DEFAULT_PERMISSION_ID } from "../lib/api/permissions";
+import { clearThreadGoal as clearThreadGoalRpc, setThreadGoal } from "../lib/api/tasks";
 import { readThread, resumeThread, rollbackThread, startThread, updateThreadSettings } from "../lib/api/threads";
-import { clampText } from "../lib/format/safeText";
+import { clampText, stripControlChars } from "../lib/format/safeText";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { Thread } from "../lib/protocol/v2/Thread";
 import type { ThreadTokenUsage } from "../lib/protocol/v2/ThreadTokenUsage";
@@ -29,6 +43,11 @@ export interface SideChatSession {
   collaborationMode: ModeKind;
   loading: boolean;
   errorText: string;
+  turnPlan: TurnPlanState | null;
+  goal: ThreadGoal | null;
+  hookRuns: HookRunRecord[];
+  realtimeSignals: RealtimeSignal[];
+  mcpStartupByName: Record<string, McpStartupStatusRecord>;
 }
 
 export type SideChatThreadMeta = {
@@ -304,6 +323,8 @@ export class SideChatRegistry {
   private rollbackInFlightByThread = new Set<string>();
   private rollbackTokenByThread = new Map<string, number>();
   private rollbackSeq = 0;
+  private goalSeqBySession = new Map<string, number>();
+  private goalMutationInFlight = new Set<string>();
   private opSeq = new Map<string, number>();
   private opCounter = 0;
   private registryGen = 0;
@@ -320,6 +341,12 @@ export class SideChatRegistry {
     });
   }
 
+  private bumpGoalSeq(sessionId: string): number {
+    const next = (this.goalSeqBySession.get(sessionId) ?? 0) + 1;
+    this.goalSeqBySession.set(sessionId, next);
+    return next;
+  }
+
   private clearLastTurnDiff(threadId: string | null | undefined): boolean {
     if (!threadId || !Object.hasOwn(this.lastTurnDiffByThread, threadId)) return false;
     const { [threadId]: _removed, ...rest } = this.lastTurnDiffByThread;
@@ -333,8 +360,9 @@ export class SideChatRegistry {
     this.rollbackInFlightByThread.delete(removedId);
     this.rollbackTokenByThread.delete(removedId);
     let changed = this.clearLastTurnDiff(removedId);
-    for (const session of this.sessions.values()) {
+    for (const [sessionId, session] of this.sessions.entries()) {
       if (session.threadId === removedId) {
+        this.bumpGoalSeq(sessionId);
         if (session.queuedMessages.length > 0) {
           session.queuedMessages = [];
           changed = true;
@@ -345,6 +373,26 @@ export class SideChatRegistry {
         }
         if (session.lastTurnDiff !== null) {
           session.lastTurnDiff = null;
+          changed = true;
+        }
+        if (session.turnPlan !== null) {
+          session.turnPlan = null;
+          changed = true;
+        }
+        if (session.goal !== null) {
+          session.goal = null;
+          changed = true;
+        }
+        if (session.hookRuns.length > 0) {
+          session.hookRuns = [];
+          changed = true;
+        }
+        if (session.realtimeSignals.length > 0) {
+          session.realtimeSignals = [];
+          changed = true;
+        }
+        if (Object.keys(session.mcpStartupByName).length > 0) {
+          session.mcpStartupByName = {};
           changed = true;
         }
       }
@@ -544,6 +592,30 @@ export class SideChatRegistry {
           nextRaw = { ...nextRaw, changes: prevChanges };
         }
       }
+      if (nextItem.type === "mcpToolCall") {
+        const incomingProgress = nextRaw.progressMessages;
+        const prevRaw: unknown = existing.raw;
+        const prevProgress = isRecord(prevRaw) ? prevRaw.progressMessages : undefined;
+        if (
+          (!Array.isArray(incomingProgress) || incomingProgress.length === 0) &&
+          Array.isArray(prevProgress) &&
+          prevProgress.length > 0
+        ) {
+          nextRaw = { ...nextRaw, progressMessages: prevProgress };
+        }
+      }
+      if (nextItem.type === "commandExecution") {
+        const incomingInteractions = nextRaw.terminalInteractions;
+        const prevRaw: unknown = existing.raw;
+        const prevInteractions = isRecord(prevRaw) ? prevRaw.terminalInteractions : undefined;
+        if (
+          (!Array.isArray(incomingInteractions) || incomingInteractions.length === 0) &&
+          Array.isArray(prevInteractions) &&
+          prevInteractions.length > 0
+        ) {
+          nextRaw = { ...nextRaw, terminalInteractions: prevInteractions };
+        }
+      }
       nextItem.raw = nextRaw;
       seedAccumulators(nextItem, nextRaw, truncatedSet);
       changed = true;
@@ -592,6 +664,28 @@ export class SideChatRegistry {
     if (nextTitle) session.title = nextTitle;
   }
 
+  private upsertSessionRealtimeSignal(
+    session: SideChatSession,
+    signal: RealtimeSignal,
+    isSame: (existing: RealtimeSignal) => boolean,
+  ): void {
+    const filtered = session.realtimeSignals.filter((existing) => !isSame(existing));
+    session.realtimeSignals = [...filtered, signal].slice(-20);
+  }
+
+  private clearSessionSafetyBuffering(
+    session: SideChatSession,
+    turnId?: string | null,
+  ): boolean {
+    const prevLen = session.realtimeSignals.length;
+    session.realtimeSignals = session.realtimeSignals.filter((sig) => {
+      if (sig.kind !== "safetyBuffering") return true;
+      if (turnId !== undefined && turnId !== null && sig.turnId !== turnId) return true;
+      return false;
+    });
+    return session.realtimeSignals.length !== prevLen;
+  }
+
   ensureSession(sessionId: string, initialCwd: string): SideChatSession {
     const existing = this.sessions.get(sessionId);
     if (existing) return existing;
@@ -617,6 +711,11 @@ export class SideChatRegistry {
       collaborationMode: "default",
       loading: false,
       errorText: "",
+      turnPlan: null,
+      goal: null,
+      hookRuns: [],
+      realtimeSignals: [],
+      mcpStartupByName: {},
     };
     this.sessions.set(sessionId, session);
     this.byId.set(sessionId, new Map<string, UiItem>());
@@ -647,6 +746,7 @@ export class SideChatRegistry {
 
   detachSessionThread(sessionId: string): void {
     this.nextOpSeq(sessionId);
+    this.bumpGoalSeq(sessionId);
     const session = this.sessions.get(sessionId);
     if (!session) return;
     if (session.threadId) {
@@ -663,7 +763,94 @@ export class SideChatRegistry {
     session.queuedMessages = [];
     session.hasStickyPlanMode = false;
     session.collaborationMode = "default";
+    session.turnPlan = null;
+    session.goal = null;
+    session.hookRuns = [];
+    session.realtimeSignals = [];
+    session.mcpStartupByName = {};
     this.bump();
+  }
+
+  dismissTurnPlan(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.turnPlan === null) return;
+    session.turnPlan = null;
+    this.bump();
+  }
+
+  dismissHookRun(sessionId: string, runId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.hookRuns.length === 0) return;
+    const next = session.hookRuns.filter((entry) => entry.id !== runId);
+    if (next.length === session.hookRuns.length) return;
+    session.hookRuns = next;
+    this.bump();
+  }
+
+  dismissRealtimeSignal(sessionId: string, signalId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.realtimeSignals.length === 0) return;
+    const next = session.realtimeSignals.filter((sig) => sig.id !== signalId);
+    if (next.length === session.realtimeSignals.length) return;
+    session.realtimeSignals = next;
+    this.bump();
+  }
+
+  dismissMcpStartupStatus(sessionId: string, name: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || !name || !Object.hasOwn(session.mcpStartupByName, name)) return;
+    const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+    for (const [k, rec] of Object.entries(session.mcpStartupByName)) {
+      if (k !== name) nextMcp[k] = rec;
+    }
+    session.mcpStartupByName = nextMcp;
+    this.bump();
+  }
+
+  async toggleSessionGoalStatus(sessionId: string): Promise<void> {
+    if (!sessionId || this.goalMutationInFlight.has(sessionId)) return;
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.threadId || !session.goal) return;
+    const targetThreadId = session.threadId;
+    const nextStatus = session.goal.status === "paused" ? "active" : "paused";
+    const gen = this.registryGen;
+    const seq = this.bumpGoalSeq(sessionId);
+    this.goalMutationInFlight.add(sessionId);
+    try {
+      const updated = await setThreadGoal({ threadId: targetThreadId, status: nextStatus });
+      if (gen !== this.registryGen || this.goalSeqBySession.get(sessionId) !== seq) return;
+      const current = this.sessions.get(sessionId);
+      if (!current || current.threadId !== targetThreadId) return;
+      const normalized = normalizeThreadGoal(updated);
+      if (normalized && normalized.threadId === targetThreadId) {
+        current.goal = normalized;
+        this.bump();
+      }
+    } finally {
+      this.goalMutationInFlight.delete(sessionId);
+    }
+  }
+
+  async clearSessionGoal(sessionId: string): Promise<void> {
+    if (!sessionId || this.goalMutationInFlight.has(sessionId)) return;
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.threadId) return;
+    const targetThreadId = session.threadId;
+    const gen = this.registryGen;
+    const seq = this.bumpGoalSeq(sessionId);
+    this.goalMutationInFlight.add(sessionId);
+    try {
+      await clearThreadGoalRpc(targetThreadId);
+      if (gen !== this.registryGen || this.goalSeqBySession.get(sessionId) !== seq) return;
+      const current = this.sessions.get(sessionId);
+      if (!current || current.threadId !== targetThreadId) return;
+      if (current.goal !== null) {
+        current.goal = null;
+        this.bump();
+      }
+    } finally {
+      this.goalMutationInFlight.delete(sessionId);
+    }
   }
 
   resetAll(): void {
@@ -680,6 +867,8 @@ export class SideChatRegistry {
     this.stickyPlanThreadIds.clear();
     this.rollbackInFlightByThread.clear();
     this.rollbackTokenByThread.clear();
+    this.goalSeqBySession.clear();
+    this.goalMutationInFlight.clear();
     this.lastTurnDiffByThread = {};
     this.opSeq.clear();
     this.bumpImmediate();
@@ -931,6 +1120,11 @@ export class SideChatRegistry {
       currentSession.queuedMessages = [];
       currentSession.hasStickyPlanMode = false;
       currentSession.collaborationMode = "default";
+      currentSession.turnPlan = null;
+      currentSession.goal = null;
+      currentSession.hookRuns = [];
+      currentSession.realtimeSignals = [];
+      currentSession.mcpStartupByName = {};
       currentSession.threadId = newThreadId;
       currentSession.cwd =
         (typeof result?.cwd === "string" && result.cwd) || folder || currentSession.cwd;
@@ -1054,7 +1248,28 @@ export class SideChatRegistry {
       currentSession.lastTurnDiff = this.lastTurnDiffByThread[targetThreadId] ?? null;
       currentSession.collaborationMode = "default";
       if (prevThreadId !== targetThreadId) {
+        this.bumpGoalSeq(sessionId);
         currentSession.queuedMessages = [];
+        currentSession.turnPlan = Object.hasOwn(store.turnPlanByThread, targetThreadId)
+          ? store.turnPlanByThread[targetThreadId]
+          : null;
+        currentSession.goal = Object.hasOwn(store.goalsByThread, targetThreadId)
+          ? store.goalsByThread[targetThreadId]
+          : null;
+        const seededHooks = Object.hasOwn(store.hookRunsByThread, targetThreadId)
+          ? store.hookRunsByThread[targetThreadId]
+          : undefined;
+        currentSession.hookRuns = seededHooks ? [...seededHooks] : [];
+        currentSession.realtimeSignals = store.realtimeSignals.filter(
+          (sig) => sig.threadId === targetThreadId,
+        );
+        const seededMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+        for (const rec of Object.values(store.mcpStartupByName)) {
+          if (rec.threadId === targetThreadId) {
+            seededMcp[rec.name] = rec;
+          }
+        }
+        currentSession.mcpStartupByName = seededMcp;
       }
       currentSession.hasStickyPlanMode = this.stickyPlanThreadIds.has(targetThreadId);
 
@@ -1188,6 +1403,9 @@ export class SideChatRegistry {
       currentSession.lastTurnDiff = null;
       currentSession.errorText = "";
       currentSession.lastCompletedTurn = null;
+      currentSession.turnPlan = null;
+      currentSession.hookRuns = [];
+      this.clearSessionSafetyBuffering(currentSession);
 
       const explicitName = updatedThread.name?.trim() || "";
       const preview = updatedThread.preview?.trim() || "";
@@ -1271,6 +1489,8 @@ export class SideChatRegistry {
     if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
       this.rollbackInFlightByThread.clear();
       this.rollbackTokenByThread.clear();
+      this.goalSeqBySession.clear();
+      this.goalMutationInFlight.clear();
       const hadDiffs = Object.keys(this.lastTurnDiffByThread).length > 0;
       this.lastTurnDiffByThread = {};
       if (this.sessions.size === 0) {
@@ -1283,6 +1503,25 @@ export class SideChatRegistry {
         session.turnStartedAt = null;
         session.lastTurnDiff = null;
         session.loading = false;
+        this.clearSessionSafetyBuffering(session);
+        if (session.hookRuns.some((run) => run.status === "running")) {
+          session.hookRuns = session.hookRuns.map((run) =>
+            run.status === "running" ? { ...run, status: "stopped" } : run,
+          );
+        }
+        let mcpChanged = false;
+        const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+        for (const [name, rec] of Object.entries(session.mcpStartupByName)) {
+          if (rec.status === "starting") {
+            mcpChanged = true;
+            nextMcp[name] = { ...rec, status: "cancelled" };
+          } else {
+            nextMcp[name] = rec;
+          }
+        }
+        if (mcpChanged) {
+          session.mcpStartupByName = nextMcp;
+        }
       }
       this.bump();
       return;
@@ -1301,6 +1540,164 @@ export class SideChatRegistry {
     if (!session) return;
 
     switch (msg.method) {
+      case "turn/plan/updated": {
+        const plan = normalizeTurnPlanNotification(params, threadId);
+        if (!plan) return;
+        session.turnPlan = plan;
+        break;
+      }
+      case "thread/goal/updated": {
+        const goal = normalizeThreadGoal(params.goal);
+        if (!goal || goal.threadId !== threadId) return;
+        this.bumpGoalSeq(sessionId);
+        session.goal = goal;
+        break;
+      }
+      case "thread/goal/cleared": {
+        this.bumpGoalSeq(sessionId);
+        if (session.goal === null) return;
+        session.goal = null;
+        break;
+      }
+      case "hook/started":
+      case "hook/completed": {
+        const run = normalizeHookRunNotification(params, threadId);
+        if (!run) return;
+        const idx = session.hookRuns.findIndex((entry) => entry.id === run.id);
+        session.hookRuns =
+          idx >= 0
+            ? session.hookRuns.map((entry, i) => (i === idx ? run : entry))
+            : [...session.hookRuns, run].slice(-12);
+        break;
+      }
+      case "mcpServer/startupStatus/updated": {
+        const rec = normalizeMcpStartupStatus(params);
+        if (!rec) return;
+        session.mcpStartupByName = {
+          ...session.mcpStartupByName,
+          [rec.name]: rec,
+        };
+        break;
+      }
+      case "model/rerouted": {
+        const fromModel =
+          typeof params.fromModel === "string" ? stripControlChars(params.fromModel).trim() : "";
+        const toModel =
+          typeof params.toModel === "string" ? stripControlChars(params.toModel).trim() : "";
+        if (!fromModel && !toModel) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+        const title = `Model rerouted: ${fromModel || "unknown"} → ${toModel || "unknown"}`;
+        const detail = formatModelRerouteReason(
+          typeof params.reason === "string" ? params.reason : null,
+        );
+        const id = `reroute:${threadId}:${turnId ?? ""}:${toModel}`;
+        this.upsertSessionRealtimeSignal(
+          session,
+          {
+            id,
+            kind: "modelRerouted",
+            threadId,
+            turnId,
+            title,
+            detail,
+            tone: "warning",
+            createdAt: Date.now(),
+          },
+          (existing) => existing.id === id,
+        );
+        break;
+      }
+      case "model/safetyBuffering/updated": {
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+        const key = `safety:${threadId}:${turnId ?? ""}`;
+        if (params.showBufferingUi === true) {
+          const modelName =
+            typeof params.model === "string" && params.model.trim()
+              ? stripControlChars(params.model).trim()
+              : "model";
+          const reasons = Array.isArray(params.reasons)
+            ? params.reasons
+                .filter((r: unknown): r is string => typeof r === "string")
+                .map((r: string) => stripControlChars(r).trim())
+                .filter(Boolean)
+            : [];
+          const fasterModel =
+            typeof params.fasterModel === "string" && params.fasterModel.trim()
+              ? stripControlChars(params.fasterModel).trim()
+              : null;
+          const detailParts: string[] = [];
+          if (reasons.length > 0) detailParts.push(reasons.join(", "));
+          if (fasterModel) detailParts.push(`Faster option: ${fasterModel}`);
+          this.upsertSessionRealtimeSignal(
+            session,
+            {
+              id: key,
+              kind: "safetyBuffering",
+              threadId,
+              turnId,
+              title: `Safety check in progress (${modelName})`,
+              detail: detailParts.length > 0 ? detailParts.join(" · ") : null,
+              tone: "info",
+              createdAt: Date.now(),
+            },
+            (existing) => existing.id === key,
+          );
+        } else if (params.showBufferingUi === false) {
+          if (!this.clearSessionSafetyBuffering(session, turnId)) return;
+        } else {
+          return;
+        }
+        break;
+      }
+      case "warning": {
+        const message =
+          typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+        if (!message) return;
+        const id = `warning:${threadId}:${message}`;
+        this.upsertSessionRealtimeSignal(
+          session,
+          {
+            id,
+            kind: "warning",
+            threadId,
+            turnId: null,
+            title: message,
+            detail: null,
+            tone: "warning",
+            createdAt: Date.now(),
+          },
+          (existing) =>
+            existing.kind === "warning" &&
+            existing.threadId === threadId &&
+            existing.title === message,
+        );
+        break;
+      }
+      case "thread/compacted": {
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.trim() ? params.turnId.trim() : null;
+        const id = `compacted:${threadId}:${turnId ?? ""}`;
+        this.upsertSessionRealtimeSignal(
+          session,
+          {
+            id,
+            kind: "contextCompacted",
+            threadId,
+            turnId,
+            title: "Context compacted",
+            detail: "Earlier conversation turns were summarized to free context window.",
+            tone: "info",
+            createdAt: Date.now(),
+          },
+          (existing) =>
+            existing.kind === "contextCompacted" &&
+            existing.threadId === threadId &&
+            existing.turnId === turnId,
+        );
+        break;
+      }
       case "turn/diff/updated": {
         const turnId = typeof params.turnId === "string" ? params.turnId : "";
         const diff = typeof params.diff === "string" ? params.diff : null;
@@ -1320,6 +1717,15 @@ export class SideChatRegistry {
         const turnId = turn && typeof turn.id === "string" ? turn.id : null;
         if (turnId) session.activeTurnId = turnId;
         session.turnStartedAt = Date.now();
+        this.clearSessionSafetyBuffering(session);
+        if (session.hookRuns.length > 0) {
+          session.hookRuns = session.hookRuns.filter(
+            (hook) => hook.status === "running" || (turnId !== null && hook.turnId === turnId),
+          );
+        }
+        if (session.turnPlan && session.turnPlan.turnId !== (turnId ?? "")) {
+          session.turnPlan = null;
+        }
         break;
       }
       case "turn/completed": {
@@ -1341,6 +1747,7 @@ export class SideChatRegistry {
         }
         session.activeTurnId = null;
         session.turnStartedAt = null;
+        this.clearSessionSafetyBuffering(session);
         const completedStatus =
           completedTurn && typeof completedTurn.status === "string" && completedTurn.status
             ? completedTurn.status
@@ -1533,6 +1940,90 @@ export class SideChatRegistry {
         ) {
           return;
         }
+        break;
+      }
+      case "item/mcpToolCall/progress": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        const message =
+          typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+        if (!itemId || !message) return;
+        const existing = this.getByIdMap(sessionId).get(itemId);
+        if (existing?.completed) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const target =
+          existing ??
+          this.upsertItem(
+            sessionId,
+            session,
+            itemId,
+            "mcpToolCall",
+            undefined,
+            undefined,
+            turnId,
+          );
+        if (!target || target.completed) return;
+        const prevRawUnknown: unknown = target.raw;
+        const prevRaw = isRecord(prevRawUnknown)
+          ? prevRawUnknown
+          : syntheticItem(target.id, "mcpToolCall");
+        const prevMessages = Array.isArray(prevRaw.progressMessages)
+          ? (prevRaw.progressMessages as string[])
+          : [];
+        const nextMessages = [...prevMessages, message].slice(-10);
+        const patch: Partial<UiItem> = {
+          raw: {
+            ...prevRaw,
+            progressMessages: nextMessages,
+          },
+        };
+        if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
+        if (existing && existing.type === "unknown") patch.type = "mcpToolCall";
+        this.updateItemRef(sessionId, session, target, patch);
+        break;
+      }
+      case "item/commandExecution/terminalInteraction": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        const processId =
+          typeof params.processId === "string" ? stripControlChars(params.processId) : "";
+        const stdin = typeof params.stdin === "string" ? stripControlChars(params.stdin) : "";
+        if (!itemId || (!processId && !stdin)) return;
+        const existing = this.getByIdMap(sessionId).get(itemId);
+        if (existing?.completed) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const target =
+          existing ??
+          this.upsertItem(
+            sessionId,
+            session,
+            itemId,
+            "commandExecution",
+            undefined,
+            undefined,
+            turnId,
+          );
+        if (!target || target.completed) return;
+        const prevRawUnknown: unknown = target.raw;
+        const prevRaw = isRecord(prevRawUnknown)
+          ? prevRawUnknown
+          : syntheticItem(target.id, "commandExecution");
+        const prevInteractions = Array.isArray(prevRaw.terminalInteractions)
+          ? (prevRaw.terminalInteractions as TerminalInteractionEntry[])
+          : [];
+        const nextInteractions: TerminalInteractionEntry[] = [
+          ...prevInteractions,
+          { processId, stdin },
+        ].slice(-10);
+        const patch: Partial<UiItem> = {
+          raw: {
+            ...prevRaw,
+            terminalInteractions: nextInteractions,
+          },
+        };
+        if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
+        if (existing && existing.type === "unknown") patch.type = "commandExecution";
+        this.updateItemRef(sessionId, session, target, patch);
         break;
       }
       case "thread/name/updated": {

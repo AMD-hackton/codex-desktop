@@ -1,7 +1,15 @@
-import { renderMarkdown } from "../../lib/format/markdown";
+import { useMemo } from "react";
+import { extractDocumentPathsFromMarkdown } from "../../lib/format/documentFiles";
+import { needsTrailingBlockCursor, renderMarkdown } from "../../lib/format/markdown";
 import type { MemoryCitation } from "../../lib/protocol/v2/MemoryCitation";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
+import { ChatCodeBlock } from "./ChatCodeBlock";
+import { DocumentCardList } from "./DocumentCard";
 import "./agent-message.css";
+
+const renderChatCodeBlock = (code: string, language: string, key: string) => (
+  <ChatCodeBlock key={key} code={code} language={language} />
+);
 
 /**
  * One line per cited file range, then one line for referenced threads. Protocol
@@ -35,23 +43,28 @@ function describeCitation(citation: MemoryCitation): string {
 export function AgentMessage({
   item,
   streaming,
+  cwd,
 }: {
   item: Extract<ThreadItem, { type: "agentMessage" }>;
   streaming?: boolean;
+  cwd?: string | null;
 }) {
   const text = typeof item.text === "string" ? item.text : "";
   const citation = item.memoryCitation;
   const citationText = citation ? describeCitation(citation) : "";
   const hasText = text.trim().length > 0;
+  const docCards = useMemo(() => extractDocumentPathsFromMarkdown(text), [text]);
 
   return (
     <div className={`agent-message${streaming ? " agent-message--streaming" : ""}`}>
       <div className="md">
-        {renderMarkdown(text)}
-        {streaming && !hasText ? (
+        {renderMarkdown(text, { renderCodeBlock: renderChatCodeBlock })}
+        {streaming && (!hasText || needsTrailingBlockCursor(text)) ? (
           <span className="agent-message__cursor" aria-hidden="true" />
         ) : null}
       </div>
+
+      <DocumentCardList entries={docCards} cwd={cwd} />
 
       {citationText ? (
         <div className="agent-message__citation">{citationText}</div>

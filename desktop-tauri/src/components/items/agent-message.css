@@ -1,6 +1,7 @@
 /* Agent message: 15px prose, a safe markdown subset, and a streaming caret. */
 .agent-message {
   max-width: 100%;
+  min-width: 0;
   padding: 2px 0;
   color: var(--text);
   font-family: var(--font-ui);
@@ -25,7 +26,10 @@
 
 .agent-message .md h1,
 .agent-message .md h2,
-.agent-message .md h3 {
+.agent-message .md h3,
+.agent-message .md h4,
+.agent-message .md h5,
+.agent-message .md h6 {
   margin: 18px 0 10px;
   color: var(--text);
   font-weight: 600;
@@ -33,12 +37,25 @@
 }
 
 .agent-message .md h1 {
-  font-size: 15.5px;
+  font-size: calc(var(--ui-font-size) + 2px);
 }
 
-.agent-message .md h2,
+.agent-message .md h2 {
+  font-size: calc(var(--ui-font-size) + 1.5px);
+}
+
 .agent-message .md h3 {
-  font-size: 15px;
+  font-size: calc(var(--ui-font-size) + 1px);
+}
+
+.agent-message .md h4 {
+  font-size: calc(var(--ui-font-size) + 0.5px);
+}
+
+.agent-message .md h5,
+.agent-message .md h6 {
+  font-size: var(--ui-font-size);
+  color: var(--text-secondary);
 }
 
 .agent-message .md strong {
@@ -94,6 +111,239 @@
   font-size: inherit;
 }
 
+.agent-message .md .md-codeblock {
+  max-width: 100%;
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  overflow: hidden;
+}
+
+.agent-message .md .md-codeblock__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.agent-message .md .md-codeblock__lang {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-message .md .md-codeblock__copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.agent-message .md .md-codeblock__copy:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.agent-message .md .md-codeblock__copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.agent-message .md .md-codeblock__copy[data-copied="true"] {
+  border-color: var(--border);
+  background: var(--bg-inset);
+  color: var(--success);
+}
+
+.agent-message .md .md-codeblock__pre {
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+}
+
+.agent-message .md .md-codeblock__pre code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.agent-message .md .md-codeblock__expand {
+  display: block;
+  width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.agent-message .md .md-codeblock__expand:hover {
+  background: var(--bg-hover);
+  color: var(--accent-hover);
+}
+
+.agent-message .md .md-codeblock__expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Highlight.js token palette — strictly tokens.css variables */
+
+.agent-message .hljs-keyword,
+.agent-message .hljs-doctag,
+.agent-message .hljs-template-tag,
+.agent-message .hljs-meta .hljs-keyword {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.agent-message .hljs-string,
+.agent-message .hljs-regexp,
+.agent-message .hljs-meta .hljs-string {
+  color: var(--success);
+}
+
+.agent-message .hljs-number,
+.agent-message .hljs-literal,
+.agent-message .hljs-attr,
+.agent-message .hljs-attribute,
+.agent-message .hljs-meta,
+.agent-message .hljs-selector-attr,
+.agent-message .hljs-section {
+  color: var(--accent);
+}
+
+.agent-message .hljs-title,
+.agent-message .hljs-title.class_,
+.agent-message .hljs-title.function_,
+.agent-message .hljs-selector-id,
+.agent-message .hljs-selector-class {
+  color: var(--accent-hover);
+  font-weight: 500;
+}
+
+.agent-message .hljs-type,
+.agent-message .hljs-built_in,
+.agent-message .hljs-symbol,
+.agent-message .hljs-template-variable,
+.agent-message .hljs-variable.language_ {
+  color: var(--warning);
+}
+
+.agent-message .hljs-name,
+.agent-message .hljs-tag,
+.agent-message .hljs-selector-tag,
+.agent-message .hljs-selector-pseudo,
+.agent-message .hljs-bullet {
+  color: var(--warning);
+}
+
+.agent-message .hljs-comment,
+.agent-message .hljs-code,
+.agent-message .hljs-formula,
+.agent-message .hljs-quote {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.agent-message .hljs-operator,
+.agent-message .hljs-punctuation {
+  color: var(--text-secondary);
+}
+
+.agent-message .hljs-variable,
+.agent-message .hljs-property,
+.agent-message .hljs-params,
+.agent-message .hljs-subst {
+  color: var(--text);
+}
+
+.agent-message .hljs-emphasis {
+  font-style: italic;
+}
+
+.agent-message .hljs-strong {
+  font-weight: 600;
+}
+
+.agent-message .hljs-addition {
+  color: var(--success);
+  background: var(--accent-soft);
+}
+
+.agent-message .hljs-deletion {
+  color: var(--danger);
+  background: var(--banner-error-bg);
+}
+
+.agent-message .hljs-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.agent-message .md blockquote {
+  margin: 12px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border-strong);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+}
+
+.agent-message .md blockquote > :first-child {
+  margin-top: 0;
+}
+
+.agent-message .md blockquote > :last-child {
+  margin-bottom: 0;
+}
+
 .agent-message .md ul,
 .agent-message .md ol {
   margin: 0 0 12px;
@@ -102,6 +352,19 @@
 
 .agent-message .md li {
   margin: 0 0 4px;
+}
+
+.agent-message .md li:has(> input[type="checkbox"]) {
+  list-style: none;
+}
+
+.agent-message .md li > input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0 6px 0 0;
+  vertical-align: -2px;
+  accent-color: var(--accent);
+  cursor: default;
 }
 
 /* Nested entries keep their own marker but step in. */
@@ -123,6 +386,62 @@
 
 .agent-message .md li::marker {
   color: var(--text-muted);
+}
+
+.agent-message .md .md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  margin: 12px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.agent-message .md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: calc(var(--ui-font-size) - 0.5px);
+  line-height: 1.5;
+}
+
+.agent-message .md th,
+.agent-message .md td {
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.agent-message .md th {
+  background: var(--bg-inset);
+  color: var(--text);
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.agent-message .md td {
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.agent-message .md th + th,
+.agent-message .md td + td {
+  border-left: 1px solid var(--border);
+}
+
+.agent-message .md tbody tr + tr td {
+  border-top: 1px solid var(--border);
+}
+
+.agent-message .md tbody tr:hover td {
+  background: var(--bg-hover);
+}
+
+.agent-message .md td code,
+.agent-message .md th code {
+  white-space: nowrap;
 }
 
 .agent-message .md hr {
@@ -151,16 +470,34 @@
 .agent-message--streaming .md > h1:last-child::after,
 .agent-message--streaming .md > h2:last-child::after,
 .agent-message--streaming .md > h3:last-child::after,
+.agent-message--streaming .md > h4:last-child::after,
+.agent-message--streaming .md > h5:last-child::after,
+.agent-message--streaming .md > h6:last-child::after,
 .agent-message--streaming .md > ul:last-child > li:last-child::after,
 .agent-message--streaming .md > ol:last-child > li:last-child::after,
 .agent-message--streaming .md > pre:last-child::after,
-.agent-message--streaming .md > hr:last-child::after {
+.agent-message--streaming .md > .md-codeblock:last-child .md-codeblock__pre > code::after,
+.agent-message--streaming .md > .md-table-wrap:last-child thead:last-child > tr:last-child > th:last-child::after,
+.agent-message--streaming .md > .md-table-wrap:last-child tbody > tr:last-child > td:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > p:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h1:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h2:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h3:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h4:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h5:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h6:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > ul:last-child > li:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > ol:last-child > li:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > pre:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-codeblock:last-child .md-codeblock__pre > code::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-table-wrap:last-child thead:last-child > tr:last-child > th:last-child::after,
+.agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-table-wrap:last-child tbody > tr:last-child > td:last-child::after {
   content: "";
   display: inline-block;
   width: 2px;
-  height: 16px;
+  height: 1.1em;
   margin-left: 2px;
-  vertical-align: -2px;
+  vertical-align: -0.15em;
   background: var(--text-muted);
   animation: cursor-blink 1s step-end infinite;
 }
@@ -172,15 +509,38 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .agent-message .md .md-codeblock__copy,
+  .agent-message .md .md-codeblock__expand {
+    transition: none;
+  }
+
   .agent-message__cursor,
   .agent-message--streaming .md > p:last-child::after,
   .agent-message--streaming .md > h1:last-child::after,
   .agent-message--streaming .md > h2:last-child::after,
   .agent-message--streaming .md > h3:last-child::after,
+  .agent-message--streaming .md > h4:last-child::after,
+  .agent-message--streaming .md > h5:last-child::after,
+  .agent-message--streaming .md > h6:last-child::after,
   .agent-message--streaming .md > ul:last-child > li:last-child::after,
   .agent-message--streaming .md > ol:last-child > li:last-child::after,
   .agent-message--streaming .md > pre:last-child::after,
-  .agent-message--streaming .md > hr:last-child::after {
+  .agent-message--streaming .md > .md-codeblock:last-child .md-codeblock__pre > code::after,
+  .agent-message--streaming .md > .md-table-wrap:last-child thead:last-child > tr:last-child > th:last-child::after,
+  .agent-message--streaming .md > .md-table-wrap:last-child tbody > tr:last-child > td:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > p:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h1:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h2:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h3:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h4:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h5:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > h6:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > ul:last-child > li:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > ol:last-child > li:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > pre:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-codeblock:last-child .md-codeblock__pre > code::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-table-wrap:last-child thead:last-child > tr:last-child > th:last-child::after,
+  .agent-message--streaming :is(.md > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child, .md > blockquote:last-child > blockquote:last-child > blockquote:last-child) > .md-table-wrap:last-child tbody > tr:last-child > td:last-child::after {
     animation: none;
   }
 }

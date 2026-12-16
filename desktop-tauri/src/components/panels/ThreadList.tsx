@@ -3,10 +3,15 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { Icon } from "../icons";
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+} from "../../lib/appearance";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import type { ProjectRef } from "../../lib/projects";
 import {
@@ -18,7 +23,10 @@ import {
   workspaceKey,
   workspaceName,
 } from "../../lib/workspaces";
-import { WorkspaceMenu, type WorkspaceMenuAnchor } from "./WorkspaceMenu";
+import {
+  InterfaceModeMenu,
+  type InterfaceModeMenuAnchor,
+} from "./InterfaceModeMenu";
 import "./thread-list.css";
 
 export interface ThreadListProps {
@@ -44,8 +52,6 @@ export interface ThreadListProps {
   onActivateWorkspace?(path: string): void;
   /** Starts a chat inside one workspace. */
   onNewChatIn?(path: string): void;
-  /** Opens the native folder picker; wired by App. */
-  onBrowseWorkspace?(): void;
   /** Opens the "Create project" dialog from the header's `+`. */
   onNewProject?(): void;
 }
@@ -154,17 +160,26 @@ export function ThreadList({
   activeWorkspace = null,
   onActivateWorkspace,
   onNewChatIn,
-  onBrowseWorkspace,
   onNewProject,
 }: ThreadListProps) {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const interfaceMode = appearance.interfaceMode;
+
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [menu, setMenu] = useState<RowMenu | null>(null);
   const [focusRowId, setFocusRowId] = useState<string | null>(null);
-  const [wsAnchor, setWsAnchor] = useState<WorkspaceMenuAnchor | null>(null);
-  const [wsTrigger, setWsTrigger] = useState<HTMLElement | null>(null);
+  const [modeMenuAnchor, setModeMenuAnchor] = useState<InterfaceModeMenuAnchor | null>(null);
+  const [modeMenuTrigger, setModeMenuTrigger] = useState<HTMLElement | null>(null);
+  const [modeMenuInitialFocus, setModeMenuInitialFocus] = useState<"checked" | "first" | "last">(
+    "checked",
+  );
   const [sortOpen, setSortOpen] = useState(false);
   // Chat order: newest first by default, oldest first when the user asked.
   const [oldestFirst, setOldestFirst] = useState(loadSortOldestFirst);
@@ -183,9 +198,8 @@ export function ThreadList({
   const sortRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const newChatRef = useRef<HTMLButtonElement | null>(null);
-  // Both the header label and the "Projects" row open the same menu, so the
-  // element to hand focus back to is whichever one was clicked last.
-  const wsReturnRef = useRef<HTMLElement | null>(null);
+  // Return focus to the interface mode header trigger when the popover closes.
+  const modeReturnRef = useRef<HTMLElement | null>(null);
 
   const needle = query.trim().toLowerCase();
   // The engine has no project entity: a thread only records its `cwd`. The
@@ -527,7 +541,7 @@ export function ThreadList({
       (canArchive ? 1 : 0) +
       (canDelete ? 1 : 0);
     if (actionCount === 0) return;
-    setWsAnchor(null);
+    setModeMenuAnchor(null);
     setSortOpen(false);
     triggerRef.current = trigger;
     const rect = trigger.getBoundingClientRect();
@@ -596,21 +610,17 @@ export function ThreadList({
     setSearchOpen(true);
   };
 
-  const canOpenWorkspaceMenu = Boolean(onActivateWorkspace);
-
-  const toggleWorkspaceMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    if (!canOpenWorkspaceMenu) return;
-    if (wsAnchor) {
-      setWsAnchor(null);
-      return;
-    }
-    const trigger = event.currentTarget;
+  const openModeMenu = (
+    trigger: HTMLButtonElement,
+    initialFocus: "checked" | "first" | "last" = "checked",
+  ) => {
     const rect = trigger.getBoundingClientRect();
-    wsReturnRef.current = trigger;
-    setWsTrigger(trigger);
+    modeReturnRef.current = trigger;
+    setModeMenuTrigger(trigger);
+    setModeMenuInitialFocus(initialFocus);
     setMenu(null); // one popover at a time
     setSortOpen(false);
-    setWsAnchor({
+    setModeMenuAnchor({
       top: rect.bottom + 4,
       // Flipping above needs the trigger's top edge, not its bottom.
       bottom: rect.top - 4,
@@ -619,19 +629,48 @@ export function ThreadList({
     });
   };
 
-  const closeWorkspaceMenu = (restoreFocus: boolean) => {
-    setWsAnchor(null);
-    if (restoreFocus) wsReturnRef.current?.focus();
+  const focusModeMenuEdge = (target: "first" | "last") => {
+    const menuNode = document.getElementById("interface-mode-menu");
+    const items = Array.from(
+      menuNode?.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemradio"]') ?? [],
+    );
+    if (items.length === 0) {
+      menuNode?.focus();
+      return;
+    }
+    const item = target === "last" ? items[items.length - 1] : items[0];
+    item?.focus();
   };
 
-  const pickWorkspace = (path: string) => {
-    closeWorkspaceMenu(true);
-    onActivateWorkspace?.(path);
+  const toggleModeMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (modeMenuAnchor) {
+      setModeMenuAnchor(null);
+      return;
+    }
+    openModeMenu(event.currentTarget, "checked");
   };
 
-  const browseWorkspace = () => {
-    closeWorkspaceMenu(true);
-    onBrowseWorkspace?.();
+  const handleModeTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (modeMenuAnchor) {
+        focusModeMenuEdge("first");
+      } else {
+        openModeMenu(event.currentTarget, "first");
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (modeMenuAnchor) {
+        focusModeMenuEdge("last");
+      } else {
+        openModeMenu(event.currentTarget, "last");
+      }
+    }
+  };
+
+  const closeModeMenu = (restoreFocus: boolean) => {
+    setModeMenuAnchor(null);
+    if (restoreFocus) modeReturnRef.current?.focus();
   };
 
   return (
@@ -640,19 +679,17 @@ export function ThreadList({
         <button
           type="button"
           className="thread-list-workspace"
-          onClick={toggleWorkspaceMenu}
+          onClick={toggleModeMenu}
+          onKeyDown={handleModeTriggerKeyDown}
           aria-haspopup="menu"
-          aria-expanded={wsAnchor !== null}
-          aria-controls={wsAnchor ? "thread-list-workspace-menu" : undefined}
-          aria-label={activeWorkspace ? `Projects (${activeWorkspace})` : "Projects"}
-          title={
-            canOpenWorkspaceMenu
-              ? activeWorkspace || "Choose the project new chats start in"
-              : "Workspace"
-          }
-          disabled={!canOpenWorkspaceMenu}
+          aria-expanded={modeMenuAnchor !== null}
+          aria-controls={modeMenuAnchor ? "interface-mode-menu" : undefined}
+          aria-label="Interface mode"
+          title="Switch interface mode"
         >
-          <span className="thread-list-workspace-name">Codex</span>
+          <span className="thread-list-workspace-name">
+            {interfaceMode === "work" ? "Work" : "Codex"}
+          </span>
           <Icon name="chevron-down" size={13} />
         </button>
         <div className="thread-list-header-actions">
@@ -666,7 +703,7 @@ export function ThreadList({
                 return;
               }
               setMenu(null);
-              setWsAnchor(null);
+              setModeMenuAnchor(null);
               setSortOpen(true);
             }}
             aria-haspopup="menu"
@@ -687,7 +724,7 @@ export function ThreadList({
                 return;
               }
               setMenu(null);
-              setWsAnchor(null);
+              setModeMenuAnchor(null);
               setSortOpen(false);
               searchReturnRef.current = searchButtonRef.current;
               openSearch();
@@ -1098,15 +1135,13 @@ export function ThreadList({
         </div>
       )}
 
-      {wsAnchor && (
-        <WorkspaceMenu
-          anchor={wsAnchor}
-          trigger={wsTrigger}
-          workspaces={workspaces}
-          activePath={activeWorkspace}
-          onPick={pickWorkspace}
-          onBrowse={browseWorkspace}
-          onDismiss={closeWorkspaceMenu}
+      {modeMenuAnchor && (
+        <InterfaceModeMenu
+          anchor={modeMenuAnchor}
+          interfaceMode={interfaceMode}
+          initialFocus={modeMenuInitialFocus}
+          trigger={modeMenuTrigger}
+          onDismiss={closeModeMenu}
         />
       )}
     </div>

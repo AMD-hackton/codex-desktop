@@ -3,9 +3,15 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+  type InterfaceMode,
+} from "../../lib/appearance";
 import { Icon, type IconName } from "../icons";
 import type { SettingsTabKey } from "../panels/SettingsTabs";
 import "./rail-more-menu.css";
@@ -39,6 +45,7 @@ export type RailMoreMenuProps = {
   onDismiss(restoreFocus: boolean): void;
   initialFocus?: "first" | "last";
   id?: string;
+  interfaceMode?: InterfaceMode;
 };
 
 type MenuEntry =
@@ -68,7 +75,14 @@ export function RailMoreMenu({
   onDismiss,
   initialFocus = "first",
   id = "icon-rail-more-menu",
+  interfaceMode,
 }: RailMoreMenuProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = (interfaceMode ?? appearance.interfaceMode) === "work";
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState({
     top: anchor.top,
@@ -81,7 +95,8 @@ export function RailMoreMenu({
   triggerRef.current = trigger;
 
   const hasSideChat = typeof actions.onOpenSideChat === "function";
-  const hasGitDiff = typeof actions.onOpenGitDiff === "function";
+  const hasGitDiff = !isWorkMode && typeof actions.onOpenGitDiff === "function";
+  const hasTerminal = !isWorkMode;
   const hasRestart = typeof actions.onRestart === "function";
 
   useLayoutEffect(() => {
@@ -98,7 +113,7 @@ export function RailMoreMenu({
       Math.max(MARGIN, window.innerWidth - width - MARGIN),
     );
     setPosition((prev) => (prev.top === top && prev.left === left ? prev : { top, left }));
-  }, [anchor.top, anchor.right, hasSideChat, hasGitDiff, hasRestart]);
+  }, [anchor.top, anchor.right, hasSideChat, hasGitDiff, hasTerminal, hasRestart]);
 
   useEffect(() => {
     const items = itemsIn(panelRef.current);
@@ -218,7 +233,7 @@ export function RailMoreMenu({
           },
         ]
       : []),
-    ...(openGitDiff
+    ...(openGitDiff && !isWorkMode
       ? [
           {
             kind: "item" as const,
@@ -229,13 +244,17 @@ export function RailMoreMenu({
           },
         ]
       : []),
-    {
-      kind: "item",
-      id: "open-terminal",
-      label: "Open terminal",
-      icon: "terminal",
-      run: () => actions.onOpenTerminal(),
-    },
+    ...(!isWorkMode
+      ? [
+          {
+            kind: "item" as const,
+            id: "open-terminal",
+            label: "Open terminal",
+            icon: "terminal" as const,
+            run: () => actions.onOpenTerminal(),
+          },
+        ]
+      : []),
     {
       kind: "item",
       id: "open-browser",

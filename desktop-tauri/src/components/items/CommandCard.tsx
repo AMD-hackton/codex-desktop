@@ -3,6 +3,7 @@ import type { ReactElement, ReactNode } from "react";
 import { stripAnsi } from "../../lib/format/ansi";
 import { formatDurationAlways } from "../../lib/format/duration";
 import { shortenPath } from "../../lib/format/paths";
+import { stripControlChars } from "../../lib/format/safeText";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
 import { ToolRow } from "./ToolRow";
 import "./command-card.css";
@@ -13,6 +14,7 @@ type RowStatus = "running" | "ok" | "error";
 const MAX_OUTPUT_CHARS = 200_000;
 const COLLAPSE_OUTPUT_CHARS = 4_000;
 const CWD_DISPLAY_CHARS = 64;
+const STDIN_PREVIEW_CHARS = 120;
 
 function safeString(value: unknown): string {
   if (typeof value === "string") return value;
@@ -39,6 +41,28 @@ function commandText(command: unknown): string {
 
 function outputText(output: unknown): string {
   return typeof output === "string" ? output : "";
+}
+
+function formatStdinEntry(raw: string): string {
+  const cleaned = stripControlChars(raw).replace(/\r?\n/g, " ↵ ").trim();
+  return cleaned.length > 0 ? cleaned : "↵";
+}
+
+function terminalInteractionsOf(item: CommandExecutionItem): string[] {
+  const raw = (item as { terminalInteractions?: unknown })?.terminalInteractions;
+  if (!Array.isArray(raw)) return [];
+  const entries: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      entries.push(formatStdinEntry(entry));
+    } else if (entry && typeof entry === "object") {
+      const stdin = (entry as { stdin?: unknown }).stdin;
+      if (typeof stdin === "string") {
+        entries.push(formatStdinEntry(stdin));
+      }
+    }
+  }
+  return entries;
 }
 
 function durationOf(item: CommandExecutionItem): number | null {
@@ -68,7 +92,7 @@ function deriveStatus(item: CommandExecutionItem): RowStatus | undefined {
 }
 
 /** Right-aligned meta: `exit N · 1.2s`, or just `1.2s` while in flight. */
-function deriveMeta(item: CommandExecutionItem): string {
+function deriveMeta(item: CommandExecutionItem, interactionCount: number): string {
   const parts: string[] = [];
   const exitCode = exitCodeOf(item);
 
@@ -76,6 +100,10 @@ function deriveMeta(item: CommandExecutionItem): string {
     parts.push(`exit ${exitCode}`);
   } else if (item.status === "declined") {
     parts.push("declined");
+  }
+
+  if (interactionCount > 0) {
+    parts.push(`stdin · ${interactionCount}`);
   }
 
   const durationMs = durationOf(item);
@@ -102,6 +130,16 @@ function truncateOutput(output: string): { text: string; truncated: boolean } {
 export function CommandCard({ item }: { item: CommandExecutionItem }): ReactElement {
   const command = commandText(item.command);
   const cwd = typeof item.cwd === "string" ? item.cwd : "";
+  const interactions = useMemo(() => terminalInteractionsOf(item), [item]);
+  const stdinPreview = useMemo(() => {
+    const joined = interactions.join(" | ");
+    if (joined.length <= STDIN_PREVIEW_CHARS) return joined;
+    // Never cut between the two halves of a surrogate pair.
+    let end = STDIN_PREVIEW_CHARS - 1;
+    const last = joined.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    return `${joined.slice(0, end)}…`;
+  }, [interactions]);
   const output = useMemo(
     () => stripAnsi(outputText(item.aggregatedOutput)),
     [item.aggregatedOutput],
@@ -111,23 +149,31 @@ export function CommandCard({ item }: { item: CommandExecutionItem }): ReactElem
     [output],
   );
 
-  const detail: ReactNode =
-    output.length > 0 ? (
-      <>
-        <pre>{command || "command"}</pre>
-        {cwd ? (
-          <div className="command-card__cwd" title={cwd}>
-            cwd {shortenPath(cwd, CWD_DISPLAY_CHARS)}
-          </div>
-        ) : null}
+  const hasDetail = output.length > 0 || interactions.length > 0;
+
+  const detail: ReactNode = hasDetail ? (
+    <>
+      <pre>{command || "command"}</pre>
+      {cwd ? (
+        <div className="command-card__cwd" title={cwd}>
+          cwd {shortenPath(cwd, CWD_DISPLAY_CHARS)}
+        </div>
+      ) : null}
+      {interactions.length > 0 ? (
+        <div className="command-card__cwd" title={interactions.join("\n")}>
+          stdin ({interactions.length}): {stdinPreview}
+        </div>
+      ) : null}
+      {output.length > 0 ? (
         <pre className="command-card__output">{visibleOutput}</pre>
-        {truncated ? (
-          <div className="command-card__note">
-            Output truncated to {MAX_OUTPUT_CHARS} characters.
-          </div>
-        ) : null}
-      </>
-    ) : undefined;
+      ) : null}
+      {truncated ? (
+        <div className="command-card__note">
+          Output truncated to {MAX_OUTPUT_CHARS} characters.
+        </div>
+      ) : null}
+    </>
+  ) : undefined;
 
   return (
     <ToolRow
@@ -135,7 +181,7 @@ export function CommandCard({ item }: { item: CommandExecutionItem }): ReactElem
       // each threshold so ToolRow re-seeds `defaultOpen`: otherwise a log that
       // streams past the collapse limit would stay mounted and expanded.
       key={
-        output.length === 0
+        !hasDetail
           ? "pending"
           : output.length > COLLAPSE_OUTPUT_CHARS
             ? "large"
@@ -146,9 +192,9 @@ export function CommandCard({ item }: { item: CommandExecutionItem }): ReactElem
       label={command || "command"}
       mono
       status={deriveStatus(item)}
-      meta={deriveMeta(item)}
+      meta={deriveMeta(item, interactions.length)}
       detail={detail}
-      defaultOpen={output.length > 0 && output.length <= COLLAPSE_OUTPUT_CHARS}
+      defaultOpen={hasDetail && output.length <= COLLAPSE_OUTPUT_CHARS}
     />
   );
 }

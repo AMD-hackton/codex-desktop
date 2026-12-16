@@ -31,15 +31,17 @@ export const ThreadItemView = memo(
   function ThreadItemView({
     item,
     streaming,
+    cwd,
   }: {
     item: ThreadItemWithFallback;
     streaming?: boolean;
+    cwd?: string | null;
   }) {
     switch (item.type) {
       case "userMessage":
-        return <UserMessage item={item} />;
+        return <UserMessage item={item} cwd={cwd} />;
       case "agentMessage":
-        return <AgentMessage item={item} streaming={streaming} />;
+        return <AgentMessage item={item} streaming={streaming} cwd={cwd} />;
       case "reasoning":
         return <ReasoningBlock item={item} streaming={streaming} />;
       case "plan":
@@ -77,5 +79,8 @@ export const ThreadItemView = memo(
         return <UnknownItem item={item as unknown as { type: string; [key: string]: unknown }} />;
     }
   },
-  (prev, next) => prev.item === next.item && prev.streaming === next.streaming,
+  (prev, next) =>
+    prev.item === next.item &&
+    prev.streaming === next.streaming &&
+    prev.cwd === next.cwd,
 );

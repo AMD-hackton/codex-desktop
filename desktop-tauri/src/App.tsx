@@ -77,6 +77,7 @@ import { CreateProjectDialog } from "./components/CreateProjectDialog";
 import { ApprovalStack } from "./components/ApprovalStack";
 import { ErrorBanner } from "./components/panels/ErrorBanner";
 import { GuardianReviewBanner } from "./components/panels/GuardianReviewBanner";
+import { GoalTrackerStrip, LiveProgressDock } from "./components/panels/LiveProgressDock";
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
 import { PermissionPicker } from "./components/panels/PermissionPicker";
@@ -89,7 +90,6 @@ import { TabBar } from "./components/chrome/TabBar";
 import { FileBrowser } from "./components/panels/FileBrowser";
 import { RightPanel } from "./components/panels/RightPanel";
 import { UsageLimitCard } from "./components/panels/UsageLimitCard";
-import { FilePreviewPane } from "./components/preview/FilePreviewPane";
 import { BrowserPreviewPane } from "./components/preview/BrowserPreviewPane";
 import { ReviewDialog } from "./components/panels/ReviewDialog";
 import { HooksDialog } from "./components/panels/HooksDialog";
@@ -137,6 +137,9 @@ const WorktreesPage = lazy(() =>
 );
 const AppsPage = lazy(() =>
   import("./components/rail/AppsPage").then((m) => ({ default: m.AppsPage })),
+);
+const FilePreviewPane = lazy(() =>
+  import("./components/preview/FilePreviewPane").then((m) => ({ default: m.FilePreviewPane })),
 );
 const GitDiffPane = lazy(() =>
   import("./components/preview/GitDiffPane").then((m) => ({ default: m.GitDiffPane })),
@@ -669,7 +672,12 @@ async function boot(
 
 export default function App() {
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const appearance = useSyncExternalStore(subscribeAppearance, getAppearanceSnapshot);
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootSeq, setBootSeq] = useState(0);
   const [settingsMounted, setSettingsMounted] = useState(false);
@@ -721,18 +729,63 @@ export default function App() {
   const usageCardRef = useRef<HTMLDivElement | null>(null);
   const composerSlotRef = useRef<HTMLDivElement | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const browserRef = useRef<HTMLElement | null>(null);
+  const isModalOpenRef = useRef<() => boolean>(() => false);
   const mountedRef = useRef(true);
 
   const isStartChatInFlight = () =>
     startChatSeqRef.current !== 0 && startChatSeqRef.current === switchSeqRef.current;
 
+  const focusComposerOrChatNow = () => {
+    const target =
+      composerSlotRef.current?.querySelector<HTMLElement>("textarea:not(:disabled)") ??
+      composerSlotRef.current?.querySelector<HTMLElement>(".composer button:not(:disabled)") ??
+      chatSectionRef.current;
+    target?.focus();
+  };
+
   const focusComposerOrChat = () => {
+    requestAnimationFrame(focusComposerOrChatNow);
+  };
+
+  const isFocusInsideBrowser = (): boolean => {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Node)) return false;
+    const browserEl = browserRef.current ?? document.querySelector(".app-browser");
+    return Boolean(browserEl?.contains(active));
+  };
+
+  const restoreFocusAfterSplitClose = () => {
+    if (typeof requestAnimationFrame !== "function") return;
     requestAnimationFrame(() => {
-      const target =
-        composerSlotRef.current?.querySelector<HTMLElement>("textarea:not(:disabled)") ??
-        composerSlotRef.current?.querySelector<HTMLElement>(".composer button:not(:disabled)") ??
-        chatSectionRef.current;
-      target?.focus();
+      if (splitOpenRef.current || isModalOpenRef.current()) return;
+      const active = document.activeElement;
+      const browserEl = browserRef.current ?? document.querySelector(".app-browser");
+      if (
+        active instanceof HTMLElement &&
+        active.isConnected &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !browserEl?.contains(active)
+      ) {
+        return;
+      }
+      const splitButton = document.querySelector<HTMLButtonElement>(
+        '.top-bar__btn[aria-label="Split view"]:not(:disabled)',
+      );
+      if (
+        splitButton &&
+        !splitButton.closest("[hidden], [inert]") &&
+        (typeof window === "undefined" ||
+          typeof window.getComputedStyle !== "function" ||
+          (window.getComputedStyle(splitButton).display !== "none" &&
+            window.getComputedStyle(splitButton).visibility !== "hidden"))
+      ) {
+        splitButton.focus();
+        return;
+      }
+      focusComposerOrChatNow();
     });
   };
 
@@ -742,11 +795,18 @@ export default function App() {
   // Which page fills the main column; the chat stays mounted (hidden) so the
   // composer draft and scroll position survive a visit to rail pages.
   const [view, setView] = useState<RailSectionId>("chat");
+  const effectiveView: RailSectionId =
+    isWorkMode && view === "worktrees" ? "chat" : view;
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [splitExpanded, setSplitExpanded] = useState(false);
   const splitOpenRef = useRef(splitOpen);
   useLayoutEffect(() => {
     splitOpenRef.current = splitOpen;
+  }, [splitOpen]);
+
+  useEffect(() => {
+    if (!splitOpen) setSplitExpanded(false);
   }, [splitOpen]);
 
   const splitTabSeqRef = useRef(0);
@@ -861,6 +921,7 @@ export default function App() {
     scope?: GitDiffScope;
     threadId?: string | null;
   }) => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     setView("chat");
     const resolvedCwd =
       (typeof opts?.cwd === "string" ? opts.cwd.trim() : "") ||
@@ -958,6 +1019,7 @@ export default function App() {
   };
 
   const openTerminalTab = (customCwd?: string) => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     const resolvedCwd = typeof customCwd === "string" ? customCwd.trim() : "";
     const currentTabs = splitTabsRef.current;
     const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
@@ -1076,9 +1138,11 @@ export default function App() {
       return;
     }
 
+    const shouldRestoreFocus = isFocusInsideBrowser();
     commitSplitState([], "");
     splitOpenRef.current = false;
     setSplitOpen(false);
+    if (shouldRestoreFocus) restoreFocusAfterSplitClose();
   };
 
   const closeSideChatTabsForThread = (targetThreadId: string) => {
@@ -1122,9 +1186,11 @@ export default function App() {
       return;
     }
 
+    const shouldRestoreFocus = isFocusInsideBrowser();
     commitSplitState([], "");
     splitOpenRef.current = false;
     setSplitOpen(false);
+    if (shouldRestoreFocus) restoreFocusAfterSplitClose();
   };
 
   const promoteSideChatTab = (_tabId: string, threadId: string) => {
@@ -1132,6 +1198,7 @@ export default function App() {
     if (!resolvedThreadId) return;
 
     setView("chat");
+    setSplitExpanded(false);
     if (resolvedThreadId === store.threadId) {
       void selectThread(resolvedThreadId, { preserveSplitIfRemaining: true });
       focusComposerOrChat();
@@ -1254,15 +1321,22 @@ export default function App() {
       return;
     }
 
+    const shouldRestoreFocus = isFocusInsideBrowser();
     commitSplitState([], "");
     splitOpenRef.current = false;
     setSplitOpen(false);
+    if (shouldRestoreFocus) restoreFocusAfterSplitClose();
   };
 
   const toggleSplit = () => {
     const next = !splitOpenRef.current;
+    const shouldRestoreFocus = !next && isFocusInsideBrowser();
     splitOpenRef.current = next;
     setSplitOpen(next);
+    if (!next) {
+      setSplitExpanded(false);
+      if (shouldRestoreFocus) restoreFocusAfterSplitClose();
+    }
     // Below ~1280px the chat column cannot hold split panes and the
     // 300px inspector at once, so the inspector steps aside.
     if (next && window.innerWidth < 1280) setRightPanelOpen(false);
@@ -1445,6 +1519,46 @@ export default function App() {
   useLayoutEffect(() => {
     hooksOpenRef.current = hooksOpen;
   }, [hooksOpen]);
+
+  useEffect(() => {
+    if (!isWorkMode) return;
+    if (view === "worktrees") {
+      setView("chat");
+    }
+    if (reviewOpenRef.current || reviewOpen) {
+      reviewOpenRef.current = false;
+      setReviewOpen(false);
+    }
+    if (hooksOpenRef.current || hooksOpen) {
+      hooksOpenRef.current = false;
+      setHooksOpen(false);
+    }
+    const currentTabs = splitTabsRef.current;
+    if (currentTabs.length > 0) {
+      const remaining = currentTabs.filter(
+        (tab) => tab.kind !== "gitDiff" && tab.kind !== "terminal",
+      );
+      if (remaining.length !== currentTabs.length) {
+        if (remaining.length > 0) {
+          let nextActiveId = activeSplitTabIdRef.current;
+          if (!remaining.some((tab) => tab.id === nextActiveId)) {
+            const activeIndex = currentTabs.findIndex((tab) => tab.id === nextActiveId);
+            const fallbackIndex = activeIndex >= 0 ? activeIndex : 0;
+            const neighbor =
+              remaining[Math.min(fallbackIndex, remaining.length - 1)] ?? remaining[0];
+            nextActiveId = neighbor.id;
+          }
+          commitSplitState(remaining, nextActiveId);
+        } else {
+          const shouldRestoreFocus = isFocusInsideBrowser();
+          commitSplitState([], "");
+          splitOpenRef.current = false;
+          setSplitOpen(false);
+          if (shouldRestoreFocus) restoreFocusAfterSplitClose();
+        }
+      }
+    }
+  }, [isWorkMode, view, reviewOpen, hooksOpen, splitTabs]);
 
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const memoriesOpenRef = useRef(memoriesOpen);
@@ -1646,6 +1760,13 @@ export default function App() {
     };
   }, [connected, bootSeq]);
 
+  const activeGoalThreadId = store.threadId;
+  const goalsSupported = store.goalsSupported;
+  useEffect(() => {
+    if (!connected || !activeGoalThreadId || !goalsSupported) return;
+    void store.refreshThreadGoal(activeGoalThreadId);
+  }, [connected, activeGoalThreadId, goalsSupported, bootSeq]);
+
   /** Starts a thread in `folder` (or the engine's folder) and makes it active. */
   const startChatIn = async (
     folder: string | null | undefined,
@@ -1680,12 +1801,15 @@ export default function App() {
       );
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       void refreshThreads(gen);
+      setSplitExpanded(false);
       if (
         splitTabsRef.current.length === 0 ||
         !splitTabsRef.current.some((tab) => tab.kind === "sideChat")
       ) {
+        const shouldRestoreFocus = isFocusInsideBrowser();
         splitOpenRef.current = false;
         setSplitOpen(false);
+        if (shouldRestoreFocus) restoreFocusAfterSplitClose();
       }
     } catch (err) {
       if (gen === bootGeneration && seq === switchSeqRef.current) {
@@ -1722,6 +1846,8 @@ export default function App() {
   const chooseWorkspace = (path: string) => rememberWorkspace(path);
 
   const newChatIn = (path: string) => {
+    setView("chat");
+    setSplitExpanded(false);
     rememberWorkspace(path);
     void startChatIn(path);
   };
@@ -1773,6 +1899,7 @@ export default function App() {
     const recordHistory = options.recordHistory !== false;
     if (store.connection !== "ready") return "aborted";
     if (id === store.threadId) {
+      setSplitExpanded(false);
       if (recordHistory) supersedeHistoryNavigation();
       if (pendingThreadIdRef.current !== null && pendingThreadIdRef.current !== id) {
         switchSeqRef.current += 1;
@@ -1823,13 +1950,16 @@ export default function App() {
         rememberWorkspace(result.cwd);
       }
       store.hydrateItems(turns);
+      setSplitExpanded(false);
       const hasSideChat = splitTabsRef.current.some((tab) => tab.kind === "sideChat");
       const keepSplit =
         hasSideChat ||
         (Boolean(options.preserveSplitIfRemaining) && splitTabsRef.current.length > 0);
       if (!keepSplit) {
+        const shouldRestoreFocus = isFocusInsideBrowser();
         splitOpenRef.current = false;
         setSplitOpen(false);
+        if (shouldRestoreFocus) restoreFocusAfterSplitClose();
       }
 
       // A thread resumes with the model it was created under. Under a pinned
@@ -1884,6 +2014,7 @@ export default function App() {
     setHistoryState(stack, nextIndex);
 
     if (targetId === store.threadId) {
+      setSplitExpanded(false);
       if (pendingThreadIdRef.current !== null && pendingThreadIdRef.current !== targetId) {
         switchSeqRef.current += 1;
         pendingThreadIdRef.current = null;
@@ -2409,12 +2540,14 @@ export default function App() {
   };
 
   const openReviewDialog = () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     reviewOriginSwitchSeqRef.current = switchSeqRef.current;
     reviewOpenRef.current = true;
     setReviewOpen(true);
   };
 
   const openHooksDialog = () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     hooksOpenRef.current = true;
     setHooksOpen(true);
   };
@@ -2748,6 +2881,7 @@ export default function App() {
 
   const openNewChat = () => {
     setView("chat");
+    setSplitExpanded(false);
     return newThread();
   };
 
@@ -2792,6 +2926,7 @@ export default function App() {
       togglePanel: () => setRightPanelOpen((open) => !open),
       reload: () => window.location.reload(),
     };
+    isModalOpenRef.current = isModalOpen;
     onThreadRemovedRef.current = handleThreadRemoved;
     openExternalFileEventRef.current = handleOpenFileEvent;
   });
@@ -2817,15 +2952,18 @@ export default function App() {
           actions.current.forkCurrentThread();
           break;
         case "review":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openReview();
           break;
         case "diff":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openDiff();
           break;
         case "memories":
           actions.current.openMemories();
           break;
         case "hooks":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openHooks();
           break;
         case "share":
@@ -3146,25 +3284,30 @@ export default function App() {
       setSidebarOpen(true);
       return;
     }
+    if (id === "worktrees" && getAppearanceSnapshot().interfaceMode === "work") {
+      setView("chat");
+      return;
+    }
     setView((current) => (current === id ? "chat" : id));
   };
 
   const tryPromptInChat = (prompt: string) => {
     store.seedComposer(prompt);
     setView("chat");
+    setSplitExpanded(false);
     focusComposerOrChat();
   };
 
   const moreMenuActions: RailMoreActions = {
     onNewChat: () => {
-      setView("chat");
-      void newThread();
+      void openNewChat();
     },
     onNewProject: openNewProject,
     onBrowseWorkspace: () => void browseWorkspace(),
     onOpenSideChat: () => openSideChatTab(),
-    onOpenGitDiff: () => openGitDiffTab({ scope: "head" }),
+    onOpenGitDiff: isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" }),
     onOpenTerminal: () => {
+      if (getAppearanceSnapshot().interfaceMode === "work") return;
       setView("chat");
       openTerminalTab();
     },
@@ -3182,7 +3325,7 @@ export default function App() {
 
   const dismissError = () => {
     const shouldRestoreFocus = Boolean(
-      view === "chat" &&
+      effectiveView === "chat" &&
         document.activeElement &&
         errorBannerRef.current?.contains(document.activeElement),
     );
@@ -3292,14 +3435,18 @@ export default function App() {
         toggleSplit();
       },
     },
-    {
-      id: "open-git-diff",
-      label: "Open Git diff",
-      category: "Workspace",
-      description: "Inspect repository changes in split view",
-      keywords: ["diff", "git", "changes", "review"],
-      onSelect: () => openGitDiffTab({ scope: "head" }),
-    },
+    ...(!isWorkMode
+      ? [
+          {
+            id: "open-git-diff",
+            label: "Open Git diff",
+            category: "Workspace",
+            description: "Inspect repository changes in split view",
+            keywords: ["diff", "git", "changes", "review"],
+            onSelect: () => openGitDiffTab({ scope: "head" }),
+          },
+        ]
+      : []),
     {
       id: "open-side-chat",
       label: "Open Side chat",
@@ -3308,17 +3455,21 @@ export default function App() {
       keywords: ["sidechat", "split", "chat"],
       onSelect: () => openSideChatTab(),
     },
-    {
-      id: "open-terminal",
-      label: "Open Terminal",
-      category: "Workspace",
-      description: "Open an interactive terminal tab in split view",
-      keywords: ["shell", "bash", "pty", "console"],
-      onSelect: () => {
-        setView("chat");
-        openTerminalTab();
-      },
-    },
+    ...(!isWorkMode
+      ? [
+          {
+            id: "open-terminal",
+            label: "Open Terminal",
+            category: "Workspace",
+            description: "Open an interactive terminal tab in split view",
+            keywords: ["shell", "bash", "pty", "console"],
+            onSelect: () => {
+              setView("chat");
+              openTerminalTab();
+            },
+          },
+        ]
+      : []),
     {
       id: "open-browser",
       label: "Open Browser preview",
@@ -3416,6 +3567,30 @@ export default function App() {
       onSelect: handleToggleDarkMode,
     },
     {
+      id: "interface-mode-code",
+      label: "Interface mode: Code",
+      category: "Appearance",
+      description:
+        "Show all developer tools including worktrees, Git diff, terminal, review, and hooks",
+      keywords: ["interface", "mode", "code", "developer", "work", "layout"],
+      active: !isWorkMode,
+      onSelect: () => {
+        updateAppearance({ interfaceMode: "code" });
+      },
+    },
+    {
+      id: "interface-mode-work",
+      label: "Interface mode: Work",
+      category: "Appearance",
+      description:
+        "Focus on chat, files, side chat, and preview without developer tools",
+      keywords: ["interface", "mode", "work", "focus", "simple", "code", "layout"],
+      active: isWorkMode,
+      onSelect: () => {
+        updateAppearance({ interfaceMode: "work" });
+      },
+    },
+    {
       id: "font-zoom-in",
       label: "Font size: Zoom in",
       category: "Appearance",
@@ -3449,24 +3624,28 @@ export default function App() {
         stepFontScale(0);
       },
     },
-    {
-      id: "start-review",
-      label: "Start code review",
-      category: "Tools",
-      description: "Run a structured code review on workspace or commit changes",
-      keywords: ["review", "git", "pr"],
-      disabled: !connected || !store.threadId,
-      onSelect: openReviewDialog,
-    },
-    {
-      id: "workspace-hooks",
-      label: "Workspace hooks",
-      category: "Tools",
-      description: "Inspect configured lifecycle hooks",
-      keywords: ["hooks", "events", "lifecycle"],
-      disabled: !connected,
-      onSelect: openHooksDialog,
-    },
+    ...(!isWorkMode
+      ? [
+          {
+            id: "start-review",
+            label: "Start code review",
+            category: "Tools",
+            description: "Run a structured code review on workspace or commit changes",
+            keywords: ["review", "git", "pr"],
+            disabled: !connected || !store.threadId,
+            onSelect: openReviewDialog,
+          },
+          {
+            id: "workspace-hooks",
+            label: "Workspace hooks",
+            category: "Tools",
+            description: "Inspect configured lifecycle hooks",
+            keywords: ["hooks", "events", "lifecycle"],
+            disabled: !connected,
+            onSelect: openHooksDialog,
+          },
+        ]
+      : []),
     {
       id: "thread-memories",
       label: "Thread memories",
@@ -3533,8 +3712,7 @@ export default function App() {
         onGoBack={() => void goBack()}
         onGoForward={() => void goForward()}
         onNewChat={() => {
-          setView("chat");
-          void newThread();
+          void openNewChat();
         }}
         onExportConversation={() => openShareDialog()}
         canExportConversation={Boolean(store.threadId)}
@@ -3553,13 +3731,13 @@ export default function App() {
 
       <div className="app-body">
         <IconRail
-          active={view}
+          active={effectiveView}
           splitOpen={splitOpen}
           tasksBadgeCount={runningTaskIds.size}
           moreMenuActions={moreMenuActions}
+          interfaceMode={appearance.interfaceMode}
           onNewChat={() => {
-            setView("chat");
-            void newThread();
+            void openNewChat();
           }}
           onSelect={selectRailSection}
           onToggleSplit={toggleSplit}
@@ -3574,11 +3752,11 @@ export default function App() {
               loading={store.threadsLoading || switching}
               onSelect={(id) => {
                 setView("chat");
+                setSplitExpanded(false);
                 void selectThread(id);
               }}
               onNew={() => {
-                setView("chat");
-                void newThread();
+                void openNewChat();
               }}
               onOpenInSideChat={(id) => {
                 const entry = store.threads.find((t) => t.id === id);
@@ -3596,16 +3774,15 @@ export default function App() {
               activeWorkspace={activeWorkspace}
               onActivateWorkspace={chooseWorkspace}
               onNewChatIn={newChatIn}
-              onBrowseWorkspace={() => void browseWorkspace()}
               onNewProject={openNewProject}
             />
           </aside>
         )}
 
-        {view !== "chat" && (
+        {effectiveView !== "chat" && (
           <main
-            className={`app-main app-main--${view}`}
-            aria-label={railPageLabel[view]}
+            className={`app-main app-main--${effectiveView}`}
+            aria-label={railPageLabel[effectiveView]}
           >
             {error && (
               <ErrorBanner
@@ -3616,13 +3793,13 @@ export default function App() {
               />
             )}
             <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
-              {view === "plugins" ? (
+              {effectiveView === "plugins" ? (
                 <PluginsPage
                   cwd={store.cwd}
                   onExit={() => setView("chat")}
                   onTryPrompt={tryPromptInChat}
                 />
-              ) : view === "tasks" ? (
+              ) : effectiveView === "tasks" ? (
                 <TasksPage
                   connected={connected}
                   cwd={store.cwd}
@@ -3637,11 +3814,12 @@ export default function App() {
                   onDeleteAutomation={deleteAutomation}
                   onOpenThread={(threadId) => {
                     setView("chat");
+                    setSplitExpanded(false);
                     void selectThread(threadId);
                   }}
                   onExit={() => setView("chat")}
                 />
-              ) : view === "history" ? (
+              ) : effectiveView === "history" ? (
                 <HistoryPage
                   connected={connected}
                   activeThreadId={store.threadId}
@@ -3664,7 +3842,7 @@ export default function App() {
                   onDeleteThread={(id) => remove(id, true)}
                   onExit={() => setView("chat")}
                 />
-              ) : view === "worktrees" ? (
+              ) : effectiveView === "worktrees" ? (
                 <WorktreesPage
                   connected={connected}
                   cwd={store.cwd}
@@ -3730,6 +3908,7 @@ export default function App() {
                   onPickFolder={pickFolder}
                   onOpenThread={(threadId) => {
                     setView("chat");
+                    setSplitExpanded(false);
                     void selectThread(threadId);
                   }}
                   onExit={() => setView("chat")}
@@ -3739,12 +3918,16 @@ export default function App() {
                   connected={connected}
                   codexHome={store.engine?.codexHome?.trim() ?? ""}
                   hasProvider={Boolean(store.provider)}
+                  interfaceMode={appearance.interfaceMode}
                   onTryPrompt={tryPromptInChat}
                   onOpenSettings={(tab) => openSettings(tab)}
                   onLaunchSideChat={() => openSideChatTab()}
-                  onLaunchGitDiff={() => openGitDiffTab({ scope: "head" })}
+                  onLaunchGitDiff={
+                    isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" })
+                  }
                   onOpenRemoteControl={openRemoteControlDialog}
                   onLaunchTerminal={() => {
+                    if (getAppearanceSnapshot().interfaceMode === "work") return;
                     setView("chat");
                     openTerminalTab();
                   }}
@@ -3763,23 +3946,8 @@ export default function App() {
           </main>
         )}
 
-        <main className="app-main" hidden={view !== "chat"}>
-          <TopBar
-            title={title}
-            quietTitle={store.items.length === 0 && title === "New chat"}
-            connected={connected}
-            providerName={provider?.name ?? null}
-            rightPanelOpen={rightPanelOpen}
-            splitOpen={splitOpen}
-            onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
-            onToggleSplit={toggleSplit}
-            onOpenSettings={() => openSettings()}
-            onOpenAbout={() => openSettings("about")}
-            onRestart={restart}
-            onShare={() => openShareDialog()}
-          />
-
-          {error && view === "chat" && (
+        <main className="app-main" hidden={effectiveView !== "chat"}>
+          {error && effectiveView === "chat" && (
             <div ref={errorBannerRef}>
               <ErrorBanner
                 message={error}
@@ -3794,31 +3962,55 @@ export default function App() {
 
           <div className="app-workspace">
             <div className="app-center">
-              {splitOpen && (
-                <TabBar
-                  tabs={splitTabs.map((tab) => ({
-                    id: tab.id,
-                    title:
-                      tab.kind === "file" && dirtyTabFiles[tab.id]
-                        ? `* ${tab.title}`
-                        : tab.title,
-                  }))}
-                  activeTabId={activeSplitTabId}
-                  onSelect={selectSplitTab}
-                  onClose={closeSplitTab}
-                  onNewTab={openLauncherTab}
-                />
-              )}
-
               <div className="app-panes">
                 <section
                   className="app-chat"
                   aria-label="Conversation"
                   tabIndex={-1}
                   ref={chatSectionRef}
+                  hidden={Boolean(splitOpen && splitExpanded)}
                 >
+                  <TopBar
+                    title={title}
+                    quietTitle={store.items.length === 0 && title === "New chat"}
+                    connected={connected}
+                    providerName={provider?.name ?? null}
+                    rightPanelOpen={rightPanelOpen}
+                    splitOpen={splitOpen}
+                    hideSplitButton={splitOpen}
+                    onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
+                    onToggleSplit={toggleSplit}
+                    onOpenSettings={() => openSettings()}
+                    onOpenAbout={() => openSettings("about")}
+                    onRestart={restart}
+                    onShare={() => openShareDialog()}
+                  />
+                  <GoalTrackerStrip
+                    goal={
+                      store.threadId ? (store.goalsByThread[store.threadId] ?? null) : null
+                    }
+                    onToggleStatus={
+                      store.threadId
+                        ? () => {
+                            const tid = store.threadId;
+                            if (!tid) return;
+                            return store.toggleThreadGoalStatus(tid);
+                          }
+                        : undefined
+                    }
+                    onClear={
+                      store.threadId
+                        ? () => {
+                            const tid = store.threadId;
+                            if (!tid) return;
+                            return store.clearThreadGoal(tid);
+                          }
+                        : undefined
+                    }
+                    onOpenTasks={() => setView("tasks")}
+                  />
                   <Transcript
-                    active={view === "chat"}
+                    active={effectiveView === "chat"}
                     workspaceName={activeWorkspace ? workspaceName(activeWorkspace) : null}
                     actionBusy={
                       !connected ||
@@ -3864,6 +4056,40 @@ export default function App() {
                       />
                     </div>
                   )}
+                  <LiveProgressDock
+                    turnPlan={
+                      store.threadId
+                        ? (store.turnPlanByThread[store.threadId] ?? null)
+                        : null
+                    }
+                    hookRuns={
+                      store.threadId
+                        ? (store.hookRunsByThread[store.threadId] ?? [])
+                        : []
+                    }
+                    signals={store.realtimeSignals.filter(
+                      (sig) => sig.threadId === null || sig.threadId === store.threadId,
+                    )}
+                    mcpStartup={Object.values(store.mcpStartupByName).filter(
+                      (rec) => rec.threadId === null || rec.threadId === store.threadId,
+                    )}
+                    onDismissPlan={
+                      store.threadId
+                        ? () => {
+                            if (store.threadId) store.dismissTurnPlan(store.threadId);
+                          }
+                        : undefined
+                    }
+                    onDismissHook={
+                      store.threadId
+                        ? (runId) => {
+                            if (store.threadId) store.dismissHookRun(store.threadId, runId);
+                          }
+                        : undefined
+                    }
+                    onDismissSignal={(signalId) => store.dismissRealtimeSignal(signalId)}
+                    onDismissMcpStartup={(name) => store.dismissMcpStartupStatus(name)}
+                  />
                   <GuardianReviewBanner
                     threadId={store.threadId}
                     reviews={
@@ -3915,7 +4141,9 @@ export default function App() {
                       draftLocked={
                         transcriptActionBusy || store.isRollbackInFlight(store.threadId)
                       }
-                      onOpenDiff={() => openGitDiffTab({ scope: "head" })}
+                      onOpenDiff={
+                        isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" })
+                      }
                       onOpenShare={() => openShareDialog()}
                       onOpenRemoteControl={openRemoteControlDialog}
                       onOpenMcpInspector={() => openMcpInspectorDialog()}
@@ -3931,7 +4159,30 @@ export default function App() {
                 </section>
 
                 {splitOpen && (
-                  <aside className="app-browser" aria-label="Workspace preview">
+                  <aside
+                    ref={browserRef}
+                    className={
+                      splitExpanded ? "app-browser app-browser--expanded" : "app-browser"
+                    }
+                    aria-label="Workspace preview"
+                  >
+                    <TabBar
+                      tabs={splitTabs.map((tab) => ({
+                        id: tab.id,
+                        title:
+                          tab.kind === "file" && dirtyTabFiles[tab.id]
+                            ? `* ${tab.title}`
+                            : tab.title,
+                      }))}
+                      activeTabId={activeSplitTabId}
+                      onSelect={selectSplitTab}
+                      onClose={closeSplitTab}
+                      onNewTab={openLauncherTab}
+                      splitOpen={splitOpen}
+                      onToggleSplit={toggleSplit}
+                      splitExpanded={splitExpanded}
+                      onToggleExpand={() => setSplitExpanded((prev) => !prev)}
+                    />
                     {splitTabs.map((tab) => (
                       <div
                         key={tab.id}
@@ -3941,6 +4192,7 @@ export default function App() {
                         {tab.kind === "launcher" ? (
                           <FileBrowser
                             cwd={store.connection === "starting" ? "" : store.cwd}
+                            interfaceMode={appearance.interfaceMode}
                             suggested={outputs.map((entry) => ({
                               id: entry.id,
                               name: entry.title,
@@ -3961,31 +4213,35 @@ export default function App() {
                             }
                             onOpenFile={(path, opts) => openFilePreviewTab(path, opts)}
                             onOpenSideChat={() => openSideChatTab()}
-                            onOpenTerminal={() => openTerminalTab()}
+                            onOpenTerminal={isWorkMode ? undefined : () => openTerminalTab()}
                             onOpenBrowser={() => openBrowserPreviewTab()}
-                            onOpenGitDiff={() => openGitDiffTab({ scope: "head" })}
+                            onOpenGitDiff={
+                              isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" })
+                            }
                             onPathRenamed={handleFileBrowserPathRenamed}
                             onPathRemoved={pruneSplitTabsInPath}
                           />
                         ) : tab.kind === "file" ? (
-                          <FilePreviewPane
-                            path={tab.path}
-                            cwd={store.cwd}
-                            connected={connected}
-                            initialEditMode={tab.initialEditMode}
-                            editRequestNonce={tab.editRequestNonce}
-                            onDirtyChange={(dirty) => setTabDirty(tab.id, dirty)}
-                            onOpenExternal={(path) => {
-                              void openPath(path, store.cwd).catch((err) =>
-                                store.pushError(errorMessage(err)),
-                              );
-                            }}
-                            onOpenInBrowser={({ title: htmlTitle, htmlPath }) =>
-                              openBrowserPreviewTab({ title: htmlTitle, htmlPath })
-                            }
-                          />
+                          <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+                            <FilePreviewPane
+                              path={tab.path}
+                              cwd={store.cwd}
+                              connected={connected}
+                              initialEditMode={tab.initialEditMode}
+                              editRequestNonce={tab.editRequestNonce}
+                              onDirtyChange={(dirty) => setTabDirty(tab.id, dirty)}
+                              onOpenExternal={(path) => {
+                                void openPath(path, store.cwd).catch((err) =>
+                                  store.pushError(errorMessage(err)),
+                                );
+                              }}
+                              onOpenInBrowser={({ title: htmlTitle, htmlPath }) =>
+                                openBrowserPreviewTab({ title: htmlTitle, htmlPath })
+                              }
+                            />
+                          </Suspense>
                         ) : tab.kind === "gitDiff" ? (
-                          (() => {
+                          isWorkMode ? null : (() => {
                             const latestTurnDiff =
                               tab.threadId !== undefined
                                 ? tab.threadId
@@ -4036,18 +4292,28 @@ export default function App() {
                               sessionId={tab.id}
                               initialThreadId={tab.initialThreadId}
                               initialCwd={tab.cwd || store.cwd}
-                              active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                              active={
+                                splitOpen && effectiveView === "chat" && tab.id === activeSplitTabId
+                              }
                               connected={connected}
                               onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
                               onPromoteToMain={(promotedThreadId) =>
                                 promoteSideChatTab(tab.id, promotedThreadId)
                               }
                               onOpenSettings={(settingsTarget) => openSettings(settingsTarget)}
-                              onOpenDiff={(diffCwd, sideThreadId) =>
-                                openGitDiffTab({ cwd: diffCwd, threadId: sideThreadId, scope: "head" })
+                              onOpenDiff={
+                                isWorkMode
+                                  ? undefined
+                                  : (diffCwd, sideThreadId) =>
+                                      openGitDiffTab({
+                                        cwd: diffCwd,
+                                        threadId: sideThreadId,
+                                        scope: "head",
+                                      })
                               }
                               onForkToThread={(sourceThreadId) => {
                                 setView("chat");
+                                setSplitExpanded(false);
                                 return fork(sourceThreadId, true);
                               }}
                               onOpenShare={(sideThreadId) => openShareDialog(sideThreadId)}
@@ -4055,11 +4321,13 @@ export default function App() {
                               onOpenMcpInspector={() => openMcpInspectorDialog()}
                             />
                           </Suspense>
-                        ) : (
+                        ) : isWorkMode ? null : (
                           <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
                             <TerminalPane
                               sessionKey={tab.id}
-                              active={splitOpen && view === "chat" && tab.id === activeSplitTabId}
+                              active={
+                                splitOpen && effectiveView === "chat" && tab.id === activeSplitTabId
+                              }
                               connected={connected}
                               cwd={tab.cwd || store.cwd}
                               platformOs={store.engine?.platformOs ?? null}
@@ -4171,7 +4439,7 @@ export default function App() {
         onPickFolder={pickFolder}
       />
       <ReviewDialog
-        open={reviewOpen && store.serverRequests.length === 0}
+        open={reviewOpen && !isWorkMode && store.serverRequests.length === 0}
         threadId={store.threadId}
         running={store.turnStatus === "inProgress"}
         onClose={() => {
@@ -4199,7 +4467,7 @@ export default function App() {
         }}
       />
       <HooksDialog
-        open={hooksOpen && store.serverRequests.length === 0}
+        open={hooksOpen && !isWorkMode && store.serverRequests.length === 0}
         cwd={store.cwd}
         connected={connected}
         onClose={() => {

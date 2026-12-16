@@ -6,11 +6,11 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
-import { Icon } from "../icons";
-import { sameWorkspace, workspaceDetail, workspaceName } from "../../lib/workspaces";
-import "./workspace-menu.css";
+import { Icon, type IconName } from "../icons";
+import { updateAppearance, type InterfaceMode } from "../../lib/appearance";
+import "./interface-mode-menu.css";
 
-export type WorkspaceMenuAnchor = {
+export type InterfaceModeMenuAnchor = {
   /** Viewport y where the menu opens (just below the trigger). */
   top: number;
   /** Viewport y used when the menu has to flip above the trigger. */
@@ -20,36 +20,55 @@ export type WorkspaceMenuAnchor = {
   width: number;
 };
 
-export type WorkspaceMenuProps = {
-  anchor: WorkspaceMenuAnchor;
-  workspaces: string[];
-  /** Workspace the sidebar is currently showing, or the thread's folder. */
-  activePath: string | null;
+export type InterfaceModeMenuProps = {
+  anchor: InterfaceModeMenuAnchor;
+  /** Active interface mode ("code" or "work"). */
+  interfaceMode: InterfaceMode;
+  /** Which menu item receives initial focus when opening. */
+  initialFocus?: "checked" | "first" | "last";
   /** The element that opened the menu; clicks on it are its own toggle. */
   trigger?: HTMLElement | null;
-  onPick(path: string): void;
-  onBrowse(): void;
   /** `restoreFocus` is false for backdrop clicks, which move focus themselves. */
   onDismiss(restoreFocus: boolean): void;
 };
 
+type ModeOption = {
+  mode: InterfaceMode;
+  label: string;
+  subtitle: string;
+  icon: IconName;
+};
+
+const MODE_OPTIONS: ReadonlyArray<ModeOption> = [
+  {
+    mode: "code",
+    label: "Codex",
+    subtitle: "Developer workspace with diffs, terminal & worktrees",
+    icon: "code",
+  },
+  {
+    mode: "work",
+    label: "Work",
+    subtitle: "Focused workspace hiding code diffs, terminal & worktrees",
+    icon: "documents",
+  },
+];
+
 const MARGIN = 8;
-const MIN_WIDTH = 248;
+const MIN_WIDTH = 292;
 const ITEM_SELECTOR = '[role="menuitem"], [role="menuitemradio"]';
 
 function itemsIn(node: HTMLElement | null): HTMLElement[] {
   return Array.from(node?.querySelectorAll<HTMLElement>(ITEM_SELECTOR) ?? []);
 }
 
-export function WorkspaceMenu({
+export function InterfaceModeMenu({
   anchor,
-  workspaces,
-  activePath,
-  onPick,
-  onBrowse,
+  interfaceMode,
+  initialFocus = "checked",
   onDismiss,
   trigger = null,
-}: WorkspaceMenuProps): ReactElement {
+}: InterfaceModeMenuProps): ReactElement {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState({ top: anchor.top, left: anchor.left });
   const width = Math.max(anchor.width, MIN_WIDTH);
@@ -74,13 +93,26 @@ export function WorkspaceMenu({
       Math.max(MARGIN, window.innerWidth - width - MARGIN),
     );
     setPosition((prev) => (prev.top === top && prev.left === left ? prev : { top, left }));
-  }, [anchor.top, anchor.bottom, anchor.left, width, workspaces.length]);
+  }, [anchor.top, anchor.bottom, anchor.left, width]);
 
   useEffect(() => {
     const node = panelRef.current;
-    // Land on the checked workspace, falling back to the first action.
+    const items = itemsIn(node);
+    if (items.length === 0) {
+      node?.focus();
+      return;
+    }
+    if (initialFocus === "first") {
+      items[0]?.focus();
+      return;
+    }
+    if (initialFocus === "last") {
+      items[items.length - 1]?.focus();
+      return;
+    }
+    // Land on the checked mode item, falling back to the first option.
     const checked = node?.querySelector<HTMLElement>('[aria-checked="true"]');
-    (checked ?? itemsIn(node)[0])?.focus();
+    (checked ?? items[0])?.focus();
   }, []);
 
   useEffect(() => {
@@ -159,61 +191,46 @@ export function WorkspaceMenu({
     }
   };
 
+  const selectMode = (mode: InterfaceMode) => {
+    updateAppearance({ interfaceMode: mode });
+    onDismiss(true);
+  };
+
   return (
     <div
-      className="workspace-menu"
+      id="interface-mode-menu"
+      className="interface-mode-menu"
       role="menu"
-      id="thread-list-workspace-menu"
-      aria-label="Workspaces"
-      aria-describedby={workspaces.length === 0 ? "thread-list-workspace-menu-empty" : undefined}
+      aria-label="Interface mode"
       tabIndex={-1}
       ref={panelRef}
       style={{ top: position.top, left: position.left, width }}
       onKeyDown={handleKeyDown}
     >
-      {workspaces.map((path) => {
-        const active = sameWorkspace(path, activePath);
-        const name = workspaceName(path) || path;
-        const detail = workspaceDetail(path);
+      {MODE_OPTIONS.map((option) => {
+        const selected = interfaceMode === option.mode;
         return (
           <button
-            key={path}
+            key={option.mode}
             type="button"
             role="menuitemradio"
-            aria-checked={active}
-            className="workspace-menu__item"
-            title={path}
-            onClick={() => onPick(path)}
+            aria-checked={selected}
+            className="interface-mode-menu__item"
+            onClick={() => selectMode(option.mode)}
           >
-            <Icon name="folder" size={14} />
-            <span className="workspace-menu__text">
-              <span className="workspace-menu__label">{name}</span>
-              <span className="workspace-menu__detail">{detail || path}</span>
+            <span className="interface-mode-menu__icon" aria-hidden="true">
+              <Icon name={option.icon} size={15} />
             </span>
-            {active && <Icon name="check" size={13} className="workspace-menu__check" />}
+            <span className="interface-mode-menu__text">
+              <span className="interface-mode-menu__label">{option.label}</span>
+              <span className="interface-mode-menu__detail">{option.subtitle}</span>
+            </span>
+            <span className="interface-mode-menu__check" aria-hidden="true">
+              {selected && <Icon name="check" size={13} />}
+            </span>
           </button>
         );
       })}
-
-      {workspaces.length === 0 && (
-        <p className="workspace-menu__empty" id="thread-list-workspace-menu-empty">
-          No projects yet. Open a folder to add one.
-        </p>
-      )}
-
-      <div className="workspace-menu__separator" role="separator" />
-
-      <button
-        type="button"
-        role="menuitem"
-        className="workspace-menu__item"
-        onClick={onBrowse}
-      >
-        <Icon name="folder-plus" size={14} />
-        <span className="workspace-menu__text">
-          <span className="workspace-menu__label">Open folder…</span>
-        </span>
-      </button>
     </div>
   );
 }

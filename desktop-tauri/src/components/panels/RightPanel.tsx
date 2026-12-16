@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import type { ReactElement } from "react";
+import { classifyDocumentKind } from "../../lib/format/documentFiles";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
 import "./right-panel.css";
@@ -67,10 +68,14 @@ function PanelRow({ entry, fallbackIcon, onOpen, onPreview }: PanelRowProps): Re
   const tooltip =
     (typeof entry.path === "string" && entry.path.trim()) ||
     (detail && detail !== title ? `${title} — ${detail}` : title);
+  const docKind =
+    entry.kind !== "web" && entry.kind !== "image"
+      ? classifyDocumentKind(entry.path || title)
+      : null;
 
   const body = (
     <>
-      <span className="right-panel-icon-plate">
+      <span className="right-panel-icon-plate" data-doc-kind={docKind?.kind}>
         <Icon name={iconFor(entry, fallbackIcon)} size={14} />
       </span>
       <span className="right-panel-row-text">

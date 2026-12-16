@@ -15,6 +15,10 @@ export type TabBarProps = {
   onSelect(id: string): void;
   onClose?(id: string): void;
   onNewTab(): void;
+  splitOpen?: boolean;
+  onToggleSplit?(): void;
+  splitExpanded?: boolean;
+  onToggleExpand?(): void;
 };
 
 type ClosedFocusTarget = {
@@ -28,9 +32,10 @@ function tabTitle(tab: TabBarTab): string {
 }
 
 /**
- * The 44px strip above the conversation column. Tabs scroll horizontally when
- * they overflow; the strip itself never shows a scrollbar. The close affordance
- * is hidden until the tab is hovered, focused or active.
+ * The 52px header strip at the top of the split-view preview pane, aligned
+ * with TopBar. Tabs scroll horizontally when they overflow; the strip itself
+ * never shows a scrollbar. The close affordance is hidden until the tab is
+ * hovered, focused or active.
  */
 export function TabBar({
   tabs,
@@ -38,6 +43,10 @@ export function TabBar({
   onSelect,
   onClose,
   onNewTab,
+  splitOpen,
+  onToggleSplit,
+  splitExpanded,
+  onToggleExpand,
 }: TabBarProps): ReactElement {
   const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const tabItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -49,7 +58,7 @@ export function TabBar({
   // Only the strip's horizontal scroll is touched, never the page itself.
   useEffect(() => {
     const scroller = scrollerRef.current;
-    const node = tabRefs.current.get(activeTabId);
+    const node = tabItemRefs.current.get(activeTabId) ?? tabRefs.current.get(activeTabId);
     if (!scroller || !node) return;
 
     const nodeRect = node.getBoundingClientRect();
@@ -244,6 +253,36 @@ export function TabBar({
       >
         <span aria-hidden="true">+</span>
       </button>
+
+      {onToggleExpand || onToggleSplit ? (
+        <div className="tab-bar__actions">
+          {onToggleExpand ? (
+            <button
+              type="button"
+              className="tab-bar__action"
+              aria-label={splitExpanded ? "Restore split view" : "Expand preview"}
+              title={splitExpanded ? "Restore split view" : "Expand preview"}
+              aria-pressed={Boolean(splitExpanded)}
+              onClick={onToggleExpand}
+            >
+              <Icon name={splitExpanded ? "collapse" : "expand"} size={15} />
+            </button>
+          ) : null}
+
+          {onToggleSplit ? (
+            <button
+              type="button"
+              className="tab-bar__action"
+              aria-label="Split view"
+              title="Split view"
+              aria-pressed={Boolean(splitOpen)}
+              onClick={onToggleSplit}
+            >
+              <Icon name="split" size={16} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

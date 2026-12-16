@@ -1,5 +1,5 @@
-/* Thread header: 52px, no bottom border. Every selector is scoped under
-   .top-bar so nothing leaks into the sidebar, transcript or panels. */
+/* Thread header: 52px, bottom border only when split view is open. Every selector
+   is scoped under .top-bar so nothing leaks into the sidebar, transcript or panels. */
 
 .top-bar {
   display: flex;
@@ -10,6 +10,10 @@
   padding: 0 12px 0 20px;
   background: var(--bg);
   user-select: none;
+}
+
+.top-bar[data-split-open="true"] {
+  border-bottom: 1px solid var(--border);
 }
 
 .top-bar__dot {

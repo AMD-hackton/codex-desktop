@@ -4,10 +4,16 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
 import { listMcpServerStatus, mcpServerOauthLogin } from "../../lib/api/plugins";
+import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+  type InterfaceMode,
+} from "../../lib/appearance";
 import {
   defaultComputerUseState,
   loadComputerUseState,
@@ -46,6 +52,7 @@ export interface AppsPageProps {
   onLaunchBrowser(): void;
   onLaunchFiles(): void;
   onExit(): void;
+  interfaceMode?: InterfaceMode;
 }
 
 type CategoryKey = "all" | "desktop" | "web" | "mcp" | "workspace";
@@ -108,7 +115,14 @@ export function AppsPage({
   onLaunchBrowser,
   onLaunchFiles,
   onExit,
+  interfaceMode,
 }: AppsPageProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = (interfaceMode ?? appearance.interfaceMode) === "work";
   const [category, setCategory] = useState<CategoryKey>("all");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
@@ -610,6 +624,9 @@ export function AppsPage({
     [mcpServers, trimmedQuery],
   );
 
+  const showTerminalCard = !isWorkMode;
+  const showGitDiffCard = !isWorkMode && Boolean(onLaunchGitDiff);
+
   const workspaceCards = useMemo(() => {
     const items: Array<{
       id: string;
@@ -633,7 +650,7 @@ export function AppsPage({
             },
           ]
         : []),
-      ...(onLaunchGitDiff
+      ...(showGitDiffCard && onLaunchGitDiff
         ? [
             {
               id: "git-diff",
@@ -660,15 +677,19 @@ export function AppsPage({
             },
           ]
         : []),
-      {
-        id: "terminal",
-        title: "Integrated Terminal",
-        icon: "terminal" as IconName,
-        badge: "Local shell",
-        description:
-          "Open an interactive terminal tab in the workspace split view to run commands and scripts.",
-        onLaunch: onLaunchTerminal,
-      },
+      ...(showTerminalCard
+        ? [
+            {
+              id: "terminal",
+              title: "Integrated Terminal",
+              icon: "terminal" as IconName,
+              badge: "Local shell",
+              description:
+                "Open an interactive terminal tab in the workspace split view to run commands and scripts.",
+              onLaunch: onLaunchTerminal,
+            },
+          ]
+        : []),
       {
         id: "browser",
         title: "Browser Preview",
@@ -698,6 +719,8 @@ export function AppsPage({
     onLaunchSideChat,
     onLaunchTerminal,
     onOpenRemoteControl,
+    showGitDiffCard,
+    showTerminalCard,
     trimmedQuery,
   ]);
 
@@ -740,9 +763,10 @@ export function AppsPage({
   };
 
   const workspaceTotal =
-    3 +
+    2 +
+    (showTerminalCard ? 1 : 0) +
     (onLaunchSideChat ? 1 : 0) +
-    (onLaunchGitDiff ? 1 : 0) +
+    (showGitDiffCard ? 1 : 0) +
     (onOpenRemoteControl ? 1 : 0);
   const tabCounts: Record<CategoryKey, number> = {
     all: 5 + 2 + mcpServers.length + workspaceTotal,
