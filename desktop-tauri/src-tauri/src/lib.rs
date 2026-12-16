@@ -1,3 +1,4 @@
+mod browser;
 mod menu;
 mod projects;
 mod provider;
@@ -185,7 +186,11 @@ fn provider_select_model(
 /// Forgets the stored key and stops the engine. A key supplied through the
 /// environment cannot be removed from here.
 #[tauri::command]
-async fn provider_logout(state: tauri::State<'_, Arc<Hub>>) -> Result<ProviderStatus, RouterError> {
+async fn provider_logout(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Hub>>,
+    browser_state: tauri::State<'_, Arc<browser::BrowserWebviewManager>>,
+) -> Result<ProviderStatus, RouterError> {
     if provider::status().source == "environment" {
         return Err(RouterError::new(
             "invalid_input",
@@ -193,6 +198,7 @@ async fn provider_logout(state: tauri::State<'_, Arc<Hub>>) -> Result<ProviderSt
         ));
     }
     provider::clear_login().map_err(|message| RouterError::new("storage", message))?;
+    browser_state.close_all(&app).await;
     state.shutdown().await;
     Ok(provider::status())
 }
@@ -483,7 +489,7 @@ fn shell_friendly_path(resolved: &std::path::Path) -> Result<std::ffi::OsString,
 }
 
 #[cfg(target_os = "windows")]
-fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
+fn shell_execute_open_wide(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "shell32")]
@@ -498,9 +504,8 @@ fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
         ) -> isize;
     }
 
-    let shell_path = shell_friendly_path(resolved)?;
     let operation: Vec<u16> = "open\0".encode_utf16().collect();
-    let mut file: Vec<u16> = shell_path.as_os_str().encode_wide().collect();
+    let mut file: Vec<u16> = target.encode_wide().collect();
     file.push(0);
 
     // SW_SHOWNORMAL = 1; Win32 returns an HINSTANCE > 32 on success.
@@ -517,10 +522,62 @@ fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
     if (code as usize) <= 32 {
         return Err(format!(
             "cannot open {} (ShellExecuteW code {code})",
-            resolved.display()
+            target.to_string_lossy()
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
+    let shell_path = shell_friendly_path(resolved)?;
+    shell_execute_open_wide(&shell_path)
+}
+
+/// Hands a validated external `http://` or `https://` URL to the OS default browser.
+#[tauri::command]
+fn open_external_url(caller: tauri::Webview, url: String) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err("open_external_url may only be invoked from main".to_string());
+    }
+    let validated = browser::validate_external_http_url(&url)?;
+    let parsed = tauri::Url::parse(&validated).map_err(|err| err.to_string())?;
+    let final_url = parsed.to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        shell_execute_open_wide(std::ffi::OsStr::new(&final_url))
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(&final_url);
+        command
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&final_url);
+        command
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = command
+            .spawn()
+            .map_err(|err| format!("cannot open {final_url}: {err}"))?;
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 
 /// Hands a workspace file to the OS default handler. The split-view browser
@@ -567,18 +624,29 @@ fn open_path(path: String, root: Option<String>) -> Result<(), String> {
 
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            // Under `feature = "unstable"`, Tauri builds the main window with
+            // `WebviewKind::WindowChild`, which skips initial undecorated
+            // resize-border attachment until `SetResizable(true)` fires.
+            if let Some(win) = app.get_window("main") {
+                let _ = win.set_resizable(true);
+            }
+            Ok(())
+        })
         // The menu is the desktop app's own File/Edit/View/Help bar. Every
         // custom item emits a `desktop://…` event that the webview listens for;
         // the predefined Edit items work without any JS involvement.
         .menu(menu::build_menu)
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Hub::new()))
+        .manage(Arc::new(browser::BrowserWebviewManager::new()))
         .invoke_handler(tauri::generate_handler![
             app_start,
             rpc_request,
             rpc_respond,
             rpc_respond_error,
             open_path,
+            open_external_url,
             pick_folder,
             pick_files,
             projects::workspace_projects,
@@ -587,12 +655,22 @@ pub fn run() {
             provider_list_web_models,
             provider_login,
             provider_logout,
-            provider_select_model
+            provider_select_model,
+            browser::browser_webview_supported,
+            browser::browser_webview_sync,
+            browser::browser_webview_reload,
+            browser::browser_webview_close
         ])
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let hub = window.state::<Arc<Hub>>().inner().clone();
+                let browser_state = window
+                    .state::<Arc<browser::BrowserWebviewManager>>()
+                    .inner()
+                    .clone();
+                let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    browser_state.close_all(&app).await;
                     hub.shutdown().await;
                 });
             }

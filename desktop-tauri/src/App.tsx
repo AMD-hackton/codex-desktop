@@ -37,6 +37,7 @@ import {
 import { startTurn, textInput } from "./lib/api/turns";
 import { listModels, reasoningEffortsFor } from "./lib/api/models";
 import { DEFAULT_PERMISSION_ID, listPermissionProfiles } from "./lib/api/permissions";
+import { openExternalUrl } from "./lib/api/browserWebview";
 import { openPath } from "./lib/api/files";
 import { resolveRepoFilePath, type GitDiffScope } from "./lib/api/git";
 import { pickFolder, workspaceProjects } from "./lib/api/workspaces";
@@ -4308,6 +4309,10 @@ export default function App() {
                           })()
                         ) : tab.kind === "browser" ? (
                           <BrowserPreviewPane
+                            sessionKey={tab.id}
+                            active={
+                              splitOpen && effectiveView === "chat" && tab.id === activeSplitTabId
+                            }
                             initialUrl={tab.initialUrl}
                             htmlPath={tab.htmlPath}
                             cwd={store.cwd}
@@ -4316,7 +4321,9 @@ export default function App() {
                               const trimmed = typeof target === "string" ? target.trim() : "";
                               if (!trimmed) return;
                               if (/^https?:/i.test(trimmed)) {
-                                void navigator.clipboard?.writeText(trimmed).catch(() => undefined);
+                                void openExternalUrl(trimmed).catch(() =>
+                                  navigator.clipboard?.writeText(trimmed).catch(() => undefined),
+                                );
                                 return;
                               }
                               void openPath(trimmed, store.cwd).catch((err) =>

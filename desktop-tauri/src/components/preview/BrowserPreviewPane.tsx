@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 
+import {
+  closeBrowserWebview,
+  isBrowserWebviewSupported,
+  listenBrowserWebviewState,
+  reloadBrowserWebview,
+  syncBrowserWebview,
+  type BrowserBounds,
+} from "../../lib/api/browserWebview";
 import { base64ToBytes, readFile } from "../../lib/api/files";
 import { baseName } from "../../lib/format/paths";
 import { formatByteSize } from "../../lib/preview/fileTypes";
@@ -8,6 +16,8 @@ import { Icon } from "../icons";
 import "./preview.css";
 
 export type BrowserPreviewPaneProps = {
+  sessionKey?: string;
+  active?: boolean;
   initialUrl?: string;
   htmlPath?: string | null;
   cwd?: string;
@@ -16,12 +26,14 @@ export type BrowserPreviewPaneProps = {
 };
 
 type HistoryEntry =
-  | { kind: "url"; url: string; display: string }
+  | { kind: "url"; url: string; display: string; title?: string }
   | { kind: "html"; htmlPath: string; display: string };
 
 type UrlValidationResult =
   | { ok: true; url: string }
   | { ok: false; error: string | null };
+
+type RenderMode = "checking" | "native" | "iframe";
 
 const MAX_HTML_PREVIEW_BYTES = 2 * 1024 * 1024;
 const SAFE_URL_ERROR = "Only external http:// and https:// URLs can be previewed.";
@@ -35,10 +47,13 @@ const DISALLOWED_SCHEME_RE =
   /^(javascript|data|vbscript|file|blob|about|mailto|tel|ftp|chrome|edge|tauri|asset|ipc):/i;
 const LOCAL_BARE_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?([/?#].*)?$/i;
 const GENERIC_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:[/?#]|$))/;
+const FLOATING_OVERLAY_SELECTOR =
+  '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"]';
 
 function toDisplayPath(path: string, cwd?: string): string {
   const cleanPath = path.replace(/\\/g, "/");
-  const cleanCwd = typeof cwd === "string" ? cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "") : "";
+  const cleanCwd =
+    typeof cwd === "string" ? cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "") : "";
   if (!cleanCwd) return cleanPath;
   const prefix = `${cleanCwd}/`;
   if (cleanPath.toLowerCase().startsWith(prefix.toLowerCase())) {
@@ -96,6 +111,18 @@ function validatePreviewUrl(raw: string): UrlValidationResult {
     return { ok: false, error: SAFE_URL_ERROR };
   }
 
+  const normalizedHost = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+  if (
+    normalizedHost === "tauri.localhost" ||
+    normalizedHost.endsWith(".tauri.localhost") ||
+    normalizedHost === "ipc.localhost" ||
+    normalizedHost.endsWith(".ipc.localhost") ||
+    normalizedHost === "asset.localhost" ||
+    normalizedHost.endsWith(".asset.localhost")
+  ) {
+    return { ok: false, error: SAFE_URL_ERROR };
+  }
+
   if (typeof window !== "undefined") {
     const currentOrigin = window.location?.origin;
     if (currentOrigin && currentOrigin !== "null" && parsed.origin === currentOrigin) {
@@ -119,18 +146,58 @@ function extractHtmlTitle(html: string, fallback: string): string {
   return rawTitle && rawTitle.length > 0 ? rawTitle : fallback;
 }
 
+function isViewportOccluded(viewportEl: HTMLElement | null): boolean {
+  if (!viewportEl || typeof document === "undefined") return false;
+  if (document.querySelector('dialog[open], :not(dialog)[aria-modal="true"]')) {
+    return true;
+  }
+  const vp = viewportEl.getBoundingClientRect();
+  if (vp.width <= 0 || vp.height <= 0) return false;
+  const overlays = document.querySelectorAll(FLOATING_OVERLAY_SELECTOR);
+  for (const node of overlays) {
+    if (!(node instanceof HTMLElement) || !node.isConnected) continue;
+    if (viewportEl.contains(node)) continue;
+    if (node.hasAttribute("hidden") || node.style.display === "none") continue;
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(node);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.pointerEvents === "none" ||
+        parseFloat(style.opacity || "1") <= 0
+      ) {
+        continue;
+      }
+    }
+    const rect = node.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const overlaps =
+      rect.right > vp.left &&
+      rect.left < vp.right &&
+      rect.bottom > vp.top &&
+      rect.top < vp.bottom;
+    if (overlaps) return true;
+  }
+  return false;
+}
+
 type NavState = {
   entries: HistoryEntry[];
   index: number;
 };
 
 export function BrowserPreviewPane({
+  sessionKey,
+  active = true,
   initialUrl,
   htmlPath,
   cwd,
   onTitleChange,
   onOpenExternal,
 }: BrowserPreviewPaneProps): ReactElement {
+  const generatedId = useId();
+  const effectiveSessionId = (sessionKey && sessionKey.trim()) || `browser-${generatedId}`;
+
   const [navState, setNavState] = useState<NavState>({ entries: [], index: -1 });
   const [inputValue, setInputValue] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -140,11 +207,33 @@ export function BrowserPreviewPane({
   const [htmlLoading, setHtmlLoading] = useState(false);
   const [htmlError, setHtmlError] = useState<string | null>(null);
 
+  const [renderMode, setRenderMode] = useState<RenderMode>("checking");
+  const [nativeLoading, setNativeLoading] = useState(false);
+  const [occluded, setOccluded] = useState(false);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const htmlSeqRef = useRef(0);
+  const urlInputFocusedRef = useRef(false);
+  const awaitingExplicitNavRef = useRef(false);
+  const nativeSessionStartedRef = useRef(false);
+  const lastSyncKeyRef = useRef<string | null>(null);
   const onTitleChangeRef = useRef(onTitleChange);
+
   useEffect(() => {
     onTitleChangeRef.current = onTitleChange;
   }, [onTitleChange]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void isBrowserWebviewSupported().then((supported) => {
+      if (!cancelled) {
+        setRenderMode(supported ? "native" : "iframe");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const activeEntry =
     navState.index >= 0 ? (navState.entries[navState.index] ?? null) : null;
@@ -182,10 +271,12 @@ export function BrowserPreviewPane({
       } catch {
         title = checked.url;
       }
+      awaitingExplicitNavRef.current = true;
+      setNativeLoading(renderMode === "native");
       pushEntry({ kind: "url", url: checked.url, display: checked.url });
       onTitleChangeRef.current?.(title);
     },
-    [pushEntry],
+    [pushEntry, renderMode],
   );
 
   // Sync incoming `htmlPath` prop.
@@ -262,28 +353,270 @@ export function BrowserPreviewPane({
   // Sync URL input and title when stepping through Back/Forward history.
   useEffect(() => {
     if (!activeEntry) return;
-    setInputValue(activeEntry.display);
+    if (!urlInputFocusedRef.current) {
+      setInputValue(activeEntry.display);
+    }
     setErrorText(null);
     if (activeEntry.kind === "url") {
-      try {
-        onTitleChangeRef.current?.(new URL(activeEntry.url).host || activeEntry.url);
-      } catch {
-        onTitleChangeRef.current?.(activeEntry.url);
+      if (activeEntry.title && activeEntry.title.trim()) {
+        onTitleChangeRef.current?.(activeEntry.title);
+      } else {
+        try {
+          onTitleChangeRef.current?.(new URL(activeEntry.url).host || activeEntry.url);
+        } catch {
+          onTitleChangeRef.current?.(activeEntry.url);
+        }
       }
     }
   }, [activeEntry]);
+
+  // Listen to native child webview title/URL/loading events when running in Tauri.
+  useEffect(() => {
+    if (renderMode !== "native") return;
+    let activeListener = true;
+    let unlisten: (() => void) | null = null;
+
+    void listenBrowserWebviewState((event) => {
+      if (!activeListener || event.sessionId !== effectiveSessionId) return;
+
+      if (typeof event.loading === "boolean") {
+        setNativeLoading(event.loading);
+        if (!event.loading) {
+          awaitingExplicitNavRef.current = false;
+        }
+      }
+
+      const trimmedTitle = typeof event.title === "string" ? event.title.trim() : "";
+      if (trimmedTitle) {
+        onTitleChangeRef.current?.(trimmedTitle);
+      }
+
+      let resolvedNextUrl: string | null = null;
+      if (typeof event.url === "string" && event.url.trim()) {
+        const checked = validatePreviewUrl(event.url);
+        if (checked.ok) {
+          resolvedNextUrl = checked.url;
+          if (!urlInputFocusedRef.current) {
+            setInputValue(resolvedNextUrl);
+          }
+        }
+      }
+
+      if (!resolvedNextUrl && !trimmedTitle) return;
+
+      const isRedirectPhase = awaitingExplicitNavRef.current;
+      setNavState((prev) => {
+        if (prev.index < 0) return prev;
+        const current = prev.entries[prev.index];
+        if (!current || current.kind !== "url") return prev;
+
+        if (resolvedNextUrl && current.url !== resolvedNextUrl) {
+          const nextEntry: HistoryEntry = {
+            kind: "url",
+            url: resolvedNextUrl,
+            display: resolvedNextUrl,
+            ...(trimmedTitle ? { title: trimmedTitle } : {}),
+          };
+          if (isRedirectPhase) {
+            const nextEntries = prev.entries.map((entry, idx) =>
+              idx === prev.index ? nextEntry : entry,
+            );
+            return { ...prev, entries: nextEntries };
+          }
+          const head = prev.entries.slice(0, prev.index + 1);
+          const nextEntries = [...head, nextEntry];
+          return { entries: nextEntries, index: nextEntries.length - 1 };
+        }
+
+        if (trimmedTitle && current.title !== trimmedTitle) {
+          const nextEntries = prev.entries.map((entry, idx) =>
+            idx === prev.index && entry.kind === "url"
+              ? { ...entry, title: trimmedTitle }
+              : entry,
+          );
+          return { ...prev, entries: nextEntries };
+        }
+
+        return prev;
+      });
+    }).then((fn) => {
+      if (!activeListener) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      activeListener = false;
+      if (unlisten) unlisten();
+    };
+  }, [renderMode, effectiveSessionId]);
+
+  // Hide the native child webview HWND whenever a DOM dialog, modal, or menu overlaps.
+  useEffect(() => {
+    if (renderMode !== "native" || !active || activeEntry?.kind !== "url") {
+      setOccluded(false);
+      return;
+    }
+
+    const updateOcclusion = () => {
+      setOccluded(isViewportOccluded(viewportRef.current));
+    };
+
+    updateOcclusion();
+    if (typeof document === "undefined" || !document.body) return;
+
+    let rafId = 0;
+    const schedule = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        updateOcclusion();
+      });
+    };
+
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open", "aria-modal", "hidden", "class", "style"],
+    });
+    window.addEventListener("resize", schedule);
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", schedule);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [renderMode, active, activeEntry?.kind]);
+
+  // Synchronize native child webview position, size, visibility, and URL.
+  useEffect(() => {
+    if (renderMode !== "native") return;
+
+    if (!activeEntry || activeEntry.kind !== "url") {
+      lastSyncKeyRef.current = null;
+      if (nativeSessionStartedRef.current) {
+        nativeSessionStartedRef.current = false;
+        void closeBrowserWebview(effectiveSessionId).catch(() => undefined);
+      }
+      setNativeLoading(false);
+      return;
+    }
+
+    const targetUrl = activeEntry.url;
+    let cancelled = false;
+    let rafId = 0;
+
+    const pushSync = () => {
+      if (cancelled) return;
+      const el = viewportRef.current;
+      const rect = el?.getBoundingClientRect() ?? null;
+      const visible = Boolean(
+        active && !occluded && rect && rect.width >= 2 && rect.height >= 2,
+      );
+      if (!visible && !nativeSessionStartedRef.current) {
+        return;
+      }
+
+      const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+      const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+      const bounds: BrowserBounds = rect
+        ? {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            viewportWidth,
+            viewportHeight,
+          }
+        : {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            viewportWidth,
+            viewportHeight,
+          };
+
+      const syncKey = `${effectiveSessionId}|${targetUrl}|${visible ? 1 : 0}|${bounds.x},${bounds.y},${bounds.width},${bounds.height}|${bounds.viewportWidth}x${bounds.viewportHeight}`;
+      if (lastSyncKeyRef.current === syncKey) return;
+      lastSyncKeyRef.current = syncKey;
+
+      if (visible) {
+        nativeSessionStartedRef.current = true;
+      }
+
+      void syncBrowserWebview({
+        sessionId: effectiveSessionId,
+        url: targetUrl,
+        bounds,
+        visible,
+      }).catch((err: unknown) => {
+        if (cancelled) return;
+        lastSyncKeyRef.current = null;
+        if (err instanceof Error && err.message.trim()) {
+          setErrorText(err.message);
+        } else if (typeof err === "string" && err.trim()) {
+          setErrorText(err);
+        }
+      });
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        pushSync();
+      });
+    };
+
+    pushSync();
+
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
+    if (resizeObserver && viewportRef.current) {
+      resizeObserver.observe(viewportRef.current);
+      resizeObserver.observe(document.documentElement);
+    }
+    window.addEventListener("resize", scheduleSync);
+    window.addEventListener("scroll", scheduleSync, true);
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", scheduleSync);
+      window.removeEventListener("scroll", scheduleSync, true);
+    };
+  }, [renderMode, effectiveSessionId, active, occluded, activeEntry]);
+
+  // Destroy child webview when this tab/pane closes.
+  useEffect(() => {
+    return () => {
+      lastSyncKeyRef.current = null;
+      if (nativeSessionStartedRef.current) {
+        nativeSessionStartedRef.current = false;
+        void closeBrowserWebview(effectiveSessionId).catch(() => undefined);
+      }
+    };
+  }, [effectiveSessionId]);
 
   const canGoBack = navState.index > 0;
   const canGoForward =
     navState.index >= 0 && navState.index < navState.entries.length - 1;
 
   const handleBack = () => {
+    awaitingExplicitNavRef.current = true;
     setNavState((prev) =>
       prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev,
     );
   };
 
   const handleForward = () => {
+    awaitingExplicitNavRef.current = true;
     setNavState((prev) =>
       prev.index >= 0 && prev.index < prev.entries.length - 1
         ? { ...prev, index: prev.index + 1 }
@@ -293,6 +626,11 @@ export function BrowserPreviewPane({
 
   const handleReload = () => {
     if (!activeEntry) return;
+    if (renderMode === "native" && activeEntry.kind === "url") {
+      setNativeLoading(true);
+      void reloadBrowserWebview(effectiveSessionId).catch(() => undefined);
+      return;
+    }
     setReloadNonce((n) => n + 1);
   };
 
@@ -354,6 +692,12 @@ export function BrowserPreviewPane({
             autoComplete="off"
             autoCorrect="off"
             spellCheck={false}
+            onFocus={() => {
+              urlInputFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              urlInputFocusedRef.current = false;
+            }}
             onChange={(event) => {
               setInputValue(event.target.value);
               if (errorText) setErrorText(null);
@@ -386,7 +730,11 @@ export function BrowserPreviewPane({
         </p>
       ) : null}
 
-      <div className="browser-preview__viewport">
+      <div ref={viewportRef} className="browser-preview__viewport">
+        {renderMode === "native" && nativeLoading && activeEntry?.kind === "url" ? (
+          <div className="browser-preview__loading-bar" aria-label="Loading page" />
+        ) : null}
+
         {!activeEntry ? (
           <div className="browser-preview__empty">
             <span className="browser-preview__empty-icon">
@@ -434,7 +782,7 @@ export function BrowserPreviewPane({
               srcDoc={htmlText}
             />
           )
-        ) : (
+        ) : renderMode === "iframe" ? (
           <iframe
             key={`url-${activeEntry.url}-${reloadNonce}`}
             className="browser-preview__frame"
@@ -443,6 +791,18 @@ export function BrowserPreviewPane({
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
             referrerPolicy="no-referrer"
           />
+        ) : (
+          <div className="browser-preview__native-host">
+            <span className="browser-preview__empty-icon">
+              <Icon name="globe" size={18} />
+            </span>
+            <p className="browser-preview__native-host-url">{activeEntry.url}</p>
+            <p className="browser-preview__native-host-hint">
+              {occluded
+                ? "Browser preview paused while dialog is open."
+                : "Embedded native browser view"}
+            </p>
+          </div>
         )}
       </div>
     </section>
