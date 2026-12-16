@@ -21,7 +21,9 @@
 //! An API key supplied here is passed to the child through the environment — it
 //! never appears in the command line or in the engine's config file.
 
-use crate::router::{mask_key, positive_context_window, RouterModel, DEFAULT_BASE_URL};
+use crate::router::{
+    mask_key, positive_context_window, resolve_model_context_window, RouterModel, DEFAULT_BASE_URL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -142,9 +144,13 @@ impl ProviderConfig {
         });
         let model = env_model.or(trimmed_file_model);
 
+        let normalized_file_ctx = match model.as_deref() {
+            Some(m) => resolve_model_context_window(m, file_context_length),
+            None => file_context_length,
+        };
         let (context_length, context_from_env) = resolve_context_length(
             env.context_window,
-            file_context_length,
+            normalized_file_ctx,
             !(base_url_overridden || model_overridden),
         );
 
@@ -244,17 +250,6 @@ impl ProviderConfig {
         command
             .arg("-c")
             .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"));
-        if !self.context_from_env && self.model.is_some() && self.context_length.is_none() {
-            let auto_limit = ((DEFAULT_ROUTER_CONTEXT_WINDOW as u128 * 9) / 10) as u64;
-            command
-                .arg("-c")
-                .arg(format!("model_context_window={DEFAULT_ROUTER_CONTEXT_WINDOW}"));
-            if auto_limit > 0 {
-                command
-                    .arg("-c")
-                    .arg(format!("model_auto_compact_token_limit={auto_limit}"));
-            }
-        }
         if let Some(path) = catalog_path.and_then(Path::to_str) {
             if !path.contains('\0') {
                 command
@@ -262,6 +257,23 @@ impl ProviderConfig {
                     .arg(format!("model_catalog_json={}", toml_string(path)));
             }
         }
+    }
+
+    /// Resolves the active API key from the stored config or the configured
+    /// `env_key` environment variable (trimmed, non-empty).
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(key.to_string());
+        }
+        self.env_key
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+            .and_then(trim_non_empty)
     }
 }
 
@@ -389,7 +401,7 @@ fn save_login_in(
     file.api_key = Some(api_key.to_string());
     file.env_key = None;
     file.model = Some(model.to_string());
-    file.context_length = positive_context_window(context_length);
+    file.context_length = resolve_model_context_window(model, context_length);
     file.provider.get_or_insert_with(|| "router".to_string());
     file.name
         .get_or_insert_with(|| "Mesosfer Router".to_string());
@@ -515,7 +527,7 @@ fn save_selected_model_in(
         return Ok(());
     }
     file.model = Some(trimmed.to_string());
-    file.context_length = positive_context_window(context_length);
+    file.context_length = resolve_model_context_window(trimmed, context_length);
 
     let mut errors = Vec::new();
     match write_private(&active_path, &file) {
@@ -577,7 +589,7 @@ fn save_selected_model_at_with_env(
         return Ok(());
     }
     file.model = Some(trimmed.to_string());
-    file.context_length = positive_context_window(context_length);
+    file.context_length = resolve_model_context_window(trimmed, context_length);
     write_private(path, &file)
 }
 
@@ -751,6 +763,19 @@ fn active_writable_codex_home_dir_in(
         .cloned()
 }
 
+fn build_router_model_instructions(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return ROUTER_MODEL_BASE_INSTRUCTIONS.to_string();
+    }
+    format!(
+        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+    )
+}
+
 fn build_catalog_model_entry(
     slug: &str,
     owned_by: Option<&str>,
@@ -758,7 +783,7 @@ fn build_catalog_model_entry(
     priority: usize,
 ) -> Value {
     let resolved_ctx =
-        positive_context_window(context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
+        resolve_model_context_window(slug, context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
     let max_ctx = resolved_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
     let description = owned_by
         .map(str::trim)
@@ -766,6 +791,7 @@ fn build_catalog_model_entry(
         .map(|owner| format!("Router model ({owner})"))
         .unwrap_or_else(|| "Router model".to_string());
     let capped_priority = i32::try_from(priority).unwrap_or(i32::MAX);
+    let instructions = build_router_model_instructions(slug);
     json!({
         "slug": slug,
         "display_name": slug,
@@ -786,9 +812,9 @@ fn build_catalog_model_entry(
         "available_access_programs": null,
         "availability_nux": null,
         "upgrade": null,
-        "base_instructions": ROUTER_MODEL_BASE_INSTRUCTIONS,
+        "base_instructions": &instructions,
         "model_messages": {
-            "instructions_template": ROUTER_MODEL_BASE_INSTRUCTIONS,
+            "instructions_template": &instructions,
             "approvals": null,
             "collaboration_modes": null,
             "auto_review": null,
@@ -823,6 +849,63 @@ fn build_catalog_model_entry(
         "supports_reasoning_effort_updates": false,
         "compress_skill_paths": true
     })
+}
+
+fn refresh_catalog_entry_metadata(
+    entry: &mut Value,
+    slug: &str,
+    context_override: Option<u64>,
+) -> bool {
+    let existing_ctx = entry.get("context_window").and_then(Value::as_u64);
+    let desired_ctx = resolve_model_context_window(slug, context_override.or(existing_ctx))
+        .unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let desired_max_ctx = desired_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let desired_instructions = build_router_model_instructions(slug);
+
+    let Some(obj) = entry.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if obj.get("context_window").and_then(Value::as_u64) != Some(desired_ctx) {
+        obj.insert("context_window".to_string(), json!(desired_ctx));
+        changed = true;
+    }
+    if obj.get("max_context_window").and_then(Value::as_u64) != Some(desired_max_ctx) {
+        obj.insert("max_context_window".to_string(), json!(desired_max_ctx));
+        changed = true;
+    }
+    if obj.get("base_instructions").and_then(Value::as_str) != Some(desired_instructions.as_str()) {
+        obj.insert("base_instructions".to_string(), json!(&desired_instructions));
+        changed = true;
+    }
+    match obj.get_mut("model_messages") {
+        Some(Value::Object(messages)) => {
+            if messages.get("instructions_template").and_then(Value::as_str)
+                != Some(desired_instructions.as_str())
+            {
+                messages.insert(
+                    "instructions_template".to_string(),
+                    json!(&desired_instructions),
+                );
+                changed = true;
+            }
+        }
+        _ => {
+            obj.insert(
+                "model_messages".to_string(),
+                json!({
+                    "instructions_template": &desired_instructions,
+                    "approvals": null,
+                    "collaboration_modes": null,
+                    "auto_review": null,
+                    "permissions": null,
+                    "multi_agent": null
+                }),
+            );
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn read_existing_catalog_entries(path: &Path) -> Vec<Value> {
@@ -906,20 +989,13 @@ pub fn ensure_model_in_router_catalog(
     let target = dir.join(ROUTER_CATALOG_FILENAME);
 
     let mut entries = read_existing_catalog_entries(&target);
-    let resolved_ctx =
-        positive_context_window(context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
-    let max_ctx = resolved_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let mut changed = false;
     if let Some(existing) = entries
         .iter_mut()
         .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
     {
-        let current_ctx = existing.get("context_window").and_then(Value::as_u64);
-        if current_ctx == Some(resolved_ctx) {
-            return Some(target);
-        }
-        if let Some(obj) = existing.as_object_mut() {
-            obj.insert("context_window".to_string(), json!(resolved_ctx));
-            obj.insert("max_context_window".to_string(), json!(max_ctx));
+        if refresh_catalog_entry_metadata(existing, slug, context_length) {
+            changed = true;
         }
     } else {
         entries.push(build_catalog_model_entry(
@@ -928,6 +1004,11 @@ pub fn ensure_model_in_router_catalog(
             context_length,
             entries.len(),
         ));
+        changed = true;
+    }
+
+    if !changed {
+        return Some(target);
     }
 
     if let Err(err) = write_catalog_entries(&target, &entries) {
@@ -955,32 +1036,43 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
     let target = dir.join(ROUTER_CATALOG_FILENAME);
 
     let mut entries = read_existing_catalog_entries(&target);
-    let requested_ctx = positive_context_window(config.context_length);
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
-    {
-        if let Some(ctx) = requested_ctx {
-            if existing.get("context_window").and_then(Value::as_u64) == Some(ctx) {
-                return Some(target);
-            }
-            if let Some(obj) = existing.as_object_mut() {
-                obj.insert("context_window".to_string(), json!(ctx));
-                obj.insert(
-                    "max_context_window".to_string(),
-                    json!(ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW)),
-                );
-            }
-        } else if !entries.is_empty() {
-            return Some(target);
+    let requested_ctx = resolve_model_context_window(slug, config.context_length);
+    let mut changed = false;
+    let mut found = false;
+
+    for entry in entries.iter_mut() {
+        let Some(entry_slug) = entry
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let ctx_override = if entry_slug == slug {
+            found = true;
+            requested_ctx
+        } else {
+            None
+        };
+        if refresh_catalog_entry_metadata(entry, &entry_slug, ctx_override) {
+            changed = true;
         }
-    } else {
+    }
+
+    if !found {
         entries.push(build_catalog_model_entry(
             slug,
             None,
             requested_ctx,
             entries.len(),
         ));
+        changed = true;
+    }
+
+    if !changed {
+        return Some(target);
     }
 
     if let Err(err) = write_catalog_entries(&target, &entries) {
@@ -991,6 +1083,18 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
         return None;
     }
     Some(target)
+}
+
+/// Returns `true` when `desktop-router-catalog.json` is missing or contains at
+/// most one fallback entry so startup can populate the full router catalog.
+pub fn router_catalog_needs_bootstrap() -> bool {
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    let Some(dir) = active_writable_codex_home_dir_in(&candidates, explicit_override) else {
+        return false;
+    };
+    let target = dir.join(ROUTER_CATALOG_FILENAME);
+    read_existing_catalog_entries(&target).len() <= 1
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2657,5 +2761,68 @@ mod tests {
             let _ = std::fs::set_permissions(&stale_tmp, rw);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_extended_does_not_lock_context_window_without_env_override() {
+        let mut cmd = Command::new("codex");
+        let cfg = sample();
+        let catalog = Path::new("/tmp/desktop-router-catalog.json");
+        cfg.apply_extended(&mut cmd, Some(catalog));
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .filter_map(|arg| arg.to_str().map(str::to_string))
+            .collect();
+        assert!(!args.iter().any(|a| a.starts_with("model_context_window=")));
+        assert!(!args
+            .iter()
+            .any(|a| a.starts_with("model_auto_compact_token_limit=")));
+        assert!(args
+            .iter()
+            .any(|a| a == &format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("model_catalog_json=")));
+    }
+
+    #[test]
+    fn catalog_entry_infers_1m_context_and_injects_runtime_model_identity() {
+        let luna = build_catalog_model_entry("gpt-6-luna[1m]", Some("openai"), None, 0);
+        assert_eq!(luna["context_window"].as_u64(), Some(1_000_000));
+        assert_eq!(luna["max_context_window"].as_u64(), Some(1_000_000));
+        let luna_base = luna["base_instructions"].as_str().unwrap();
+        let luna_tmpl = luna["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap();
+        assert!(luna_base.contains("`gpt-6-luna[1m]`"));
+        assert!(luna_tmpl.contains("`gpt-6-luna[1m]`"));
+
+        let auto = build_catalog_model_entry("auto", Some("combo"), None, 1);
+        assert_eq!(auto["context_window"].as_u64(), Some(200_000));
+        assert_eq!(
+            auto["base_instructions"].as_str(),
+            Some(ROUTER_MODEL_BASE_INSTRUCTIONS)
+        );
+        assert_eq!(
+            auto["model_messages"]["instructions_template"].as_str(),
+            Some(ROUTER_MODEL_BASE_INSTRUCTIONS)
+        );
+
+        // Stale catalog entry from an older version upgrades in-place cleanly.
+        let mut stale = json!({
+            "slug": "gpt-6-luna[1m]",
+            "context_window": 200_000,
+            "max_context_window": 200_000,
+            "base_instructions": ROUTER_MODEL_BASE_INSTRUCTIONS,
+            "model_messages": { "instructions_template": ROUTER_MODEL_BASE_INSTRUCTIONS }
+        });
+        assert!(refresh_catalog_entry_metadata(&mut stale, "gpt-6-luna[1m]", None));
+        assert_eq!(stale["context_window"].as_u64(), Some(1_000_000));
+        assert!(stale["base_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("`gpt-6-luna[1m]`"));
+        assert!(!refresh_catalog_entry_metadata(&mut stale, "gpt-6-luna[1m]", None));
     }
 }

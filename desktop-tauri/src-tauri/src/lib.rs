@@ -84,6 +84,15 @@ async fn app_start(
     // A configured router/provider is applied as CLI overrides at spawn time;
     // the webview learns about it so it can stop offering the OpenAI catalog.
     let provider = ProviderConfig::load();
+    if let Some(ref config) = provider {
+        if provider::router_catalog_needs_bootstrap() {
+            if let Some(key) = config.resolved_api_key() {
+                if let Ok(models) = router::fetch_models(&config.base_url, &key).await {
+                    let _ = provider::sync_router_catalog(&models);
+                }
+            }
+        }
+    }
     let provider_summary = provider.as_ref().map(|config| {
         json!({
             "id": config.id,

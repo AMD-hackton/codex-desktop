@@ -29,7 +29,11 @@ import { compactThread, forkThread, updateThreadSettings } from "../../lib/api/t
 import { interruptTurn, startTurn, steerTurn } from "../../lib/api/turns";
 import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../../lib/composerMentions";
-import { formatTokens, validContextWindow } from "../../lib/format/tokens";
+import {
+  formatTokens,
+  resolveRouterModelContextWindow,
+  validContextWindow,
+} from "../../lib/format/tokens";
 import type { CollaborationMode } from "../../lib/protocol/CollaborationMode";
 import type { ModeKind } from "../../lib/protocol/ModeKind";
 import type { ReasoningEffort } from "../../lib/protocol/ReasoningEffort";
@@ -78,6 +82,7 @@ export interface SideChatPaneProps {
 
 const EMPTY_ITEMS: UiItem[] = [];
 const EMPTY_DURATIONS: Record<string, number> = {};
+const ROUTER_REASONING_EFFORTS = ["low", "medium", "high"];
 const EMPTY_QUEUED_MESSAGES: QueuedTurnMessage[] = [];
 const AWAITING_TURN_START_TIMEOUT_MS = 600;
 
@@ -597,8 +602,10 @@ export function SideChatPane({
   const providerWindow = provider
     ? provider.contextFromEnv
       ? validContextWindow(provider.contextLength)
-      : (validContextWindow(matchedRouterModel?.contextLength) ??
-        validContextWindow(provider.contextLength))
+      : (resolveRouterModelContextWindow(
+          activeModelId,
+          matchedRouterModel ? matchedRouterModel.contextLength : provider.contextLength,
+        ) ?? validContextWindow(provider.contextLength))
     : null;
 
   const openThreadIdSet = new Set(sideChatRegistry.openThreadIds());
@@ -612,12 +619,16 @@ export function SideChatPane({
   const selectedOpenAiModel = !provider
     ? (store.models.find((entry) => entry.id === model) ?? null)
     : null;
-  const efforts = selectedOpenAiModel ? reasoningEffortsFor(selectedOpenAiModel) : [];
+  const efforts = provider
+    ? ROUTER_REASONING_EFFORTS
+    : selectedOpenAiModel
+      ? reasoningEffortsFor(selectedOpenAiModel)
+      : [];
   const pinnedModelId = model ?? provider?.model ?? "default";
   const routerOptions: ModelOption[] = useMemo(
     () =>
       store.routerModels.map((entry) => {
-        const ctx = validContextWindow(entry.contextLength);
+        const ctx = resolveRouterModelContextWindow(entry.id, entry.contextLength);
         return {
           id: entry.id,
           label: entry.id,
@@ -1112,7 +1123,6 @@ export function SideChatPane({
     if (
       !activeThreadId ||
       !connected ||
-      store.provider ||
       actionInFlightRef.current ||
       forkInFlightRef.current ||
       store.isRollbackInFlight(activeThreadId)
@@ -1279,7 +1289,12 @@ export function SideChatPane({
       await startTurn({
         threadId: activeThreadId,
         input,
-        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+        ...(collaborationModePayload
+          ? { collaborationMode: collaborationModePayload }
+          : {
+              ...(sessionEffectiveModelId ? { model: sessionEffectiveModelId } : {}),
+              ...(currentSession.effort ? { effort: currentSession.effort } : {}),
+            }),
       });
       if (needExplicitMode) {
         sideChatRegistry.setStickyPlanMode(
@@ -2005,7 +2020,12 @@ export function SideChatPane({
       await startTurn({
         threadId: activeThreadId,
         input,
-        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+        ...(collaborationModePayload
+          ? { collaborationMode: collaborationModePayload }
+          : {
+              ...(sessionEffectiveModelId ? { model: sessionEffectiveModelId } : {}),
+              ...(currentSession.effort ? { effort: currentSession.effort } : {}),
+            }),
       });
       if (needExplicitMode) {
         sideChatRegistry.setStickyPlanMode(
@@ -2297,7 +2317,12 @@ export function SideChatPane({
     void startTurn({
       threadId: activeThreadId,
       input,
-      ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      ...(collaborationModePayload
+        ? { collaborationMode: collaborationModePayload }
+        : {
+            ...(sessionEffectiveModelId ? { model: sessionEffectiveModelId } : {}),
+            ...(currentSession.effort ? { effort: currentSession.effort } : {}),
+          }),
     })
       .then(() => {
         if (needExplicitMode) {

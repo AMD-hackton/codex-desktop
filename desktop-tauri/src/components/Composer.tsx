@@ -28,7 +28,7 @@ import { compactThread } from "../lib/api/threads";
 import { interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
 import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
-import { validContextWindow } from "../lib/format/tokens";
+import { resolveRouterModelContextWindow, validContextWindow } from "../lib/format/tokens";
 import type { CollaborationMode } from "../lib/protocol/CollaborationMode";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ReasoningEffort } from "../lib/protocol/ReasoningEffort";
@@ -473,8 +473,10 @@ export function Composer({
   const providerWindow = store.provider
     ? store.provider.contextFromEnv
       ? validContextWindow(store.provider.contextLength)
-      : (validContextWindow(matchedRouterModel?.contextLength) ??
-        validContextWindow(store.provider.contextLength))
+      : (resolveRouterModelContextWindow(
+          activeModelId,
+          matchedRouterModel ? matchedRouterModel.contextLength : store.provider.contextLength,
+        ) ?? validContextWindow(store.provider.contextLength))
     : null;
 
   const addAttachments = (incoming: ComposerAttachment[]) => {
@@ -975,7 +977,12 @@ export function Composer({
       await startTurn({
         threadId: targetThreadId,
         input,
-        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+        ...(collaborationModePayload
+          ? { collaborationMode: collaborationModePayload }
+          : {
+              ...(effectiveModelId ? { model: effectiveModelId } : {}),
+              ...(store.effort ? { effort: store.effort } : {}),
+            }),
       });
       if (
         needExplicitMode &&
@@ -1250,7 +1257,12 @@ export function Composer({
       await startTurn({
         threadId: targetThreadId,
         input,
-        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+        ...(collaborationModePayload
+          ? { collaborationMode: collaborationModePayload }
+          : {
+              ...(effectiveModelId ? { model: effectiveModelId } : {}),
+              ...(store.effort ? { effort: store.effort } : {}),
+            }),
       });
       if (
         needExplicitMode &&
@@ -1506,7 +1518,12 @@ export function Composer({
     void startTurn({
       threadId: targetThreadId,
       input,
-      ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+      ...(collaborationModePayload
+        ? { collaborationMode: collaborationModePayload }
+        : {
+            ...(effectiveModelId ? { model: effectiveModelId } : {}),
+            ...(store.effort ? { effort: store.effort } : {}),
+          }),
     })
       .then(() => {
         if (

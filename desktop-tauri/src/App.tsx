@@ -21,7 +21,11 @@ import {
   syncAppearanceFromDesktopConfig,
   updateAppearance,
 } from "./lib/appearance";
-import { formatTokens, validContextWindow } from "./lib/format/tokens";
+import {
+  formatTokens,
+  resolveRouterModelContextWindow,
+  validContextWindow,
+} from "./lib/format/tokens";
 import {
   archiveThread,
   deleteThread,
@@ -486,6 +490,7 @@ async function refreshModels(generation: number = bootGeneration): Promise<void>
 
 const DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000;
 const MAX_SKILLS_CONTEXT_TOKENS = 10_000;
+const ROUTER_REASONING_EFFORTS = ["low", "medium", "high"];
 
 async function syncProviderContextWindow(
   modelId: string | null | undefined,
@@ -502,13 +507,14 @@ async function syncProviderContextWindow(
   }
 
   const entry = models.length > 0 ? (models.find((m) => m.id === modelId) ?? null) : null;
-  const reportedCtx =
+  const rawReportedCtx =
     models.length > 0
       ? entry
         ? validContextWindow(entry.contextLength)
         : null
       : validContextWindow(provider.contextLength);
-  const effectiveEngineCtx = reportedCtx ?? DEFAULT_ROUTER_CONTEXT_WINDOW;
+  const resolvedModelCtx = resolveRouterModelContextWindow(modelId, rawReportedCtx);
+  const effectiveEngineCtx = resolvedModelCtx ?? DEFAULT_ROUTER_CONTEXT_WINDOW;
   const effectiveAutoLimit = Math.floor((effectiveEngineCtx * 9) / 10);
 
   const syncSeq = ++contextWindowSyncSeq;
@@ -520,7 +526,7 @@ async function syncProviderContextWindow(
     try {
       await prev;
       if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
-      await providerSelectModel(modelId, reportedCtx).catch((err) => {
+      await providerSelectModel(modelId, resolvedModelCtx).catch((err) => {
         console.warn("provider_select_model failed:", err);
       });
       if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
@@ -2375,6 +2381,7 @@ export default function App() {
         await startTurn({
           threadId: newThreadId,
           input: [textInput(task.prompt)],
+          ...(store.provider?.model ? { model: store.provider.model } : {}),
         });
       } catch (err) {
         automationTurnWaiters.delete(newThreadId);
@@ -2487,6 +2494,16 @@ export default function App() {
     if (store.provider && !store.routerModels.some((entry) => entry.id === id)) return;
     const selectSeq = ++modelSelectSeq;
     try {
+      if (store.provider) {
+        await syncProviderContextWindow(id, store.routerModels, gen);
+        if (
+          gen !== bootGeneration ||
+          selectSeq !== modelSelectSeq ||
+          store.threadId !== threadId
+        ) {
+          return;
+        }
+      }
       await updateThreadSettings({ threadId, model: id });
       if (
         gen === bootGeneration &&
@@ -2494,9 +2511,6 @@ export default function App() {
         store.threadId === threadId
       ) {
         store.setThreadMeta({ model: id });
-        if (store.provider) {
-          await syncProviderContextWindow(id, store.routerModels, gen);
-        }
       }
     } catch (err) {
       if (gen === bootGeneration && selectSeq === modelSelectSeq) {
@@ -2508,7 +2522,7 @@ export default function App() {
   const selectEffort = async (next: string | null) => {
     const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || store.connection !== "ready" || store.provider) return;
+    if (!threadId || store.connection !== "ready") return;
     try {
       await updateThreadSettings({ threadId, effort: next });
       if (gen === bootGeneration && store.threadId === threadId) {
@@ -2790,7 +2804,12 @@ export default function App() {
       await startTurn({
         threadId: targetThreadId,
         input: [textInput(trimmed)],
-        ...(collaborationModePayload ? { collaborationMode: collaborationModePayload } : {}),
+        ...(collaborationModePayload
+          ? { collaborationMode: collaborationModePayload }
+          : {
+              ...(effectiveModelId ? { model: effectiveModelId } : {}),
+              ...(store.effort ? { effort: store.effort } : {}),
+            }),
       });
       if (
         needExplicitMode &&
@@ -3193,7 +3212,11 @@ export default function App() {
     activeThread?.name?.trim() || activeThread?.preview?.trim() || "New chat";
 
   const selectedModel = store.models.find((entry) => entry.id === store.model) ?? null;
-  const efforts = selectedModel ? reasoningEffortsFor(selectedModel) : [];
+  const efforts = store.provider
+    ? ROUTER_REASONING_EFFORTS
+    : selectedModel
+      ? reasoningEffortsFor(selectedModel)
+      : [];
 
   // Under a pinned provider the engine's catalogue is meaningless, so the
   // picker shows the one model that provider actually runs and stays locked.
@@ -3202,7 +3225,7 @@ export default function App() {
   // picker shows "Select model" with nothing checked under a pinned provider.
   const pinnedModelId = store.model ?? provider?.model ?? "default";
   const routerOptions = store.routerModels.map((entry) => {
-    const ctx = validContextWindow(entry.contextLength);
+    const ctx = resolveRouterModelContextWindow(entry.id, entry.contextLength);
     return {
       id: entry.id,
       label: entry.id,

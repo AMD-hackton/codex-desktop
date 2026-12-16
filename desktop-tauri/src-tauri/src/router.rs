@@ -200,6 +200,70 @@ pub fn positive_context_window(raw: Option<u64>) -> Option<u64> {
     raw.filter(|&n| n > 0 && n <= i64::MAX as u64)
 }
 
+/// Infers an extended context window from a trailing `[<N>m]` or `[<N>k]` slug
+/// suffix (e.g. `gpt-6-luna[1m]` -> `1_000_000`, `model[200k]` -> `200_000`).
+pub fn infer_context_window_from_model_id(id: &str) -> Option<u64> {
+    let trimmed = id.trim();
+    let without_close = trimmed.strip_suffix(']')?;
+    let open_idx = without_close.rfind('[')?;
+    if without_close[..open_idx].trim().is_empty() {
+        return None;
+    }
+    let inner = without_close[open_idx + 1..].trim();
+    if inner.len() < 2 {
+        return None;
+    }
+    let mut chars = inner.char_indices();
+    let (unit_idx, unit_char) = chars.next_back()?;
+    let scale: u128 = match unit_char {
+        'm' | 'M' => 1_000_000,
+        'k' | 'K' => 1_000,
+        _ => return None,
+    };
+    let num_str = inner[..unit_idx].trim();
+    if num_str.is_empty() {
+        return None;
+    }
+
+    let tokens: u128 = if let Some((whole_str, frac_str)) = num_str.split_once('.') {
+        if whole_str.is_empty()
+            || frac_str.is_empty()
+            || frac_str.len() > 6
+            || !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let whole: u128 = whole_str.parse().ok()?;
+        let frac: u128 = frac_str.parse().ok()?;
+        let denom = 10_u128.pow(frac_str.len() as u32);
+        let frac_tokens = frac.checked_mul(scale)? / denom;
+        whole.checked_mul(scale)?.checked_add(frac_tokens)?
+    } else {
+        if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let whole: u128 = num_str.parse().ok()?;
+        whole.checked_mul(scale)?
+    };
+
+    positive_context_window(u64::try_from(tokens).ok())
+}
+
+/// Resolves a model's context window from `/models` metadata and slug suffix.
+pub fn resolve_model_context_window(id: &str, reported: Option<u64>) -> Option<u64> {
+    let reported = positive_context_window(reported);
+    let inferred = infer_context_window_from_model_id(id);
+    match (reported, inferred) {
+        // 9router `/models` often reports the base model's un-extended 128k/200k/272k
+        // window on `[1m]`+ slugs (`gpt-6-luna[1m]`), whereas real 1M-tier reports
+        // are > 400k (e.g. `872_000` input window or `1_000_000` total window).
+        (Some(rep), Some(inf)) if inf >= 1_000_000 && rep <= 400_000 => Some(inf),
+        (Some(rep), _) => Some(rep),
+        (None, inf) => inf,
+    }
+}
+
 fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     haystack
         .get(..needle.len())
@@ -423,15 +487,16 @@ mod remote {
                 if id.is_empty() {
                     return None;
                 }
+                let reported_ctx = CONTEXT_LENGTH_KEYS.iter().find_map(|key| {
+                    positive_context_window(entry.get(*key).and_then(Value::as_u64))
+                });
                 Some(RouterModel {
                     id: id.to_string(),
                     owned_by: entry
                         .get("owned_by")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    context_length: CONTEXT_LENGTH_KEYS.iter().find_map(|key| {
-                        positive_context_window(entry.get(*key).and_then(Value::as_u64))
-                    }),
+                    context_length: resolve_model_context_window(id, reported_ctx),
                 })
             })
             .collect();
@@ -638,6 +703,23 @@ mod remote {
             assert_eq!(positive_context_window(Some(200_000)), Some(200_000));
             assert_eq!(positive_context_window(Some(max_i64)), Some(max_i64));
             assert_eq!(positive_context_window(Some(u64::MAX)), None);
+
+            let suffix_body = r#"{"data":[
+                {"id":"gpt-6-luna[1m]"},
+                {"id":"gpt-6-luna-base[1m]","context_length":200000},
+                {"id":"gpt-6-luna-input[1m]","context_length":872000}
+            ]}"#;
+            let suffix_models = parse_models(suffix_body).unwrap();
+            let suffix_ctx = |id: &str| {
+                suffix_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .unwrap()
+                    .context_length
+            };
+            assert_eq!(suffix_ctx("gpt-6-luna[1m]"), Some(1_000_000));
+            assert_eq!(suffix_ctx("gpt-6-luna-base[1m]"), Some(1_000_000));
+            assert_eq!(suffix_ctx("gpt-6-luna-input[1m]"), Some(872_000));
         }
 
         #[test]
@@ -971,5 +1053,58 @@ mod tests {
             no_double,
             "curl: (7) Failed on the router (port 8080 unrelated) at the router"
         );
+    }
+
+    #[test]
+    fn infers_and_resolves_bracketed_context_window_suffixes() {
+        assert_eq!(
+            infer_context_window_from_model_id("gpt-6-luna[1m]"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            infer_context_window_from_model_id("claude-sonnet-4-6[1M]"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            infer_context_window_from_model_id("model[1.5m]"),
+            Some(1_500_000)
+        );
+        assert_eq!(
+            infer_context_window_from_model_id("model[200k]"),
+            Some(200_000)
+        );
+        assert_eq!(infer_context_window_from_model_id("auto"), None);
+        assert_eq!(infer_context_window_from_model_id("fake-large"), None);
+        assert_eq!(infer_context_window_from_model_id("b"), None);
+        assert_eq!(infer_context_window_from_model_id("[1m]"), None);
+        assert_eq!(infer_context_window_from_model_id("model[]"), None);
+        assert_eq!(infer_context_window_from_model_id("model[0m]"), None);
+        assert_eq!(infer_context_window_from_model_id("model[1.2.3m]"), None);
+
+        assert_eq!(
+            resolve_model_context_window("gpt-6-luna[1m]", None),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_model_context_window("gpt-6-luna[1m]", Some(200_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_model_context_window("gpt-6-luna[1m]", Some(272_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_model_context_window("gpt-6-luna[1m]", Some(872_000)),
+            Some(872_000)
+        );
+        assert_eq!(
+            resolve_model_context_window("gpt-6-luna[1m]", Some(1_000_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_model_context_window("auto", Some(200_000)),
+            Some(200_000)
+        );
+        assert_eq!(resolve_model_context_window("auto", None), None);
     }
 }

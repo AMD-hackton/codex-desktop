@@ -48,6 +48,45 @@ export function validContextWindow(value: number | null | undefined): number | n
   return clamped > 0 ? clamped : null;
 }
 
+export function inferContextWindowFromModelId(modelId: string | null | undefined): number | null {
+  if (typeof modelId !== "string") return null;
+  const trimmed = modelId.trim();
+  if (!trimmed.endsWith("]")) return null;
+  const openIdx = trimmed.lastIndexOf("[");
+  if (openIdx <= 0 || !trimmed.slice(0, openIdx).trim()) return null;
+  const inner = trimmed.slice(openIdx + 1, -1).trim();
+  if (inner.length < 2) return null;
+  const unit = inner.slice(-1).toLowerCase();
+  const scale = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 0;
+  if (scale === 0) return null;
+  const numStr = inner.slice(0, -1).trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(numStr)) return null;
+  const dot = numStr.indexOf(".");
+  let tokens: number;
+  if (dot >= 0) {
+    const whole = Number(numStr.slice(0, dot));
+    const fracStr = numStr.slice(dot + 1);
+    const frac = Number(fracStr);
+    const denom = 10 ** fracStr.length;
+    tokens = whole * scale + Math.floor((frac * scale) / denom);
+  } else {
+    tokens = Number(numStr) * scale;
+  }
+  return validContextWindow(tokens);
+}
+
+export function resolveRouterModelContextWindow(
+  modelId: string | null | undefined,
+  reported: number | null | undefined,
+): number | null {
+  const rep = validContextWindow(reported);
+  const inf = inferContextWindowFromModelId(modelId);
+  if (rep !== null && inf !== null && inf >= 1_000_000 && rep <= 400_000) {
+    return inf;
+  }
+  return rep ?? inf;
+}
+
 export interface ResolvedContextWindow {
   tokens: number;
   source: "provider" | "engine";
