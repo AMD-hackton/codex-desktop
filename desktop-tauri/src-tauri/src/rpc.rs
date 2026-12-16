@@ -499,7 +499,7 @@ mod tests {
     async fn start_hub() -> Result<(Hub, tokio::sync::mpsc::UnboundedReceiver<String>), String> {
         let hub = Hub::new();
         let (sink, rx) = mpsc::unbounded_channel();
-        hub.start_inner(&codex_bin(), &test_cwd(), None, sink)
+        hub.start_inner(&codex_bin(), &test_cwd(), None, false, sink)
             .await?;
         Ok((hub, rx))
     }
@@ -542,7 +542,7 @@ mod tests {
         // `app_start` is the restart path; a live child must be replaced, not
         // rejected with "engine is already started".
         let (sink, _rx2) = mpsc::unbounded_channel();
-        hub.start_inner(&codex_bin(), &test_cwd(), None, sink)
+        hub.start_inner(&codex_bin(), &test_cwd(), None, false, sink)
             .await
             .expect("restart after a live child");
 
