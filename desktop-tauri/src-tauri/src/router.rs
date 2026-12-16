@@ -355,9 +355,7 @@ pub fn sanitize_curl_error(stderr: &str, url: &str, base: &str, api_key: &str) -
 }
 
 #[cfg(not(router_standalone))]
-pub use remote::{
-    fetch_models, fetch_web_models, parse_models, parse_web_models, RouterModel, RouterWebModel,
-};
+pub use remote::{fetch_models, fetch_web_models, RouterModel, RouterWebModel};
 
 #[cfg(not(router_standalone))]
 mod remote {
@@ -397,7 +395,7 @@ mod remote {
 
     /// Parses `{ "object": "list", "data": [{ "id": ..., "owned_by": ...,
     /// "context_length": ... }] }` (a bare array is tolerated too).
-    pub fn parse_models(body: &str) -> Result<Vec<RouterModel>, RouterError> {
+    fn parse_models(body: &str) -> Result<Vec<RouterModel>, RouterError> {
         let value: Value = serde_json::from_str(body)
             .map_err(|_| RouterError::new("bad_response", "the router did not return JSON"))?;
         let entries = match &value {
@@ -448,7 +446,7 @@ mod remote {
 
     /// Parses `{ "object": "list", "data": [{ "id": ..., "kind": "webSearch" | "webFetch",
     /// "owned_by": ... }] }` (a bare array is tolerated too). An empty list is valid.
-    pub fn parse_web_models(body: &str) -> Result<Vec<RouterWebModel>, RouterError> {
+    fn parse_web_models(body: &str) -> Result<Vec<RouterWebModel>, RouterError> {
         let value: Value = serde_json::from_str(body)
             .map_err(|_| RouterError::new("bad_response", "the router did not return JSON"))?;
         let entries = match &value {
