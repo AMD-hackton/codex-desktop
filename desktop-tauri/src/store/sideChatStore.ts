@@ -1,5 +1,6 @@
 import {
   formatModelRerouteReason,
+  isActionableMcpStartupStatus,
   normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
@@ -1272,7 +1273,7 @@ export class SideChatRegistry {
         );
         const seededMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
         for (const rec of Object.values(store.mcpStartupByName)) {
-          if (rec.threadId === targetThreadId) {
+          if (rec.threadId === targetThreadId && isActionableMcpStartupStatus(rec)) {
             seededMcp[rec.name] = rec;
           }
         }
@@ -1519,11 +1520,10 @@ export class SideChatRegistry {
         let mcpChanged = false;
         const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
         for (const [name, rec] of Object.entries(session.mcpStartupByName)) {
-          if (rec.status === "starting") {
-            mcpChanged = true;
-            nextMcp[name] = { ...rec, status: "cancelled" };
-          } else {
+          if (isActionableMcpStartupStatus(rec)) {
             nextMcp[name] = rec;
+          } else {
+            mcpChanged = true;
           }
         }
         if (mcpChanged) {
@@ -1580,10 +1580,20 @@ export class SideChatRegistry {
       case "mcpServer/startupStatus/updated": {
         const rec = normalizeMcpStartupStatus(params);
         if (!rec) return;
-        session.mcpStartupByName = {
-          ...session.mcpStartupByName,
-          [rec.name]: rec,
-        };
+        if (isActionableMcpStartupStatus(rec)) {
+          session.mcpStartupByName = {
+            ...session.mcpStartupByName,
+            [rec.name]: rec,
+          };
+        } else if (Object.hasOwn(session.mcpStartupByName, rec.name)) {
+          const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+          for (const [k, existing] of Object.entries(session.mcpStartupByName)) {
+            if (k !== rec.name) nextMcp[k] = existing;
+          }
+          session.mcpStartupByName = nextMcp;
+        } else {
+          return;
+        }
         break;
       }
       case "model/rerouted": {

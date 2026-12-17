@@ -5,14 +5,15 @@ Shell layout and menus let a user rely on the fixed warm-ivory desktop chrome fr
 ## Sub-features
 
 - `shell-geometry` matches `UI-SPEC.md` dimensions (36px window bar, 52px icon rail, 266px sidebar, 52px topbar, warm-ivory `#fcf8f1` chrome framing the floating `#ffffff` workspace sheet, zero horizontal overflow).
-- `native-menu-events` responds to `desktop://toggle-sidebar`, `desktop://toggle-panel`, `desktop://about`, and `desktop://new-chat` alongside `WindowBar` sidebar toggle (`Hide sidebar` / `Show sidebar`) and menu actions.
+- `native-menu-events` responds to `desktop://toggle-sidebar`, `desktop://toggle-panel`, `desktop://open-tasks`, `desktop://about`, and `desktop://new-chat` alongside `WindowBar` sidebar toggle (`Hide sidebar` / `Show sidebar`), system tray actions (`Open Codex Desktop`, `New Chat`, `Tasks & Automations`, `Settings…`, `Exit Codex Desktop`), and menu actions (`File -> Quit` exits cleanly even when `Keep in menu bar` is enabled).
 - `topbar-restart` restarts the engine child process cleanly from `More` → `Restart` and restores `Connected` status.
 - `responsive-split-panel` automatically hides the right inspector when `Split view` opens below 1280px width without causing horizontal overflow.
 
 ## How to get to it (user POV)
 
 - Inspect the desktop window shell (`WindowBar`, `IconRail`, sidebar, floating white `TopBar` + centered transcript + floating composer sheet).
-- Click `Hide sidebar` / `Show sidebar` in the `WindowBar`, or trigger View/File/Help menu actions (`CmdOrCtrl+B`, `CmdOrCtrl+Shift+B`, `Help → About Codex`, `CmdOrCtrl+N`) via the `WindowBar` menubar or native menus.
+- Click `Hide sidebar` / `Show sidebar` in the `WindowBar`, or trigger View/File/Help/Tray menu actions (`CmdOrCtrl+B`, `CmdOrCtrl+Shift+B`, `Help → About Codex`, `CmdOrCtrl+N`, `desktop://open-tasks`, `Exit Codex Desktop`, `File -> Quit`) via the `WindowBar` menubar, system tray icon, or native menus.
+- Click `Close window` (`X`) when `Settings > General > Keep in menu bar` is enabled to hide to the tray while keeping background automations and engine turns running; use `Exit Codex Desktop` in the tray menu or `File -> Quit` (`CmdOrCtrl+Q`) to terminate cleanly.
 - Click `More` → `Restart` in the `TopBar` (or `File → Restart Engine` in the `WindowBar`).
 - Resize the window narrower than 1280px while `Outputs and sources` is open and toggle `Split view`.
 

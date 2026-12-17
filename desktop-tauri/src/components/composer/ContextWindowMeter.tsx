@@ -1,8 +1,15 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import {
+  getAppearanceSnapshot,
+  subscribeAppearance,
+  updateAppearance,
+} from "../../lib/appearance";
+import {
+  AUTO_COMPACT_PERCENT_OPTIONS,
   activeContextTokens,
   contextLeftPercent,
   formatTokens,
+  normalizeAutoCompactPercent,
   resolveContextWindow,
 } from "../../lib/format/tokens";
 import type { ThreadTokenUsage } from "../../lib/protocol/v2/ThreadTokenUsage";
@@ -34,12 +41,21 @@ export function ContextWindowMeter({
   compactDisabledReason,
   onCompact,
 }: ContextWindowMeterProps) {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
   const [open, setOpen] = useState(false);
   const popoverId = useId();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const resolved = resolveContextWindow({ providerWindow, usage });
+  const resolved = resolveContextWindow({
+    providerWindow,
+    usage,
+    autoCompactPercent: appearance.autoCompactPercent,
+  });
   const hasResolved = resolved !== null;
 
   useEffect(() => {
@@ -93,7 +109,11 @@ export function ContextWindowMeter({
   const contextLeft =
     resolved && hasUsage ? (contextLeftPercent(usage, resolved.tokens) ?? 100) : 100;
   const usedPercent = Math.min(100, Math.max(0, 100 - contextLeft));
-  const tone = contextLeft <= 10 ? "critical" : contextLeft <= 25 ? "warning" : "healthy";
+  const resolvedPercent = resolved?.autoCompactPercent ?? appearance.autoCompactPercent;
+  const criticalLeft = Math.max(10, 100 - resolvedPercent);
+  const warningLeft = Math.max(criticalLeft + 10, 25);
+  const tone =
+    contextLeft <= criticalLeft ? "critical" : contextLeft <= warningLeft ? "warning" : "healthy";
   const dashOffset = RING_CIRCUMFERENCE * (1 - usedPercent / 100);
 
   const inputTokens = usage ? (usage.last?.inputTokens ?? usage.total?.inputTokens ?? 0) : 0;
@@ -234,7 +254,26 @@ export function ContextWindowMeter({
                 {resolved.autoCompactLimit !== null && (
                   <>
                     <dt>Auto-compact</dt>
-                    <dd>~{formatTokens(resolved.autoCompactLimit)} (90%)</dd>
+                    <dd className="composer-context-popover__autocompact">
+                      <span>~{formatTokens(resolved.autoCompactLimit)}</span>
+                      <select
+                        className="composer-context-popover__select"
+                        aria-label="Auto-compact threshold"
+                        value={String(resolved.autoCompactPercent)}
+                        onChange={(event) => {
+                          const parsed = Number(event.target.value);
+                          updateAppearance({
+                            autoCompactPercent: normalizeAutoCompactPercent(parsed),
+                          });
+                        }}
+                      >
+                        {AUTO_COMPACT_PERCENT_OPTIONS.map((pct) => (
+                          <option key={pct} value={String(pct)}>
+                            {pct}%
+                          </option>
+                        ))}
+                      </select>
+                    </dd>
                   </>
                 )}
                 {modelName && (

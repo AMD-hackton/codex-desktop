@@ -302,7 +302,10 @@ export type WindowBarProps = {
     var(--border)`, `radius: --radius-md`, `--shadow-menu`. Items `28px`, `--radius-sm`,
     `13px`, shortcut labels `11.5px` `--text-faint`.
   - **File**: `New Chat` (`Ctrl+N`), `Settings…` (`Ctrl+,`), `Restart Engine`, separator,
-    `Quit` (calls Tauri `win.close()`).
+    `Quit` (`CmdOrCtrl+Q`, calls `desktop_quit` / `desktopQuit()` to shut down cleanly even when
+    `Keep in menu bar` is enabled).
+  - **Close button (`×`, `aria-label="Close window"`)**: calls `desktop_close_window`, hiding
+    to the system tray when `Keep in menu bar` is active or closing the window otherwise.
   - **Edit**: `Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Select All` — remembers the most
     recent external `focusin` target and dispatches `document.execCommand` with
     `navigator.clipboard` / `setRangeText` fallbacks for editable targets.
@@ -405,6 +408,11 @@ export interface ThreadListProps {
   onRename?(id: string, name: string): void;
   onArchive?(id: string): void;
   onDelete?(id: string): void;
+  onRenameProject?(projectKey: string, paths: string[], name: string): void;
+  onArchiveProject?(projectKey: string, paths: string[]): void;
+  onDeleteProject?(projectKey: string, paths: string[]): void;
+  onArchiveWorkspace?(path: string): void;
+  onDeleteWorkspace?(path: string): void;
   workspaces?: string[];
   projectInfo?: Record<string, ProjectRef>;
   activeWorkspace?: string | null;
@@ -458,19 +466,27 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
   entry (Rust `workspace_projects`, `src-tauri/src/projects.rs`); a folder outside any
   repository is its own project. `App` resolves this once into `projectInfo`. User projects
   live in localStorage (`codex.desktop.projects`, `src/lib/projects.ts`) and only group
-  existing folders. Picking a workspace in the `Projects` tree (or Composer `ProjectBar`)
-  changes where `New chat` / `thread/start` run without touching the open transcript.
+  existing folders; hidden/removed folders live in `codex.desktop.hidden-workspaces` so an
+  empty archived/deleted workspace never immediately resurrects from `store.cwd` while
+  files on disk remain untouched. Picking a workspace in the `Projects` tree (or Composer
+  `ProjectBar`) changes where `New chat` / `thread/start` run without touching the open
+  transcript.
 - Chats are listed **project → workspace → chat**:
   - Project row (`.thread-list-project-row`): `30px`, `13.5px 500` `--text`, `folder` 15,
-    `padding: 0 6px 0 7px`, `radius: 8px`, hover `--bg-hover`, `.is-active` `--bg-selected`
-    (when its sole workspace is active and none of its chats is active). Click
+    `padding: 0 6px 0 7px`, `radius: 8px`, hover/menu-open `--bg-hover`, `.is-active`
+    `--bg-selected` (when its sole workspace is active and none of its chats is active). Click
     folds/unfolds (`codex.desktop.collapsed-projects`); searching expands every project.
+    Hover/focus/menu-open reveals `.thread-list-group-actions` (`24×24` `new-chat` button
+    when single-folder + `24×24` `more` button `aria-label="Project options for <label>"`
+    opening `New chat` / `Rename project` / `Archive project` / `Delete project`).
   - **One folder per project → no workspace row.** `is-sole` collapses the extra workspace
     layer; chats hang under the project row with `padding-left: 28px`, and the project
-    row's hover `24×24` `new-chat` (`14px`) button starts a chat in that folder.
-  - Workspace row: `30px`, indented `14px`, `folder` 15 + `workspaceName` `13px`
-    `--text-secondary`, click makes active (`--text`), hover reveals a `24×24` `new-chat`
-    (`14px`) button.
+    row's `24×24` `new-chat` (`14px`) button starts a chat in that folder.
+  - Workspace row (multi-folder projects): `30px`, indented `14px`, `folder` 15 +
+    `workspaceName` `13px` `--text-secondary`, click makes active (`--text`),
+    hover/focus/menu-open reveals `.thread-list-group-actions` (`24×24` `new-chat` +
+    `24×24` `more` button `aria-label="Workspace options for <label>"` opening `New chat` /
+    `Archive workspace` / `Delete workspace`).
   - Chat rows: `30px`, indented another `18px` under the workspace name. Order: active
     project first, inside it active workspace first, then newest chat activity; ties sort by
     name and empty folders last. Known empty folders still render a row.
@@ -480,11 +496,13 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
   menu-open apply `padding-right: 38px` and reveal a trailing `24×24` `more` (`16px`)
   button for `Open in side chat` (when `onOpenInSideChat` is provided and
   `thread.id !== activeThreadId`) / `Rename` / `Archive` / `Delete`.
-- Row menu: fixed `160px` popover, `--bg-overlay`, `border: 1px solid var(--border)`,
-  `radius: 12px`, `--shadow-menu`, `padding: 4px`, items `30px 13px`, `.is-danger`
-  `--danger` for Delete. Escape/outside-click/scroll/resize close; focus returns to trigger.
-- Inline rename form replaces the row: `26px` input, `--bg-elevated`, `border: 1px solid
-  var(--accent)`, `radius: 6px`, `13px` (Enter commits, Escape/blur cancels).
+- Row menu (`.thread-list-menu`): fixed `172px` popover, `--bg-overlay`, `border: 1px solid
+  var(--border)`, `radius: 12px`, `--shadow-menu`, `padding: 4px`, items `30px 13px`,
+  `.is-danger` `--danger` for Delete / Delete project / Delete workspace. Escape/outside-click/
+  scroll/resize close; focus returns to trigger (or `New chat` when removing a row/group).
+- Inline rename form replaces the row (chat or project): `26px` input, `--bg-elevated`,
+  `border: 1px solid var(--accent)`, `radius: 6px`, `13px` (Enter commits, Escape/blur
+  cancels).
 - Empty/loading/search-empty states: `12.5px` `--text-muted`, `padding: 8px 10px`.
 - The list scrolls; the header/nav/section-head stay fixed.
 
@@ -684,8 +702,11 @@ export interface ComposerInputProps {
   `usage.last.totalTokens` vs the effective context window). Clicking the pill toggles an
   interactive `Context window` popover (`role="dialog"`, `aria-label="Context window details"`)
   anchored upward above the toolbar with a `progressbar` (`aria-label="Context window usage"`),
-  breakdown rows (`Input`, `Output`, `Thread total` when usage exists, plus `Auto-compact` ~90% and
-  `Model`), and a **Compact context** action button (invoking the same compaction path as `/compact`;
+  breakdown rows (`Input`, `Output`, `Thread total` when usage exists, plus `Auto-compact` defaulting
+  to `85%` used / `~<tokens>` with a `<select aria-label="Auto-compact threshold">` selector for
+  `60%`, `70%`, `75%`, `80%`, `85%`, `90%` synced with **Settings → General**, `provider_set_auto_compact_percent`,
+  and automatic turn-end compaction when active tokens reach the threshold, plus `Model`), and a
+  **Compact context** action button (invoking the same compaction path as `/compact`;
   `aria-disabled="true"` until usage exists or while a turn is running; the popover and button
   unmount while compacting). `Escape` closes the popover and returns focus to the pill, whereas
   outside click or focus loss closes it without forcing focus.
@@ -1049,13 +1070,16 @@ alongside `model` in `desktop-provider.json` (`provider_logout` clears `apiKey`,
 `contextLength`), so fresh chats immediately show the `ContextWindowMeter` pill (e.g. `200k
 context`) from `provider.contextLength` / `routerModels`. CLI `-c model_context_window` /
 `model_auto_compact_token_limit` `SessionFlags` apply only when pinned by
-`CODEX_DESKTOP_CONTEXT_WINDOW` (`contextFromEnv: true`), whereas normal unpinned router logins sync
-dynamically at boot / router model fetch and when selecting a model in `ModelPicker` via
-`provider_select_model` (persisting only for unpinned file-backed logins) plus `config/batchWrite`
-(`reloadUserConfig: true`, updating `model_context_window` and `model_auto_compact_token_limit`
-or clearing both overrides when `contextLength` is absent) alongside `thread/settings/update`,
-recalculating the context meter; `AccountPanel` **Log out** clears those overrides via
-`config/batchWrite` (`reloadUserConfig: false`) before `provider_logout`.
+`CODEX_DESKTOP_CONTEXT_WINDOW` (`contextFromEnv: true`), whereas normal unpinned router logins clear
+global `model_context_window` and `model_auto_compact_token_limit` to `null` at boot via
+`config/batchWrite` (`reloadUserConfig: true`, so `SessionConfiguration.model_info_overrides` stays
+unset and per-model `context_window` and percentage-derived `auto_compact_token_limit` from
+`desktop-router-catalog.json` apply dynamically even across mid-thread model switches); selecting a
+model in `ModelPicker` calls `provider_select_model` (persisting only for unpinned file-backed logins)
+plus `thread/settings/update` while `provider_set_auto_compact_percent` (default `85%`, configurable
+`60%–90%` in `ContextWindowMeter` and **Settings → General**) updates both `desktop-provider.json`
+and catalog `auto_compact_token_limit` entries, recalculating the context meter; `AccountPanel`
+**Log out** clears those overrides via `config/batchWrite` (`reloadUserConfig: false`) before `provider_logout`.
 
 ### 19. ApprovalStack
 
@@ -1103,8 +1127,9 @@ All three become `ToolRow`-based rows (no cards):
 
 - ImageView: image thumbnails 132×88, radius 10, border `--border`, object-fit cover,
   path caption 11.5px `--text-muted`, truncate; row gap 8; click opens nothing.
-- CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`, label = receivers,
-  detail = agent list (name + status) 12.5px.
+- CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`/`Messaged`/`Waiting for`/`Closed`,
+  label = resolved sub-agent nickname (`role`) + optional prompt preview, optional `meta` (model or
+  agent count), detail = optional task prompt + agent list (name + status + message) 12.5px.
 - SubAgentRow: single 28px line (`small` variant), icon `agent`, 12.5px, `--text-muted`
   label `activity`, agent name `--text-secondary`.
 
@@ -2269,7 +2294,10 @@ contrast, zero hardcoded color literals, zero horizontal overflow in narrow ~320
     - **`model/rerouted`**, **`model/safetyBuffering/updated`**,
       **`mcpServer/startupStatus/updated`**, **`warning`**, and **`thread/compacted`**: append
       concise, dismissible `RealtimeSignal` or `McpStartupStatusRecord` entries scoped to
-      `threadId` (or broadcast to active panes when `threadId` is `null`).
+      `threadId` (or broadcast to active panes when `threadId` is `null`), suppressing noisy
+      non-failure MCP startup transitions (`starting`, `ready`, `cancelled`) and internal runtime
+      MCP servers (`node_repl`, `cua_repl`, `codex_apps`), and clearing any prior user-MCP failure
+      entry automatically if that server later reports `ready`.
 - **Thread Goal Tracker Strip (`GoalTrackerStrip` exported from `components/panels/LiveProgressDock.tsx`, `components/panels/live-progress.css`)**:
   - Mounted above the transcript in both Main Chat (`role="region" aria-label="Thread goal tracker"`)
     and `SideChatPane` (`role="region" aria-label="Side chat thread goal tracker"`), resetting local
@@ -2291,9 +2319,9 @@ contrast, zero hardcoded color literals, zero horizontal overflow in narrow ~320
       (`Dismiss hook <eventName>`).
     - **Real-Time Engine Signals**: `role="region" aria-label="Real-time engine signals"` (Side
       Chat: `"Side chat engine signals"`), rendering tone-coded signal chips (`Model rerouted:
-      <from> → <to>`, safety buffering notice, MCP server startup state/error such as
-      `MCP · linear-mcp`, `warning` messages, and `Context compacted`) with per-item dismiss
-      buttons (`Dismiss signal: <title>` and `Dismiss MCP status for <name>`).
+      <from> → <to>`, safety buffering notice, actionable user MCP server startup failures such as
+      `MCP · linear-mcp` [`failed`], `warning` messages, and `Context compacted`) with per-item
+      dismiss buttons (`Dismiss signal: <title>` and `Dismiss MCP status for <name>`).
   - `live-progress.css` uses `src/styles/tokens.css` variables exclusively (`--bg-elevated`,
     `--bg-inset`, `--bg-hover`, `--border`, `--border-strong`, `--text`, `--text-secondary`,
     `--text-muted`, `--accent`, `--accent-soft`, `--success`, `--warning`, `--danger`) with
@@ -2479,3 +2507,31 @@ activity collapsed during active turns, and persisting across restarts under Lig
     `--text-secondary`, `--text-muted`, `--accent`, `--shadow-menu`), preserving WCAG AA contrast
     in both `:root` (Light `#fcf8f1` / `#ffffff`) and `:root[data-theme="dark"]` (Dark `#101114` /
     `#17181c` / `#1e2026`).
+
+---
+
+### 49. System Tray & Background Mode (`src-tauri/src/tray.rs`, `lib/api/tray.ts`, `GeneralSettingsPanel.tsx`)
+
+- **Rust System Tray (`src-tauri/src/tray.rs`, `menu.rs`, `lib.rs`)**:
+  - Uses Tauri v2 `"tray-icon"` feature (`TrayIconBuilder::with_id("main-tray")`) and manages `Arc<TrayRuntimeFlags>`.
+  - Tray menu items: **`Open Codex Desktop`** (shows/focuses `"main"`), **`New Chat`** (restores + emits `desktop://new-chat`), **`Tasks & Automations`** (restores + emits `desktop://open-tasks`), **`Settings…`** (restores + emits `desktop://settings`), separator, and **`Exit Codex Desktop`** (`request_app_exit`).
+  - Left-clicking / double-clicking the tray icon or firing macOS `RunEvent::Reopen` restores and focuses the `"main"` window.
+  - When `keepInMenuBar` (`true` by default, persisted in `<CODEX_HOME>/desktop-shell.json`) and `trayAvailable` are both `true` (and not `quitting`), `WindowEvent::CloseRequested` and `desktop_close_window` hide `"main"` instead of destroying it, and `RunEvent::ExitRequested` (`code == None`) calls `api.prevent_exit()` so scheduled automations and active engine turns continue running in the background.
+  - **Exit Codex Desktop** in the tray menu, **File → Quit** (`WindowBar.tsx` / `menu.rs` `CmdOrCtrl+Q`), or programmatic `request_app_exit` sets `quitting = true`, closes child webviews, shuts down `Hub`, and calls `exit(0)`.
+- **Settings & Frontend Sync (`lib/appearance.ts`, `components/settings/GeneralSettingsPanel.tsx`, `App.tsx`)**:
+  - Adds **`Keep in menu bar`** (`role="switch"`, `aria-label="Keep in menu bar"`, default `true`) in **Settings → General → Appearance**, persisted alongside appearance (`localStorage`, `desktop.appearance`) and synced to Rust via `desktop_set_keep_in_menu_bar`.
+  - `App.tsx` handles `desktop://open-tasks` (`setView("tasks")`) and checks due automations on `window` `focus` and `document` `visibilitychange` as well as the 15s timer.
+
+---
+
+### 50. Motion & Micro-Interactions (`styles/tokens.css`, `styles/motion.css`, `app.css`)
+
+- **Design Tokens (`styles/tokens.css`)**:
+  - Motion curves: `--ease-out-smooth`, `--ease-out-expo`, `--ease-spring`, `--ease-standard`.
+  - Durations: `--dur-micro` (`140ms`), `--dur-fast` (`175ms`), `--dur-normal` (`220ms`), `--dur-panel` (`240ms`), plus `--shadow-composer-focus`.
+  - Enforces reduced-motion overrides via both `:root[data-motion="reduced"]` and `@media (prefers-reduced-motion: reduce)`.
+- **Unified Animation Layer (`styles/motion.css`)**:
+  - Pure GPU-composited (`opacity`, `transform`) entrances terminating at `opacity: 1; transform: none;` across `<dialog[open]>` modals + `::backdrop`, floating popovers/menus, `.app-sidebar` / `.app-browser` / `.right-panel` / rail pages, `.transcript-entry`, accordions (`details[open]`, `.activity-group-body`), approval/live progress/banner cards, switch springs, `300ms` context meter fill glides, document card hover lift, and smooth breathing caret pulse (`agent-message.css`).
+  - Zero hardcoded color literals (`motion.css`) and `overflow: hidden` clipping on `.app-shell` / `.app-body` so layout bounds (`horizontal_overflow: false`) stay untouched.
+
+

@@ -4,6 +4,7 @@ mod projects;
 mod provider;
 mod router;
 mod rpc;
+mod tray;
 
 use provider::{ProviderConfig, ProviderStatus};
 use router::{RouterError, RouterModel, RouterWebModel};
@@ -100,6 +101,7 @@ async fn app_start(
             "model": config.model,
             "contextLength": config.context_length,
             "contextFromEnv": config.context_from_env,
+            "autoCompactPercent": config.auto_compact_percent,
         })
     });
 
@@ -169,8 +171,7 @@ async fn provider_login(api_key: String) -> Result<Value, RouterError> {
 }
 
 /// Persists the selected model and its context length so subsequent engine
-/// boots apply matching `model`, `model_context_window`, and
-/// `model_auto_compact_token_limit` overrides.
+/// boots apply matching `model` overrides and per-model catalog entries.
 #[tauri::command]
 fn provider_select_model(
     model: String,
@@ -189,6 +190,21 @@ fn provider_select_model(
     provider::save_selected_model(trimmed, context_length)
         .map_err(|message| RouterError::new("storage", message))?;
     let _ = provider::ensure_model_in_router_catalog(trimmed, context_length);
+    Ok(provider::status())
+}
+
+/// Persists the user's auto-compact percentage threshold (`50..=90`) and
+/// refreshes per-model limits in `desktop-router-catalog.json`.
+#[tauri::command]
+fn provider_set_auto_compact_percent(percent: u8) -> Result<ProviderStatus, RouterError> {
+    if !(50..=90).contains(&percent) {
+        return Err(RouterError::new(
+            "invalid_input",
+            "auto-compact percent must be between 50 and 90",
+        ));
+    }
+    provider::save_auto_compact_percent(percent)
+        .map_err(|message| RouterError::new("storage", message))?;
     Ok(provider::status())
 }
 
@@ -632,14 +648,18 @@ fn open_path(path: String, root: Option<String>) -> Result<(), String> {
 }
 
 pub fn run() {
+    let tray_flags = tray::load_initial_flags();
+    let setup_tray_flags = tray_flags.clone();
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             // Under `feature = "unstable"`, Tauri builds the main window with
             // `WebviewKind::WindowChild`, which skips initial undecorated
             // resize-border attachment until `SetResizable(true)` fires.
             if let Some(win) = app.get_window("main") {
                 let _ = win.set_resizable(true);
             }
+            tray::install_tray(app.handle(), &setup_tray_flags);
             Ok(())
         })
         // The menu is the desktop app's own File/Edit/View/Help bar. Every
@@ -649,6 +669,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Hub::new()))
         .manage(Arc::new(browser::BrowserWebviewManager::new()))
+        .manage(tray_flags)
         .invoke_handler(tauri::generate_handler![
             app_start,
             rpc_request,
@@ -665,27 +686,62 @@ pub fn run() {
             provider_login,
             provider_logout,
             provider_select_model,
+            provider_set_auto_compact_percent,
+            tray::desktop_tray_status,
+            tray::desktop_set_keep_in_menu_bar,
+            tray::desktop_close_window,
+            tray::desktop_quit,
             browser::browser_webview_supported,
             browser::browser_webview_sync,
             browser::browser_webview_reload,
             browser::browser_webview_close
         ])
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                let hub = window.state::<Arc<Hub>>().inner().clone();
-                let browser_state = window
-                    .state::<Arc<browser::BrowserWebviewManager>>()
-                    .inner()
-                    .clone();
-                let app = window.app_handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    browser_state.close_all(&app).await;
-                    hub.shutdown().await;
-                });
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window
+                        .state::<Arc<tray::TrayRuntimeFlags>>()
+                        .should_hide_on_close()
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
+                    let hub = window.state::<Arc<Hub>>().inner().clone();
+                    let browser_state = window
+                        .state::<Arc<browser::BrowserWebviewManager>>()
+                        .inner()
+                        .clone();
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        browser_state.close_all(&app).await;
+                        hub.shutdown().await;
+                    });
+                }
+                _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run Codex Desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to build Codex Desktop")
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if app
+                    .state::<Arc<tray::TrayRuntimeFlags>>()
+                    .should_prevent_implicit_exit(code)
+                {
+                    api.prevent_exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                tray::restore_main_window(app);
+            }
+            _ => {}
+        });
 }
 
 #[cfg(test)]
@@ -927,6 +983,14 @@ mod tests {
         for bad in ["", "   ", "\t\n", "gpt\0-5", " bad\0 "] {
             let err = provider_select_model(bad.to_string(), Some(128_000)).unwrap_err();
             assert_eq!(err.code, "invalid_input", "for {bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn provider_set_auto_compact_percent_rejects_out_of_range_values() {
+        for bad in [0_u8, 10, 49, 91, 100, 255] {
+            let err = provider_set_auto_compact_percent(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_input", "for {bad}: {err}");
         }
     }
 

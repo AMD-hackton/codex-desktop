@@ -7,6 +7,7 @@ import { providerStatus } from "./lib/api/provider";
 import type { ProviderStatus } from "./lib/api/provider";
 import "./app.css";
 import "./styles/tokens.css";
+import "./styles/motion.css";
 
 /**
  * Decides between the sign-in gate and the app. The engine is only started

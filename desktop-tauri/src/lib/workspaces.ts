@@ -11,6 +11,7 @@
 const STORE_KEY = "codex.desktop.workspaces";
 const ACTIVE_KEY = "codex.desktop.workspace";
 const COLLAPSED_KEY = "codex.desktop.collapsed-projects";
+const HIDDEN_KEY = "codex.desktop.hidden-workspaces";
 const SORT_KEY = "codex.desktop.sort-oldest-first";
 /** Earlier builds stored the same choice as a Recents filter. */
 const LEGACY_FILTER_KEY = "codex.desktop.workspace-filter";
@@ -159,6 +160,37 @@ export function saveCollapsedProjects(keys: ReadonlyArray<string>): void {
     if (normalised) unique.add(normalised);
   }
   writeStorage(COLLAPSED_KEY, JSON.stringify([...unique]));
+}
+
+/**
+ * Workspaces explicitly removed/archived from the sidebar so fallback `store.cwd`
+ * or `pickedWorkspaces` do not immediately resurrect an empty folder row.
+ */
+export function loadHiddenWorkspaces(): string[] {
+  const raw = readStorage(HIDDEN_KEY);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const keys = new Set<string>();
+    for (const entry of parsed) {
+      if (typeof entry !== "string") continue;
+      const key = workspaceKey(entry);
+      if (key) keys.add(key);
+    }
+    return [...keys];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHiddenWorkspaces(keys: ReadonlyArray<string>): void {
+  const unique = new Set<string>();
+  for (const key of keys) {
+    const normalised = workspaceKey(key);
+    if (normalised) unique.add(normalised);
+  }
+  writeStorage(HIDDEN_KEY, unique.size > 0 ? JSON.stringify([...unique]) : null);
 }
 
 /** Chat order chosen in the sidebar's sort menu; newest first by default. */

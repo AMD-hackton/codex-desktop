@@ -30,7 +30,9 @@ import { interruptTurn, startTurn, steerTurn } from "../../lib/api/turns";
 import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../../lib/composerMentions";
 import {
+  activeContextTokens,
   formatTokens,
+  resolveContextWindow,
   resolveRouterModelContextWindow,
   validContextWindow,
 } from "../../lib/format/tokens";
@@ -293,6 +295,9 @@ export function SideChatPane({
   const pendingDrainThreadRef = useRef<string | null>(null);
   const lastProcessedCompletedSeqRef = useRef<number>(session?.lastCompletedTurn?.seq ?? 0);
   const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
+  const autoCompactedThreadsRef = useRef<Set<string>>(new Set());
+  const compactionsAtTurnStartRef = useRef<Map<string, number>>(new Map());
+  const [pendingAutoCompactThreadId, setPendingAutoCompactThreadId] = useState<string | null>(null);
 
   useLayoutEffect(() => {
     sessionIdRef.current = sessionId;
@@ -404,6 +409,7 @@ export function SideChatPane({
     awaitingTurnStartThreadRef.current = null;
     setAwaitingTurnStart(false);
     pendingDrainThreadRef.current = null;
+    setPendingAutoCompactThreadId(null);
     lastProcessedCompletedSeqRef.current =
       sideChatRegistry.getSession(sessionId)?.lastCompletedTurn?.seq ?? 0;
     dictationRef.current?.abort();
@@ -424,9 +430,12 @@ export function SideChatPane({
   useEffect(() => {
     return store.subscribeThreadRemoved((removedId) => {
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
+      autoCompactedThreadsRef.current.delete(removedId);
+      compactionsAtTurnStartRef.current.delete(removedId);
       if (pendingDrainThreadRef.current === removedId) {
         pendingDrainThreadRef.current = null;
       }
+      setPendingAutoCompactThreadId((curr) => (curr === removedId ? null : curr));
       if (awaitingTurnStartThreadRef.current === removedId) {
         awaitingTurnStartThreadRef.current = null;
         setAwaitingTurnStart(false);
@@ -927,6 +936,8 @@ export function SideChatPane({
     compactTurnSeen.current = false;
     compactionsAtStart.current = compactionCount;
     compactingThread.current = activeThreadId;
+    autoCompactedThreadsRef.current.add(activeThreadId);
+    setPendingAutoCompactThreadId((curr) => (curr === activeThreadId ? null : curr));
     setCompacting(true);
     try {
       await compactThread({ threadId: activeThreadId });
@@ -1284,6 +1295,9 @@ export function SideChatPane({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(activeThreadId);
+    compactionsAtTurnStartRef.current.set(activeThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === activeThreadId ? null : curr));
     store.setTurnDispatchPending(activeThreadId, true);
     try {
       await startTurn({
@@ -2015,6 +2029,9 @@ export function SideChatPane({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(activeThreadId);
+    compactionsAtTurnStartRef.current.set(activeThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === activeThreadId ? null : curr));
     store.setTurnDispatchPending(activeThreadId, true);
     try {
       await startTurn({
@@ -2241,13 +2258,48 @@ export function SideChatPane({
       if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
         pendingDrainThreadRef.current = null;
       }
+      if (completedThreadId) {
+        setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
+      }
       return;
     }
 
-    if (completedThreadId && queuedMessages.length > 0) {
-      pendingDrainThreadRef.current = completedThreadId;
+    if (completedThreadId) {
+      if (queuedMessages.length > 0) {
+        pendingDrainThreadRef.current = completedThreadId;
+      } else if (
+        completed.status === "completed" &&
+        !compacting &&
+        !compactInFlight.current &&
+        !autoCompactedThreadsRef.current.has(completedThreadId) &&
+        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+      ) {
+        const resolved = resolveContextWindow({
+          providerWindow,
+          usage,
+          autoCompactPercent: appearance.autoCompactPercent,
+        });
+        const usedTokens = activeContextTokens(usage);
+        if (
+          resolved &&
+          resolved.autoCompactLimit !== null &&
+          usedTokens >= resolved.autoCompactLimit
+        ) {
+          setPendingAutoCompactThreadId(completedThreadId);
+        }
+      }
     }
-  }, [lastCompletedTurn, threadId, store.quotaExhausted, queuedMessages.length]);
+  }, [
+    lastCompletedTurn,
+    threadId,
+    store.quotaExhausted,
+    queuedMessages.length,
+    compacting,
+    compactionCount,
+    providerWindow,
+    usage,
+    appearance.autoCompactPercent,
+  ]);
 
   // Auto-dispatch the next queued message once any temporary blockers clear.
   useEffect(() => {
@@ -2263,6 +2315,8 @@ export function SideChatPane({
       composerDisabled ||
       sending ||
       inFlight.current ||
+      compacting ||
+      compactInFlight.current ||
       actionInFlight ||
       actionInFlightRef.current ||
       forkInFlight ||
@@ -2313,6 +2367,9 @@ export function SideChatPane({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(activeThreadId);
+    compactionsAtTurnStartRef.current.set(activeThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === activeThreadId ? null : curr));
     store.setTurnDispatchPending(activeThreadId, true);
     void startTurn({
       threadId: activeThreadId,
@@ -2401,6 +2458,8 @@ export function SideChatPane({
     actionInFlight,
     forkInFlight,
     sending,
+    compacting,
+    compactionCount,
     store.quotaExhausted,
     blockedByApproval,
     queuedMessages.length,
@@ -2411,6 +2470,51 @@ export function SideChatPane({
     effort,
     fallbackModelId,
     lastCompletedTurn,
+  ]);
+
+  // Execute percentage-triggered auto-compaction once turn-start/running state settles cleanly.
+  useEffect(() => {
+    const activeThreadId = threadId;
+    if (!activeThreadId || pendingAutoCompactThreadId !== activeThreadId) return;
+    if (queuedMessages.length > 0 || store.quotaExhausted) {
+      setPendingAutoCompactThreadId(null);
+      return;
+    }
+    if (
+      composerDisabled ||
+      sending ||
+      inFlight.current ||
+      compacting ||
+      compactInFlight.current ||
+      actionInFlight ||
+      actionInFlightRef.current ||
+      forkInFlight ||
+      forkInFlightRef.current ||
+      effectiveRunning ||
+      rollbackInFlight ||
+      store.isThreadRunning(activeThreadId) ||
+      store.isTurnDispatchPending(activeThreadId) ||
+      store.isRollbackInFlight(activeThreadId) ||
+      blockedByApproval
+    ) {
+      return;
+    }
+    setPendingAutoCompactThreadId(null);
+    void compact();
+  }, [
+    pendingAutoCompactThreadId,
+    threadId,
+    queuedMessages.length,
+    store.quotaExhausted,
+    composerDisabled,
+    sending,
+    compacting,
+    compactionCount,
+    actionInFlight,
+    forkInFlight,
+    effectiveRunning,
+    rollbackInFlight,
+    blockedByApproval,
   ]);
 
   const handleSlashCommand = (command: SlashCommand) => {

@@ -1,4 +1,11 @@
 import { writeConfigValue } from "./api/config";
+import { providerSetAutoCompactPercent } from "./api/provider";
+import { desktopSetKeepInMenuBar } from "./api/tray";
+import {
+  DEFAULT_AUTO_COMPACT_PERCENT,
+  normalizeAutoCompactPercent,
+  type AutoCompactPercent,
+} from "./format/tokens";
 import type { JsonValue } from "./protocol/serde_json/JsonValue";
 
 export type ThemeMode = "light" | "dark" | "system";
@@ -16,6 +23,8 @@ export type AppearanceSettings = {
   motion: MotionMode;
   transcriptWindowLimit: TranscriptWindowLimit;
   interfaceMode: InterfaceMode;
+  autoCompactPercent: AutoCompactPercent;
+  keepInMenuBar: boolean;
 };
 
 export type AppearanceSnapshot = AppearanceSettings & {
@@ -29,6 +38,8 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = Object.freeze({
   motion: "system",
   transcriptWindowLimit: 80,
   interfaceMode: "code",
+  autoCompactPercent: DEFAULT_AUTO_COMPACT_PERCENT,
+  keepInMenuBar: true,
 });
 
 const STORAGE_KEY = "codex.desktop.appearance.v1";
@@ -39,6 +50,7 @@ const CONTENT_WIDTHS = new Set<ContentWidth>(["standard", "wide", "full"]);
 const MOTION_MODES = new Set<MotionMode>(["system", "reduced"]);
 const TRANSCRIPT_LIMITS = new Set<TranscriptWindowLimit>([40, 80, 200, 0]);
 const INTERFACE_MODES = new Set<InterfaceMode>(["code", "work"]);
+const AUTO_COMPACT_PERCENTS = new Set<AutoCompactPercent>([60, 70, 75, 80, 85, 90]);
 
 const THEME_CYCLE: readonly ThemeMode[] = ["light", "dark", "system"];
 const FONT_SCALE_ORDER: readonly FontScale[] = ["sm", "md", "lg"];
@@ -107,6 +119,19 @@ function sanitizeAppearance(
       ? (raw.interfaceMode as InterfaceMode)
       : fallback.interfaceMode;
 
+  const autoCompactPercent =
+    typeof raw.autoCompactPercent === "number" &&
+    Number.isFinite(raw.autoCompactPercent) &&
+    raw.autoCompactPercent >= 50 &&
+    raw.autoCompactPercent <= 90
+      ? normalizeAutoCompactPercent(raw.autoCompactPercent)
+      : fallback.autoCompactPercent;
+
+  const keepInMenuBar =
+    typeof raw.keepInMenuBar === "boolean"
+      ? raw.keepInMenuBar
+      : fallback.keepInMenuBar;
+
   return {
     theme,
     fontScale,
@@ -114,6 +139,8 @@ function sanitizeAppearance(
     motion,
     transcriptWindowLimit,
     interfaceMode,
+    autoCompactPercent,
+    keepInMenuBar,
   };
 }
 
@@ -129,7 +156,10 @@ function hasRecognizedAppearanceField(raw: unknown): boolean {
     (typeof raw.transcriptWindowLimit === "number" &&
       TRANSCRIPT_LIMITS.has(raw.transcriptWindowLimit as TranscriptWindowLimit)) ||
     (typeof raw.interfaceMode === "string" &&
-      INTERFACE_MODES.has(raw.interfaceMode as InterfaceMode))
+      INTERFACE_MODES.has(raw.interfaceMode as InterfaceMode)) ||
+    (typeof raw.autoCompactPercent === "number" &&
+      AUTO_COMPACT_PERCENTS.has(raw.autoCompactPercent as AutoCompactPercent)) ||
+    typeof raw.keepInMenuBar === "boolean"
   );
 }
 
@@ -217,6 +247,8 @@ function snapshotsEqual(
     a.motion === b.motion &&
     a.transcriptWindowLimit === b.transcriptWindowLimit &&
     a.interfaceMode === b.interfaceMode &&
+    a.autoCompactPercent === b.autoCompactPercent &&
+    a.keepInMenuBar === b.keepInMenuBar &&
     a.resolvedTheme === b.resolvedTheme
   );
 }
@@ -323,6 +355,8 @@ function persistRemoteAppearance(settings: AppearanceSettings): void {
       motion: settings.motion,
       transcriptWindowLimit: settings.transcriptWindowLimit,
       interfaceMode: settings.interfaceMode,
+      autoCompactPercent: settings.autoCompactPercent,
+      keepInMenuBar: settings.keepInMenuBar,
     };
     void writeConfigValue({
       keyPath: "desktop.appearance",
@@ -331,6 +365,22 @@ function persistRemoteAppearance(settings: AppearanceSettings): void {
     }).catch(() => {});
   } catch {
     // Disconnected / non-Tauri environments ignore remote config persistence.
+  }
+}
+
+function syncProviderAutoCompact(percent: AutoCompactPercent): void {
+  try {
+    void providerSetAutoCompactPercent(percent).catch(() => {});
+  } catch {
+    // Disconnected / non-Tauri environments ignore provider IPC.
+  }
+}
+
+function syncDesktopKeepInMenuBar(enabled: boolean): void {
+  try {
+    void desktopSetKeepInMenuBar(enabled).catch(() => {});
+  } catch {
+    // Disconnected / non-Tauri environments ignore tray IPC.
   }
 }
 
@@ -365,18 +415,34 @@ export function subscribeAppearance(listener: () => void): () => void {
 
 export function updateAppearance(
   patch: Partial<AppearanceSettings>,
-  options?: { persistRemote?: boolean },
+  options?: { persistRemote?: boolean; localOverride?: boolean },
 ): AppearanceSettings {
   ensureInitialized();
+  const prevAutoCompactPercent = currentSettings.autoCompactPercent;
+  const prevKeepInMenuBar = currentSettings.keepInMenuBar;
   const next = sanitizeAppearance(
     isPlainObject(patch) ? { ...currentSettings, ...patch } : currentSettings,
     currentSettings,
   );
-  hasLocalOverride = true;
-  writeStorageRecord(next);
+  if (options?.localOverride !== false) {
+    hasLocalOverride = true;
+    writeStorageRecord(next);
+  }
   commitAppearance(next);
   if (options?.persistRemote !== false) {
     persistRemoteAppearance(next);
+    if (
+      next.autoCompactPercent !== prevAutoCompactPercent ||
+      (isPlainObject(patch) && "autoCompactPercent" in patch)
+    ) {
+      syncProviderAutoCompact(next.autoCompactPercent);
+    }
+    if (
+      next.keepInMenuBar !== prevKeepInMenuBar ||
+      (isPlainObject(patch) && "keepInMenuBar" in patch)
+    ) {
+      syncDesktopKeepInMenuBar(next.keepInMenuBar);
+    }
   }
   return { ...currentSettings };
 }
@@ -385,12 +451,20 @@ export function resetAppearance(options?: {
   persistRemote?: boolean;
 }): AppearanceSettings {
   ensureInitialized();
+  const prevAutoCompactPercent = currentSettings.autoCompactPercent;
+  const prevKeepInMenuBar = currentSettings.keepInMenuBar;
   const next = { ...DEFAULT_APPEARANCE };
   hasLocalOverride = true;
   writeStorageRecord(next);
   commitAppearance(next);
   if (options?.persistRemote !== false) {
     persistRemoteAppearance(next);
+    if (next.autoCompactPercent !== prevAutoCompactPercent) {
+      syncProviderAutoCompact(next.autoCompactPercent);
+    }
+    if (next.keepInMenuBar !== prevKeepInMenuBar) {
+      syncDesktopKeepInMenuBar(next.keepInMenuBar);
+    }
   }
   return { ...currentSettings };
 }
@@ -401,8 +475,12 @@ export function syncAppearanceFromDesktopConfig(desktopObj: unknown): void {
   if (!isPlainObject(desktopObj)) return;
   const rawAppearance = desktopObj.appearance;
   if (!isPlainObject(rawAppearance)) return;
-  const synced = sanitizeAppearance(rawAppearance, DEFAULT_APPEARANCE);
+  const prevKeepInMenuBar = currentSettings.keepInMenuBar;
+  const synced = sanitizeAppearance(rawAppearance, currentSettings);
   commitAppearance(synced);
+  if (synced.keepInMenuBar !== prevKeepInMenuBar) {
+    syncDesktopKeepInMenuBar(synced.keepInMenuBar);
+  }
 }
 
 export function hasLocalAppearanceOverride(): boolean {

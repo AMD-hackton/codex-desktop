@@ -1,6 +1,7 @@
 import type { RouterModel } from "../lib/api/provider";
 import {
   formatModelRerouteReason,
+  isActionableMcpStartupStatus,
   normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
@@ -84,6 +85,16 @@ export type ThreadMeta = {
   effort?: unknown;
   permissionProfile?: unknown;
 };
+
+/** Metadata captured from `thread/started` for child sub-agent threads. */
+export interface SubAgentMeta {
+  threadId: string;
+  parentThreadId: string | null;
+  nickname: string | null;
+  role: string | null;
+  agentPath: string | null;
+  model: string | null;
+}
 
 export type UiItem = {
   id: string;
@@ -244,6 +255,61 @@ function computeSeededFields(
   }
 }
 
+function nonEmptyTrimmed(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function isSubAgentThreadPayload(thread: any): boolean {
+  if (!thread || typeof thread !== "object") return false;
+  if (thread.parentThreadId !== null && thread.parentThreadId !== undefined) return true;
+  if (thread.threadSource === "subagent") return true;
+  if (typeof thread.source === "string") {
+    return thread.source.startsWith("subAgent");
+  }
+  if (typeof thread.source === "object" && thread.source !== null) {
+    return "subAgent" in thread.source || "subagent" in thread.source;
+  }
+  return false;
+}
+
+function extractSubAgentMeta(thread: any): SubAgentMeta | null {
+  if (!thread || typeof thread !== "object") return null;
+  const threadId = nonEmptyTrimmed(thread.id);
+  if (!threadId) return null;
+  const rawSource =
+    typeof thread.source === "object" && thread.source !== null
+      ? (thread.source.subAgent ?? thread.source.subagent ?? null)
+      : null;
+  const threadSpawn =
+    typeof rawSource === "object" && rawSource !== null
+      ? (rawSource.thread_spawn ?? rawSource.threadSpawn ?? null)
+      : null;
+  const parentThreadId =
+    nonEmptyTrimmed(thread.parentThreadId) ??
+    nonEmptyTrimmed(threadSpawn?.parent_thread_id) ??
+    nonEmptyTrimmed(threadSpawn?.parentThreadId);
+  const nickname =
+    nonEmptyTrimmed(thread.agentNickname) ??
+    nonEmptyTrimmed(threadSpawn?.agent_nickname) ??
+    nonEmptyTrimmed(threadSpawn?.agentNickname);
+  const role =
+    nonEmptyTrimmed(thread.agentRole) ??
+    nonEmptyTrimmed(threadSpawn?.agent_role) ??
+    nonEmptyTrimmed(threadSpawn?.agentRole);
+  const agentPath =
+    nonEmptyTrimmed(threadSpawn?.agent_path) ??
+    nonEmptyTrimmed(threadSpawn?.agentPath);
+  const model = nonEmptyTrimmed(thread.model);
+  return {
+    threadId,
+    parentThreadId,
+    nickname,
+    role,
+    agentPath,
+    model,
+  };
+}
+
 /**
  * Reconciles the authoritative payload with text accumulated from deltas.
  *
@@ -351,6 +417,10 @@ class AppStore {
   hookRunsByThread: Record<string, HookRunRecord[]> = {};
   mcpStartupByName: Record<string, McpStartupStatusRecord> = {};
   realtimeSignals: RealtimeSignal[] = [];
+  /** Metadata for spawned sub-agent child threads keyed by child thread id. */
+  subAgentsById: Record<string, SubAgentMeta> = {};
+  /** Monotonic counter bumped when skills change on disk or after turn completion. */
+  skillsRevision = 0;
 
   private byId = new Map<string, UiItem>();
   private indexById = new Map<string, number>();
@@ -816,11 +886,10 @@ class AppStore {
     let mcpChanged = false;
     const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
     for (const [key, rec] of Object.entries(this.mcpStartupByName)) {
-      if (rec.status === "starting") {
-        mcpChanged = true;
-        nextMcp[key] = { ...rec, status: "cancelled" };
-      } else {
+      if (isActionableMcpStartupStatus(rec)) {
         nextMcp[key] = rec;
+      } else {
+        mcpChanged = true;
       }
     }
     if (mcpChanged) {
@@ -897,6 +966,13 @@ class AppStore {
     this.bump();
     for (const listener of [...this.threadRemovedListeners]) {
       listener(id, wasActive);
+    }
+  }
+
+  clearDetachedCwd(): void {
+    if (!this.threadId && this.cwd) {
+      this.cwd = "";
+      this.bump();
     }
   }
 
@@ -1368,6 +1444,10 @@ class AppStore {
     return this.lastCompletedSeqByThread[threadId] ?? 0;
   }
 
+  getSubAgentMeta(threadId: string): SubAgentMeta | null {
+    return Object.hasOwn(this.subAgentsById, threadId) ? this.subAgentsById[threadId] : null;
+  }
+
   private clearLastTurnDiff(threadId: string): boolean {
     if (!threadId || !Object.hasOwn(this.lastTurnDiffByThread, threadId)) return false;
     const { [threadId]: _removed, ...rest } = this.lastTurnDiffByThread;
@@ -1664,8 +1744,15 @@ class AppStore {
     this.hookRunsByThread = {};
     this.mcpStartupByName = {};
     this.realtimeSignals = [];
+    this.subAgentsById = {};
+    this.skillsRevision = 0;
     this.dismissedWarningKeys.clear();
     this.setUsageInternal(null);
+    this.bump();
+  }
+
+  bumpSkillsRevision(): void {
+    this.skillsRevision += 1;
     this.bump();
   }
 
@@ -2189,11 +2276,20 @@ class AppStore {
           return;
         }
         const key = `${rec.threadId ?? ""}:${rec.name}`;
-        this.mcpStartupByName = {
-          ...this.mcpStartupByName,
-          [key]: rec,
-        };
-        this.bump();
+        if (isActionableMcpStartupStatus(rec)) {
+          this.mcpStartupByName = {
+            ...this.mcpStartupByName,
+            [key]: rec,
+          };
+          this.bump();
+        } else if (Object.hasOwn(this.mcpStartupByName, key)) {
+          const nextMcp: Record<string, McpStartupStatusRecord> = Object.create(null);
+          for (const [k, existing] of Object.entries(this.mcpStartupByName)) {
+            if (k !== key) nextMcp[k] = existing;
+          }
+          this.mcpStartupByName = nextMcp;
+          this.bump();
+        }
       }
       return;
     }
@@ -2420,18 +2516,21 @@ class AppStore {
             this.bump();
           }
         } else if (method === "turn/completed") {
+          const isKnownSubAgent = Object.hasOwn(this.subAgentsById, eventThreadId);
           this.runningThreadIds.delete(eventThreadId);
           this.threads = this.threads.map((entry) =>
             entry.id === eventThreadId && entry.status?.type === "active"
               ? { ...entry, status: { type: "idle" } }
               : entry,
           );
-          this.recordThreadCompletion(eventThreadId);
+          if (!isKnownSubAgent) {
+            this.recordThreadCompletion(eventThreadId);
+            this.threadsStale = true;
+          }
           this.pruneThreadRequests(eventThreadId);
           this.pruneFileChanges(eventThreadId);
           this.clearTurnDispatchPending(eventThreadId);
           this.clearSafetyBufferingSignals(eventThreadId);
-          this.threadsStale = true;
           this.bump();
         } else if (method === "error" && params.willRetry === false) {
           if (this.clearTurnDispatchPending(eventThreadId)) this.bump();
@@ -2445,8 +2544,7 @@ class AppStore {
         const thread = params.thread;
         const threadId = thread?.id;
         if (typeof threadId === "string") {
-          const isTopLevel =
-            thread?.parentThreadId === null || thread?.parentThreadId === undefined;
+          const isTopLevel = !isSubAgentThreadPayload(thread);
           // Sub-agent threads are not sidebar entries and must never claim the view.
           if (isTopLevel) {
             this.upsertThreadInternal(thread);
@@ -2459,6 +2557,14 @@ class AppStore {
             ) {
               if (this.threadId !== threadId) this.resetTranscript();
               this.threadId = threadId;
+            }
+          } else {
+            const meta = extractSubAgentMeta(thread);
+            if (meta) {
+              this.subAgentsById = {
+                ...this.subAgentsById,
+                [meta.threadId]: meta,
+              };
             }
           }
         }
@@ -2478,6 +2584,10 @@ class AppStore {
             entry.id === targetId ? { ...entry, status } : entry,
           );
         }
+        break;
+      }
+      case "skills/changed": {
+        this.skillsRevision += 1;
         break;
       }
       case "turn/started": {

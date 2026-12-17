@@ -339,7 +339,8 @@
 }
 
 .thread-list-project-row:hover,
-.thread-list-project-row:focus-within {
+.thread-list-project-row:focus-within,
+.thread-list-project-row.is-menu-open:not(.is-active) {
   background: var(--bg-hover);
 }
 
@@ -410,7 +411,8 @@
 }
 
 .thread-list-workspace-row:hover,
-.thread-list-workspace-row:focus-within {
+.thread-list-workspace-row:focus-within,
+.thread-list-workspace-row.is-menu-open:not(.is-active) {
   background: var(--bg-hover);
 }
 
@@ -452,13 +454,22 @@
   white-space: nowrap;
 }
 
-.thread-list-workspace-new {
+.thread-list-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 10px;
+  flex: 0 0 auto;
+}
+
+.thread-list-workspace-new,
+.thread-list-group-menu-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
-  margin-right: 10px;
+  margin-right: 0;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);
@@ -470,12 +481,23 @@
 
 .thread-list-workspace-row:hover .thread-list-workspace-new,
 .thread-list-workspace-row:focus-within .thread-list-workspace-new,
+.thread-list-workspace-row.is-menu-open .thread-list-workspace-new,
 .thread-list-project-row:hover .thread-list-workspace-new,
-.thread-list-project-row:focus-within .thread-list-workspace-new {
+.thread-list-project-row:focus-within .thread-list-workspace-new,
+.thread-list-project-row.is-menu-open .thread-list-workspace-new,
+.thread-list-workspace-row:hover .thread-list-group-menu-button,
+.thread-list-workspace-row:focus-within .thread-list-group-menu-button,
+.thread-list-workspace-row.is-menu-open .thread-list-group-menu-button,
+.thread-list-project-row:hover .thread-list-group-menu-button,
+.thread-list-project-row:focus-within .thread-list-group-menu-button,
+.thread-list-project-row.is-menu-open .thread-list-group-menu-button,
+.thread-list-group-menu-button[aria-expanded="true"] {
   opacity: 1;
 }
 
-.thread-list-workspace-new:hover {
+.thread-list-workspace-new:hover,
+.thread-list-group-menu-button:hover,
+.thread-list-group-menu-button[aria-expanded="true"] {
   background: var(--bg-active);
   color: var(--text);
 }
@@ -625,6 +647,10 @@
   padding: 0 4px 0 8px;
 }
 
+.thread-list-rename--project {
+  padding: 0 10px 0 6px;
+}
+
 .thread-list-workspaces.is-sole .thread-list-rename {
   padding: 0 4px 0 28px;
 }
@@ -652,7 +678,7 @@
 .thread-list-menu {
   position: fixed;
   z-index: 60;
-  width: 160px;
+  width: 172px;
   padding: 4px;
   display: flex;
   flex-direction: column;

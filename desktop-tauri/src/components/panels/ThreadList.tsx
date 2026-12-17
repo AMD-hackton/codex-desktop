@@ -39,6 +39,11 @@ export interface ThreadListProps {
   onRename?(id: string, name: string): void;
   onArchive?(id: string): void;
   onDelete?(id: string): void;
+  onRenameProject?(projectKey: string, paths: string[], name: string): void;
+  onArchiveProject?(projectKey: string, paths: string[]): void;
+  onDeleteProject?(projectKey: string, paths: string[]): void;
+  onArchiveWorkspace?(path: string): void;
+  onDeleteWorkspace?(path: string): void;
   /** Workspace folders shown in the sidebar; threads are grouped by their cwd. */
   workspaces?: string[];
   /**
@@ -60,7 +65,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-const MENU_WIDTH = 160;
+const MENU_WIDTH = 172;
 const MENU_ITEM_HEIGHT = 30;
 const MENU_ITEM_GAP = 1;
 const MENU_PADDING = 8;
@@ -120,10 +125,35 @@ function metaOf(thread: Thread): string {
   return [cwd, time].filter(Boolean).join(" · ");
 }
 
-type RowMenu = {
-  threadId: string;
-  top: number;
-  left: number;
+type RowMenu =
+  | {
+      kind: "thread";
+      threadId: string;
+      top: number;
+      left: number;
+    }
+  | {
+      kind: "project";
+      projectKey: string;
+      label: string;
+      paths: string[];
+      newChatPath: string | null;
+      top: number;
+      left: number;
+    }
+  | {
+      kind: "workspace";
+      projectKey: string;
+      path: string;
+      label: string;
+      top: number;
+      left: number;
+    };
+
+type ProjectRenameDraft = {
+  key: string;
+  paths: string[];
+  currentLabel: string;
 };
 
 /** One workspace row: a folder plus the chats that ran in it. */
@@ -155,6 +185,11 @@ export function ThreadList({
   onRename,
   onArchive,
   onDelete,
+  onRenameProject,
+  onArchiveProject,
+  onDeleteProject,
+  onArchiveWorkspace,
+  onDeleteWorkspace,
   workspaces = [],
   projectInfo = {},
   activeWorkspace = null,
@@ -173,8 +208,11 @@ export function ThreadList({
   const [searchOpen, setSearchOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const [renamingProject, setRenamingProject] = useState<ProjectRenameDraft | null>(null);
+  const [draftProjectName, setDraftProjectName] = useState("");
   const [menu, setMenu] = useState<RowMenu | null>(null);
   const [focusRowId, setFocusRowId] = useState<string | null>(null);
+  const [focusProjectKey, setFocusProjectKey] = useState<string | null>(null);
   const [modeMenuAnchor, setModeMenuAnchor] = useState<InterfaceModeMenuAnchor | null>(null);
   const [modeMenuTrigger, setModeMenuTrigger] = useState<HTMLElement | null>(null);
   const [modeMenuInitialFocus, setModeMenuInitialFocus] = useState<"checked" | "first" | "last">(
@@ -197,6 +235,7 @@ export function ThreadList({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const sortRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const projectButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const newChatRef = useRef<HTMLButtonElement | null>(null);
   // Return focus to the interface mode header trigger when the popover closes.
   const modeReturnRef = useRef<HTMLElement | null>(null);
@@ -347,20 +386,62 @@ export function ThreadList({
     });
   };
 
+  const removeCollapsedKey = (key: string) => {
+    setCollapsed((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      saveCollapsedProjects([...next]);
+      return next;
+    });
+  };
+
   const canOpenSide = Boolean(onOpenInSideChat);
   const canRename = Boolean(onRename);
   const canArchive = Boolean(onArchive);
   const canDelete = Boolean(onDelete);
   const hasRowMenu = canRename || canArchive || canDelete || canOpenSide;
 
-  const menuThread = menu
-    ? (threads.find((thread) => thread.id === menu.threadId) ?? null)
-    : null;
+  const canNewChatIn = Boolean(onNewChatIn);
+  const canRenameProject = Boolean(onRenameProject);
+  const canArchiveProject = Boolean(onArchiveProject);
+  const canDeleteProject = Boolean(onDeleteProject);
+  const hasProjectMenuFor = (project: ProjectGroup, newChatPath: string | null) =>
+    (canNewChatIn && Boolean(newChatPath)) ||
+    (canRenameProject &&
+      Boolean(project.key) &&
+      project.workspaces.some((workspace) => Boolean(workspace.path))) ||
+    canArchiveProject ||
+    canDeleteProject;
+
+  const canArchiveWorkspace = Boolean(onArchiveWorkspace);
+  const canDeleteWorkspace = Boolean(onDeleteWorkspace);
+  const hasWorkspaceMenuFor = (workspace: WorkspaceGroup) =>
+    Boolean(workspace.path) &&
+    (canNewChatIn || canArchiveWorkspace || canDeleteWorkspace);
+
+  const menuThread =
+    menu?.kind === "thread"
+      ? (threads.find((thread) => thread.id === menu.threadId) ?? null)
+      : null;
 
   useEffect(() => {
     if (!menu) return;
-    if (!threads.some((thread) => thread.id === menu.threadId)) setMenu(null);
-  }, [menu, threads]);
+    if (menu.kind === "thread") {
+      if (!threads.some((thread) => thread.id === menu.threadId)) setMenu(null);
+      return;
+    }
+    if (menu.kind === "project") {
+      if (!projectsShown.some((project) => project.key === menu.projectKey)) {
+        setMenu(null);
+      }
+      return;
+    }
+    const project = projectsShown.find((item) => item.key === menu.projectKey);
+    if (!project || !project.workspaces.some((w) => sameWorkspace(w.path, menu.path))) {
+      setMenu(null);
+    }
+  }, [menu, threads, projectsShown]);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -369,6 +450,14 @@ export function ThreadList({
       setDraftName("");
     }
   }, [renamingId, threads]);
+
+  useEffect(() => {
+    if (!renamingProject) return;
+    if (!projectsShown.some((project) => project.key === renamingProject.key)) {
+      setRenamingProject(null);
+      setDraftProjectName("");
+    }
+  }, [renamingProject, projectsShown]);
 
   useEffect(() => {
     if (!menu) return;
@@ -509,7 +598,21 @@ export function ThreadList({
     setFocusRowId(null);
   }, [focusRowId]);
 
+  useEffect(() => {
+    if (!focusProjectKey) return;
+    const button = projectButtonRefs.current.get(focusProjectKey);
+    if (button) button.focus();
+    else newChatRef.current?.focus();
+    setFocusProjectKey(null);
+  }, [focusProjectKey]);
+
+  const cancelProjectRename = () => {
+    setRenamingProject(null);
+    setDraftProjectName("");
+  };
+
   const startRename = (thread: Thread) => {
+    cancelProjectRename();
     setMenu(null);
     setRenamingId(thread.id);
     setDraftName(thread.name?.trim() || firstLine(thread.preview));
@@ -528,19 +631,37 @@ export function ThreadList({
     setFocusRowId(id);
   };
 
+  const startRenameProject = (
+    key: string,
+    paths: string[],
+    currentLabel: string,
+  ) => {
+    cancelRename();
+    setMenu(null);
+    setRenamingProject({ key, paths, currentLabel });
+    setDraftProjectName(currentLabel);
+  };
+
+  const commitProjectRename = () => {
+    if (!renamingProject) return;
+    const name = draftProjectName.trim();
+    if (!name) return; // keep the editor open rather than silently dropping input
+    const targetKey = renamingProject.key;
+    if (name !== renamingProject.currentLabel.trim()) {
+      onRenameProject?.(targetKey, renamingProject.paths, name);
+    }
+    cancelProjectRename();
+    setFocusProjectKey(targetKey);
+  };
+
   const closeMenu = (restoreFocus: boolean) => {
     setMenu(null);
     if (restoreFocus) triggerRef.current?.focus();
   };
 
-  const openRowMenu = (thread: Thread, trigger: HTMLButtonElement) => {
-    const canOpenThreadInSide = canOpenSide && thread.id !== activeThreadId;
-    const actionCount =
-      (canOpenThreadInSide ? 1 : 0) +
-      (canRename ? 1 : 0) +
-      (canArchive ? 1 : 0) +
-      (canDelete ? 1 : 0);
-    if (actionCount === 0) return;
+  const positionMenu = (trigger: HTMLButtonElement, actionCount: number) => {
+    cancelRename();
+    cancelProjectRename();
     setModeMenuAnchor(null);
     setSortOpen(false);
     triggerRef.current = trigger;
@@ -552,8 +673,69 @@ export function ThreadList({
       below + height > window.innerHeight - 8
         ? Math.max(8, rect.top - height - 4)
         : below;
-    const left = Math.max(8, Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - 8));
-    setMenu({ threadId: thread.id, top, left });
+    const left = Math.max(
+      8,
+      Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - 8),
+    );
+    return { top, left };
+  };
+
+  const openRowMenu = (thread: Thread, trigger: HTMLButtonElement) => {
+    const canOpenThreadInSide = canOpenSide && thread.id !== activeThreadId;
+    const actionCount =
+      (canOpenThreadInSide ? 1 : 0) +
+      (canRename ? 1 : 0) +
+      (canArchive ? 1 : 0) +
+      (canDelete ? 1 : 0);
+    if (actionCount === 0) return;
+    const pos = positionMenu(trigger, actionCount);
+    setMenu({ kind: "thread", threadId: thread.id, ...pos });
+  };
+
+  const openProjectMenu = (
+    project: ProjectGroup,
+    newChatPath: string | null,
+    trigger: HTMLButtonElement,
+  ) => {
+    const paths = project.workspaces.map((w) => w.path).filter(Boolean);
+    const canNewHere = canNewChatIn && Boolean(newChatPath);
+    const canRenameHere = canRenameProject && Boolean(project.key) && paths.length > 0;
+    const actionCount =
+      (canNewHere ? 1 : 0) +
+      (canRenameHere ? 1 : 0) +
+      (canArchiveProject ? 1 : 0) +
+      (canDeleteProject ? 1 : 0);
+    if (actionCount === 0) return;
+    const pos = positionMenu(trigger, actionCount);
+    setMenu({
+      kind: "project",
+      projectKey: project.key,
+      label: project.label,
+      paths,
+      newChatPath,
+      ...pos,
+    });
+  };
+
+  const openWorkspaceMenu = (
+    projectKey: string,
+    workspace: WorkspaceGroup,
+    trigger: HTMLButtonElement,
+  ) => {
+    if (!workspace.path) return;
+    const actionCount =
+      (canNewChatIn ? 1 : 0) +
+      (canArchiveWorkspace ? 1 : 0) +
+      (canDeleteWorkspace ? 1 : 0);
+    if (actionCount === 0) return;
+    const pos = positionMenu(trigger, actionCount);
+    setMenu({
+      kind: "workspace",
+      projectKey,
+      path: workspace.path,
+      label: workspace.label,
+      ...pos,
+    });
   };
 
   const runMenuAction = (action: () => void) => {
@@ -571,6 +753,29 @@ export function ThreadList({
       index >= 0 ? (visible[index + 1] ?? visible[index - 1] ?? null) : null;
     if (neighbour) setFocusRowId(neighbour.id);
     else newChatRef.current?.focus();
+    runMenuAction(action);
+  };
+
+  const runGroupRemoval = (
+    target:
+      | { kind: "project"; projectKey: string }
+      | { kind: "workspace"; projectKey: string },
+    action: () => void,
+  ) => {
+    if (target.kind === "project") {
+      removeCollapsedKey(target.projectKey);
+      const index = projectsShown.findIndex(
+        (project) => project.key === target.projectKey,
+      );
+      const neighbour =
+        index >= 0
+          ? (projectsShown[index + 1] ?? projectsShown[index - 1] ?? null)
+          : null;
+      if (neighbour) setFocusProjectKey(neighbour.key);
+      else newChatRef.current?.focus();
+    } else {
+      setFocusProjectKey(target.projectKey);
+    }
     runMenuAction(action);
   };
 
@@ -821,6 +1026,7 @@ export function ThreadList({
           ref={newChatRef}
           onClick={() => {
             cancelRename();
+            cancelProjectRename();
             setMenu(null);
             onNew();
           }}
@@ -880,6 +1086,16 @@ export function ThreadList({
                 !soleWorkspace.threads.some((thread) => thread.id === activeThreadId);
               const projectTitle =
                 (soleWorkspace?.path || project.path) || "Threads without a workspace";
+              const projectNewChatPath =
+                (soleWorkspace?.path ||
+                  project.workspaces.find((w) => sameWorkspace(w.path, activeWorkspace))?.path ||
+                  project.workspaces[0]?.path ||
+                  project.path) ||
+                null;
+              const projectMenuOpen =
+                menu?.kind === "project" && menu.projectKey === project.key;
+              const projectRenaming = renamingProject?.key === project.key;
+              const showProjectMenuButton = hasProjectMenuFor(project, projectNewChatPath);
 
               return (
                 <li key={project.key || "no-project"} className="thread-list-project">
@@ -887,30 +1103,92 @@ export function ThreadList({
                     className={[
                       "thread-list-project-row",
                       soleProjectActive ? "is-active" : "",
+                      projectMenuOpen ? "is-menu-open" : "",
                     ]
                       .filter(Boolean)
                       .join(" ")}
                   >
-                    <button
-                      type="button"
-                      className="thread-list-project-button"
-                      onClick={() => toggleProject(project.key)}
-                      aria-expanded={!projectCollapsed}
-                      title={projectTitle}
-                    >
-                      <Icon name="folder" size={15} />
-                      <span className="thread-list-project-name">{project.label}</span>
-                    </button>
-                    {soleWorkspace?.path && onNewChatIn && (
-                      <button
-                        type="button"
-                        className="thread-list-workspace-new"
-                        onClick={() => onNewChatIn(soleWorkspace.path)}
-                        aria-label={`New chat in ${soleWorkspace.label}`}
-                        title={`New chat in ${soleWorkspace.label}`}
+                    {projectRenaming ? (
+                      <form
+                        className="thread-list-rename thread-list-rename--project"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          commitProjectRename();
+                        }}
                       >
-                        <Icon name="new-chat" size={14} />
-                      </button>
+                        <input
+                          className="thread-list-rename-input"
+                          autoFocus
+                          value={draftProjectName}
+                          onChange={(event) => setDraftProjectName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key !== "Escape") return;
+                            event.preventDefault();
+                            const key = project.key;
+                            cancelProjectRename();
+                            setFocusProjectKey(key);
+                          }}
+                          onBlur={cancelProjectRename}
+                          aria-label={`Rename project ${project.label}`}
+                        />
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="thread-list-project-button"
+                          ref={(node) => {
+                            if (node) projectButtonRefs.current.set(project.key, node);
+                            else projectButtonRefs.current.delete(project.key);
+                          }}
+                          onClick={() => {
+                            setMenu(null);
+                            toggleProject(project.key);
+                          }}
+                          aria-expanded={!projectCollapsed}
+                          title={projectTitle}
+                        >
+                          <Icon name="folder" size={15} />
+                          <span className="thread-list-project-name">{project.label}</span>
+                        </button>
+                        {((soleWorkspace?.path && onNewChatIn) || showProjectMenuButton) && (
+                          <div className="thread-list-group-actions">
+                            {soleWorkspace?.path && onNewChatIn && (
+                              <button
+                                type="button"
+                                className="thread-list-workspace-new"
+                                onClick={() => {
+                                  setMenu(null);
+                                  onNewChatIn(soleWorkspace.path);
+                                }}
+                                aria-label={`New chat in ${soleWorkspace.label}`}
+                                title={`New chat in ${soleWorkspace.label}`}
+                              >
+                                <Icon name="new-chat" size={14} />
+                              </button>
+                            )}
+                            {showProjectMenuButton && (
+                              <button
+                                type="button"
+                                className="thread-list-group-menu-button"
+                                onClick={(event) => {
+                                  if (projectMenuOpen) {
+                                    closeMenu(true);
+                                    return;
+                                  }
+                                  openProjectMenu(project, projectNewChatPath, event.currentTarget);
+                                }}
+                                aria-haspopup="menu"
+                                aria-expanded={projectMenuOpen}
+                                aria-label={`Project options for ${project.label}`}
+                                title="Project options"
+                              >
+                                <Icon name="more" size={16} />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -929,6 +1207,11 @@ export function ThreadList({
                         );
                         const workspaceTitle =
                           workspace.path || "Threads without a workspace";
+                        const workspaceMenuOpen =
+                          menu?.kind === "workspace" &&
+                          menu.projectKey === project.key &&
+                          sameWorkspace(menu.path, workspace.path);
+                        const showWorkspaceMenuButton = hasWorkspaceMenuFor(workspace);
 
                         return (
                           <li
@@ -940,6 +1223,7 @@ export function ThreadList({
                                 className={[
                                   "thread-list-workspace-row",
                                   workspaceActive ? "is-active" : "",
+                                  workspaceMenuOpen ? "is-menu-open" : "",
                                 ]
                                   .filter(Boolean)
                                   .join(" ")}
@@ -948,7 +1232,10 @@ export function ThreadList({
                                   <button
                                     type="button"
                                     className="thread-list-workspace-button"
-                                    onClick={() => onActivateWorkspace(workspace.path)}
+                                    onClick={() => {
+                                      setMenu(null);
+                                      onActivateWorkspace(workspace.path);
+                                    }}
                                     aria-current={workspaceActive ? "true" : undefined}
                                     title={`New chats start in ${workspaceTitle}`}
                                   >
@@ -969,16 +1256,46 @@ export function ThreadList({
                                   </span>
                                 )}
 
-                                {workspace.path && onNewChatIn && (
-                                  <button
-                                    type="button"
-                                    className="thread-list-workspace-new"
-                                    onClick={() => onNewChatIn(workspace.path)}
-                                    aria-label={`New chat in ${workspace.label}`}
-                                    title={`New chat in ${workspace.label}`}
-                                  >
-                                    <Icon name="new-chat" size={14} />
-                                  </button>
+                                {((workspace.path && onNewChatIn) || showWorkspaceMenuButton) && (
+                                  <div className="thread-list-group-actions">
+                                    {workspace.path && onNewChatIn && (
+                                      <button
+                                        type="button"
+                                        className="thread-list-workspace-new"
+                                        onClick={() => {
+                                          setMenu(null);
+                                          onNewChatIn(workspace.path);
+                                        }}
+                                        aria-label={`New chat in ${workspace.label}`}
+                                        title={`New chat in ${workspace.label}`}
+                                      >
+                                        <Icon name="new-chat" size={14} />
+                                      </button>
+                                    )}
+                                    {showWorkspaceMenuButton && (
+                                      <button
+                                        type="button"
+                                        className="thread-list-group-menu-button"
+                                        onClick={(event) => {
+                                          if (workspaceMenuOpen) {
+                                            closeMenu(true);
+                                            return;
+                                          }
+                                          openWorkspaceMenu(
+                                            project.key,
+                                            workspace,
+                                            event.currentTarget,
+                                          );
+                                        }}
+                                        aria-haspopup="menu"
+                                        aria-expanded={workspaceMenuOpen}
+                                        aria-label={`Workspace options for ${workspace.label}`}
+                                        title="Workspace options"
+                                      >
+                                        <Icon name="more" size={16} />
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
                             )}
@@ -990,7 +1307,8 @@ export function ThreadList({
                                   const active = thread.id === activeThreadId;
                                   const renaming = thread.id === renamingId;
                                   const meta = metaOf(thread);
-                                  const menuOpen = menu?.threadId === thread.id;
+                                  const menuOpen =
+                                    menu?.kind === "thread" && menu.threadId === thread.id;
 
                                   return (
                                     <li
@@ -1083,54 +1401,171 @@ export function ThreadList({
         )}
       </div>
 
-      {menuThread && menu && (
+      {(menuThread || (menu && menu.kind !== "thread")) && menu && (
         <div
           ref={menuRef}
           className="thread-list-menu"
           role="menu"
-          aria-label={`Actions for ${titleOf(menuThread)}`}
+          aria-label={
+            menu.kind === "thread"
+              ? menuThread
+                ? `Actions for ${titleOf(menuThread)}`
+                : "Actions"
+              : `Actions for ${menu.label}`
+          }
           style={{ top: menu.top, left: menu.left }}
           onKeyDown={handleMenuKeyDown}
         >
-          {onOpenInSideChat && menuThread.id !== activeThreadId && (
-            <button
-              type="button"
-              role="menuitem"
-              className="thread-list-menu-item"
-              onClick={() => runMenuAction(() => onOpenInSideChat(menuThread.id))}
-            >
-              Open in side chat
-            </button>
+          {menu.kind === "thread" && menuThread && (
+            <>
+              {onOpenInSideChat && menuThread.id !== activeThreadId && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() => runMenuAction(() => onOpenInSideChat(menuThread.id))}
+                >
+                  Open in side chat
+                </button>
+              )}
+              {onRename && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() => runMenuAction(() => startRename(menuThread))}
+                >
+                  Rename
+                </button>
+              )}
+              {onArchive && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() =>
+                    runRowRemoval(menuThread.id, () => onArchive(menuThread.id))
+                  }
+                >
+                  Archive
+                </button>
+              )}
+              {onDelete && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item is-danger"
+                  onClick={() =>
+                    runRowRemoval(menuThread.id, () => onDelete(menuThread.id))
+                  }
+                >
+                  Delete
+                </button>
+              )}
+            </>
           )}
-          {onRename && (
-            <button
-              type="button"
-              role="menuitem"
-              className="thread-list-menu-item"
-              onClick={() => runMenuAction(() => startRename(menuThread))}
-            >
-              Rename
-            </button>
+
+          {menu.kind === "project" && (
+            <>
+              {onNewChatIn && menu.newChatPath && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() => {
+                    const path = menu.newChatPath;
+                    if (path) runMenuAction(() => onNewChatIn(path));
+                  }}
+                >
+                  New chat
+                </button>
+              )}
+              {onRenameProject && menu.projectKey && menu.paths.length > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() =>
+                    runMenuAction(() =>
+                      startRenameProject(menu.projectKey, menu.paths, menu.label),
+                    )
+                  }
+                >
+                  Rename project
+                </button>
+              )}
+              {onArchiveProject && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() =>
+                    runGroupRemoval({ kind: "project", projectKey: menu.projectKey }, () =>
+                      onArchiveProject(menu.projectKey, menu.paths),
+                    )
+                  }
+                >
+                  Archive project
+                </button>
+              )}
+              {onDeleteProject && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item is-danger"
+                  onClick={() =>
+                    runGroupRemoval({ kind: "project", projectKey: menu.projectKey }, () =>
+                      onDeleteProject(menu.projectKey, menu.paths),
+                    )
+                  }
+                >
+                  Delete project
+                </button>
+              )}
+            </>
           )}
-          {onArchive && (
-            <button
-              type="button"
-              role="menuitem"
-              className="thread-list-menu-item"
-              onClick={() => runRowRemoval(menuThread.id, () => onArchive(menuThread.id))}
-            >
-              Archive
-            </button>
-          )}
-          {onDelete && (
-            <button
-              type="button"
-              role="menuitem"
-              className="thread-list-menu-item is-danger"
-              onClick={() => runRowRemoval(menuThread.id, () => onDelete(menuThread.id))}
-            >
-              Delete
-            </button>
+
+          {menu.kind === "workspace" && (
+            <>
+              {onNewChatIn && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() => runMenuAction(() => onNewChatIn(menu.path))}
+                >
+                  New chat
+                </button>
+              )}
+              {onArchiveWorkspace && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item"
+                  onClick={() =>
+                    runGroupRemoval({ kind: "workspace", projectKey: menu.projectKey }, () =>
+                      onArchiveWorkspace(menu.path),
+                    )
+                  }
+                >
+                  Archive workspace
+                </button>
+              )}
+              {onDeleteWorkspace && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-list-menu-item is-danger"
+                  onClick={() =>
+                    runGroupRemoval({ kind: "workspace", projectKey: menu.projectKey }, () =>
+                      onDeleteWorkspace(menu.path),
+                    )
+                  }
+                >
+                  Delete workspace
+                </button>
+              )}
+            </>
           )}
         </div>
       )}

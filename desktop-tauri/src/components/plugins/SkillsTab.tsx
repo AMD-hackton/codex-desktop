@@ -17,6 +17,7 @@ import {
   installCuratedSkill,
   isRemovableUserSkillPath,
   readCuratedOrInstalledSkillMarkdown,
+  syncRouterSkillsAgentsIndex,
   uninstallUserSkill,
 } from "../../lib/curatedSkills";
 import { errorMessage } from "../../lib/plugins";
@@ -52,6 +53,27 @@ const SCOPE_LABEL: Record<string, string> = {
   repo: "Project",
   system: "System",
   admin: "Admin",
+};
+
+interface SystemSkillUiFallback {
+  category: string;
+  defaultPrompt: string;
+  sourceUrl: string;
+}
+
+const SYSTEM_SKILL_UI_FALLBACKS: Readonly<Record<string, SystemSkillUiFallback>> = {
+  "skill-creator": {
+    category: "Developer & CLI",
+    defaultPrompt:
+      "Use $skill-creator to create a new Codex skill in $CODEX_HOME/skills with a clear SKILL.md, agents/openai.yaml, and validated structure.",
+    sourceUrl: "https://github.com/openai/skills/tree/main/skills/.system/skill-creator",
+  },
+  "skill-installer": {
+    category: "Developer & CLI",
+    defaultPrompt:
+      "Use $skill-installer to list or install a Codex skill into $CODEX_HOME/skills.",
+    sourceUrl: "https://github.com/openai/skills/tree/main/skills/.system/skill-installer",
+  },
 };
 
 function skillTitle(skill: SkillMetadata): string {
@@ -92,6 +114,7 @@ export function SkillsTab({
 }: SkillsTabProps): ReactElement {
   const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
   void storeRevision;
+  const skillsRevision = store.skillsRevision;
 
   const rawCodexHome = codexHome !== undefined ? codexHome : (store.engine?.codexHome ?? null);
   const effectiveCodexHome =
@@ -157,7 +180,11 @@ export function SkillsTab({
       if (!enabledRef.current) return;
       const gen = ++genRef.current;
       try {
-        const res = await listSkills({ ...(cwd ? { cwds: [cwd] } : {}), forceReload });
+        const cwds = [effectiveCodexHome ?? "", cwd].filter((v) => v.length > 0);
+        const res = await listSkills({
+          ...(cwds.length > 0 ? { cwds } : {}),
+          forceReload,
+        });
         if (!mounted.current || gen !== genRef.current || !enabledRef.current) return;
         const seen = new Set<string>();
         const flat: SkillMetadata[] = [];
@@ -172,6 +199,9 @@ export function SkillsTab({
         setSkills(flat);
         onCountChangeRef.current?.(flat.length);
         setError("");
+        if (store.provider && effectiveCodexHome) {
+          void syncRouterSkillsAgentsIndex(effectiveCodexHome, flat).catch(() => {});
+        }
       } catch (err) {
         if (!mounted.current || gen !== genRef.current || !enabledRef.current) return;
         setError(errorMessage(err));
@@ -181,7 +211,7 @@ export function SkillsTab({
         }
       }
     },
-    [cwd],
+    [cwd, effectiveCodexHome],
   );
 
   useEffect(() => {
@@ -194,8 +224,8 @@ export function SkillsTab({
       onInstallOpenChangeRef.current?.(false);
       return;
     }
-    void load(refreshNonce > 0);
-  }, [enabled, load, refreshNonce]);
+    void load(refreshNonce > 0 || skillsRevision > 0);
+  }, [enabled, load, refreshNonce, skillsRevision]);
 
   useEffect(() => {
     if (confirmUninstallPath && !skills.some((s) => s.path === confirmUninstallPath)) {
@@ -351,13 +381,18 @@ export function SkillsTab({
   const shownInstalled = useMemo(() => {
     return skills.filter((skill) => {
       const matchedCurated = curatedBySkillPath.get(skill.path);
-      if (categoryFilter !== "all" && matchedCurated?.category !== categoryFilter) {
+      const systemFallback =
+        skill.scope === "system"
+          ? SYSTEM_SKILL_UI_FALLBACKS[skill.name.trim().toLowerCase()]
+          : undefined;
+      const category = matchedCurated?.category ?? systemFallback?.category ?? "";
+      if (categoryFilter !== "all" && category !== categoryFilter) {
         return false;
       }
       if (!q) return true;
       return `${skillTitle(skill)}\n${skill.name}\n${skillBlurb(skill)}\n${
         SCOPE_LABEL[skill.scope] ?? skill.scope
-      }\n${matchedCurated?.category ?? ""}`
+      }\n${category}`
         .toLowerCase()
         .includes(q);
     });
@@ -381,20 +416,27 @@ export function SkillsTab({
       const skill = skills.find((s) => s.path === detailTarget.skillPath);
       if (!skill) return null;
       const matchedCurated = curatedBySkillPath.get(skill.path);
+      const systemFallback =
+        skill.scope === "system"
+          ? SYSTEM_SKILL_UI_FALLBACKS[skill.name.trim().toLowerCase()]
+          : undefined;
       const title = skillTitle(skill);
       const removable = effectiveCodexHome
         ? isRemovableUserSkillPath(skill.path, effectiveCodexHome).removable
         : false;
       const defaultPrompt =
-        skill.interface?.defaultPrompt?.trim() || matchedCurated?.defaultPrompt || null;
+        skill.interface?.defaultPrompt?.trim() ||
+        matchedCurated?.defaultPrompt ||
+        systemFallback?.defaultPrompt ||
+        null;
       return {
         open: true,
         title,
         skillName: skill.name,
         description: skill.description.trim() || skillBlurb(skill),
-        category: matchedCurated?.category ?? null,
+        category: matchedCurated?.category ?? systemFallback?.category ?? null,
         scopeLabel: SCOPE_LABEL[skill.scope] ?? skill.scope,
-        sourceUrl: matchedCurated?.sourceUrl ?? null,
+        sourceUrl: matchedCurated?.sourceUrl ?? systemFallback?.sourceUrl ?? null,
         mcpDependencies: mcpDepsForSkill(skill, matchedCurated),
         defaultPrompt,
         installed: true,
@@ -433,7 +475,7 @@ export function SkillsTab({
       category: entry.category,
       scopeLabel: installedSkill
         ? (SCOPE_LABEL[installedSkill.scope] ?? installedSkill.scope)
-        : "OpenAI Curated",
+        : (entry.sourceLabel ?? "OpenAI Curated"),
       sourceUrl: entry.sourceUrl,
       mcpDependencies: entry.mcpDependencies,
       defaultPrompt,
@@ -517,7 +559,7 @@ export function SkillsTab({
                 aria-pressed={sourceFilter === "curated"}
                 onClick={() => setSourceFilter("curated")}
               >
-                {`OpenAI Curated (${CURATED_SKILLS_CATALOG.length})`}
+                {`Built-in & Curated (${CURATED_SKILLS_CATALOG.length})`}
               </button>
             </div>
 
@@ -602,7 +644,7 @@ export function SkillsTab({
                       <p className="plugins-muted skills-installed-empty">
                         {hasAnyFilter
                           ? "No installed skills match the current filter."
-                          : "No installed skills yet. Install from OpenAI Curated Skills below or from GitHub."}
+                          : "No installed skills yet. Install from Built-in & Curated Skills below or from GitHub."}
                       </p>
                     )
                   ) : (
@@ -616,6 +658,12 @@ export function SkillsTab({
                           const title = skillTitle(skill);
                           const busy = pending.has(skill.path);
                           const matchedCurated = curatedBySkillPath.get(skill.path);
+                          const systemFallback =
+                            skill.scope === "system"
+                              ? SYSTEM_SKILL_UI_FALLBACKS[skill.name.trim().toLowerCase()]
+                              : undefined;
+                          const rowCategory =
+                            matchedCurated?.category ?? systemFallback?.category ?? null;
                           const removable = effectiveCodexHome
                             ? isRemovableUserSkillPath(skill.path, effectiveCodexHome).removable
                             : false;
@@ -623,6 +671,7 @@ export function SkillsTab({
                           const promptText =
                             skill.interface?.defaultPrompt?.trim() ||
                             matchedCurated?.defaultPrompt?.trim() ||
+                            systemFallback?.defaultPrompt ||
                             `Use $${skill.name} `;
 
                           return (
@@ -639,9 +688,9 @@ export function SkillsTab({
                                   <span className="plugin-row__badge">
                                     {SCOPE_LABEL[skill.scope] ?? skill.scope}
                                   </span>
-                                  {matchedCurated && (
+                                  {rowCategory && (
                                     <span className="plugin-row__badge skill-badge--category">
-                                      {matchedCurated.category}
+                                      {rowCategory}
                                     </span>
                                   )}
                                 </span>
@@ -727,10 +776,10 @@ export function SkillsTab({
               )}
 
               {showCuratedSection && (
-                <section className="plugins-curated-section" aria-label="OpenAI curated skills">
+                <section className="plugins-curated-section" aria-label="Built-in and curated skills">
                   <div className="plugins-curated-section__header">
                     <div className="plugins-curated-section__title-row">
-                      <h2 className="plugins-section__title">OpenAI Curated Skills</h2>
+                      <h2 className="plugins-section__title">Built-in &amp; Curated Skills</h2>
                       <span className="plugin-row__badge">
                         {shownCurated.length === CURATED_SKILLS_CATALOG.length
                           ? CURATED_SKILLS_CATALOG.length
@@ -738,7 +787,7 @@ export function SkillsTab({
                       </span>
                     </div>
                     <p className="plugins-muted plugins-curated-section__note">
-                      39 official skills from openai/skills (compatible without ChatGPT OAuth)
+                      {`${CURATED_SKILLS_CATALOG.length} bundled skills (OpenAI & ARS-Codex; compatible without ChatGPT OAuth)`}
                     </p>
                   </div>
 

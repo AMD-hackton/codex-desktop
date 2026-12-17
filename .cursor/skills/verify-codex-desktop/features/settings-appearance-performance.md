@@ -4,7 +4,7 @@ Appearance customization, the keyboard-first command palette, advanced settings 
 
 ## Sub-features
 
-- `theme-and-display-appearance` switches light/dark/system theme, font scale, conversation width, motion preference, and transcript history window in `Settings > General`, persists to `localStorage` (`codex.desktop.appearance.v1`) and `desktop.appearance`, and resets to light defaults (`rgb(252, 248, 241)` chrome).
+- `theme-and-display-appearance` switches light/dark/system theme, font scale, conversation width, motion preference, transcript history window, auto-compact percentage threshold (`Auto-compact threshold`), and background tray persistence (`Keep in menu bar`) in `Settings > General`, persists to `localStorage` (`codex.desktop.appearance.v1`), `desktop.appearance`, and `<CODEX_HOME>/desktop-shell.json`, and resets to defaults (`rgb(252, 248, 241)` chrome, `keepInMenuBar: true`).
 - `command-palette-navigation` opens the modal `Command palette` via `Ctrl/Cmd+K` or `Open Command Palette`, filters commands by keyword, supports arrow/Home/End/Enter/Escape navigation, and executes theme or settings/view actions directly.
 - `settings-config-editor` reads effective `config.toml` values, origins, and `layers` (`includeLayers: true`) in `Settings > Config`, edits typed overrides via `config/batchWrite` or custom `config/value/write`, and opens `$CODEX_HOME/config.toml` in the workspace editor.
 - `experimental-feature-flags` lists engine flags in `Settings > Experimental` via `experimentalFeature/list`, filters by search text or stage (`Beta`, `Under development`, `Stable`, `Deprecated`), and toggles flags (`experimentalFeature/enablement/set` + `features.<key>`).
@@ -13,7 +13,7 @@ Appearance customization, the keyboard-first command palette, advanced settings 
 
 ## How to get to it (user POV)
 
-- Open `Settings` (`Cmd/Ctrl+,`, left icon rail `Settings`, TopBar `More` → `Settings`, or `/model`), stay on `General` for theme/font/width/motion/window controls and `External agent migration`, or switch tabs to `Config`, `Experimental`, and `About` (`Performance & session diagnostics`).
+- Open `Settings` (`Cmd/Ctrl+,`, left icon rail `Settings`, TopBar `More` → `Settings`, or `/model`), stay on `General` for theme/font/width/motion/window/`Auto-compact threshold`/`Keep in menu bar` controls and `External agent migration`, or switch tabs to `Config`, `Experimental`, and `About` (`Performance & session diagnostics`).
 - Press `Cmd/Ctrl+K` anywhere (or click `Open Command Palette` inside `Settings > General` or `Settings > About`) to open `Command palette`, type a command filter, and press `Enter` or click an option.
 - On long threads exceeding the selected `Transcript history window` (e.g., `40` messages), scroll to the top of the transcript to click `Show earlier messages` or `Show all`; to verify oversized file chunking, create/open a >1,500-line workspace file in Split View (`FilePreviewPane`, or switch a >1,500-line Markdown file to `Source` mode) and click `Show all code lines`.
 

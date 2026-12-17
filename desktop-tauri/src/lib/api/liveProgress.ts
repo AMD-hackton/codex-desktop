@@ -279,6 +279,22 @@ export function normalizeMcpStartupStatus(
   };
 }
 
+const INTERNAL_SYSTEM_MCP_SERVERS = new Set([
+  "node_repl",
+  "cua_repl",
+  "codex_apps",
+]);
+
+export function isInternalSystemMcpServer(name: string): boolean {
+  return INTERNAL_SYSTEM_MCP_SERVERS.has(name.trim().toLowerCase());
+}
+
+export function isActionableMcpStartupStatus(
+  rec: Pick<McpStartupStatusRecord, "name" | "status">,
+): boolean {
+  return rec.status === "failed" && !isInternalSystemMcpServer(rec.name);
+}
+
 export function formatModelRerouteReason(
   reason: ModelRerouteReason | string | null | undefined,
 ): string {

@@ -33,12 +33,20 @@
   cursor: pointer;
   overflow: hidden;
   transition:
-    border-color 120ms ease,
-    background-color 120ms ease;
+    border-color var(--dur-fast) var(--ease-out-smooth),
+    background-color var(--dur-fast) var(--ease-out-smooth),
+    box-shadow var(--dur-fast) var(--ease-out-smooth),
+    transform var(--dur-fast) var(--ease-out-expo);
 }
 
 .doc-card:hover {
   border-color: var(--doc-accent);
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
+}
+
+.doc-card:active {
+  transform: translateY(0) scale(0.99);
 }
 
 .doc-card:focus-visible {

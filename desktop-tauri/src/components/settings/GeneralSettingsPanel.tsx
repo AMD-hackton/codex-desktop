@@ -12,6 +12,10 @@ import {
   type ThemeMode,
   type TranscriptWindowLimit,
 } from "../../lib/appearance";
+import {
+  AUTO_COMPACT_PERCENT_OPTIONS,
+  normalizeAutoCompactPercent,
+} from "../../lib/format/tokens";
 import type { ExternalAgentConfigMigrationItem } from "../../lib/protocol/v2/ExternalAgentConfigMigrationItem";
 import type { EngineProvider } from "../../lib/rpc";
 import type { EngineInfo } from "../../store/appStore";
@@ -463,6 +467,56 @@ export function GeneralSettingsPanel({
                 <option value="0">All messages</option>
               </select>
             </div>
+          </div>
+
+          <div className="settings-control-row">
+            <div className="settings-control-row__label">
+              <span className="settings-control-row__title">Auto-compact threshold</span>
+              <span className="settings-control-row__hint">
+                Automatically summarize conversation history when context usage reaches this
+                percentage ({100 - appearance.autoCompactPercent}% context left).
+              </span>
+            </div>
+            <div className="settings-control-row__select">
+              <select
+                aria-label="Auto-compact threshold"
+                value={String(appearance.autoCompactPercent)}
+                onChange={(event) => {
+                  const parsed = Number(event.target.value);
+                  updateAppearance({
+                    autoCompactPercent: normalizeAutoCompactPercent(parsed),
+                  });
+                }}
+              >
+                {AUTO_COMPACT_PERCENT_OPTIONS.map((pct) => (
+                  <option key={pct} value={String(pct)}>
+                    {pct}% ({100 - pct}% left)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="settings-control-row">
+            <div className="settings-control-row__label">
+              <span className="settings-control-row__title">Keep in menu bar</span>
+              <span className="settings-control-row__hint">
+                Keep the app accessible from the menu bar and running in the background when all
+                windows are closed.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className="settings-switch"
+              aria-label="Keep in menu bar"
+              aria-checked={appearance.keepInMenuBar}
+              onClick={() =>
+                updateAppearance({ keepInMenuBar: !appearance.keepInMenuBar })
+              }
+            >
+              <span className="settings-switch__thumb" />
+            </button>
           </div>
         </div>
       </section>

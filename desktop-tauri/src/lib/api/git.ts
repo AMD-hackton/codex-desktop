@@ -585,6 +585,7 @@ export async function stageGitFile(cwd: string, relPath: string): Promise<void> 
     command: ["git", "-C", cleanCwd, "add", "--", cleanPath],
     cwd: cleanCwd,
     timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {
@@ -605,6 +606,7 @@ export async function unstageGitFile(
     command: ["git", "-C", cleanCwd, "reset", "HEAD", "--", ...paths],
     cwd: cleanCwd,
     timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (resetRes.exitCode === 0) return;
@@ -620,6 +622,7 @@ export async function unstageGitFile(
       command: ["git", "-C", cleanCwd, "rm", "--cached", "-f", "--", ...paths],
       cwd: cleanCwd,
       timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      sandboxPolicy: { type: "dangerFullAccess" },
     });
     if (rmRes.exitCode === 0) return;
     throw new Error(
@@ -637,6 +640,7 @@ export async function stageAllGitFiles(cwd: string): Promise<void> {
     command: ["git", "-C", cleanCwd, "add", "-A"],
     cwd: cleanCwd,
     timeoutMs: GIT_DIFF_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {
@@ -684,6 +688,7 @@ export async function discardGitFile(
     command: ["git", "-C", cleanRoot, "checkout", "--", cleanPath],
     cwd: cleanRoot,
     timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {

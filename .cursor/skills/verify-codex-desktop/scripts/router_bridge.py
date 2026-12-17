@@ -4,7 +4,8 @@
 driven in headless Chrome. This module mirrors, line for line in behaviour:
 
 * `provider_status`, `provider_list_models`, `provider_list_web_models`,
-  `provider_login`, `provider_logout`, `provider_select_model`
+  `provider_login`, `provider_logout`, `provider_select_model`,
+  `provider_set_auto_compact_percent`
 * the base-URL policy (https only; http only for loopback hosts)
 * the curl invocation: the key reaches `curl` through a config file on **stdin**
   (`-K -`), never through argv
@@ -30,6 +31,25 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_BASE_URL = "https://router.mesosfer.cloud/v1"
+ROUTER_CATALOG_FILENAME = "desktop-router-catalog.json"
+DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000
+MAX_SKILLS_CONTEXT_TOKENS = 10_000
+_BASE_PROMPT_PATH = (
+    Path(__file__).resolve().parents[4] / "codex-rs" / "models-manager" / "prompt.md"
+)
+ROUTER_MODEL_BASE_INSTRUCTIONS = (
+    _BASE_PROMPT_PATH.read_text(encoding="utf-8")
+    if _BASE_PROMPT_PATH.is_file()
+    else ""
+)
+ROUTER_WEB_TOOLS_INSTRUCTIONS = (
+    "# Router Web Search & Web Fetch\n\n"
+    "OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool."
+)
+ROUTER_SUBAGENT_INSTRUCTIONS = (
+    "# Sub-Agents (Multi-Agent Collaboration)\n\n"
+    "When `spawn_agent` and `wait_agent` are available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model), wait for their results with `wait_agent`, use `send_input` for follow-ups when needed, and call `close_agent` once each sub-agent's work is complete."
+)
 FAKE_VALID_KEY = "sk-fake-router-valid-0123456789"
 FAKE_MODELS = [
     {"id": "auto", "object": "model", "owned_by": "combo", "context_length": 200000},
@@ -41,6 +61,97 @@ FAKE_WEB_MODELS = [
     {"id": "fetch-combo", "object": "model", "kind": "webFetch", "owned_by": "combo"},
     {"id": "jina-reader/fetch", "object": "model", "kind": "webFetch", "owned_by": "jina-reader"},
 ]
+
+
+def _build_router_model_instructions(slug: str) -> str:
+    trimmed = slug.strip()
+    if not trimmed or trimmed.lower() in ("auto", "default"):
+        return (
+            f"{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n"
+            f"{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n"
+            f"{ROUTER_SUBAGENT_INSTRUCTIONS}"
+        )
+    return (
+        f"{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n"
+        f"{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n"
+        f"{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n"
+        "# Runtime Model Identity\n\n"
+        f"You are running as model `{trimmed}` via the configured router provider. "
+        f"When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+    )
+
+
+def _build_catalog_model_entry(
+    slug: str,
+    owned_by: str | None,
+    context_length: int | None,
+    priority: int,
+    auto_compact_percent: int,
+) -> dict[str, Any]:
+    resolved_ctx = _positive_context_window(context_length) or DEFAULT_ROUTER_CONTEXT_WINDOW
+    max_ctx = max(resolved_ctx, DEFAULT_ROUTER_CONTEXT_WINDOW)
+    pct = _normalize_auto_compact_percent(auto_compact_percent)
+    auto_limit = max(1, (resolved_ctx * pct) // 100) if resolved_ctx > 0 else None
+    owner = owned_by.strip() if isinstance(owned_by, str) and owned_by.strip() else None
+    description = f"Router model ({owner})" if owner else "Router model"
+    instructions = _build_router_model_instructions(slug)
+    return {
+        "slug": slug,
+        "display_name": slug,
+        "description": description,
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [
+            {"effort": "low", "description": "Fast responses with lighter reasoning"},
+            {
+                "effort": "medium",
+                "description": "Balances speed and reasoning depth for everyday tasks",
+            },
+            {"effort": "high", "description": "Greater reasoning depth for complex problems"},
+        ],
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": True,
+        "priority": min(priority, 2**31 - 1),
+        "additional_speed_tiers": [],
+        "service_tiers": [],
+        "default_service_tier": None,
+        "available_access_programs": None,
+        "availability_nux": None,
+        "upgrade": None,
+        "base_instructions": instructions,
+        "model_messages": {
+            "instructions_template": instructions,
+            "approvals": None,
+            "collaboration_modes": None,
+            "auto_review": None,
+            "permissions": None,
+            "multi_agent": None,
+        },
+        "skill_catalog_layout": None,
+        "include_skills_usage_instructions": True,
+        "include_plugin_usage_instructions": False,
+        "include_apps_usage_instructions": True,
+        "supports_reasoning_summary_parameter": True,
+        "default_reasoning_summary": "auto",
+        "support_verbosity": False,
+        "default_verbosity": None,
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text",
+        "truncation_policy": {"mode": "tokens", "limit": 10_000},
+        "supports_image_detail_original": False,
+        "context_window": resolved_ctx,
+        "max_context_window": max_ctx,
+        "auto_compact_token_limit": auto_limit,
+        "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
+        "input_modalities": ["text", "image"],
+        "supports_search_tool": False,
+        "deferred_message_user_tools": False,
+        "supports_experimental_context": False,
+        "use_responses_lite": False,
+        "supports_reasoning_effort_updates": False,
+        "compress_skill_paths": True,
+    }
 
 
 class BridgeError(Exception):
@@ -206,6 +317,17 @@ _CONTEXT_LENGTH_KEYS = (
     "max_model_len",
     "input_token_limit",
 )
+
+
+DEFAULT_AUTO_COMPACT_PERCENT = 85
+MIN_AUTO_COMPACT_PERCENT = 50
+MAX_AUTO_COMPACT_PERCENT = 90
+
+
+def _normalize_auto_compact_percent(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(MIN_AUTO_COMPACT_PERCENT, min(MAX_AUTO_COMPACT_PERCENT, raw))
+    return DEFAULT_AUTO_COMPACT_PERCENT
 
 
 def _positive_context_window(raw: Any) -> int | None:
@@ -378,6 +500,7 @@ class ProviderBridge:
                 "model": None,
                 "contextLength": None,
                 "contextFromEnv": False,
+                "autoCompactPercent": DEFAULT_AUTO_COMPACT_PERCENT,
                 "name": None,
                 "keyFile": None,
             }
@@ -396,6 +519,7 @@ class ProviderBridge:
             "model": data.get("model") if key else None,
             "contextLength": ctx,
             "contextFromEnv": bool(key) and env_ctx is not None,
+            "autoCompactPercent": _normalize_auto_compact_percent(data.get("autoCompactPercent")),
             "name": data.get("name"),
             "keyFile": str(self.path) if key else None,
         }
@@ -418,7 +542,141 @@ class ProviderBridge:
             "model": data.get("model"),
             "contextLength": env_ctx if env_ctx is not None else file_ctx,
             "contextFromEnv": bool(key) and env_ctx is not None,
+            "autoCompactPercent": _normalize_auto_compact_percent(data.get("autoCompactPercent")),
         }
+
+    def _catalog_path(self) -> Path:
+        return self.path.parent / ROUTER_CATALOG_FILENAME
+
+    def _read_existing_catalog_entries(self, target: Path) -> list[dict[str, Any]]:
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("models"), list):
+            return []
+        return [
+            entry
+            for entry in loaded["models"]
+            if isinstance(entry, dict)
+            and isinstance(entry.get("slug"), str)
+            and bool(entry["slug"].strip())
+        ]
+
+    def _write_catalog_entries(self, target: Path, entries: list[dict[str, Any]]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump({"models": entries}, fh, indent=2)
+        os.replace(tmp, target)
+
+    def sync_router_catalog(self, models: list[dict[str, Any]]) -> Path | None:
+        if not self.gate:
+            return None
+        data = self._read()
+        auto_pct = _normalize_auto_compact_percent(data.get("autoCompactPercent"))
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for model in models:
+            slug = str(model.get("id") or "").strip()
+            if not slug or slug in seen:
+                continue
+            seen.add(slug)
+            entries.append(
+                _build_catalog_model_entry(
+                    slug=slug,
+                    owned_by=model.get("ownedBy"),
+                    context_length=_positive_context_window(model.get("contextLength")),
+                    priority=len(entries),
+                    auto_compact_percent=auto_pct,
+                )
+            )
+        if not entries:
+            return None
+        target = self._catalog_path()
+        try:
+            self._write_catalog_entries(target, entries)
+            return target
+        except OSError:
+            return None
+
+    def ensure_router_catalog_for_spawn(self) -> Path | None:
+        if not self.gate:
+            return None
+        data = self._read()
+        slug = str(data.get("model") or "").strip() or "auto"
+        auto_pct = _normalize_auto_compact_percent(data.get("autoCompactPercent"))
+        ctx = _positive_context_window(data.get("contextLength"))
+        target = self._catalog_path()
+        entries = self._read_existing_catalog_entries(target)
+        found = any(str(entry.get("slug") or "").strip() == slug for entry in entries)
+        if not found or not target.exists():
+            if not found:
+                entries.append(
+                    _build_catalog_model_entry(
+                        slug=slug,
+                        owned_by=None,
+                        context_length=ctx,
+                        priority=len(entries),
+                        auto_compact_percent=auto_pct,
+                    )
+                )
+            try:
+                self._write_catalog_entries(target, entries)
+            except OSError:
+                return None
+        return target
+
+    def engine_args(self, extended: bool = True) -> list[str]:
+        key = self.stored_key()
+        if not self.gate or not key:
+            return []
+        data = self._read()
+        raw_id = str(data.get("provider") or "router")
+        pid = re.sub(r"[^A-Za-z0-9_-]", "_", raw_id) or "router"
+        name = str(data.get("name") or "Mesosfer Router")
+        base = (str(data.get("baseUrl") or self.base_url).strip() or self.base_url).rstrip("/")
+        model = str(data.get("model") or "").strip()
+        args = [
+            "-c",
+            f"model_provider={json.dumps(pid)}",
+            "-c",
+            f"model_providers.{pid}.name={json.dumps(name)}",
+            "-c",
+            f"model_providers.{pid}.base_url={json.dumps(base)}",
+            "-c",
+            f'model_providers.{pid}.wire_api="responses"',
+            "-c",
+            f"model_providers.{pid}.requires_openai_auth=false",
+        ]
+        if model:
+            args.extend(["-c", f"model={json.dumps(model)}"])
+        env_ctx = _env_context_window()
+        if env_ctx is not None:
+            args.extend(["-c", f"model_context_window={env_ctx}"])
+            pct = _normalize_auto_compact_percent(data.get("autoCompactPercent"))
+            auto_limit = max(1, (env_ctx * pct) // 100)
+            args.extend(["-c", f"model_auto_compact_token_limit={auto_limit}"])
+        args.extend(["-c", f'model_providers.{pid}.env_key="CODEX_PROVIDER_API_KEY"'])
+        if extended:
+            args.extend(
+                [
+                    "-c",
+                    f"skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}",
+                    "-c",
+                    "features.omit_skill_descriptions=false",
+                    "-c",
+                    'web_search="disabled"',
+                    "-c",
+                    "sandbox_workspace_write.network_access=true",
+                ]
+            )
+            catalog_path = self.ensure_router_catalog_for_spawn()
+            if catalog_path is not None:
+                args.extend(["-c", f"model_catalog_json={json.dumps(str(catalog_path))}"])
+        return args
 
     def engine_env(self) -> dict[str, str]:
         key = self.stored_key()
@@ -437,9 +695,9 @@ class ProviderBridge:
         env_ctx = _env_context_window()
         if env_ctx is not None:
             env["CODEX_FAKE_CONTEXT_WINDOW"] = str(env_ctx)
-            auto_limit = (env_ctx * 9) // 10
-            if auto_limit > 0:
-                env["CODEX_FAKE_AUTO_COMPACT_TOKEN_LIMIT"] = str(auto_limit)
+            pct = _normalize_auto_compact_percent(data.get("autoCompactPercent"))
+            auto_limit = max(1, (env_ctx * pct) // 100)
+            env["CODEX_FAKE_AUTO_COMPACT_TOKEN_LIMIT"] = str(auto_limit)
         return env
 
     def handle(self, cmd: str, args: dict[str, Any]) -> Any:
@@ -451,7 +709,10 @@ class ProviderBridge:
                 key = str(args.get("apiKey") or "").strip() or self.stored_key()
                 if not key:
                     raise BridgeError("invalid_input", "no API key is stored")
-                return fetch_models(base, key)
+                models = fetch_models(base, key)
+                if self.gate:
+                    self.sync_router_catalog(models)
+                return models
             if cmd == "provider_list_web_models":
                 base = str(args.get("baseUrl") or "").strip() or self.status()["baseUrl"]
                 key = str(args.get("apiKey") or "").strip() or self.stored_key()
@@ -473,6 +734,8 @@ class ProviderBridge:
                 data.setdefault("provider", "router")
                 data.setdefault("name", "Mesosfer Router")
                 self._write(data)
+                if self.gate:
+                    self.sync_router_catalog(models)
                 return {"status": self.status(), "models": models}
             if cmd == "provider_logout":
                 if self.status()["source"] == "environment":
@@ -480,6 +743,10 @@ class ProviderBridge:
                         "invalid_input",
                         "the API key comes from the environment; unset CODEX_DESKTOP_API_KEY instead",
                     )
+                try:
+                    self._catalog_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
                 data = self._read()
                 data.pop("apiKey", None)
                 data.pop("model", None)
@@ -518,6 +785,24 @@ class ProviderBridge:
                         data.pop("contextLength", None)
                     self._write(data)
                 return self.status()
+            if cmd == "provider_set_auto_compact_percent":
+                raw_pct = args.get("percent")
+                if (
+                    not isinstance(raw_pct, int)
+                    or isinstance(raw_pct, bool)
+                    or not (MIN_AUTO_COMPACT_PERCENT <= raw_pct <= MAX_AUTO_COMPACT_PERCENT)
+                ):
+                    raise BridgeError(
+                        "invalid_input",
+                        f"auto-compact percent must be between {MIN_AUTO_COMPACT_PERCENT} and {MAX_AUTO_COMPACT_PERCENT}",
+                    )
+                if self.gate and self.path.exists():
+                    data = self._read()
+                    data["autoCompactPercent"] = raw_pct
+                    self._write(data)
+                status = self.status()
+                status["autoCompactPercent"] = raw_pct
+                return status
         raise BridgeError("invalid_input", f"unknown provider command {cmd}")
 
 

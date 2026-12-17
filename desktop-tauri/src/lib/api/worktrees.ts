@@ -377,6 +377,7 @@ export async function createGitWorktree(params: {
     command,
     cwd: repoRoot,
     timeoutMs: 30000,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {
@@ -418,6 +419,7 @@ export async function removeGitWorktree(params: {
     command,
     cwd: repoRoot,
     timeoutMs: 30000,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {
@@ -433,6 +435,7 @@ export async function pruneGitWorktrees(repoRoot: string): Promise<void> {
     command: ["git", "worktree", "prune"],
     cwd: validatedRoot,
     timeoutMs: 15000,
+    sandboxPolicy: { type: "dangerFullAccess" },
   });
 
   if (res.exitCode !== 0) {

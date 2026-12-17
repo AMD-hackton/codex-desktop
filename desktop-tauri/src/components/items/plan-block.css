@@ -53,7 +53,7 @@
 .plan-block__chevron {
   flex: none;
   color: var(--text-faint);
-  transition: transform 140ms ease;
+  transition: transform var(--dur-normal) var(--ease-out-expo);
 }
 
 .plan-block__chevron--open {

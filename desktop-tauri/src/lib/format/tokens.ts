@@ -87,22 +87,64 @@ export function resolveRouterModelContextWindow(
   return rep ?? inf;
 }
 
+export type AutoCompactPercent = 60 | 70 | 75 | 80 | 85 | 90;
+
+export const DEFAULT_AUTO_COMPACT_PERCENT: AutoCompactPercent = 85;
+
+export const AUTO_COMPACT_PERCENT_OPTIONS: ReadonlyArray<AutoCompactPercent> = [
+  60,
+  70,
+  75,
+  80,
+  85,
+  90,
+];
+
+export function normalizeAutoCompactPercent(value: unknown): AutoCompactPercent {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 50 || value > 90) {
+    return DEFAULT_AUTO_COMPACT_PERCENT;
+  }
+  let best = DEFAULT_AUTO_COMPACT_PERCENT;
+  let bestDist = Infinity;
+  for (const option of AUTO_COMPACT_PERCENT_OPTIONS) {
+    const dist = Math.abs(option - value);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = option;
+    }
+  }
+  return best;
+}
+
+export function autoCompactTokensForWindow(
+  tokens: number,
+  percent?: number | null,
+): number | null {
+  if (!Number.isFinite(tokens) || tokens < 2) return null;
+  const pct = normalizeAutoCompactPercent(percent);
+  return Math.floor((tokens * pct) / 100);
+}
+
 export interface ResolvedContextWindow {
   tokens: number;
   source: "provider" | "engine";
+  autoCompactPercent: AutoCompactPercent;
   autoCompactLimit: number | null;
 }
 
 export function resolveContextWindow(args: {
   providerWindow?: number | null;
   usage?: ThreadTokenUsage | null;
+  autoCompactPercent?: number | null;
 }): ResolvedContextWindow | null {
+  const autoCompactPercent = normalizeAutoCompactPercent(args.autoCompactPercent);
   const providerTokens = validContextWindow(args.providerWindow);
   if (providerTokens !== null) {
     return {
       tokens: providerTokens,
       source: "provider",
-      autoCompactLimit: providerTokens >= 2 ? Math.floor((providerTokens * 9) / 10) : null,
+      autoCompactPercent,
+      autoCompactLimit: autoCompactTokensForWindow(providerTokens, autoCompactPercent),
     };
   }
   const engineTokens = validContextWindow(args.usage?.modelContextWindow);
@@ -110,7 +152,8 @@ export function resolveContextWindow(args: {
     return {
       tokens: engineTokens,
       source: "engine",
-      autoCompactLimit: engineTokens >= 2 ? Math.floor((engineTokens * 9) / 10) : null,
+      autoCompactPercent,
+      autoCompactLimit: autoCompactTokensForWindow(engineTokens, autoCompactPercent),
     };
   }
   return null;

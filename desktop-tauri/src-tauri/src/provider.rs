@@ -22,7 +22,8 @@
 //! never appears in the command line or in the engine's config file.
 
 use crate::router::{
-    mask_key, positive_context_window, resolve_model_context_window, RouterModel, DEFAULT_BASE_URL,
+    auto_compact_limit_for_window, mask_key, normalize_auto_compact_percent,
+    positive_context_window, resolve_model_context_window, RouterModel, DEFAULT_BASE_URL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,6 +40,8 @@ const MAX_SKILLS_CONTEXT_TOKENS: usize = 10_000;
 const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/models-manager/prompt.md");
 const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n\
 OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
+const ROUTER_SUBAGENT_INSTRUCTIONS: &str = "# Sub-Agents (Multi-Agent Collaboration)\n\n\
+When `spawn_agent` and `wait_agent` are available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model), wait for their results with `wait_agent`, use `send_input` for follow-ups when needed, and call `close_agent` once each sub-agent's work is complete.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,7 @@ pub struct ProviderConfig {
     pub model: Option<String>,
     pub context_length: Option<u64>,
     pub context_from_env: bool,
+    pub auto_compact_percent: u8,
     pub env_key: Option<String>,
     pub api_key: Option<String>,
 }
@@ -66,6 +70,8 @@ struct ProviderFile {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_compact_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     env_key: Option<String>,
     /// Stored in **plaintext** (see `write_private`): the file is the only
@@ -178,6 +184,7 @@ impl ProviderConfig {
             model,
             context_length,
             context_from_env,
+            auto_compact_percent: normalize_auto_compact_percent(file.auto_compact_percent),
             env_key,
             api_key,
         })
@@ -213,12 +220,12 @@ impl ProviderConfig {
             overrides.push(format!("model={}", toml_string(model)));
         }
         // Only pin context limits on the CLI when forced from the environment;
-        // otherwise `config/batchWrite` (`reloadUserConfig: true`) updates and
-        // clears `model_context_window` dynamically on model switches.
+        // otherwise `desktop-router-catalog.json` resolves per-model limits
+        // without locking active threads globally.
         if self.context_from_env {
             if let Some(ctx) = positive_context_window(self.context_length) {
                 overrides.push(format!("model_context_window={ctx}"));
-                let auto_limit = ((ctx as u128 * 9) / 10) as u64;
+                let auto_limit = auto_compact_limit_for_window(ctx, self.auto_compact_percent);
                 if auto_limit > 0 {
                     overrides.push(format!("model_auto_compact_token_limit={auto_limit}"));
                 }
@@ -252,6 +259,8 @@ impl ProviderConfig {
         command
             .arg("-c")
             .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"))
+            .arg("-c")
+            .arg("features.omit_skill_descriptions=false")
             .arg("-c")
             .arg("web_search=\"disabled\"")
             .arg("-c")
@@ -297,6 +306,7 @@ pub struct ProviderStatus {
     pub model: Option<String>,
     pub context_length: Option<u64>,
     pub context_from_env: bool,
+    pub auto_compact_percent: u8,
     pub name: Option<String>,
     /// Absolute path of the plaintext key file, shown so the user knows where
     /// the key lives.
@@ -342,6 +352,11 @@ pub fn status() -> ProviderStatus {
     } else {
         "file"
     };
+    let auto_compact_percent = config.as_ref().map(|c| c.auto_compact_percent).unwrap_or_else(|| {
+        normalize_auto_compact_percent(
+            read_active_entry().and_then(|(_, file)| file.auto_compact_percent),
+        )
+    });
     ProviderStatus {
         base_url: config
             .as_ref()
@@ -356,6 +371,7 @@ pub fn status() -> ProviderStatus {
         model: config.as_ref().and_then(|c| c.model.clone()),
         context_length: config.as_ref().and_then(|c| c.context_length),
         context_from_env: config.as_ref().is_some_and(|c| c.context_from_env),
+        auto_compact_percent,
         name: config.as_ref().map(|c| c.name.clone()),
         key_file: (source == "file")
             .then_some(active_path)
@@ -775,10 +791,12 @@ fn build_router_model_instructions(slug: &str) -> String {
         || trimmed.eq_ignore_ascii_case("auto")
         || trimmed.eq_ignore_ascii_case("default")
     {
-        return format!("{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}");
+        return format!(
+            "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}"
+        );
     }
     format!(
-        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
     )
 }
 
@@ -787,10 +805,17 @@ fn build_catalog_model_entry(
     owned_by: Option<&str>,
     context_length: Option<u64>,
     priority: usize,
+    auto_compact_percent: u8,
 ) -> Value {
     let resolved_ctx =
         resolve_model_context_window(slug, context_length).unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
     let max_ctx = resolved_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let auto_limit = auto_compact_limit_for_window(resolved_ctx, auto_compact_percent);
+    let auto_limit_json = if auto_limit > 0 {
+        json!(auto_limit)
+    } else {
+        Value::Null
+    };
     let description = owned_by
         .map(str::trim)
         .filter(|owner| !owner.is_empty())
@@ -844,7 +869,7 @@ fn build_catalog_model_entry(
         "supports_image_detail_original": false,
         "context_window": resolved_ctx,
         "max_context_window": max_ctx,
-        "auto_compact_token_limit": null,
+        "auto_compact_token_limit": auto_limit_json,
         "effective_context_window_percent": 95,
         "experimental_supported_tools": [],
         "input_modalities": ["text", "image"],
@@ -861,11 +886,14 @@ fn refresh_catalog_entry_metadata(
     entry: &mut Value,
     slug: &str,
     context_override: Option<u64>,
+    auto_compact_percent: u8,
 ) -> bool {
     let existing_ctx = entry.get("context_window").and_then(Value::as_u64);
     let desired_ctx = resolve_model_context_window(slug, context_override.or(existing_ctx))
         .unwrap_or(DEFAULT_ROUTER_CONTEXT_WINDOW);
     let desired_max_ctx = desired_ctx.max(DEFAULT_ROUTER_CONTEXT_WINDOW);
+    let desired_auto_limit = auto_compact_limit_for_window(desired_ctx, auto_compact_percent);
+    let desired_auto_limit_opt = (desired_auto_limit > 0).then_some(desired_auto_limit);
     let desired_instructions = build_router_model_instructions(slug);
 
     let Some(obj) = entry.as_object_mut() else {
@@ -878,6 +906,13 @@ fn refresh_catalog_entry_metadata(
     }
     if obj.get("max_context_window").and_then(Value::as_u64) != Some(desired_max_ctx) {
         obj.insert("max_context_window".to_string(), json!(desired_max_ctx));
+        changed = true;
+    }
+    if obj.get("auto_compact_token_limit").and_then(Value::as_u64) != desired_auto_limit_opt {
+        obj.insert(
+            "auto_compact_token_limit".to_string(),
+            desired_auto_limit_opt.map_or(Value::Null, |v| json!(v)),
+        );
         changed = true;
     }
     if obj.get("base_instructions").and_then(Value::as_str) != Some(desired_instructions.as_str()) {
@@ -949,6 +984,10 @@ pub fn sync_router_catalog(models: &[RouterModel]) -> Option<PathBuf> {
     let _guard = lock_file();
     let (candidates, explicit_override) = candidate_codex_homes();
     let dir = active_writable_codex_home_dir_in(&candidates, explicit_override)?;
+    let auto_compact_percent = normalize_auto_compact_percent(
+        select_active_read_path_in(&candidates, explicit_override)
+            .and_then(|(_, file)| file.auto_compact_percent),
+    );
 
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -962,6 +1001,7 @@ pub fn sync_router_catalog(models: &[RouterModel]) -> Option<PathBuf> {
             model.owned_by.as_deref(),
             model.context_length,
             entries.len(),
+            auto_compact_percent,
         ));
     }
     if entries.is_empty() {
@@ -992,6 +1032,10 @@ pub fn ensure_model_in_router_catalog(
     let _guard = lock_file();
     let (candidates, explicit_override) = candidate_codex_homes();
     let dir = active_writable_codex_home_dir_in(&candidates, explicit_override)?;
+    let auto_compact_percent = normalize_auto_compact_percent(
+        select_active_read_path_in(&candidates, explicit_override)
+            .and_then(|(_, file)| file.auto_compact_percent),
+    );
     let target = dir.join(ROUTER_CATALOG_FILENAME);
 
     let mut entries = read_existing_catalog_entries(&target);
@@ -1000,7 +1044,7 @@ pub fn ensure_model_in_router_catalog(
         .iter_mut()
         .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
     {
-        if refresh_catalog_entry_metadata(existing, slug, context_length) {
+        if refresh_catalog_entry_metadata(existing, slug, context_length, auto_compact_percent) {
             changed = true;
         }
     } else {
@@ -1009,6 +1053,7 @@ pub fn ensure_model_in_router_catalog(
             None,
             context_length,
             entries.len(),
+            auto_compact_percent,
         ));
         changed = true;
     }
@@ -1043,6 +1088,7 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
 
     let mut entries = read_existing_catalog_entries(&target);
     let requested_ctx = resolve_model_context_window(slug, config.context_length);
+    let auto_compact_percent = config.auto_compact_percent;
     let mut changed = false;
     let mut found = false;
 
@@ -1062,7 +1108,7 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
         } else {
             None
         };
-        if refresh_catalog_entry_metadata(entry, &entry_slug, ctx_override) {
+        if refresh_catalog_entry_metadata(entry, &entry_slug, ctx_override, auto_compact_percent) {
             changed = true;
         }
     }
@@ -1073,6 +1119,7 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
             None,
             requested_ctx,
             entries.len(),
+            auto_compact_percent,
         ));
         changed = true;
     }
@@ -1089,6 +1136,84 @@ pub fn ensure_router_catalog_for_spawn(config: &ProviderConfig) -> Option<PathBu
         return None;
     }
     Some(target)
+}
+
+/// Persists `autoCompactPercent` (`50..=90`) to an existing `desktop-provider.json`
+/// and refreshes per-model `auto_compact_token_limit` entries in `desktop-router-catalog.json`.
+pub fn save_auto_compact_percent(percent: u8) -> Result<u8, String> {
+    let normalized = normalize_auto_compact_percent(Some(percent));
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    save_auto_compact_percent_in(&candidates, explicit_override, normalized)?;
+    Ok(normalized)
+}
+
+fn save_auto_compact_percent_in(
+    candidates: &[PathBuf],
+    explicit_override: bool,
+    percent: u8,
+) -> Result<(), String> {
+    if let Some((active_path, mut file)) = select_active_read_path_in(candidates, explicit_override) {
+        if file.auto_compact_percent != Some(percent) {
+            file.auto_compact_percent = Some(percent);
+            let mut errors = Vec::new();
+            let mut wrote = false;
+            match write_private(&active_path, &file) {
+                Ok(()) => wrote = true,
+                Err(err) => {
+                    if explicit_override {
+                        return Err(err);
+                    }
+                    errors.push(err);
+                }
+            }
+            if !wrote {
+                for dir in candidates.iter().skip(1) {
+                    let target = dir.join(PROVIDER_FILENAME);
+                    if target == active_path {
+                        continue;
+                    }
+                    match write_private(&target, &file) {
+                        Ok(()) => {
+                            wrote = true;
+                            break;
+                        }
+                        Err(err) => errors.push(err),
+                    }
+                }
+                if !wrote {
+                    return Err(errors.join("; "));
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = active_writable_codex_home_dir_in(candidates, explicit_override) {
+        let target = dir.join(ROUTER_CATALOG_FILENAME);
+        if target.is_file() {
+            let mut entries = read_existing_catalog_entries(&target);
+            let mut changed = false;
+            for entry in entries.iter_mut() {
+                let Some(entry_slug) = entry
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if refresh_catalog_entry_metadata(entry, &entry_slug, None, percent) {
+                    changed = true;
+                }
+            }
+            if changed {
+                write_catalog_entries(&target, &entries)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Returns `true` when `desktop-router-catalog.json` is missing or contains at
@@ -1463,6 +1588,10 @@ fn candidate_codex_homes() -> (Vec<PathBuf>, bool) {
     candidate_codex_homes_with(|name| std::env::var(name).ok())
 }
 
+pub(crate) fn candidate_homes() -> Vec<PathBuf> {
+    candidate_codex_homes().0
+}
+
 fn is_valid_http_base_url(url: &str) -> bool {
     if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return false;
@@ -1539,6 +1668,7 @@ fn toml_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::DEFAULT_AUTO_COMPACT_PERCENT;
 
     fn sample() -> ProviderConfig {
         ProviderConfig {
@@ -1548,6 +1678,7 @@ mod tests {
             model: Some("auto".to_string()),
             context_length: None,
             context_from_env: false,
+            auto_compact_percent: DEFAULT_AUTO_COMPACT_PERCENT,
             env_key: None,
             api_key: Some("sk-test".to_string()),
         }
@@ -1560,6 +1691,7 @@ mod tests {
             base_url: Some("https://router.example/v1".to_string()),
             model: Some("auto".to_string()),
             context_length: Some(128_000),
+            auto_compact_percent: None,
             env_key: Some("STORED_ENV_KEY".to_string()),
             api_key: Some("sk-stored".to_string()),
         }
@@ -1604,7 +1736,7 @@ mod tests {
         config.context_length = Some(200_000);
         let overrides = config.overrides();
         assert!(overrides.contains(&"model_context_window=200000".to_string()));
-        assert!(overrides.contains(&"model_auto_compact_token_limit=180000".to_string()));
+        assert!(overrides.contains(&"model_auto_compact_token_limit=170000".to_string()));
 
         config.context_length = Some(1);
         let tiny_overrides = config.overrides();
@@ -1614,7 +1746,7 @@ mod tests {
             .any(|entry| entry.starts_with("model_auto_compact_token_limit=")));
 
         let max_ctx = i64::MAX as u64;
-        let expected_auto = ((max_ctx as u128 * 9) / 10) as u64;
+        let expected_auto = ((max_ctx as u128 * 85) / 100) as u64;
         config.context_length = Some(max_ctx);
         let max_overrides = config.overrides();
         assert!(max_overrides.contains(&format!("model_context_window={max_ctx}")));
@@ -2041,14 +2173,17 @@ mod tests {
             model: Some("auto".to_string()),
             context_length: Some(200_000),
             context_from_env: false,
+            auto_compact_percent: DEFAULT_AUTO_COMPACT_PERCENT,
             name: Some("Router".to_string()),
             key_file: None,
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["contextLength"], 200_000);
         assert_eq!(value["contextFromEnv"], false);
+        assert_eq!(value["autoCompactPercent"], 85);
         assert!(value.get("context_length").is_none());
         assert!(value.get("context_from_env").is_none());
+        assert!(value.get("auto_compact_percent").is_none());
 
         let env_status = ProviderStatus {
             context_from_env: true,
@@ -2188,6 +2323,7 @@ mod tests {
             model: Some("auto".to_string()),
             context_length: None,
             context_from_env: false,
+            auto_compact_percent: DEFAULT_AUTO_COMPACT_PERCENT,
             env_key: None,
             api_key: Some("sk-secret-key".to_string()),
         };
@@ -2733,6 +2869,7 @@ mod tests {
             base_url: Some("https://router.example/v1".to_string()),
             model: Some("gpt-5".to_string()),
             context_length: Some(200_000),
+            auto_compact_percent: None,
             env_key: None,
             api_key: Some("sk-replaced".to_string()),
         };
@@ -2798,9 +2935,16 @@ mod tests {
 
     #[test]
     fn catalog_entry_infers_1m_context_and_injects_runtime_model_identity() {
-        let luna = build_catalog_model_entry("gpt-6-luna[1m]", Some("openai"), None, 0);
+        let luna = build_catalog_model_entry(
+            "gpt-6-luna[1m]",
+            Some("openai"),
+            None,
+            0,
+            DEFAULT_AUTO_COMPACT_PERCENT,
+        );
         assert_eq!(luna["context_window"].as_u64(), Some(1_000_000));
         assert_eq!(luna["max_context_window"].as_u64(), Some(1_000_000));
+        assert_eq!(luna["auto_compact_token_limit"].as_u64(), Some(850_000));
         let luna_base = luna["base_instructions"].as_str().unwrap();
         let luna_tmpl = luna["model_messages"]["instructions_template"]
             .as_str()
@@ -2810,17 +2954,26 @@ mod tests {
         assert!(luna_base.contains("codex-web-search"));
         assert!(luna_base.contains("codex-web-fetch"));
 
-        let auto = build_catalog_model_entry("auto", Some("combo"), None, 1);
+        let auto = build_catalog_model_entry(
+            "auto",
+            Some("combo"),
+            None,
+            1,
+            DEFAULT_AUTO_COMPACT_PERCENT,
+        );
         assert_eq!(auto["context_window"].as_u64(), Some(200_000));
+        assert_eq!(auto["auto_compact_token_limit"].as_u64(), Some(170_000));
         let auto_base = auto["base_instructions"].as_str().unwrap();
         let auto_tmpl = auto["model_messages"]["instructions_template"]
             .as_str()
             .unwrap();
         assert!(auto_base.contains("codex-web-search"));
         assert!(auto_base.contains("codex-web-fetch"));
+        assert!(auto_base.contains("spawn_agent"));
         assert!(!auto_base.contains("# Runtime Model Identity"));
         assert!(auto_tmpl.contains("codex-web-search"));
         assert!(auto_tmpl.contains("codex-web-fetch"));
+        assert!(auto_tmpl.contains("spawn_agent"));
         assert!(!auto_tmpl.contains("# Runtime Model Identity"));
 
         // Stale catalog entry from an older version upgrades in-place cleanly.
@@ -2828,11 +2981,18 @@ mod tests {
             "slug": "gpt-6-luna[1m]",
             "context_window": 200_000,
             "max_context_window": 200_000,
+            "auto_compact_token_limit": null,
             "base_instructions": ROUTER_MODEL_BASE_INSTRUCTIONS,
             "model_messages": { "instructions_template": ROUTER_MODEL_BASE_INSTRUCTIONS }
         });
-        assert!(refresh_catalog_entry_metadata(&mut stale, "gpt-6-luna[1m]", None));
+        assert!(refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            DEFAULT_AUTO_COMPACT_PERCENT
+        ));
         assert_eq!(stale["context_window"].as_u64(), Some(1_000_000));
+        assert_eq!(stale["auto_compact_token_limit"].as_u64(), Some(850_000));
         assert!(stale["base_instructions"]
             .as_str()
             .unwrap()
@@ -2841,6 +3001,85 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("codex-web-search"));
-        assert!(!refresh_catalog_entry_metadata(&mut stale, "gpt-6-luna[1m]", None));
+        assert!(!refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            DEFAULT_AUTO_COMPACT_PERCENT
+        ));
+
+        // Changing percent updates per-model auto_compact_token_limit in-place.
+        assert!(refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            75
+        ));
+        assert_eq!(stale["auto_compact_token_limit"].as_u64(), Some(750_000));
+        assert!(!refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            75
+        ));
+    }
+
+    #[test]
+    fn save_auto_compact_percent_updates_existing_provider_and_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-auto-compact-pct-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidates = vec![dir.clone()];
+
+        // No provider or catalog yet: succeeds as a no-op without creating a stub file.
+        save_auto_compact_percent_in(&candidates, true, 75).unwrap();
+        assert!(!dir.join(PROVIDER_FILENAME).exists());
+        assert!(!dir.join(ROUTER_CATALOG_FILENAME).exists());
+
+        // Seed provider file and multi-model catalog.
+        let provider_path = dir.join(PROVIDER_FILENAME);
+        save_login_at(
+            &provider_path,
+            "https://router.example/v1",
+            "sk-secret-pct",
+            "gpt-6-luna[1m]",
+            Some(1_000_000),
+        )
+        .unwrap();
+        let catalog_path = dir.join(ROUTER_CATALOG_FILENAME);
+        write_catalog_entries(
+            &catalog_path,
+            &[
+                build_catalog_model_entry(
+                    "auto",
+                    Some("combo"),
+                    Some(200_000),
+                    0,
+                    DEFAULT_AUTO_COMPACT_PERCENT,
+                ),
+                build_catalog_model_entry(
+                    "gpt-6-luna[1m]",
+                    Some("openai"),
+                    Some(1_000_000),
+                    1,
+                    DEFAULT_AUTO_COMPACT_PERCENT,
+                ),
+            ],
+        )
+        .unwrap();
+
+        save_auto_compact_percent_in(&candidates, true, 75).unwrap();
+
+        let updated_file = read_file_at(&provider_path).unwrap();
+        assert_eq!(updated_file.auto_compact_percent, Some(75));
+        let updated_entries = read_existing_catalog_entries(&catalog_path);
+        assert_eq!(updated_entries.len(), 2);
+        assert_eq!(updated_entries[0]["auto_compact_token_limit"].as_u64(), Some(150_000));
+        assert_eq!(updated_entries[1]["auto_compact_token_limit"].as_u64(), Some(750_000));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

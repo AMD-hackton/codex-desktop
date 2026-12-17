@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
+import { desktopCloseWindow, desktopQuit } from "../../lib/api/tray";
 import { Icon } from "../icons";
 import "./window-bar.css";
 
@@ -79,6 +80,22 @@ async function callWindow(action: WindowAction): Promise<void> {
     }
   } catch {
     // Plain browser / Playwright Chromium has no Tauri runtime.
+  }
+}
+
+async function requestWindowClose(): Promise<void> {
+  try {
+    await desktopCloseWindow();
+  } catch {
+    await callWindow("close");
+  }
+}
+
+async function requestAppQuit(): Promise<void> {
+  try {
+    await desktopQuit();
+  } catch {
+    await callWindow("close");
   }
 }
 
@@ -545,9 +562,11 @@ export function WindowBar({
           type: "item",
           id: "quit",
           label: "Quit",
+          shortcut: `${modLabel}+Q`,
+          keyShortcut: `${modAria}+Q`,
           onSelect: () => {
             closeMenu(false);
-            void callWindow("close");
+            void requestAppQuit();
           },
         },
       ],
@@ -972,7 +991,7 @@ export function WindowBar({
           className="window-bar__caption-btn window-bar__caption-btn--close"
           aria-label="Close window"
           title="Close window"
-          onClick={() => void callWindow("close")}
+          onClick={() => void requestWindowClose()}
         >
           <Icon name="window-close" size={13} />
         </button>

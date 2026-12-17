@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -253,19 +254,25 @@ class FakeCodexServer:
             ],
         )
 
-    def _effective_context_window(self) -> int | None:
+    def _effective_context_window(self, thread_id: str | None = None) -> int:
         with self.state_lock:
             overrides = self.state.get("config_overrides")
             if isinstance(overrides, dict) and "model_context_window" in overrides:
                 raw_override = overrides["model_context_window"]
-                if raw_override is None:
-                    return None
-                override_val = _parse_positive_int(raw_override)
-                if override_val is not None:
-                    return override_val
-        env_val = _parse_positive_int(os.environ.get("CODEX_FAKE_CONTEXT_WINDOW"))
-        if env_val is not None:
-            return env_val
+                if raw_override is not None:
+                    override_val = _parse_positive_int(raw_override)
+                    if override_val is not None:
+                        return override_val
+            env_val = _parse_positive_int(os.environ.get("CODEX_FAKE_CONTEXT_WINDOW"))
+            if env_val is not None:
+                return env_val
+            model_id = DEFAULT_MODEL
+            if thread_id:
+                record = self.state.get("threads", {}).get(thread_id)
+                if isinstance(record, dict) and isinstance(record.get("model"), str) and record["model"].strip():
+                    model_id = record["model"].strip()
+        if model_id == "fake-large" or re.search(r"(?:\[1m\]|(?:^|[-_.])1m(?:$|[-_.\]]))", model_id, re.IGNORECASE):
+            return 1000000
         return 200000
 
     def _next_num(self, kind: str) -> int:
@@ -1135,6 +1142,28 @@ class FakeCodexServer:
                 payload = self._thread_session_payload(record)
 
             self._notify("thread/started", {"thread": started_thread})
+            for idx, server_name in enumerate(
+                ("node_repl", "codex-security", "colab", "codex_apps", "cua_repl")
+            ):
+                if idx == 0:
+                    self._notify(
+                        "mcpServer/startupStatus/updated",
+                        {
+                            "threadId": thread_id,
+                            "name": server_name,
+                            "status": "starting",
+                            "error": None,
+                        },
+                    )
+                self._notify(
+                    "mcpServer/startupStatus/updated",
+                    {
+                        "threadId": thread_id,
+                        "name": server_name,
+                        "status": "ready",
+                        "error": None,
+                    },
+                )
             return payload
 
         if method == "thread/list":
@@ -1160,7 +1189,14 @@ class FakeCodexServer:
                         if t.get("modelProvider") not in filter_providers:
                             continue
                     if isinstance(filter_sources, list) and len(filter_sources) > 0:
-                        if t.get("source") not in filter_sources:
+                        raw_src = t.get("source")
+                        src_kind = (
+                            "subAgent"
+                            if isinstance(raw_src, dict)
+                            and ("subAgent" in raw_src or "subagent" in raw_src)
+                            else raw_src
+                        )
+                        if src_kind not in filter_sources:
                             continue
                     row = copy.deepcopy(t)
                     row["turns"] = []
@@ -1620,6 +1656,8 @@ class FakeCodexServer:
                 record = self.state["threads"].get(thread_id)
                 if not record:
                     raise KeyError(thread_id)
+                if isinstance(params.get("model"), str) and params["model"].strip():
+                    record["model"] = params["model"].strip()
                 cwd = str(record["thread"]["cwd"])
                 existing_turn_ids = {
                     t.get("id") for t in record.get("turns", []) if isinstance(t, dict)
@@ -5327,6 +5365,258 @@ class FakeCodexServer:
                 if interrupt_ev.is_set():
                     final_status = "interrupted"
 
+        elif any(k in low_prompt for k in ("sub agent", "sub-agent", "subagent", "spawn agent")):
+            child_specs = [
+                (
+                    f"sub-atlas-{turn_id}",
+                    "Atlas",
+                    "explorer",
+                    "/root/atlas",
+                    "Audit authentication flow & token refresh edge cases",
+                    "Also check PKCE session expiry handling",
+                    "Auth audit passed: token refresh mutex & PKCE expiry verified.",
+                ),
+                (
+                    f"sub-curie-{turn_id}",
+                    "Curie",
+                    "worker",
+                    "/root/curie",
+                    "Verify database migration rollback & index coverage",
+                    None,
+                    "Migration check passed: reversible down-migration & composite index verified.",
+                ),
+            ]
+            with self.state_lock:
+                parent_rec = self.state["threads"].get(thread_id)
+                active_model = str((parent_rec or {}).get("model") or DEFAULT_MODEL)
+                parent_effort = (parent_rec or {}).get("effort")
+                child_threads_payload: list[dict[str, Any]] = []
+                child_ts = int(time.time())
+                for cid, nickname, role, agent_path, child_prompt, _, _ in child_specs:
+                    child_obj = self._make_thread_obj(
+                        thread_id=cid,
+                        cwd=cwd,
+                        preview=child_prompt,
+                        created_at=child_ts,
+                        updated_at=child_ts,
+                    )
+                    child_obj["parentThreadId"] = thread_id
+                    child_obj["threadSource"] = "subagent"
+                    child_obj["agentNickname"] = nickname
+                    child_obj["agentRole"] = role
+                    child_obj["model"] = active_model
+                    child_obj["source"] = {
+                        "subAgent": {
+                            "thread_spawn": {
+                                "parent_thread_id": thread_id,
+                                "depth": 1,
+                                "agent_path": agent_path,
+                                "agent_nickname": nickname,
+                                "agent_role": role,
+                            }
+                        }
+                    }
+                    self.state["threads"][cid] = {
+                        "thread": child_obj,
+                        "model": active_model,
+                        "effort": parent_effort,
+                        "permissionProfile": (parent_rec or {}).get("permissionProfile")
+                        or ":workspace",
+                        "archived": False,
+                        "turns": [],
+                    }
+                    child_threads_payload.append(copy.deepcopy(child_obj))
+                self._write_state_unlocked(self.state)
+
+            for child_obj in child_threads_payload:
+                self._notify("thread/started", {"thread": child_obj})
+
+            # Spawn both parallel sub-agents cleanly.
+            for cid, _nick, _role, agent_path, child_prompt, _, _ in child_specs:
+                spawn_id = f"item-{turn_id}-spawn{self._next_num('item')}"
+                spawn_begin = {
+                    "type": "collabAgentToolCall",
+                    "id": spawn_id,
+                    "tool": "spawnAgent",
+                    "status": "inProgress",
+                    "senderThreadId": thread_id,
+                    "receiverThreadIds": [],
+                    "prompt": child_prompt,
+                    "model": active_model,
+                    "reasoningEffort": "medium",
+                    "agentsStates": {},
+                }
+                self._item_started(thread_id, turn_id, spawn_begin)
+
+                act_item = {
+                    "type": "subAgentActivity",
+                    "id": f"item-{turn_id}-subact{self._next_num('item')}",
+                    "kind": "started",
+                    "agentThreadId": cid,
+                    "agentPath": agent_path,
+                }
+                self._item_started(thread_id, turn_id, act_item)
+                self._item_completed(thread_id, turn_id, act_item)
+                turn_items.append(act_item)
+
+                spawn_done = {
+                    **spawn_begin,
+                    "status": "completed",
+                    "receiverThreadIds": [cid],
+                    "agentsStates": {cid: {"status": "running", "message": None}},
+                }
+                self._item_completed(thread_id, turn_id, spawn_done)
+                turn_items.append(spawn_done)
+
+            # Simulate child sub-agent turns running & completing in background.
+            for cid, _nick, _role, _path, _cprompt, _followup, final_msg in child_specs:
+                child_turn_ts = int(time.time())
+                child_turn_id = f"subturn-{cid}"
+                child_turn_begin = {
+                    "id": child_turn_id,
+                    "items": [],
+                    "itemsView": "full",
+                    "status": "inProgress",
+                    "error": None,
+                    "startedAt": child_turn_ts,
+                    "completedAt": None,
+                    "durationMs": None,
+                }
+                self._notify("turn/started", {"threadId": cid, "turn": child_turn_begin})
+                child_msg_item = {
+                    "type": "agentMessage",
+                    "id": f"item-{child_turn_id}-a{self._next_num('item')}",
+                    "text": final_msg,
+                    "phase": "final_answer",
+                    "memoryCitation": None,
+                }
+                child_turn_done = {
+                    **child_turn_begin,
+                    "items": [child_msg_item],
+                    "status": "completed",
+                    "completedAt": int(time.time()),
+                    "durationMs": 28,
+                }
+                with self.state_lock:
+                    crec = self.state["threads"].get(cid)
+                    if crec is not None:
+                        crec["turns"].append(copy.deepcopy(child_turn_done))
+                        self._write_state_unlocked(self.state)
+                self._notify("turn/completed", {"threadId": cid, "turn": child_turn_done})
+
+            # Follow-up message to the first sub-agent (`sendInput`).
+            c1_id = child_specs[0][0]
+            c1_path = child_specs[0][3]
+            c1_followup = child_specs[0][5]
+            send_id = f"item-{turn_id}-send{self._next_num('item')}"
+            send_begin = {
+                "type": "collabAgentToolCall",
+                "id": send_id,
+                "tool": "sendInput",
+                "status": "inProgress",
+                "senderThreadId": thread_id,
+                "receiverThreadIds": [c1_id],
+                "prompt": c1_followup,
+                "model": None,
+                "reasoningEffort": None,
+                "agentsStates": {},
+            }
+            self._item_started(thread_id, turn_id, send_begin)
+            interact_act = {
+                "type": "subAgentActivity",
+                "id": f"item-{turn_id}-subact{self._next_num('item')}",
+                "kind": "interacted",
+                "agentThreadId": c1_id,
+                "agentPath": c1_path,
+            }
+            self._item_started(thread_id, turn_id, interact_act)
+            self._item_completed(thread_id, turn_id, interact_act)
+            turn_items.append(interact_act)
+            send_done = {
+                **send_begin,
+                "status": "completed",
+                "agentsStates": {c1_id: {"status": "running", "message": None}},
+            }
+            self._item_completed(thread_id, turn_id, send_done)
+            turn_items.append(send_done)
+
+            # Wait for all spawned sub-agents (`wait`).
+            all_cids = [spec[0] for spec in child_specs]
+            wait_id = f"item-{turn_id}-wait{self._next_num('item')}"
+            wait_begin = {
+                "type": "collabAgentToolCall",
+                "id": wait_id,
+                "tool": "wait",
+                "status": "inProgress",
+                "senderThreadId": thread_id,
+                "receiverThreadIds": list(all_cids),
+                "prompt": None,
+                "model": None,
+                "reasoningEffort": None,
+                "agentsStates": {},
+            }
+            self._item_started(thread_id, turn_id, wait_begin)
+            wait_done = {
+                **wait_begin,
+                "status": "completed",
+                "agentsStates": {
+                    spec[0]: {"status": "completed", "message": spec[6]}
+                    for spec in child_specs
+                },
+            }
+            self._item_completed(thread_id, turn_id, wait_done)
+            turn_items.append(wait_done)
+
+            # Cleanly close spawned sub-agents (`closeAgent`).
+            close_id = f"item-{turn_id}-close{self._next_num('item')}"
+            close_begin = {
+                "type": "collabAgentToolCall",
+                "id": close_id,
+                "tool": "closeAgent",
+                "status": "inProgress",
+                "senderThreadId": thread_id,
+                "receiverThreadIds": list(all_cids),
+                "prompt": None,
+                "model": None,
+                "reasoningEffort": None,
+                "agentsStates": {},
+            }
+            self._item_started(thread_id, turn_id, close_begin)
+            close_done = {
+                **close_begin,
+                "status": "completed",
+                "agentsStates": {
+                    cid: {"status": "shutdown", "message": None} for cid in all_cids
+                },
+            }
+            self._item_completed(thread_id, turn_id, close_done)
+            turn_items.append(close_done)
+
+            with self.state_lock:
+                self.state["last_subagent_run"] = {
+                    "parentThreadId": thread_id,
+                    "spawned": list(all_cids),
+                    "nicknames": [spec[1] for spec in child_specs],
+                    "interacted": [c1_id],
+                    "waited": list(all_cids),
+                    "closed": list(all_cids),
+                }
+                self._write_state_unlocked(self.state)
+
+            reply_text = (
+                "Sub-agent parallel check complete.\n\n"
+                "| Sub-agent | Role | Status | Summary |\n"
+                "| --- | --- | --- | --- |\n"
+                f"| **Atlas** | `explorer` | `completed` | {child_specs[0][6]} |\n"
+                f"| **Curie** | `worker` | `completed` | {child_specs[1][6]} |\n"
+            )
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
+
         elif "slow steer" in low_prompt:
             reason_id = f"item-{turn_id}-r{self._next_num('item')}"
             reason_item = {
@@ -6218,6 +6508,24 @@ class FakeCodexServer:
                 "mcpServer/startupStatus/updated",
                 {
                     "threadId": thread_id,
+                    "name": "codex_apps",
+                    "status": "failed",
+                    "error": "ChatGPT auth unavailable",
+                },
+            )
+            self._notify(
+                "mcpServer/startupStatus/updated",
+                {
+                    "threadId": thread_id,
+                    "name": "colab",
+                    "status": "ready",
+                    "error": None,
+                },
+            )
+            self._notify(
+                "mcpServer/startupStatus/updated",
+                {
+                    "threadId": thread_id,
                     "name": "linear-mcp",
                     "status": "failed",
                     "error": "OAuth token expired",
@@ -6410,6 +6718,13 @@ class FakeCodexServer:
                 self._write_state_unlocked(self.state)
 
         if not (final_status == "failed" and turn_error is not None):
+            ctx_win = self._effective_context_window(thread_id)
+            sim_match = re.search(r"simulate context (\d{1,3})%", low_prompt)
+            if sim_match:
+                pct_val = max(1, min(100, int(sim_match.group(1))))
+                last_total = max(1, (ctx_win * pct_val) // 100)
+            else:
+                last_total = 48000
             self._notify(
                 "thread/tokenUsage/updated",
                 {
@@ -6424,13 +6739,13 @@ class FakeCodexServer:
                             "reasoningOutputTokens": 10,
                         },
                         "last": {
-                            "totalTokens": 48000,
+                            "totalTokens": last_total,
                             "inputTokens": 90,
                             "cachedInputTokens": 0,
                             "outputTokens": 30,
                             "reasoningOutputTokens": 10,
                         },
-                        "modelContextWindow": self._effective_context_window(),
+                        "modelContextWindow": ctx_win,
                     },
                 },
             )
@@ -6473,7 +6788,7 @@ class FakeCodexServer:
                 "tokenUsage": {
                     "total": usage,
                     "last": usage,
-                    "modelContextWindow": self._effective_context_window(),
+                    "modelContextWindow": self._effective_context_window(thread_id),
                 },
             },
         )

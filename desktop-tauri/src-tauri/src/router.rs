@@ -264,6 +264,24 @@ pub fn resolve_model_context_window(id: &str, reported: Option<u64>) -> Option<u
     }
 }
 
+pub const DEFAULT_AUTO_COMPACT_PERCENT: u8 = 85;
+pub const MIN_AUTO_COMPACT_PERCENT: u8 = 50;
+pub const MAX_AUTO_COMPACT_PERCENT: u8 = 90;
+
+/// Normalizes an optional auto-compact percentage to `50..=90`, defaulting to `85`.
+pub fn normalize_auto_compact_percent(raw: Option<u8>) -> u8 {
+    match raw {
+        Some(pct) => pct.clamp(MIN_AUTO_COMPACT_PERCENT, MAX_AUTO_COMPACT_PERCENT),
+        None => DEFAULT_AUTO_COMPACT_PERCENT,
+    }
+}
+
+/// Computes the auto-compact token limit for `context_window` at `percent` (clamped `50..=90`).
+pub fn auto_compact_limit_for_window(context_window: u64, percent: u8) -> u64 {
+    let pct = normalize_auto_compact_percent(Some(percent)) as u128;
+    ((context_window as u128 * pct) / 100) as u64
+}
+
 fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     haystack
         .get(..needle.len())
@@ -1106,5 +1124,25 @@ mod tests {
             Some(200_000)
         );
         assert_eq!(resolve_model_context_window("auto", None), None);
+    }
+
+    #[test]
+    fn normalizes_and_computes_auto_compact_percent_limits() {
+        assert_eq!(normalize_auto_compact_percent(None), 85);
+        assert_eq!(normalize_auto_compact_percent(Some(10)), 50);
+        assert_eq!(normalize_auto_compact_percent(Some(50)), 50);
+        assert_eq!(normalize_auto_compact_percent(Some(85)), 85);
+        assert_eq!(normalize_auto_compact_percent(Some(99)), 90);
+
+        assert_eq!(auto_compact_limit_for_window(1_000_000, 85), 850_000);
+        assert_eq!(auto_compact_limit_for_window(200_000, 85), 170_000);
+        assert_eq!(auto_compact_limit_for_window(1_000_000, 75), 750_000);
+        assert_eq!(auto_compact_limit_for_window(1, 85), 0);
+
+        let max_ctx = i64::MAX as u64;
+        assert_eq!(
+            auto_compact_limit_for_window(max_ctx, 85),
+            ((max_ctx as u128 * 85) / 100) as u64
+        );
     }
 }

@@ -17,6 +17,7 @@ import {
   type CuratedSkillCatalogEntry,
 } from "./curatedSkillsCatalog";
 import type { CommandExecResponse } from "./protocol/v2/CommandExecResponse";
+import type { SkillMetadata } from "./protocol/v2/SkillMetadata";
 import type { SkillScope } from "./protocol/v2/SkillScope";
 
 export interface CuratedInstallResult {
@@ -39,7 +40,441 @@ const NON_REMOVABLE_USER_SKILL_DIRS: ReadonlySet<string> = new Set([
   "codex-web-fetch",
 ]);
 
-let archivePromise: Promise<Record<string, Uint8Array>> | null = null;
+const DEFAULT_CURATED_ARCHIVE = "openai-skills.zip";
+const BUILTIN_SKILLS_STAMP_FILE = ".builtin-skills.json";
+const AUTO_PROVISIONED_CURATED_SKILLS: ReadonlyArray<{ id: string; version: string }> = [
+  { id: "academic-research-suite", version: "3.24.6" },
+];
+const AGENTS_SKILLS_START = "<!-- codex-desktop:skills-index:start -->";
+const AGENTS_SKILLS_END = "<!-- codex-desktop:skills-index:end -->";
+const ROUTER_INDEXED_SYSTEM_SKILLS: ReadonlySet<string> = new Set([
+  "skill-creator",
+  "skill-installer",
+]);
+const SKILL_CREATOR_STDLIB_MARKER = "# CODEX_STDLIB_YAML_FALLBACK";
+const SKILL_CREATOR_DEFAULT_PROMPT =
+  "Use $skill-creator to create a new Codex skill in $CODEX_HOME/skills with a clear SKILL.md, agents/openai.yaml, and validated structure.";
+
+const PATCHED_QUICK_VALIDATE_PY = `#!/usr/bin/env python3
+"""
+Quick validation script for skills - minimal version
+"""
+${SKILL_CREATOR_STDLIB_MARKER}
+
+import re
+import sys
+from pathlib import Path
+
+try:
+    import yaml as _pyyaml
+except ImportError:
+    _pyyaml = None
+
+MAX_SKILL_NAME_LENGTH = 64
+
+
+class _FallbackYamlError(ValueError):
+    pass
+
+
+def _strip_inline_comment(value):
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or value[idx - 1].isspace():
+                return value[:idx].rstrip()
+    return value
+
+
+def _split_inline_list(inner):
+    items = []
+    cur = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_double and ch == "\\\\":
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+        elif ch == "," and not in_single and not in_double:
+            part = "".join(cur).strip()
+            if part:
+                items.append(_parse_scalar(part))
+            cur = []
+        else:
+            cur.append(ch)
+    if in_single or in_double:
+        raise _FallbackYamlError("unterminated quote inside inline list")
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(_parse_scalar(tail))
+    return items
+
+
+def _parse_scalar(raw):
+    val = _strip_inline_comment(raw).strip()
+    if val == "":
+        return ""
+    if val[0] == '"':
+        if len(val) < 2 or not val.endswith('"'):
+            raise _FallbackYamlError("unterminated double-quoted string")
+        inner = val[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                escapes = {"n": "\\n", "r": "\\r", "t": "\\t", "\\\\": "\\\\", '"': '"'}
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if val[0] == "'":
+        if len(val) < 2 or not val.endswith("'"):
+            raise _FallbackYamlError("unterminated single-quoted string")
+        return val[1:-1].replace("''", "'")
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise _FallbackYamlError("unterminated inline list")
+        return _split_inline_list(val[1:-1].strip())
+    if val == "{}":
+        return {}
+    lowered = val.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in ("null", "~"):
+        return None
+    if re.fullmatch(r"-?\\d+", val):
+        return int(val)
+    return val
+
+
+def _parse_block_scalar(lines, start_idx, parent_indent, indicator):
+    fold = indicator.startswith(">")
+    chomp = indicator[1:] if len(indicator) > 1 else ""
+    raw_lines = []
+    block_indent = None
+    idx = start_idx
+    while idx < len(lines):
+        line = lines[idx]
+        if "\\t" in line[: len(line) - len(line.lstrip())]:
+            raise _FallbackYamlError("tabs are not allowed in indentation")
+        if line.strip() == "":
+            raw_lines.append("")
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= parent_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        raw_lines.append(line[min(block_indent, indent) :])
+        idx += 1
+    while raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    if fold:
+        text = " ".join(part.strip() for part in raw_lines if part.strip())
+    else:
+        text = "\\n".join(raw_lines)
+    if chomp == "" and text:
+        text += "\\n"
+    return text, idx
+
+
+def _parse_mapping(lines, start_idx=0, base_indent=0):
+    mapping = {}
+    idx = start_idx
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if line.strip() == "" or line.lstrip(" ").startswith("#"):
+            idx += 1
+            continue
+        leading = line[: len(line) - len(line.lstrip())]
+        if "\\t" in leading:
+            raise _FallbackYamlError("tabs are not allowed in indentation")
+        indent = len(line) - len(line.lstrip(" "))
+        if indent < base_indent:
+            break
+        if indent > base_indent:
+            raise _FallbackYamlError(f"unexpected indentation at line {idx + 1}")
+        stripped = line.lstrip(" ")
+        m = re.match(r"^([A-Za-z0-9_-]+)\\s*:(?:\\s*(.*))?$", stripped)
+        if not m:
+            raise _FallbackYamlError(f"expected key: value at line {idx + 1}")
+        key = m.group(1)
+        rest = (m.group(2) or "").strip()
+        idx += 1
+        if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+            val, idx = _parse_block_scalar(lines, idx, indent, rest)
+            mapping[key] = val
+            continue
+        if rest == "":
+            peek = idx
+            while peek < total and (lines[peek].strip() == "" or lines[peek].lstrip(" ").startswith("#")):
+                peek += 1
+            if peek >= total:
+                mapping[key] = None
+                continue
+            next_indent = len(lines[peek]) - len(lines[peek].lstrip(" "))
+            if next_indent <= indent:
+                mapping[key] = None
+                continue
+            next_stripped = lines[peek].lstrip(" ")
+            if re.match(r"^[A-Za-z0-9_-]+\\s*:", next_stripped):
+                nested, idx = _parse_mapping(lines, peek, next_indent)
+                mapping[key] = nested
+            elif next_stripped.startswith("- "):
+                items = []
+                cur = peek
+                while cur < total:
+                    ln = lines[cur]
+                    if ln.strip() == "" or ln.lstrip(" ").startswith("#"):
+                        cur += 1
+                        continue
+                    ln_indent = len(ln) - len(ln.lstrip(" "))
+                    if ln_indent < next_indent:
+                        break
+                    ln_stripped = ln.lstrip(" ")
+                    if not ln_stripped.startswith("- "):
+                        break
+                    items.append(_parse_scalar(ln_stripped[2:].strip()))
+                    cur += 1
+                mapping[key] = items
+                idx = cur
+            else:
+                parts = []
+                cur = peek
+                while cur < total:
+                    ln = lines[cur]
+                    if ln.strip() == "":
+                        break
+                    ln_indent = len(ln) - len(ln.lstrip(" "))
+                    if ln_indent <= indent:
+                        break
+                    parts.append(ln.strip())
+                    cur += 1
+                mapping[key] = " ".join(parts)
+                idx = cur
+            continue
+
+        val = _parse_scalar(rest)
+        if isinstance(val, str) and not (rest.startswith('"') or rest.startswith("'")):
+            extra = []
+            cur = idx
+            while cur < total:
+                ln = lines[cur]
+                if ln.strip() == "" or ln.lstrip(" ").startswith("#"):
+                    break
+                ln_indent = len(ln) - len(ln.lstrip(" "))
+                if ln_indent <= indent:
+                    break
+                ln_stripped = ln.lstrip(" ")
+                if re.match(r"^[A-Za-z0-9_-]+\\s*:", ln_stripped) or ln_stripped.startswith("- "):
+                    break
+                extra.append(ln.strip())
+                cur += 1
+            if extra:
+                val = " ".join([val, *extra])
+                idx = cur
+        mapping[key] = val
+    return mapping, idx
+
+
+def _parse_frontmatter_fallback(frontmatter_text):
+    lines = frontmatter_text.splitlines()
+    first = next(
+        (ln for ln in lines if ln.strip() != "" and not ln.lstrip(" ").startswith("#")),
+        None,
+    )
+    if first is None:
+        raise _FallbackYamlError("Frontmatter must be a YAML dictionary")
+    if first.lstrip(" ").startswith("- ") or not re.match(r"^\\s*[A-Za-z0-9_-]+\\s*:", first):
+        raise _FallbackYamlError("Frontmatter must be a YAML dictionary")
+    mapping, _ = _parse_mapping(lines, 0, 0)
+    return mapping
+
+
+def _load_frontmatter(frontmatter_text):
+    if _pyyaml is not None:
+        try:
+            frontmatter = _pyyaml.safe_load(frontmatter_text)
+            if not isinstance(frontmatter, dict):
+                return None, "Frontmatter must be a YAML dictionary"
+            return frontmatter, None
+        except _pyyaml.YAMLError as e:
+            return None, f"Invalid YAML in frontmatter: {e}"
+    try:
+        frontmatter = _parse_frontmatter_fallback(frontmatter_text)
+        if not isinstance(frontmatter, dict):
+            return None, "Frontmatter must be a YAML dictionary"
+        return frontmatter, None
+    except _FallbackYamlError as e:
+        return None, f"Invalid YAML in frontmatter: {e}"
+
+
+def validate_skill(skill_path):
+    """Basic validation of a skill"""
+    skill_path = Path(skill_path)
+
+    skill_md = skill_path / "SKILL.md"
+    if not skill_md.exists():
+        return False, "SKILL.md not found"
+
+    content = skill_md.read_text(encoding="utf-8")
+    if not content.startswith("---"):
+        return False, "No YAML frontmatter found"
+
+    match = re.match(r"^---\\r?\\n(.*?)\\r?\\n---", content, re.DOTALL)
+    if not match:
+        return False, "Invalid frontmatter format"
+
+    frontmatter_text = match.group(1)
+    frontmatter, fm_error = _load_frontmatter(frontmatter_text)
+    if fm_error is not None:
+        return False, fm_error
+
+    allowed_properties = {"name", "description", "license", "allowed-tools", "metadata"}
+
+    unexpected_keys = set(frontmatter.keys()) - allowed_properties
+    if unexpected_keys:
+        allowed = ", ".join(sorted(allowed_properties))
+        unexpected = ", ".join(sorted(unexpected_keys))
+        return (
+            False,
+            f"Unexpected key(s) in SKILL.md frontmatter: {unexpected}. Allowed properties are: {allowed}",
+        )
+
+    if "name" not in frontmatter:
+        return False, "Missing 'name' in frontmatter"
+    if "description" not in frontmatter:
+        return False, "Missing 'description' in frontmatter"
+
+    name = frontmatter.get("name", "")
+    if not isinstance(name, str):
+        return False, f"Name must be a string, got {type(name).__name__}"
+    name = name.strip()
+    if name:
+        if not re.match(r"^[a-z0-9-]+$", name):
+            return (
+                False,
+                f"Name '{name}' should be hyphen-case (lowercase letters, digits, and hyphens only)",
+            )
+        if name.startswith("-") or name.endswith("-") or "--" in name:
+            return (
+                False,
+                f"Name '{name}' cannot start/end with hyphen or contain consecutive hyphens",
+            )
+        if len(name) > MAX_SKILL_NAME_LENGTH:
+            return (
+                False,
+                f"Name is too long ({len(name)} characters). "
+                f"Maximum is {MAX_SKILL_NAME_LENGTH} characters.",
+            )
+
+    description = frontmatter.get("description", "")
+    if not isinstance(description, str):
+        return False, f"Description must be a string, got {type(description).__name__}"
+    description = description.strip()
+    if description.startswith("[TODO:"):
+        return False, "Description contains an unfinished TODO placeholder"
+    if description:
+        if "<" in description or ">" in description:
+            return False, "Description cannot contain angle brackets (< or >)"
+        if len(description) > 1024:
+            return (
+                False,
+                f"Description is too long ({len(description)} characters). Maximum is 1024 characters.",
+            )
+
+    body = content[match.end() :]
+    fence_marker = None
+    fence_length = 0
+    for line in body.splitlines():
+        fence = re.match(r"^[ \\t]*(?:(?:[-+*]|\\d+[.)])[ \\t]+)?(\`{3,}|~{3,})(.*)$", line)
+        if fence:
+            marker = fence.group(1)
+            if fence_marker is None:
+                fence_marker = marker[0]
+                fence_length = len(marker)
+            elif (
+                marker[0] == fence_marker
+                and len(marker) >= fence_length
+                and not fence.group(2).strip()
+            ):
+                fence_marker = None
+                fence_length = 0
+            continue
+
+        if fence_marker is None and re.fullmatch(
+            r"[ ]{0,3}\\[TODO:[^\\n]*\\][ \\t]*", line
+        ):
+            return False, "Skill instructions contain an unfinished TODO placeholder"
+
+    return True, "Skill is valid!"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("Usage: python quick_validate.py <skill_directory>")
+        sys.exit(1)
+
+    valid, message = validate_skill(sys.argv[1])
+    print(message)
+    sys.exit(0 if valid else 1)
+`;
+
+const archivePromises = new Map<string, Promise<Record<string, Uint8Array>>>();
+const builtInQueues = new Map<string, Promise<unknown>>();
+const agentsSyncQueues = new Map<string, Promise<unknown>>();
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const current = index;
+        index += 1;
+        if (current >= items.length) break;
+        await worker(items[current]);
+      }
+    }),
+  );
+}
 
 function requireCodexHome(codexHome: string): string {
   const trimmed = typeof codexHome === "string" ? codexHome.trim() : "";
@@ -170,7 +605,8 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function resolveCuratedArchiveUrl(): string {
+function resolveCuratedArchiveUrl(archiveFile: string = DEFAULT_CURATED_ARCHIVE): string {
+  const safeArchive = validateSafeFolderName(archiveFile);
   let rawBase = "/";
   try {
     rawBase = import.meta.env.BASE_URL || "/";
@@ -178,28 +614,36 @@ function resolveCuratedArchiveUrl(): string {
     rawBase = "/";
   }
   const normalizedBase = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
-  return `${normalizedBase}curated-skills/openai-skills.zip`;
+  return `${normalizedBase}curated-skills/${encodeURIComponent(safeArchive)}`;
 }
 
-function loadCuratedArchive(): Promise<Record<string, Uint8Array>> {
-  if (!archivePromise) {
-    const archiveUrl = resolveCuratedArchiveUrl();
-    archivePromise = fetch(archiveUrl)
-      .then(async (response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to load bundled skills archive (${response.status} ${response.statusText || "HTTP error"}).`,
-          );
-        }
-        const buffer = await response.arrayBuffer();
-        return unzipSync(new Uint8Array(buffer));
-      })
-      .catch((err) => {
-        archivePromise = null;
-        throw err;
-      });
+function loadCuratedArchive(
+  archiveFile: string = DEFAULT_CURATED_ARCHIVE,
+): Promise<Record<string, Uint8Array>> {
+  const safeArchive = validateSafeFolderName(archiveFile);
+  const existing = archivePromises.get(safeArchive);
+  if (existing) {
+    return existing;
   }
-  return archivePromise;
+  const archiveUrl = resolveCuratedArchiveUrl(safeArchive);
+  const promise = fetch(archiveUrl)
+    .then(async (response) => {
+      if (!response.ok) {
+        throw new Error(
+          `Failed to load bundled skills archive (${response.status} ${response.statusText || "HTTP error"}).`,
+        );
+      }
+      const buffer = await response.arrayBuffer();
+      return unzipSync(new Uint8Array(buffer));
+    })
+    .catch((err) => {
+      if (archivePromises.get(safeArchive) === promise) {
+        archivePromises.delete(safeArchive);
+      }
+      throw err;
+    });
+  archivePromises.set(safeArchive, promise);
+  return promise;
 }
 
 export function resolveUserSkillsRoot(codexHome: string): string {
@@ -421,7 +865,7 @@ async function installCuratedSkillToFolder(params: {
     };
   }
 
-  const archive = await loadCuratedArchive();
+  const archive = await loadCuratedArchive(entry.archiveFile ?? DEFAULT_CURATED_ARCHIVE);
   const prefix = `${entry.id}/`;
   const filesToWrite: Array<{ segments: string[]; bytes: Uint8Array; relPath: string }> = [];
   let hasSkillMd = false;
@@ -450,25 +894,36 @@ async function installCuratedSkillToFolder(params: {
   const backupDir = joinHostPath(skillsRoot, `.backup-${targetFolderName}-${uniqueSuffix}`);
 
   try {
-    const createdDirs = new Set<string>();
     await createDirectory({ path: stagingDir, recursive: true });
-    createdDirs.add(stagingDir);
+
+    const dirsByDepth = new Map<number, Set<string>>();
+    for (const item of filesToWrite) {
+      for (let depth = 1; depth < item.segments.length; depth += 1) {
+        const dirPath = joinHostPath(stagingDir, ...item.segments.slice(0, depth));
+        let set = dirsByDepth.get(depth);
+        if (!set) {
+          set = new Set<string>();
+          dirsByDepth.set(depth, set);
+        }
+        set.add(dirPath);
+      }
+    }
+    const sortedDepths = [...dirsByDepth.keys()].sort((a, b) => a - b);
+    for (const depth of sortedDepths) {
+      const dirs = [...(dirsByDepth.get(depth) ?? [])];
+      await runWithConcurrency(dirs, 8, async (dir) => {
+        await createDirectory({ path: dir, recursive: true });
+      });
+    }
 
     let skillMdWritten = false;
-    for (const item of filesToWrite) {
-      if (item.segments.length > 1) {
-        const parentDir = joinHostPath(stagingDir, ...item.segments.slice(0, -1));
-        if (!createdDirs.has(parentDir)) {
-          await createDirectory({ path: parentDir, recursive: true });
-          createdDirs.add(parentDir);
-        }
-      }
+    await runWithConcurrency(filesToWrite, 24, async (item) => {
       const stagedFile = joinHostPath(stagingDir, ...item.segments);
       await writeFile({ path: stagedFile, dataBase64: bytesToBase64(item.bytes) });
       if (item.segments.length === 1 && item.segments[0] === "SKILL.md") {
         skillMdWritten = true;
       }
-    }
+    });
 
     if (!skillMdWritten) {
       throw new Error(`Bundled archive did not write SKILL.md for curated skill '${entry.id}'.`);
@@ -613,7 +1068,7 @@ export async function readCuratedOrInstalledSkillMarkdown(params: {
   const curatedId = params.curatedId?.trim() ?? "";
   if (curatedId) {
     const entry = getCuratedEntry(curatedId);
-    const archive = await loadCuratedArchive();
+    const archive = await loadCuratedArchive(entry.archiveFile ?? DEFAULT_CURATED_ARCHIVE);
     const skillMdBytes = archive[`${entry.id}/SKILL.md`];
     if (!skillMdBytes) {
       throw new Error(`SKILL.md was not found in bundled archive for '${entry.id}'.`);
@@ -663,8 +1118,25 @@ export function parseGitHubSkillSource(rawSource: string): {
     throw new Error("Skill source cannot contain backslashes, query strings, or hash fragments.");
   }
 
-  // Bare curated slug (e.g. "cli-creator") or "skills/.curated/<id>"
+  // Bare curated slug (e.g. "cli-creator", "academic-research-suite") or curated subpath
   if (!trimmed.includes("://")) {
+    const normalizedBare = trimmed.replace(/\/+$/, "");
+    if (
+      normalizedBare === "academic-research-suite" ||
+      normalizedBare === "academic-research-skills" ||
+      normalizedBare === "academic-research-skills-codex" ||
+      normalizedBare === "skills/academic-research-suite"
+    ) {
+      return {
+        kind: "curated",
+        owner: "Imbad0202",
+        repo: "academic-research-skills-codex",
+        ref: "main",
+        subpath: "skills/academic-research-suite",
+        curatedId: "academic-research-suite",
+        suggestedName: "academic-research-suite",
+      };
+    }
     if (Object.prototype.hasOwnProperty.call(CURATED_SKILLS_BY_ID, trimmed)) {
       return {
         kind: "curated",
@@ -860,6 +1332,32 @@ export function parseGitHubSkillSource(rawSource: string): {
         subpath: `skills/.curated/${curatedId}`,
         curatedId,
         suggestedName: curatedId,
+      };
+    }
+  }
+
+  if (owner.toLowerCase() === "imbad0202") {
+    const normalizedRepo = repo.toLowerCase().replace(/\.git$/, "");
+    const normalizedSubpath = subpath ? subpath.replace(/\/+$/, "") : null;
+    if (
+      (normalizedRepo === "academic-research-skills" &&
+        (normalizedSubpath === null || normalizedSubpath === "")) ||
+      (normalizedRepo === "academic-research-skills-codex" &&
+        (normalizedSubpath === null ||
+          normalizedSubpath === "" ||
+          normalizedSubpath === "skills/academic-research-suite"))
+    ) {
+      return {
+        kind: "curated",
+        owner: "Imbad0202",
+        repo:
+          normalizedRepo === "academic-research-skills"
+            ? "academic-research-skills"
+            : "academic-research-skills-codex",
+        ref: ref || "main",
+        subpath: "skills/academic-research-suite",
+        curatedId: "academic-research-suite",
+        suggestedName: "academic-research-suite",
       };
     }
   }
@@ -1303,4 +1801,279 @@ export async function installSkillFromGitHub(params: {
     skillName,
     ...(fileCount !== undefined ? { fileCount } : {}),
   };
+}
+
+async function runEnsureBuiltInSkillsInstalled(
+  trimmedHome: string,
+): Promise<{ updated: boolean }> {
+  const sep = trimmedHome.includes("\\") && !trimmedHome.includes("/") ? "\\" : "/";
+  const skillsRoot = `${trimmedHome}${sep}skills`;
+  const stampPath = `${skillsRoot}${sep}${BUILTIN_SKILLS_STAMP_FILE}`;
+
+  const stamp: Record<string, string> = {};
+  let stampExists = false;
+  try {
+    const res = await readFile({ path: stampPath });
+    const raw = new TextDecoder().decode(base64ToBytes(res.dataBase64));
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          stamp[k] = v;
+        }
+      }
+      stampExists = true;
+    }
+  } catch {
+    // Stamp file does not exist yet or is invalid; initialize cleanly.
+  }
+
+  let installedAny = false;
+  let stampChanged = !stampExists;
+
+  for (const spec of AUTO_PROVISIONED_CURATED_SKILLS) {
+    if (stamp[spec.id] === spec.version) {
+      continue;
+    }
+    const existing = await checkUserSkillExists(spec.id, trimmedHome);
+    if (!existing.exists) {
+      await installCuratedSkill({
+        skillId: spec.id,
+        codexHome: trimmedHome,
+      });
+      installedAny = true;
+    }
+    stamp[spec.id] = spec.version;
+    stampChanged = true;
+  }
+
+  if (stampChanged) {
+    await createDirectory({ path: skillsRoot, recursive: true });
+    await writeFile({
+      path: stampPath,
+      dataBase64: bytesToBase64(
+        new TextEncoder().encode(JSON.stringify(stamp, null, 2)),
+      ),
+    });
+  }
+
+  const systemPatched = await ensureSystemSkillCreatorPatched(trimmedHome, sep);
+  return { updated: installedAny || systemPatched };
+}
+
+async function ensureSystemSkillCreatorPatched(
+  trimmedHome: string,
+  sep: string,
+): Promise<boolean> {
+  const systemCreatorDir = `${trimmedHome}${sep}skills${sep}.system${sep}skill-creator`;
+  const quickValidatePath = `${systemCreatorDir}${sep}scripts${sep}quick_validate.py`;
+  const openAiYamlPath = `${systemCreatorDir}${sep}agents${sep}openai.yaml`;
+  let patched = false;
+
+  try {
+    const res = await readFile({ path: quickValidatePath });
+    const content = new TextDecoder().decode(base64ToBytes(res.dataBase64));
+    if (!content.includes(SKILL_CREATOR_STDLIB_MARKER)) {
+      await writeFile({
+        path: quickValidatePath,
+        dataBase64: bytesToBase64(new TextEncoder().encode(PATCHED_QUICK_VALIDATE_PY)),
+      });
+      patched = true;
+    }
+  } catch {
+    // System skill-creator may not be unpacked yet on non-standard installations.
+  }
+
+  try {
+    const res = await readFile({ path: openAiYamlPath });
+    const content = new TextDecoder().decode(base64ToBytes(res.dataBase64));
+    if (content.includes("interface:") && !/^\s*default_prompt\s*:/m.test(content)) {
+      const eol = content.includes("\r\n") ? "\r\n" : "\n";
+      const normalizedBody = content.replace(/(?:\r?\n)+$/, "");
+      const updatedYaml = `${normalizedBody}${eol}  default_prompt: "${SKILL_CREATOR_DEFAULT_PROMPT}"${eol}`;
+      await writeFile({
+        path: openAiYamlPath,
+        dataBase64: bytesToBase64(new TextEncoder().encode(updatedYaml)),
+      });
+      patched = true;
+    }
+  } catch {
+    // Ignore missing openai.yaml.
+  }
+
+  return patched;
+}
+
+/**
+ * Ensures first-boot built-in skills are provisioned once into
+ * `$CODEX_HOME/skills`, tracked via `.builtin-skills.json` so later user
+ * uninstalls/disables are respected.
+ */
+export async function ensureBuiltInSkillsInstalled(
+  codexHome?: string | null,
+): Promise<{ updated: boolean }> {
+  const trimmedHome = (codexHome ?? "").trim().replace(/[\\/]+$/, "");
+  if (!trimmedHome) {
+    return { updated: false };
+  }
+  const previous = builtInQueues.get(trimmedHome) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => runEnsureBuiltInSkillsInstalled(trimmedHome));
+  const settledMarker = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  builtInQueues.set(trimmedHome, settledMarker);
+  try {
+    return await next;
+  } finally {
+    if (builtInQueues.get(trimmedHome) === settledMarker) {
+      builtInQueues.delete(trimmedHome);
+    }
+  }
+}
+
+function formatAgentsSkillBullet(skill: SkillMetadata): string {
+  const rawDesc = (skill.description || skill.shortDescription || "")
+    .trim()
+    .replace(/\s+/g, " ");
+  const cappedDesc =
+    rawDesc.length > 420 ? `${rawDesc.slice(0, 417).trimEnd()}...` : rawDesc;
+  const normName = skill.name.trim().toLowerCase();
+  let extraNote = "";
+  if (normName === "skill-creator") {
+    extraNote =
+      "Run helper scripts from this skill's own scripts/ directory next to SKILL.md (never relative scripts/... from the project cwd); when creating or updating user skills in $CODEX_HOME/skills outside the workspace sandbox, request escalated sandbox permissions on the shell command (or write project-scoped skills under <workspace>/.agents/skills/).";
+  } else if (normName === "skill-installer") {
+    extraNote =
+      "Run helper scripts from this skill's own scripts/ directory next to SKILL.md and request escalated sandbox permissions for network and $CODEX_HOME/skills writes.";
+  }
+  const desc = extraNote
+    ? cappedDesc
+      ? `${cappedDesc} ${extraNote}`
+      : extraNote
+    : cappedDesc;
+  return desc
+    ? `- **\`${skill.name}\`** (\`${skill.path}\`): ${desc}`
+    : `- **\`${skill.name}\`** (\`${skill.path}\`)`;
+}
+
+function buildAgentsSkillsBlock(skills: ReadonlyArray<SkillMetadata>): string {
+  const seenPaths = new Set<string>();
+  const chosenByName = new Map<string, SkillMetadata>();
+  for (const skill of skills) {
+    if (skill.enabled === false) continue;
+    const normName = skill.name.trim().toLowerCase();
+    if (skill.scope === "system" && !ROUTER_INDEXED_SYSTEM_SKILLS.has(normName)) {
+      continue;
+    }
+    const pathKey = skill.path.trim();
+    if (!pathKey || seenPaths.has(pathKey)) continue;
+    seenPaths.add(pathKey);
+    const nameKey = normName || pathKey;
+    const existing = chosenByName.get(nameKey);
+    if (!existing || (existing.scope === "system" && skill.scope !== "system")) {
+      chosenByName.set(nameKey, skill);
+    }
+  }
+  const filtered = Array.from(chosenByName.values());
+  filtered.sort((a, b) => a.name.localeCompare(b.name));
+  if (filtered.length === 0) return "";
+  const bullets = filtered.map(formatAgentsSkillBullet);
+  return [
+    AGENTS_SKILLS_START,
+    "## Installed Skills (`$CODEX_HOME/skills`)",
+    "",
+    "The following skills are installed and enabled in this Codex Desktop environment. Use progressive disclosure: only load a skill when the user's request clearly matches its domain or names it explicitly; never load unrelated skills.",
+    "",
+    "When a request matches one of the skills below, **before drafting or executing the task**, you MUST read its `SKILL.md` file completely from the exact path listed below and follow its internal workflow routing (loading only the specific `WORKFLOW.md`, command recipe, or reference file required for the current stage):",
+    "",
+    ...bullets,
+    AGENTS_SKILLS_END,
+  ].join("\n");
+}
+
+function mergeAgentsSkillsBlock(existingText: string, block: string): string {
+  const startIdx = existingText.indexOf(AGENTS_SKILLS_START);
+  const endIdx =
+    startIdx >= 0
+      ? existingText.indexOf(AGENTS_SKILLS_END, startIdx + AGENTS_SKILLS_START.length)
+      : -1;
+  if (startIdx >= 0 && endIdx >= 0) {
+    const before = existingText.slice(0, startIdx);
+    const after = existingText.slice(endIdx + AGENTS_SKILLS_END.length);
+    if (block) {
+      return `${before}${block}${after}`;
+    }
+    const cleanBefore = before.replace(/\s+$/, "");
+    const cleanAfter = after.replace(/^\s+/, "");
+    if (cleanBefore && cleanAfter) return `${cleanBefore}\n\n${cleanAfter}`;
+    if (cleanBefore) return `${cleanBefore}\n`;
+    if (cleanAfter) return `${cleanAfter.replace(/\s+$/, "")}\n`;
+    return "";
+  }
+  if (!block) return existingText;
+  if (existingText.trim().length === 0) return `${block}\n`;
+  return `${existingText.replace(/\s+$/, "")}\n\n${block}\n`;
+}
+
+async function runSyncRouterSkillsAgentsIndex(
+  trimmedHome: string,
+  skills: ReadonlyArray<SkillMetadata>,
+): Promise<{ updated: boolean }> {
+  const sep = trimmedHome.includes("\\") && !trimmedHome.includes("/") ? "\\" : "/";
+  const agentsPath = `${trimmedHome}${sep}AGENTS.md`;
+  let existingText = "";
+  try {
+    const res = await readFile({ path: agentsPath });
+    existingText = new TextDecoder().decode(base64ToBytes(res.dataBase64));
+  } catch {
+    // Missing AGENTS.md is normal before first sync.
+  }
+
+  const block = buildAgentsSkillsBlock(skills);
+  const nextText = mergeAgentsSkillsBlock(existingText, block);
+  if (nextText === existingText) {
+    return { updated: false };
+  }
+
+  await createDirectory({ path: trimmedHome, recursive: true });
+  await writeFile({
+    path: agentsPath,
+    dataBase64: bytesToBase64(new TextEncoder().encode(nextText)),
+  });
+  return { updated: true };
+}
+
+/**
+ * Synchronizes the enabled skills index (including router-indexed system skills
+ * such as `skill-creator` and `skill-installer`) into `$CODEX_HOME/AGENTS.md`
+ * so custom/router backends that drop `role: "developer"` items still receive
+ * progressive-disclosure skill discovery cleanly inside `$CODEX_HOME/AGENTS.md`.
+ */
+export async function syncRouterSkillsAgentsIndex(
+  codexHome: string | null | undefined,
+  skills: ReadonlyArray<SkillMetadata>,
+): Promise<{ updated: boolean }> {
+  const trimmedHome = (codexHome ?? "").trim().replace(/[\\/]+$/, "");
+  if (!trimmedHome) {
+    return { updated: false };
+  }
+  const previous = agentsSyncQueues.get(trimmedHome) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => runSyncRouterSkillsAgentsIndex(trimmedHome, skills));
+  const settledMarker = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  agentsSyncQueues.set(trimmedHome, settledMarker);
+  try {
+    return await next;
+  } finally {
+    if (agentsSyncQueues.get(trimmedHome) === settledMarker) {
+      agentsSyncQueues.delete(trimmedHome);
+    }
+  }
 }

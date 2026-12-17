@@ -5,10 +5,19 @@
 .tool-row__detail .collab-agent__list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   font-family: var(--font-ui);
   font-size: 12.5px;
   line-height: 1.45;
+}
+
+.tool-row__detail .collab-agent__prompt {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
 }
 
 .tool-row__detail .collab-agent__row {

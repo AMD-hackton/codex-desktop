@@ -1,0 +1,265 @@
+/* ---------------------------------------------------------------------------
+   Unified GPU-composited motion & tactile micro-interaction layer.
+   Uses design tokens exclusively (`var(--...)` from tokens.css); every
+   entrance keyframe finishes at `opacity: 1; transform: none;` so structural
+   surfaces keep exact coordinates and stacking contexts once settled.
+   --------------------------------------------------------------------------- */
+
+/* === Keyframes =========================================================== */
+
+@keyframes codex-backdrop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes codex-dialog-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-popover-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-popover-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-sidebar-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-pane-right-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-surface-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-accordion-reveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes codex-card-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* === Modal dialogs & backdrops =========================================== */
+
+dialog[open] {
+  animation: codex-dialog-enter var(--dur-normal) var(--ease-out-expo);
+}
+
+dialog[open]::backdrop {
+  animation: codex-backdrop-fade var(--dur-fast) var(--ease-out-smooth);
+}
+
+.settings-dialog .settings-panel:not([hidden]) {
+  animation: codex-surface-fade-up var(--dur-fast) var(--ease-out-smooth);
+}
+
+/* === Floating menus & popovers =========================================== */
+
+.window-bar__menu,
+.interface-mode-menu,
+.rail-more-menu {
+  transform-origin: top left;
+  animation: codex-popover-down var(--dur-fast) var(--ease-out-expo);
+}
+
+.top-bar__menu,
+.thread-list-menu,
+.thread-list-sort,
+.message-actions__menu {
+  transform-origin: top right;
+  animation: codex-popover-down var(--dur-fast) var(--ease-out-expo);
+}
+
+.permission-picker__popover,
+.project-picker,
+.composer-attach-popover,
+.slash-palette,
+.mention-palette {
+  transform-origin: bottom left;
+  animation: codex-popover-up var(--dur-fast) var(--ease-out-expo);
+}
+
+.model-picker__panel,
+.composer-context-popover {
+  transform-origin: bottom right;
+  animation: codex-popover-up var(--dur-fast) var(--ease-out-expo);
+}
+
+/* === Structural panes & rail pages ======================================= */
+
+.app-sidebar {
+  animation: codex-sidebar-enter var(--dur-normal) var(--ease-out-expo);
+}
+
+.app-browser,
+.right-panel {
+  animation: codex-pane-right-enter var(--dur-panel) var(--ease-out-expo);
+}
+
+.app-main--plugins,
+.app-main--tasks,
+.app-main--history,
+.app-main--worktrees,
+.app-main--apps,
+.rail-panel {
+  animation: codex-surface-fade-up var(--dur-normal) var(--ease-out-smooth);
+}
+
+.thread-list-search {
+  animation: codex-accordion-reveal var(--dur-fast) var(--ease-out-smooth);
+}
+
+/* === Transcript, accordions & floating banners =========================== */
+
+.transcript-entry {
+  animation: codex-surface-fade-up var(--dur-fast) var(--ease-out-smooth);
+}
+
+.transcript-empty {
+  animation: codex-surface-fade-up var(--dur-panel) var(--ease-out-expo);
+}
+
+.activity-group-body,
+details[open] > :not(summary) {
+  animation: codex-accordion-reveal var(--dur-fast) var(--ease-out-smooth);
+}
+
+.approval-card {
+  animation: codex-card-pop var(--dur-normal) var(--ease-out-expo);
+}
+
+.goal-strip,
+.live-progress-dock > *,
+.guardian-banner,
+.error-banner,
+.usage-limit {
+  animation: codex-surface-fade-up var(--dur-normal) var(--ease-out-smooth);
+}
+
+/* === Fluid hover & press transitions ===================================== */
+
+.icon-rail__btn,
+.window-bar__icon-btn,
+.top-bar__btn,
+.tab-bar__tab,
+.thread-list-row,
+.thread-list-select,
+.thread-list-project-row,
+.thread-list-workspace-row,
+.thread-list-nav-row,
+.thread-list-icon-button,
+.thread-list-menu-item,
+.window-bar__menu-item,
+.top-bar__menu-item,
+.rail-more-menu__item,
+.interface-mode-menu__item,
+.command-palette__item,
+.settings-dialog .settings-tab,
+.settings-dialog .settings-segment,
+.settings-dialog .settings-btn,
+.rail-button,
+.rail-tab,
+.live-btn,
+.message-actions__btn {
+  transition:
+    background-color var(--dur-micro) var(--ease-out-smooth),
+    color var(--dur-micro) var(--ease-out-smooth),
+    border-color var(--dur-micro) var(--ease-out-smooth),
+    opacity var(--dur-micro) var(--ease-out-smooth);
+}
+
+.icon-rail__btn,
+.thread-list-icon-button,
+.thread-list-workspace-new,
+.thread-list-group-menu-button,
+.thread-list-row-menu-button,
+.top-bar__icon-btn,
+.message-actions__btn,
+.composer-icon-btn,
+.settings-dialog .settings-close,
+.right-panel-close {
+  transition:
+    transform var(--dur-micro) var(--ease-spring),
+    background-color var(--dur-micro) var(--ease-out-smooth),
+    color var(--dur-micro) var(--ease-out-smooth),
+    border-color var(--dur-micro) var(--ease-out-smooth),
+    opacity var(--dur-micro) var(--ease-out-smooth);
+}
+
+.icon-rail__btn:active:not(:disabled):not([aria-disabled="true"]),
+.thread-list-icon-button:active:not(:disabled):not([aria-disabled="true"]),
+.thread-list-workspace-new:active:not(:disabled):not([aria-disabled="true"]),
+.thread-list-group-menu-button:active:not(:disabled):not([aria-disabled="true"]),
+.thread-list-row-menu-button:active:not(:disabled):not([aria-disabled="true"]),
+.top-bar__icon-btn:active:not(:disabled):not([aria-disabled="true"]),
+.message-actions__btn:active:not(:disabled):not([aria-disabled="true"]),
+.composer-icon-btn:active:not(:disabled):not([aria-disabled="true"]),
+.settings-dialog .settings-close:active:not(:disabled):not([aria-disabled="true"]),
+.right-panel-close:active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(0.96);
+}

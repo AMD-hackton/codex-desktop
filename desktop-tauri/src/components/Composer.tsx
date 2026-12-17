@@ -28,7 +28,12 @@ import { compactThread } from "../lib/api/threads";
 import { interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
 import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
-import { resolveRouterModelContextWindow, validContextWindow } from "../lib/format/tokens";
+import {
+  activeContextTokens,
+  resolveContextWindow,
+  resolveRouterModelContextWindow,
+  validContextWindow,
+} from "../lib/format/tokens";
 import type { CollaborationMode } from "../lib/protocol/CollaborationMode";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ReasoningEffort } from "../lib/protocol/ReasoningEffort";
@@ -254,6 +259,9 @@ export function Composer({
   const pendingDrainThreadRef = useRef<string | null>(null);
   const lastProcessedCompletedSeqRef = useRef<number>(store.lastCompletedTurn?.seq ?? 0);
   const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
+  const autoCompactedThreadsRef = useRef<Set<string>>(new Set());
+  const compactionsAtTurnStartRef = useRef<Map<string, number>>(new Map());
+  const [pendingAutoCompactThreadId, setPendingAutoCompactThreadId] = useState<string | null>(null);
 
   const seedNonce = store.composerSeed?.nonce ?? 0;
   const appliedSeed = useRef(seedNonce);
@@ -332,6 +340,7 @@ export function Composer({
     awaitingTurnStartThreadRef.current = null;
     setAwaitingTurnStart(false);
     pendingDrainThreadRef.current = null;
+    setPendingAutoCompactThreadId(null);
     lastProcessedCompletedSeqRef.current = store.lastCompletedTurn?.seq ?? 0;
     dictationRef.current?.abort();
     dictationRef.current = null;
@@ -351,9 +360,12 @@ export function Composer({
   useEffect(() => {
     return store.subscribeThreadRemoved((removedId) => {
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
+      autoCompactedThreadsRef.current.delete(removedId);
+      compactionsAtTurnStartRef.current.delete(removedId);
       if (pendingDrainThreadRef.current === removedId) {
         pendingDrainThreadRef.current = null;
       }
+      setPendingAutoCompactThreadId((curr) => (curr === removedId ? null : curr));
       if (awaitingTurnStartThreadRef.current === removedId) {
         awaitingTurnStartThreadRef.current = null;
         setAwaitingTurnStart(false);
@@ -693,6 +705,8 @@ export function Composer({
     compactInFlight.current = true;
     compactTurnSeen.current = false;
     compactionsAtStart.current = compactionCount;
+    autoCompactedThreadsRef.current.add(threadId);
+    setPendingAutoCompactThreadId((curr) => (curr === threadId ? null : curr));
     setCompacting(true);
     try {
       await compactThread({ threadId });
@@ -972,6 +986,9 @@ export function Composer({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(targetThreadId);
+    compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
     try {
       await startTurn({
@@ -1252,6 +1269,9 @@ export function Composer({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(targetThreadId);
+    compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
     try {
       await startTurn({
@@ -1446,17 +1466,48 @@ export function Composer({
       if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
         pendingDrainThreadRef.current = null;
       }
+      if (completedThreadId) {
+        setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
+      }
       return;
     }
 
-    if (
-      completedThreadId &&
-      completedThreadId === store.threadId &&
-      getThreadQueue(queueByThread, completedThreadId).length > 0
-    ) {
-      pendingDrainThreadRef.current = completedThreadId;
+    if (completedThreadId && completedThreadId === store.threadId) {
+      if (getThreadQueue(queueByThread, completedThreadId).length > 0) {
+        pendingDrainThreadRef.current = completedThreadId;
+      } else if (
+        completed.status === "completed" &&
+        !compacting &&
+        !compactInFlight.current &&
+        !autoCompactedThreadsRef.current.has(completedThreadId) &&
+        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+      ) {
+        const resolved = resolveContextWindow({
+          providerWindow,
+          usage: store.usage,
+          autoCompactPercent: appearance.autoCompactPercent,
+        });
+        const usedTokens = activeContextTokens(store.usage);
+        if (
+          resolved &&
+          resolved.autoCompactLimit !== null &&
+          usedTokens >= resolved.autoCompactLimit
+        ) {
+          setPendingAutoCompactThreadId(completedThreadId);
+        }
+      }
     }
-  }, [store.lastCompletedTurn, store.threadId, store.quotaExhausted, queueByThread]);
+  }, [
+    store.lastCompletedTurn,
+    store.threadId,
+    store.quotaExhausted,
+    queueByThread,
+    compacting,
+    compactionCount,
+    providerWindow,
+    store.usage,
+    appearance.autoCompactPercent,
+  ]);
 
   // Auto-dispatch the next queued message once any temporary blockers clear.
   useEffect(() => {
@@ -1475,6 +1526,8 @@ export function Composer({
       draftLocked ||
       sending ||
       inFlight.current ||
+      compacting ||
+      compactInFlight.current ||
       running ||
       awaitingTurnStart ||
       dispatchPending ||
@@ -1514,6 +1567,9 @@ export function Composer({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    autoCompactedThreadsRef.current.delete(targetThreadId);
+    compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
+    setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
     void startTurn({
       threadId: targetThreadId,
@@ -1588,6 +1644,8 @@ export function Composer({
     busy,
     draftLocked,
     sending,
+    compacting,
+    compactionCount,
     store.quotaExhausted,
     blockedByApproval,
     queuedMessages,
@@ -1597,6 +1655,48 @@ export function Composer({
     store.effort,
     fallbackModelId,
     store.lastCompletedTurn,
+  ]);
+
+  // Execute percentage-triggered auto-compaction once turn-start/running state settles cleanly.
+  useEffect(() => {
+    const targetThreadId = store.threadId;
+    if (!targetThreadId || pendingAutoCompactThreadId !== targetThreadId) return;
+    if (queuedMessages.length > 0 || store.quotaExhausted) {
+      setPendingAutoCompactThreadId(null);
+      return;
+    }
+    if (
+      disabled ||
+      busy ||
+      draftLocked ||
+      sending ||
+      inFlight.current ||
+      compacting ||
+      compactInFlight.current ||
+      effectiveRunning ||
+      store.isThreadRunning(targetThreadId) ||
+      store.isTurnDispatchPending(targetThreadId) ||
+      store.isRollbackInFlight(targetThreadId) ||
+      blockedByApproval
+    ) {
+      return;
+    }
+    setPendingAutoCompactThreadId(null);
+    void compact();
+  }, [
+    pendingAutoCompactThreadId,
+    store.threadId,
+    queuedMessages.length,
+    store.quotaExhausted,
+    disabled,
+    busy,
+    draftLocked,
+    sending,
+    compacting,
+    compactionCount,
+    effectiveRunning,
+    store.rollbackInFlightByThread,
+    blockedByApproval,
   ]);
 
   return (
@@ -1746,7 +1846,13 @@ export function Composer({
               ? "inline-mention-list"
               : undefined,
         }}
-        placeholder={disabled ? "Waiting for engine…" : "Do anything"}
+        placeholder={
+          store.connection !== "ready"
+            ? "Waiting for engine…"
+            : !store.threadId
+              ? "Start or select a chat…"
+              : "Do anything"
+        }
         modePillSlot={
           store.collaborationMode === "plan" ? (
             <span className="composer-mode-pill" role="status">

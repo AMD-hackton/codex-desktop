@@ -12,6 +12,7 @@ export type ProviderStatus = {
   model: string | null;
   contextLength: number | null;
   contextFromEnv?: boolean;
+  autoCompactPercent?: number;
   name: string | null;
   /** Where the plaintext key is stored, when it is stored by this app. */
   keyFile: string | null;
@@ -115,6 +116,14 @@ export function providerSelectModel(
   return call<ProviderStatus>("provider_select_model", {
     model,
     contextLength: contextLength ?? null,
+  });
+}
+
+export function providerSetAutoCompactPercent(
+  percent: number,
+): Promise<ProviderStatus> {
+  return call<ProviderStatus>("provider_set_auto_compact_percent", {
+    percent,
   });
 }
 

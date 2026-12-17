@@ -1,5 +1,7 @@
+import { useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
+import { store } from "../../store/appStore";
 import { ToolRow } from "./ToolRow";
 
 type SubAgentItem = Extract<ThreadItem, { type: "subAgentActivity" }>;
@@ -20,7 +22,7 @@ function shortPath(path: string): string {
   return `${lead}${segments.slice(-2).join(separator)}`;
 }
 
-/** Prefer the agent's path/name, then its thread id, then a neutral fallback. */
+/** Prefer the agent's path/name, then store nickname, then thread id, then neutral fallback. */
 function agentNameOf(item: SubAgentItem): string {
   const agentPath = typeof item.agentPath === "string" ? item.agentPath.trim() : "";
   if (agentPath) {
@@ -28,7 +30,14 @@ function agentNameOf(item: SubAgentItem): string {
     if (shortened) return shortened;
   }
   const threadId = typeof item.agentThreadId === "string" ? item.agentThreadId : "";
-  return threadId ? shortId(threadId) : "sub-agent";
+  if (threadId) {
+    const meta = store.getSubAgentMeta(threadId);
+    if (meta?.nickname) {
+      return meta.role ? `${meta.nickname} (${meta.role})` : meta.nickname;
+    }
+    return shortId(threadId);
+  }
+  return "sub-agent";
 }
 
 /**
@@ -45,6 +54,8 @@ function kindOf(kind: unknown): string | undefined {
  * agent in the secondary colour. No card, no tag, no expandable state.
  */
 export function SubAgentRow({ item }: { item: SubAgentItem }): ReactElement {
+  useSyncExternalStore(store.subscribe, store.getSnapshot);
+
   return (
     <ToolRow
       small

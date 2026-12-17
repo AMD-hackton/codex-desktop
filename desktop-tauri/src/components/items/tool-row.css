@@ -85,7 +85,7 @@ button.tool-row__head:hover {
 .tool-row__chevron {
   flex: none;
   color: var(--text-faint);
-  transition: transform 140ms ease;
+  transition: transform var(--dur-normal) var(--ease-out-expo);
 }
 
 .tool-row__chevron--open {

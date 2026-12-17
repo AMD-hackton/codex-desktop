@@ -1,5 +1,7 @@
+import { useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
+import { store } from "../../store/appStore";
 import { ToolRow } from "./ToolRow";
 import "./collab-agent-card.css";
 
@@ -14,6 +16,25 @@ function shortId(id: string): string {
 function oneLine(value: string, limit: number): string {
   const collapsed = value.replace(/\s+/g, " ").trim();
   return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function lastSegment(path: string): string {
+  const segments = path.split(/[\\/]+/).filter(Boolean);
+  return segments.length > 0 ? segments[segments.length - 1] : path;
+}
+
+function formatAgentDisplayName(threadId: string): string {
+  const meta = store.getSubAgentMeta(threadId);
+  if (meta?.nickname) {
+    return meta.role ? `${meta.nickname} (${meta.role})` : meta.nickname;
+  }
+  if (meta?.agentPath) {
+    const base = lastSegment(meta.agentPath);
+    if (base) {
+      return meta.role ? `${base} (${meta.role})` : base;
+    }
+  }
+  return shortId(threadId);
 }
 
 /** The collab call verb; spawn is the common case the spec names. */
@@ -82,10 +103,12 @@ function collectAgents(
 }
 
 /**
- * One transcript line per collab call: who was spawned, with the per-agent
- * status list available behind the chevron.
+ * One transcript line per collab call: who was spawned, with the task prompt
+ * and per-agent status list available behind the chevron.
  */
 export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactElement {
+  useSyncExternalStore(store.subscribe, store.getSnapshot);
+
   const receivers: string[] = Array.isArray(item.receiverThreadIds)
     ? item.receiverThreadIds.filter(
         (id): id is string => typeof id === "string" && id.trim().length > 0,
@@ -95,34 +118,47 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
   const tool = typeof item.tool === "string" && item.tool ? item.tool : "spawnAgent";
   const status = typeof item.status === "string" && item.status ? item.status : "unknown";
   const prompt = typeof item.prompt === "string" ? item.prompt : "";
+  const trimmedPrompt = prompt.trim();
 
+  const receiverNames = receivers.map(formatAgentDisplayName).join(", ");
   const label =
     receivers.length > 0
-      ? receivers.map(shortId).join(", ")
-      : prompt
-        ? oneLine(prompt, MAX_PROMPT_CHARS)
+      ? (tool === "spawnAgent" || tool === "sendInput") && trimmedPrompt
+        ? `${receiverNames} — ${oneLine(trimmedPrompt, MAX_PROMPT_CHARS)}`
+        : receiverNames
+      : trimmedPrompt
+        ? oneLine(trimmedPrompt, MAX_PROMPT_CHARS)
         : "no agents";
 
-  const detail =
-    agents.length > 0 ? (
-      <div className="collab-agent__list">
-        {agents.map((agent) => (
-          <div key={agent.threadId}>
-            <div className="collab-agent__row">
-              <span className="collab-agent__name" title={agent.threadId}>
-                {shortId(agent.threadId)}
-              </span>
-              <span className="collab-agent__status" data-status={agent.status}>
-                {agent.status}
-              </span>
-            </div>
-            {agent.message ? (
-              <div className="collab-agent__message">{agent.message}</div>
-            ) : null}
+  const modelName = typeof item.model === "string" ? item.model.trim() : "";
+  const meta =
+    tool === "wait" && receivers.length > 1
+      ? `${receivers.length} agents`
+      : tool === "spawnAgent" && modelName
+        ? modelName
+        : undefined;
+
+  const hasDetail = trimmedPrompt.length > 0 || agents.length > 0;
+  const detail = hasDetail ? (
+    <div className="collab-agent__list">
+      {trimmedPrompt ? <div className="collab-agent__prompt">{trimmedPrompt}</div> : null}
+      {agents.map((agent) => (
+        <div key={agent.threadId}>
+          <div className="collab-agent__row">
+            <span className="collab-agent__name" title={agent.threadId}>
+              {formatAgentDisplayName(agent.threadId)}
+            </span>
+            <span className="collab-agent__status" data-status={agent.status}>
+              {agent.status}
+            </span>
           </div>
-        ))}
-      </div>
-    ) : undefined;
+          {agent.message ? (
+            <div className="collab-agent__message">{agent.message}</div>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  ) : undefined;
 
   return (
     <ToolRow
@@ -130,6 +166,7 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
       verb={verbFor(tool)}
       label={label}
       status={rowStatus(status)}
+      meta={meta}
       detail={detail}
     />
   );

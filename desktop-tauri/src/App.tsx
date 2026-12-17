@@ -9,13 +9,25 @@ import {
   useSyncExternalStore,
 } from "react";
 import { connect, resetConnection, type JsonRpcMessage } from "./lib/rpc";
-import { providerListModels, providerSelectModel, type RouterModel } from "./lib/api/provider";
+import {
+  providerListModels,
+  providerSelectModel,
+  providerSetAutoCompactPercent,
+  type RouterModel,
+} from "./lib/api/provider";
+import { desktopSetKeepInMenuBar, desktopTrayStatus } from "./lib/api/tray";
+import {
+  ensureBuiltInSkillsInstalled,
+  syncRouterSkillsAgentsIndex,
+} from "./lib/curatedSkills";
 import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig, readConfig, readConfigRequirements } from "./lib/api/config";
 import { listMcpServerStatus, listSkills } from "./lib/api/plugins";
 import {
+  getAppearance,
   getAppearanceSnapshot,
   getResolvedTheme,
+  hasLocalAppearanceOverride,
   stepFontScale,
   subscribeAppearance,
   syncAppearanceFromDesktopConfig,
@@ -23,6 +35,7 @@ import {
 } from "./lib/appearance";
 import {
   formatTokens,
+  normalizeAutoCompactPercent,
   resolveRouterModelContextWindow,
   validContextWindow,
 } from "./lib/format/tokens";
@@ -48,10 +61,12 @@ import { pickFolder, workspaceProjects } from "./lib/api/workspaces";
 import { normalizePathForEquality } from "./lib/api/worktrees";
 import {
   loadActiveWorkspace,
+  loadHiddenWorkspaces,
   loadWorkspaces,
   mergeWorkspaces,
   sameWorkspace,
   saveActiveWorkspace,
+  saveHiddenWorkspaces,
   saveWorkspaces,
   workspaceKey,
   workspaceName,
@@ -206,6 +221,9 @@ let contextWindowSyncSeq = 0;
 let modelSelectSeq = 0;
 let activeContextSyncPromise: Promise<void> | null = null;
 let threadsRefreshInFlight = false;
+let skillsSyncTimer: number | null = null;
+let skillsSyncSeq = 0;
+let lastKnownSkillPathsKey = "";
 const automationTurnWaiters = new Map<string, PendingTurnCompletion>();
 
 function rejectAutomationTurnWaiters(reason: string): void {
@@ -215,6 +233,64 @@ function rejectAutomationTurnWaiters(reason: string): void {
   }
 }
 
+function buildSkillPathsKey(skills: ReadonlyArray<{ path: string; enabled: boolean }>): string {
+  return skills
+    .map((s) => `${s.path}:${s.enabled !== false ? "1" : "0"}`)
+    .sort()
+    .join("\n");
+}
+
+function scheduleSkillsIndexRefresh(forceReload = true, delayMs = 250): void {
+  if (typeof window === "undefined") return;
+  if (skillsSyncTimer !== null) {
+    window.clearTimeout(skillsSyncTimer);
+  }
+  const gen = bootGeneration;
+  const seq = ++skillsSyncSeq;
+  skillsSyncTimer = window.setTimeout(() => {
+    skillsSyncTimer = null;
+    void (async () => {
+      if (gen !== bootGeneration || seq !== skillsSyncSeq) return;
+      const codexHome = store.engine?.codexHome?.trim() ?? "";
+      const activeCwd =
+        store.threads.find((entry) => entry.id === store.threadId)?.cwd?.trim() ?? "";
+      const cwds = [codexHome, activeCwd].filter((v) => v.length > 0);
+      if (cwds.length === 0) return;
+
+      const skillsRes = await listSkills({ cwds, forceReload }).catch(() => null);
+      if (!skillsRes || gen !== bootGeneration || seq !== skillsSyncSeq) return;
+
+      const seenPaths = new Set<string>();
+      const flatSkills = skillsRes.data.flatMap((entry) =>
+        entry.skills.filter((s) => {
+          if (seenPaths.has(s.path)) return false;
+          seenPaths.add(s.path);
+          return true;
+        }),
+      );
+
+      let didChange = false;
+      const nextKey = buildSkillPathsKey(flatSkills);
+      if (nextKey !== lastKnownSkillPathsKey) {
+        lastKnownSkillPathsKey = nextKey;
+        didChange = true;
+      }
+
+      if (store.provider && codexHome) {
+        const syncRes = await syncRouterSkillsAgentsIndex(codexHome, flatSkills).catch(() => ({
+          updated: false,
+        }));
+        if (gen !== bootGeneration || seq !== skillsSyncSeq) return;
+        if (syncRes.updated) didChange = true;
+      }
+
+      if (didChange) {
+        store.bumpSkillsRevision();
+      }
+    })();
+  }, delayMs);
+}
+
 function handleEngineMessage(msg: JsonRpcMessage): void {
   store.handleMessage(msg);
   sideChatRegistry.handleMessage(msg);
@@ -222,7 +298,12 @@ function handleEngineMessage(msg: JsonRpcMessage): void {
     rejectAutomationTurnWaiters("Engine disconnected before automation finished.");
     return;
   }
+  if (msg.method === "skills/changed") {
+    scheduleSkillsIndexRefresh(true, 150);
+    return;
+  }
   if (msg.method === "turn/completed") {
+    scheduleSkillsIndexRefresh(true, 300);
     const params = (msg.params ?? {}) as {
       threadId?: unknown;
       turn?: {
@@ -515,7 +596,6 @@ async function syncProviderContextWindow(
       : validContextWindow(provider.contextLength);
   const resolvedModelCtx = resolveRouterModelContextWindow(modelId, rawReportedCtx);
   const effectiveEngineCtx = resolvedModelCtx ?? DEFAULT_ROUTER_CONTEXT_WINDOW;
-  const effectiveAutoLimit = Math.floor((effectiveEngineCtx * 9) / 10);
 
   const syncSeq = ++contextWindowSyncSeq;
   store.setProvider({ ...provider, model: modelId, contextLength: effectiveEngineCtx });
@@ -529,37 +609,8 @@ async function syncProviderContextWindow(
       await providerSelectModel(modelId, resolvedModelCtx).catch((err) => {
         console.warn("provider_select_model failed:", err);
       });
-      if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
-      const contextEdits = [
-        {
-          keyPath: "model_context_window",
-          value: effectiveEngineCtx,
-          mergeStrategy: "replace" as const,
-        },
-        {
-          keyPath: "model_auto_compact_token_limit",
-          value: effectiveAutoLimit,
-          mergeStrategy: "replace" as const,
-        },
-      ];
-      await batchWriteConfig({
-        reloadUserConfig: true,
-        edits: [
-          ...contextEdits,
-          {
-            keyPath: "skills.max_context_tokens",
-            value: MAX_SKILLS_CONTEXT_TOKENS,
-            mergeStrategy: "replace",
-          },
-        ],
-      }).catch(() =>
-        batchWriteConfig({
-          reloadUserConfig: true,
-          edits: contextEdits,
-        }),
-      );
     } catch (err) {
-      console.warn("config/batchWrite context window failed:", err);
+      console.warn("provider_select_model sync failed:", err);
     } finally {
       if (activeContextSyncPromise === p) {
         activeContextSyncPromise = null;
@@ -630,37 +681,98 @@ async function boot(
   if (generation !== bootGeneration) return null;
   const engine = engineInfo(init);
   store.setEngine(engine);
-  store.setProvider(provider ?? null);
+  let activeProvider = provider ?? null;
+  if (activeProvider) {
+    if (hasLocalAppearanceOverride()) {
+      const localPercent = getAppearance().autoCompactPercent;
+      activeProvider = { ...activeProvider, autoCompactPercent: localPercent };
+      await providerSetAutoCompactPercent(localPercent).catch(() => {});
+      if (generation !== bootGeneration) return null;
+    } else if (typeof activeProvider.autoCompactPercent === "number") {
+      const syncedPercent = normalizeAutoCompactPercent(activeProvider.autoCompactPercent);
+      updateAppearance(
+        { autoCompactPercent: syncedPercent },
+        { persistRemote: false, localOverride: false },
+      );
+    }
+  }
+  store.setProvider(activeProvider);
   const codexHome = engine?.codexHome?.trim() ?? "";
-  if (provider && codexHome) {
+  if (activeProvider && codexHome) {
+    let shouldReloadSkills = false;
     await ensureWebToolsInstalled(codexHome)
-      .then(async (installed) => {
-        if (installed.updated && generation === bootGeneration) {
-          await listSkills({ cwds: [codexHome], forceReload: true }).catch(() => {});
-        }
+      .then((installed) => {
+        if (installed.updated) shouldReloadSkills = true;
       })
       .catch((err) => {
         console.warn("web-tools install failed:", err);
       });
     if (generation !== bootGeneration) return null;
+    await ensureBuiltInSkillsInstalled(codexHome)
+      .then((installed) => {
+        if (installed.updated) shouldReloadSkills = true;
+      })
+      .catch((err) => {
+        console.warn("built-in skills install failed:", err);
+      });
+    if (generation !== bootGeneration) return null;
+    const skillsRes = await listSkills({
+      cwds: [codexHome, ...(workspace ? [workspace] : cwd ? [cwd] : [])],
+      forceReload: shouldReloadSkills,
+    }).catch(() => null);
+    if (generation !== bootGeneration) return null;
+    if (skillsRes) {
+      const seenPaths = new Set<string>();
+      const flatSkills = skillsRes.data.flatMap((entry) =>
+        entry.skills.filter((s) => {
+          if (seenPaths.has(s.path)) return false;
+          seenPaths.add(s.path);
+          return true;
+        }),
+      );
+      lastKnownSkillPathsKey = buildSkillPathsKey(flatSkills);
+      await syncRouterSkillsAgentsIndex(codexHome, flatSkills).catch((err) => {
+        console.warn("AGENTS.md skills sync failed:", err);
+      });
+      if (generation !== bootGeneration) return null;
+    }
   }
-  if (provider && !provider.contextFromEnv) {
-    if (provider.model) {
-      await syncProviderContextWindow(provider.model, [], generation);
-    } else {
-      await batchWriteConfig({
-        reloadUserConfig: true,
-        edits: [
-          { keyPath: "model_context_window", value: null, mergeStrategy: "replace" },
-          { keyPath: "model_auto_compact_token_limit", value: null, mergeStrategy: "replace" },
-        ],
-      }).catch((err) => {
+  if (activeProvider && !activeProvider.contextFromEnv) {
+    if (activeProvider.model) {
+      await syncProviderContextWindow(activeProvider.model, [], generation);
+      if (generation !== bootGeneration) return null;
+    }
+    const clearEdits = [
+      { keyPath: "model_context_window", value: null, mergeStrategy: "replace" as const },
+      {
+        keyPath: "model_auto_compact_token_limit",
+        value: null,
+        mergeStrategy: "replace" as const,
+      },
+    ];
+    await batchWriteConfig({
+      reloadUserConfig: true,
+      edits: [
+        ...clearEdits,
+        {
+          keyPath: "skills.max_context_tokens",
+          value: MAX_SKILLS_CONTEXT_TOKENS,
+          mergeStrategy: "replace",
+        },
+      ],
+    })
+      .catch(() =>
+        batchWriteConfig({
+          reloadUserConfig: true,
+          edits: clearEdits,
+        }),
+      )
+      .catch((err) => {
         console.warn("batchWriteConfig failed:", err);
       });
-    }
     if (generation !== bootGeneration) return null;
   }
-  if (provider && (provider.contextFromEnv || !provider.model)) {
+  if (activeProvider && activeProvider.contextFromEnv) {
     await batchWriteConfig({
       reloadUserConfig: true,
       edits: [
@@ -1549,6 +1661,29 @@ export default function App() {
     activeWorkspaceRef.current = activeWorkspace;
   }, [activeWorkspace]);
   const [pickedWorkspaces, setPickedWorkspaces] = useState<string[]>(loadWorkspaces);
+  const pickedWorkspacesRef = useRef(pickedWorkspaces);
+  useLayoutEffect(() => {
+    pickedWorkspacesRef.current = pickedWorkspaces;
+  }, [pickedWorkspaces]);
+  const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>(loadHiddenWorkspaces);
+  const hiddenWorkspacesRef = useRef(hiddenWorkspaces);
+  useLayoutEffect(() => {
+    hiddenWorkspacesRef.current = hiddenWorkspaces;
+  }, [hiddenWorkspaces]);
+  const suppressAutoThreadRecoveryRef = useRef(false);
+
+  const unhideWorkspacePaths = (paths: ReadonlyArray<string | null | undefined>) => {
+    const toUnhide = new Set(
+      paths.map((p) => (typeof p === "string" ? workspaceKey(p) : "")).filter(Boolean),
+    );
+    if (toUnhide.size === 0) return;
+    if (!hiddenWorkspacesRef.current.some((key) => toUnhide.has(key))) return;
+    const next = hiddenWorkspacesRef.current.filter((key) => !toUnhide.has(key));
+    hiddenWorkspacesRef.current = next;
+    saveHiddenWorkspaces(next);
+    setHiddenWorkspaces(next);
+  };
+
   // Project root per workspace key, resolved by Rust (`workspace_projects`).
   const [projectRoots, setProjectRoots] = useState<Record<string, string>>({});
   // Projects the user created by hand, which win over the derived git root.
@@ -1843,7 +1978,9 @@ export default function App() {
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       if (startChatSeqRef.current === seq) startChatSeqRef.current = 0;
       const preservedError = options.preserveError ? store.errorText : "";
-      store.attachThread(result?.thread, result?.cwd ?? folder ?? store.cwd, metaOf(result));
+      const attachedCwd = result?.cwd ?? folder ?? store.cwd;
+      unhideWorkspacePaths([attachedCwd]);
+      store.attachThread(result?.thread, attachedCwd, metaOf(result));
       if (preservedError) store.pushError(preservedError);
       recordHistoryThread(result?.thread?.id);
       await applyDefaultPermission(
@@ -1879,11 +2016,11 @@ export default function App() {
     setActiveWorkspace(path);
     saveActiveWorkspace(path);
     if (!path) return;
-    setPickedWorkspaces((prev) => {
-      const next = mergeWorkspaces([path, ...prev]);
-      saveWorkspaces(next);
-      return next;
-    });
+    unhideWorkspacePaths([path]);
+    const next = mergeWorkspaces([path, ...pickedWorkspacesRef.current]);
+    pickedWorkspacesRef.current = next;
+    saveWorkspaces(next);
+    setPickedWorkspaces(next);
   };
 
   // New chats land in the active project.
@@ -1935,12 +2072,204 @@ export default function App() {
     });
     createProjectOpenRef.current = false;
     setCreateProjectOpen(false);
-    setPickedWorkspaces((prev) => {
-      const next = mergeWorkspaces([...folders, ...prev]);
-      saveWorkspaces(next);
+    unhideWorkspacePaths(folders);
+    const nextPicked = mergeWorkspaces([...folders, ...pickedWorkspacesRef.current]);
+    pickedWorkspacesRef.current = nextPicked;
+    saveWorkspaces(nextPicked);
+    setPickedWorkspaces(nextPicked);
+    rememberWorkspace(folders[0]);
+  };
+
+  const renameProject = (projectKey: string, paths: string[], name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setUserProjects((prev) => {
+      const idx = prev.findIndex(
+        (project) =>
+          project.id === projectKey || projectKey.endsWith(`:${project.id}`),
+      );
+      let next: UserProject[];
+      if (idx >= 0) {
+        const existing = prev[idx];
+        const mergedFolders = mergeWorkspaces([...existing.folders, ...paths]);
+        next = prev.map((project, i) =>
+          i === idx
+            ? { ...project, name: trimmed, folders: mergedFolders }
+            : project,
+        );
+      } else {
+        const folders = mergeWorkspaces(paths);
+        if (folders.length === 0) return prev;
+        next = [...prev, { id: newProjectId(), name: trimmed, folders }];
+      }
+      saveProjects(next);
       return next;
     });
-    rememberWorkspace(folders[0]);
+  };
+
+  const settleWorkspaceGroupRemoval = async ({
+    mode,
+    projectKey,
+    paths,
+  }: {
+    mode: "archive" | "delete";
+    projectKey: string;
+    paths: string[];
+  }) => {
+    const gen = bootGeneration;
+    const targetKeys = new Set(
+      paths.map((p) => workspaceKey(p)).filter(Boolean),
+    );
+    const matchesTarget = (cwd: string | null | undefined) => {
+      const key = typeof cwd === "string" ? workspaceKey(cwd) : "";
+      if (key) return targetKeys.has(key);
+      return projectKey === "" && targetKeys.size === 0;
+    };
+
+    const matchingThreads = store.threads.filter((thread) =>
+      matchesTarget(thread.cwd),
+    );
+    const unlistedActiveId =
+      store.threadId &&
+      !matchingThreads.some((thread) => thread.id === store.threadId) &&
+      matchesTarget(store.cwd)
+        ? store.threadId
+        : null;
+    const activeMatched =
+      (Boolean(store.threadId) &&
+        matchingThreads.some((thread) => thread.id === store.threadId)) ||
+      unlistedActiveId !== null;
+    const activeWorkspaceMatched =
+      activeWorkspaceRef.current !== null &&
+      matchesTarget(activeWorkspaceRef.current);
+
+    suppressAutoThreadRecoveryRef.current = true;
+    try {
+      for (const thread of matchingThreads) {
+        if (gen !== bootGeneration) return;
+        try {
+          if (mode === "archive") {
+            await archive(thread.id, true);
+          } else {
+            await remove(thread.id, true);
+          }
+        } catch {
+          return;
+        }
+      }
+      if (unlistedActiveId && gen === bootGeneration) {
+        void (
+          mode === "archive"
+            ? archiveThread({ threadId: unlistedActiveId })
+            : deleteThread({ threadId: unlistedActiveId })
+        ).catch(() => {});
+        store.removeThread(unlistedActiveId);
+      }
+    } finally {
+      suppressAutoThreadRecoveryRef.current = false;
+    }
+    if (gen !== bootGeneration) return;
+
+    if (targetKeys.size > 0) {
+      const nextHidden = Array.from(
+        new Set([...hiddenWorkspacesRef.current, ...targetKeys]),
+      );
+      hiddenWorkspacesRef.current = nextHidden;
+      saveHiddenWorkspaces(nextHidden);
+      setHiddenWorkspaces(nextHidden);
+
+      const nextPicked = pickedWorkspacesRef.current.filter(
+        (p) => !targetKeys.has(workspaceKey(p)),
+      );
+      pickedWorkspacesRef.current = nextPicked;
+      saveWorkspaces(nextPicked);
+      setPickedWorkspaces(nextPicked);
+    }
+
+    if (projectKey !== "" || targetKeys.size > 0) {
+      setUserProjects((prev) => {
+        let changed = false;
+        const next: UserProject[] = [];
+        for (const project of prev) {
+          const remainingFolders = project.folders.filter(
+            (folder) => !targetKeys.has(workspaceKey(folder)),
+          );
+          const sameUserProject =
+            projectKey !== "" &&
+            (project.id === projectKey || projectKey.endsWith(`:${project.id}`));
+          if (sameUserProject && remainingFolders.length === 0) {
+            changed = true;
+            continue;
+          }
+          if (remainingFolders.length !== project.folders.length) {
+            changed = true;
+            if (remainingFolders.length > 0) {
+              next.push({ ...project, folders: remainingFolders });
+            }
+            continue;
+          }
+          if (sameUserProject) {
+            changed = true;
+            continue;
+          }
+          next.push(project);
+        }
+        if (changed) saveProjects(next);
+        return changed ? next : prev;
+      });
+    }
+
+    const hiddenSetAfter = new Set(hiddenWorkspacesRef.current);
+    const isSurviving = (p: string | null | undefined): p is string => {
+      if (typeof p !== "string" || !p) return false;
+      const key = workspaceKey(p);
+      return Boolean(key) && !hiddenSetAfter.has(key);
+    };
+
+    const survivingThreads = store.threads.filter(
+      (thread) => thread.id !== unlistedActiveId && !matchesTarget(thread.cwd),
+    );
+    const nextFallbackWorkspace =
+      pickedWorkspacesRef.current.find(isSurviving) ??
+      survivingThreads.map((t) => t.cwd).find(isSurviving) ??
+      null;
+
+    if (activeWorkspaceMatched || !isSurviving(activeWorkspaceRef.current)) {
+      const nextActive = nextFallbackWorkspace;
+      workspaceSeqRef.current += 1;
+      activeWorkspaceRef.current = nextActive;
+      setActiveWorkspace(nextActive);
+      saveActiveWorkspace(nextActive);
+    }
+
+    if (activeMatched || (activeWorkspaceMatched && !store.threadId)) {
+      const activityOf = (t: (typeof survivingThreads)[number]) =>
+        Math.max(t.recencyAt ?? 0, t.updatedAt ?? 0, t.createdAt ?? 0);
+      const sortedSurviving = [...survivingThreads].sort(
+        (a, b) => activityOf(b) - activityOf(a),
+      );
+      const nextThread =
+        sortedSurviving.find((t) =>
+          nextFallbackWorkspace ? sameWorkspace(t.cwd, nextFallbackWorkspace) : false,
+        ) ??
+        sortedSurviving[0] ??
+        null;
+      if (nextThread && store.connection === "ready") {
+        void selectThread(nextThread.id);
+      } else if (nextFallbackWorkspace && store.connection === "ready") {
+        if (!isStartChatInFlight()) {
+          void startChatIn(nextFallbackWorkspace);
+        }
+      } else if (survivingThreads.length === 0 && !nextFallbackWorkspace) {
+        store.clearDetachedCwd();
+      }
+    } else if (
+      !activeWorkspaceRef.current &&
+      survivingThreads.length === 0 &&
+      !nextFallbackWorkspace
+    ) {
+      store.clearDetachedCwd();
+    }
   };
 
   const selectThread = async (
@@ -1991,6 +2320,7 @@ export default function App() {
       if (typeof result?.thread?.id === "string" && result.thread.id && result.thread.id !== id) {
         closeSideChatTabsForThread(result.thread.id);
       }
+      unhideWorkspacePaths([result?.cwd ?? result?.thread?.cwd]);
       store.attachThread(result?.thread, result?.cwd ?? store.cwd, metaOf(result));
       if (recordHistory) {
         recordHistoryThread(result?.thread?.id ?? id);
@@ -2136,8 +2466,10 @@ export default function App() {
   const unarchive = async (id: string, throwOnError = false) => {
     const gen = bootGeneration;
     try {
-      await unarchiveThread({ threadId: id });
+      const result = await unarchiveThread({ threadId: id });
       if (gen !== bootGeneration) return;
+      const restored = result?.thread;
+      unhideWorkspacePaths([restored?.cwd]);
       await refreshThreads(gen);
     } catch (err) {
       if (gen === bootGeneration) store.pushError(errorMessage(err));
@@ -2486,9 +2818,18 @@ export default function App() {
         }
       }
     };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) checkDue();
+    };
     checkDue();
     const timer = window.setInterval(checkDue, 15_000);
-    return () => window.clearInterval(timer);
+    window.addEventListener("focus", checkDue);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", checkDue);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [connected]);
 
   const selectModel = async (id: string) => {
@@ -2933,6 +3274,7 @@ export default function App() {
     // Removing the open thread (or the only pending switch after the active
     // thread was already cleared) must move the UI to a fresh chat once.
     if (
+      !suppressAutoThreadRecoveryRef.current &&
       (wasActive || cancelledPendingSwitch) &&
       !store.threadId &&
       pendingThreadIdRef.current === null &&
@@ -2953,6 +3295,10 @@ export default function App() {
   // in a plain browser the import fails and the app keeps working.
   const actions = useRef({
     newThread: openNewChat,
+    openTasks: () => {
+      setSplitExpanded(false);
+      setView("tasks");
+    },
     openSettings: (tab?: SettingsTabKey) => openSettings(tab),
     openReview: openReviewDialog,
     openDiff: () => openGitDiffTab({ scope: "head" }),
@@ -2974,6 +3320,10 @@ export default function App() {
   useLayoutEffect(() => {
     actions.current = {
       newThread: openNewChat,
+      openTasks: () => {
+        setSplitExpanded(false);
+        setView("tasks");
+      },
       openSettings: (tab?: SettingsTabKey) => openSettings(tab),
       openReview: openReviewDialog,
       openDiff: () => openGitDiffTab({ scope: "head" }),
@@ -3090,6 +3440,28 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    if (hasLocalAppearanceOverride()) {
+      void desktopSetKeepInMenuBar(getAppearance().keepInMenuBar).catch(() => {});
+      return undefined;
+    }
+    void desktopTrayStatus()
+      .then((status) => {
+        if (cancelled) return;
+        if (typeof status?.keepInMenuBar === "boolean") {
+          updateAppearance(
+            { keepInMenuBar: status.keepInMenuBar },
+            { persistRemote: false, localOverride: false },
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     const offs: Array<() => void> = [];
     void (async () => {
       try {
@@ -3103,6 +3475,10 @@ export default function App() {
         await bind("desktop://new-chat", () => {
           if (isModalOpen()) return;
           void actions.current.newThread();
+        });
+        await bind("desktop://open-tasks", () => {
+          if (isModalOpen()) return;
+          actions.current.openTasks();
         });
         await bind("desktop://settings", () => {
           if (isModalOpen()) return;
@@ -3277,16 +3653,28 @@ export default function App() {
   // engine's folder, and every folder that already has chats. The joined form
   // is the identity the project lookup keys on, so streaming deltas — which bump
   // `revision` on every token — do not re-run the resolution.
-  const workspaceSignature = useMemo(
-    () =>
-      mergeWorkspaces([
-        activeWorkspace,
-        ...pickedWorkspaces,
-        store.cwd,
-        ...store.threads.map((thread) => thread.cwd),
-      ]).join("\n"),
-    [activeWorkspace, pickedWorkspaces, revision],
+  const hiddenSet = useMemo(
+    () => new Set(hiddenWorkspaces),
+    [hiddenWorkspaces],
   );
+  const workspaceSignature = useMemo(() => {
+    const liveKeys = new Set(
+      store.threads
+        .map((t) => (typeof t.cwd === "string" ? workspaceKey(t.cwd) : ""))
+        .filter(Boolean),
+    );
+    return mergeWorkspaces([
+      activeWorkspace,
+      ...pickedWorkspaces,
+      store.cwd,
+      ...store.threads.map((thread) => thread.cwd),
+    ])
+      .filter((path) => {
+        const key = workspaceKey(path);
+        return !key || liveKeys.has(key) || !hiddenSet.has(key);
+      })
+      .join("\n");
+  }, [activeWorkspace, pickedWorkspaces, revision, hiddenSet]);
   const workspaces = useMemo(
     () => (workspaceSignature ? workspaceSignature.split("\n") : []),
     [workspaceSignature],
@@ -3837,6 +4225,35 @@ export default function App() {
               onRename={(id, name) => void rename(id, name)}
               onArchive={(id) => void archive(id)}
               onDelete={(id) => void remove(id)}
+              onRenameProject={renameProject}
+              onArchiveProject={(projectKey, paths) => {
+                void settleWorkspaceGroupRemoval({
+                  mode: "archive",
+                  projectKey,
+                  paths,
+                });
+              }}
+              onDeleteProject={(projectKey, paths) => {
+                void settleWorkspaceGroupRemoval({
+                  mode: "delete",
+                  projectKey,
+                  paths,
+                });
+              }}
+              onArchiveWorkspace={(path) => {
+                void settleWorkspaceGroupRemoval({
+                  mode: "archive",
+                  projectKey: "",
+                  paths: [path],
+                });
+              }}
+              onDeleteWorkspace={(path) => {
+                void settleWorkspaceGroupRemoval({
+                  mode: "delete",
+                  projectKey: "",
+                  paths: [path],
+                });
+              }}
               workspaces={workspaces}
               projectInfo={projectInfo}
               activeWorkspace={activeWorkspace}

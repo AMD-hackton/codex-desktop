@@ -505,6 +505,7 @@ class DaemonRuntime:
         extra_workspace_paths: list[str] | None = None,
         gate: bool = False,
         router_url: str | None = None,
+        record_video_dir: Path | None = None,
     ) -> None:
         self.run_id = run_id
         self.session_file = session_file
@@ -518,7 +519,12 @@ class DaemonRuntime:
         self.engine_stderr_log = engine_stderr_log
         self.opened_paths_log = opened_paths_log
         self.extra_workspace_paths = list(extra_workspace_paths or [])
+        self.record_video_dir = record_video_dir
+        self.live_rpc_trace_path = self.codex_home / "rpc-live.jsonl"
+        self.live_rpc_lock = threading.Lock()
         self.provider = router_bridge.ProviderBridge(codex_home, gate, router_url)
+        self.desktop_shell_path = self.codex_home / "desktop-shell.json"
+        self.desktop_shell_lock = threading.Lock()
 
         self.invoke_queue: queue.Queue[tuple[int, str, dict[str, Any]]] = queue.Queue()
         self.deliver_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -541,11 +547,44 @@ class DaemonRuntime:
         self.event_listeners: dict[int, str] = {}
         self._tts_init_page: Any = None
 
+    def _read_shell_state_locked(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if self.desktop_shell_path.exists():
+            try:
+                loaded = json.loads(self.desktop_shell_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+            except Exception:
+                pass
+        if not isinstance(data.get("keepInMenuBar"), bool):
+            data["keepInMenuBar"] = True
+        return data
+
+    def _write_shell_state_locked(self, data: dict[str, Any]) -> None:
+        self.desktop_shell_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.desktop_shell_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.desktop_shell_path)
+
     def _update_session_engine_pid(self, pid: int | None) -> None:
         try:
             data = json.loads(self.session_file.read_text(encoding="utf-8"))
             data["engine_pid"] = pid
             save_session(self.session_file, data)
+        except Exception:
+            pass
+
+    def _record_live_rpc(self, direction: str, payload: dict[str, Any]) -> None:
+        try:
+            line = json.dumps(
+                {"ts": time.time(), "dir": direction, "msg": payload},
+                separators=(",", ":"),
+            )
+            line = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-[REDACTED]", line)
+            with self.live_rpc_lock:
+                self.live_rpc_trace_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.live_rpc_trace_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
         except Exception:
             pass
 
@@ -591,105 +630,124 @@ class DaemonRuntime:
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise RuntimeError("engine is not running")
         line = json.dumps(payload, separators=(",", ":")) + "\n"
+        self._record_live_rpc("out", payload)
         proc.stdin.write(line)
         proc.stdin.flush()
 
-    def _start_engine(self, call_id: int, channel_id: int) -> None:
-        try:
-            with self.engine_lock:
-                self._stop_engine_locked()
-                env = os.environ.copy()
-                env["CODEX_HOME"] = str(self.codex_home)
-                env["PYTHONUNBUFFERED"] = "1"
-                # Like Rust: the provider key reaches the child through its env only.
-                env.update(self.provider.engine_env())
-                if self.extra_workspace_paths:
-                    env["VERIFY_EXTRA_WORKSPACES"] = json.dumps(self.extra_workspace_paths)
-                stderr_fh = self.engine_stderr_log.open("a", encoding="utf-8")
-                proc = subprocess.Popen(
-                    [self.codex_bin, "app-server"],
-                    cwd=str(self.workspace_dir),
-                    env=env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=stderr_fh,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                stderr_fh.close()
-                self.engine_proc = proc
-                gen = self.engine_generation
-                self.channel_id = channel_id
-                self.channel_index = 0
-                self._update_session_engine_pid(proc.pid)
+    def _start_engine_inner(self, channel_id: int, provider_args: list[str]) -> Any:
+        with self.engine_lock:
+            self._stop_engine_locked()
+            env = os.environ.copy()
+            env["CODEX_HOME"] = str(self.codex_home)
+            env["PYTHONUNBUFFERED"] = "1"
+            # Like Rust: the provider key reaches the child through its env only.
+            env.update(self.provider.engine_env())
+            if self.extra_workspace_paths:
+                env["VERIFY_EXTRA_WORKSPACES"] = json.dumps(self.extra_workspace_paths)
+            stderr_fh = self.engine_stderr_log.open("a", encoding="utf-8")
+            proc = subprocess.Popen(
+                [self.codex_bin, *provider_args, "app-server"],
+                cwd=str(self.workspace_dir),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+            stderr_fh.close()
+            self.engine_proc = proc
+            gen = self.engine_generation
+            self.channel_id = channel_id
+            self.channel_index = 0
+            self._update_session_engine_pid(proc.pid)
 
-                reader = threading.Thread(
-                    target=self._engine_reader,
-                    args=(proc, gen, channel_id),
-                    daemon=True,
-                )
-                reader.start()
+            reader = threading.Thread(
+                target=self._engine_reader,
+                args=(proc, gen, channel_id),
+                daemon=True,
+            )
+            reader.start()
 
-                self.next_rpc_id += 1
-                init_id = self.next_rpc_id
-                ev = threading.Event()
-                box: dict[str, Any] = {}
-                self.pending_rpc[init_id] = ("initialize", None, ev, box)
-                self._write_engine_locked(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": init_id,
-                        "method": "initialize",
-                        "params": {
-                            "clientInfo": {
-                                "name": "codex-desktop",
-                                "title": "Codex Desktop",
-                                "version": "0.2.0",
-                            },
-                            "capabilities": {
-                                "experimentalApi": True,
-                                "requestAttestation": False,
-                            },
-                        },
-                    }
-                )
-
-            if not ev.wait(10.0):
-                with self.engine_lock:
-                    self._stop_engine_locked()
-                self.deliver_queue.put(
-                    {"kind": "reject", "callId": call_id, "error": "handshake timed out after 10s"}
-                )
-                return
-
-            if "error" in box:
-                with self.engine_lock:
-                    self._stop_engine_locked()
-                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(box["error"])})
-                return
-
-            with self.engine_lock:
-                self._write_engine_locked({"jsonrpc": "2.0", "method": "initialized"})
-                self.handshake_done = True
-
-            self.deliver_queue.put(
+            self.next_rpc_id += 1
+            init_id = self.next_rpc_id
+            ev = threading.Event()
+            box: dict[str, Any] = {}
+            self.pending_rpc[init_id] = ("initialize", None, ev, box)
+            self._write_engine_locked(
                 {
-                    "kind": "resolve",
-                    "callId": call_id,
-                    "value": {
-                        "cwd": str(self.workspace_dir),
-                        "init": box.get("result"),
-                        "provider": self.provider.provider_summary(),
+                    "jsonrpc": "2.0",
+                    "id": init_id,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {
+                            "name": "codex-desktop",
+                            "title": "Codex Desktop",
+                            "version": "0.2.1",
+                        },
+                        "capabilities": {
+                            "experimentalApi": True,
+                            "requestAttestation": False,
+                        },
                     },
                 }
             )
-        except Exception as exc:
+
+        if not ev.wait(10.0):
             with self.engine_lock:
                 self._stop_engine_locked()
-            self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+            raise RuntimeError("handshake timed out after 10s")
+
+        if "error" in box:
+            with self.engine_lock:
+                self._stop_engine_locked()
+            raise RuntimeError(str(box["error"]))
+
+        with self.engine_lock:
+            self._write_engine_locked({"jsonrpc": "2.0", "method": "initialized"})
+            self.handshake_done = True
+
+        return box.get("result")
+
+    def _start_engine(self, call_id: int, channel_id: int) -> None:
+        provider_args = self.provider.engine_args(extended=True)
+        try:
+            init_result = self._start_engine_inner(channel_id, provider_args)
+        except Exception as exc:
+            if provider_args:
+                sys.stderr.write(
+                    f"[engine] extended provider spawn failed ({exc}); retrying with baseline overrides\n"
+                )
+                try:
+                    fallback_args = self.provider.engine_args(extended=False)
+                    init_result = self._start_engine_inner(channel_id, fallback_args)
+                except Exception as fallback_exc:
+                    with self.engine_lock:
+                        self._stop_engine_locked()
+                    self.deliver_queue.put(
+                        {"kind": "reject", "callId": call_id, "error": str(fallback_exc)}
+                    )
+                    return
+            else:
+                with self.engine_lock:
+                    self._stop_engine_locked()
+                self.deliver_queue.put({"kind": "reject", "callId": call_id, "error": str(exc)})
+                return
+
+        self.deliver_queue.put(
+            {
+                "kind": "resolve",
+                "callId": call_id,
+                "value": {
+                    "cwd": str(self.workspace_dir),
+                    "init": init_result,
+                    "provider": self.provider.provider_summary(),
+                },
+            }
+        )
 
     def _engine_reader(self, proc: subprocess.Popen[str], generation: int, channel_id: int) -> None:
         assert proc.stdout is not None
@@ -703,6 +761,7 @@ class DaemonRuntime:
                 continue
             if not isinstance(value, dict):
                 continue
+            self._record_live_rpc("in", value)
 
             if "method" not in value and isinstance(value.get("id"), int):
                 req_id = value["id"]
@@ -907,9 +966,50 @@ class DaemonRuntime:
             "provider_login",
             "provider_logout",
             "provider_select_model",
+            "provider_set_auto_compact_percent",
         ):
             # Network + curl can take seconds; keep the IPC pump responsive.
             threading.Thread(target=self._provider_invoke, args=(call_id, cmd, args), daemon=True).start()
+            return
+
+        if cmd == "desktop_tray_status":
+            with self.desktop_shell_lock:
+                state = self._read_shell_state_locked()
+            self.deliver_queue.put({
+                "kind": "resolve",
+                "callId": call_id,
+                "value": {"keepInMenuBar": bool(state["keepInMenuBar"]), "trayAvailable": True},
+            })
+            return
+
+        if cmd == "desktop_set_keep_in_menu_bar":
+            enabled = bool(args.get("enabled", True))
+            with self.desktop_shell_lock:
+                state = self._read_shell_state_locked()
+                state["keepInMenuBar"] = enabled
+                self._write_shell_state_locked(state)
+            self.deliver_queue.put({
+                "kind": "resolve",
+                "callId": call_id,
+                "value": {"keepInMenuBar": enabled, "trayAvailable": True},
+            })
+            return
+
+        if cmd == "desktop_close_window":
+            with self.desktop_shell_lock:
+                state = self._read_shell_state_locked()
+                keep = bool(state["keepInMenuBar"])
+                state["lastCloseAction"] = "hidden_to_tray" if keep else "closed"
+                self._write_shell_state_locked(state)
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": keep})
+            return
+
+        if cmd == "desktop_quit":
+            with self.desktop_shell_lock:
+                state = self._read_shell_state_locked()
+                state["quitRequested"] = True
+                self._write_shell_state_locked(state)
+            self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": None})
             return
 
         if cmd == "plugin:event|listen":
@@ -1571,12 +1671,17 @@ class DaemonRuntime:
         server_thread.start()
 
         pw = sync_playwright().start()
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=str(self.chrome_profile),
-            executable_path=CHROME_PATH,
-            headless=True,
-            viewport={"width": 1280, "height": 820},
-        )
+        context_kwargs: dict[str, Any] = {
+            "user_data_dir": str(self.chrome_profile),
+            "executable_path": CHROME_PATH,
+            "headless": True,
+            "viewport": {"width": 1280, "height": 820},
+        }
+        if self.record_video_dir is not None:
+            self.record_video_dir.mkdir(parents=True, exist_ok=True)
+            context_kwargs["record_video_dir"] = str(self.record_video_dir)
+            context_kwargs["record_video_size"] = {"width": 1280, "height": 820}
+        context = pw.chromium.launch_persistent_context(**context_kwargs)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             page.on(
@@ -1748,6 +1853,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             daemon_cmd.append("--gate")
         if getattr(args, "router_url", None):
             daemon_cmd.extend(["--router-url", args.router_url])
+        if getattr(args, "record_video", False):
+            daemon_cmd.append("--record-video")
 
         daemon_log_fh = daemon_log.open("w", encoding="utf-8")
         daemon_proc = subprocess.Popen(
@@ -1802,6 +1909,11 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     run_dir = run_dir_for(args.run_id)
     raw_extra = json.loads(args.extra_workspaces_json)
     extra_paths = [str(p) for p in raw_extra] if isinstance(raw_extra, list) else []
+    record_video_dir = (
+        proof_dir_for(args.run_id) / "video"
+        if getattr(args, "record_video", False)
+        else None
+    )
     runtime = DaemonRuntime(
         run_id=args.run_id,
         session_file=run_dir / "session.json",
@@ -1817,6 +1929,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         extra_workspace_paths=extra_paths,
         gate=args.gate,
         router_url=args.router_url,
+        record_video_dir=record_video_dir,
     )
     if args.gate and not args.router_url:
         # CI-style default: a throwaway OpenAI-style router on loopback. Its one
@@ -1943,10 +2056,19 @@ def cmd_inspect_state(args: argparse.Namespace) -> int:
     codex_home = Path(session["codex_home"])
     workspace = Path(session["workspace"])
     state_file = codex_home / "state.json"
+    shell_file = codex_home / "desktop-shell.json"
     trace_file = codex_home / "rpc-trace.jsonl"
     opened_file = Path(session["opened_paths_log"])
 
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    desktop_shell: dict[str, Any] = {"keepInMenuBar": True}
+    if shell_file.exists():
+        try:
+            loaded_shell = json.loads(shell_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_shell, dict):
+                desktop_shell.update(loaded_shell)
+        except Exception:
+            pass
     trace_tail: list[Any] = []
     if trace_file.exists():
         lines = trace_file.read_text(encoding="utf-8").splitlines()[-30:]
@@ -1978,6 +2100,7 @@ def cmd_inspect_state(args: argparse.Namespace) -> int:
         "workspace_files": workspace_files,
         "opened_paths": opened_paths,
         "state": state,
+        "desktop_shell": desktop_shell,
         "rpc_trace_tail": trace_tail,
     }
     text = json.dumps(report, indent=2)
@@ -2005,7 +2128,7 @@ def do_cleanup(run_id: str) -> dict[str, Any]:
         try:
             status, _ = control_call(run_id, "/shutdown", {}, timeout=3.0)
             if status == 200 and isinstance(daemon_pid, int) and daemon_pid > 0:
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 15.0
                 while time.monotonic() < deadline and is_pid_alive(daemon_pid):
                     try:
                         waited_pid, _ = os.waitpid(daemon_pid, os.WNOHANG)
@@ -2065,6 +2188,11 @@ def build_parser() -> argparse.ArgumentParser:
         + router_bridge.FAKE_VALID_KEY
         + ")",
     )
+    p_launch.add_argument(
+        "--record-video",
+        action="store_true",
+        help="record Playwright viewport video (.webm) under <proof_dir>/video",
+    )
 
     p_daemon = sub.add_parser("_daemon")
     p_daemon.add_argument("--run-id", required=True)
@@ -2074,6 +2202,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--extra-workspaces-json", default="[]")
     p_daemon.add_argument("--gate", action="store_true")
     p_daemon.add_argument("--router-url")
+    p_daemon.add_argument("--record-video", action="store_true")
 
     p_doctor = sub.add_parser("doctor")
     p_doctor.add_argument("--run-id", required=True)

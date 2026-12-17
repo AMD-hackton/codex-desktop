@@ -12,6 +12,8 @@ export interface CuratedSkillCatalogEntry {
   fileCount: number;
   mcpDependencies: string[];
   sourceUrl: string;
+  archiveFile?: string;
+  sourceLabel?: string;
 }
 
 export const CURATED_SKILL_CATEGORIES: readonly string[] = [
@@ -23,9 +25,27 @@ export const CURATED_SKILL_CATEGORIES: readonly string[] = [
   "Docs & Productivity",
   "Security",
   "Media & AI",
+  "Research & Academic",
 ];
 
 export const CURATED_SKILLS_CATALOG: readonly CuratedSkillCatalogEntry[] = [
+  {
+    id: "academic-research-suite",
+    name: "academic-research-suite",
+    displayName: "ARS-Codex",
+    shortDescription:
+      "Codex-native Academic Research Skills suite (deep research, paper writing, peer review, PRISMA study screening, citations & ars-* workflows)",
+    description:
+      "Codex-native Academic Research Skills (ARS v3.24.6) suite covering deep literature & PRISMA systematic reviews, 12-agent academic paper writing, LaTeX & citation verification, 7-agent multi-perspective peer review, 10-stage research-to-paper pipeline, blinded SR-Screener study screening, experiment provenance, and /ars-* workflow commands (/ars-plan, /ars-outline, /ars-abstract, /ars-lit-review, /ars-citation-check, /ars-reviewer, /ars-revision, /ars-full).",
+    defaultPrompt:
+      "Use $academic-research-suite with ars-plan to map my paper structure and missing evidence.",
+    category: "Research & Academic",
+    fileCount: 858,
+    mcpDependencies: [],
+    sourceUrl: "https://github.com/Imbad0202/academic-research-skills",
+    archiveFile: "academic-research-suite.zip",
+    sourceLabel: "Built-in Curated",
+  },
   {
     id: "aspnet-core",
     name: "aspnet-core",

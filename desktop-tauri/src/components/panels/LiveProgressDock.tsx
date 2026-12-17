@@ -6,6 +6,7 @@ import {
   formatGoalDuration,
   formatGoalTokens,
   goalStatusLabel,
+  isActionableMcpStartupStatus,
   type HookRunRecord,
   type HookRunStatus,
   type McpStartupStatusRecord,
@@ -233,7 +234,7 @@ export function LiveProgressDock({
     setPlanCollapsed(false);
   }, [turnPlan?.threadId, turnPlan?.turnId]);
 
-  const visibleMcp = mcpStartup;
+  const visibleMcp = mcpStartup.filter(isActionableMcpStartupStatus);
   if (
     !turnPlan &&
     hookRuns.length === 0 &&

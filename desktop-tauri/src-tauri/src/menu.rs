@@ -79,15 +79,15 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     )?;
 
     // A custom item rather than `PredefinedMenuItem::quit` so the accelerator
-    // can be set (predefined items take no accelerator). `exit` runs the normal
-    // shutdown path, including the window `Destroyed` handler that stops the
-    // app-server child process.
+    // can be set (predefined items take no accelerator). Calling
+    // `request_app_exit` marks quitting, shuts down the browser/engine cleanly,
+    // and exits even when "Keep in menu bar" is active.
     let quit = {
         let handle = app.clone();
         MenuItemBuilder::with_id("quit", "Quit")
             .accelerator("CmdOrCtrl+Q")
             .handler(move |_item: &MenuItem<R>, _event: MenuEvent| {
-                handle.exit(0);
+                crate::tray::request_app_exit(&handle);
             })
             .build(app)?
     };

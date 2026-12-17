@@ -22,6 +22,7 @@ export type EngineProvider = {
   model?: string | null;
   contextLength?: number | null;
   contextFromEnv?: boolean;
+  autoCompactPercent?: number | null;
 };
 
 export type EngineBoot = {

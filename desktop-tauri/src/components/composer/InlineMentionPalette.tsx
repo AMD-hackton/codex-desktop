@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { classifyAttachmentKind, type FileAttachmentKind } from "../../lib/api/attachments";
 import { fuzzyFileSearch, fuzzyPaths, readDirectory } from "../../lib/api/files";
 import { listSkills } from "../../lib/api/plugins";
 import type { MentionTrigger } from "../../lib/composerMentions";
 import type { SkillMetadata } from "../../lib/protocol/v2/SkillMetadata";
+import { store } from "../../store/appStore";
 import { Icon, type IconName } from "../icons";
 import "./slash-palette.css";
 
@@ -164,7 +165,13 @@ export function InlineMentionPalette({
     };
   }, [isFile, workspaceRoot, triggerQuery, cancellationToken]);
 
-  // Fetch enabled skills once when `$skill` trigger opens (or workspace changes).
+  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  void storeRevision;
+  const skillsRevision = store.skillsRevision;
+  const codexHome = store.engine?.codexHome?.trim() || "";
+  const lastReloadedSkillsRevRef = useRef(0);
+
+  // Fetch enabled skills once when `$skill` trigger opens (or workspace/skillsRevision changes).
   useEffect(() => {
     if (!isSkill) {
       setAllSkills([]);
@@ -174,7 +181,13 @@ export function InlineMentionPalette({
 
     let cancelled = false;
     setSkillsLoading(true);
-    void listSkills({ cwds: workspaceRoot ? [workspaceRoot] : undefined })
+    const cwds = [codexHome, workspaceRoot ?? ""].filter((v) => v.length > 0);
+    const shouldForceReload = skillsRevision > lastReloadedSkillsRevRef.current;
+    lastReloadedSkillsRevRef.current = skillsRevision;
+    void listSkills({
+      ...(cwds.length > 0 ? { cwds } : {}),
+      ...(shouldForceReload ? { forceReload: true } : {}),
+    })
       .then((res) => {
         if (cancelled) return;
         const entries = Array.isArray(res?.data) ? res.data : [];
@@ -203,7 +216,7 @@ export function InlineMentionPalette({
     return () => {
       cancelled = true;
     };
-  }, [isSkill, workspaceRoot]);
+  }, [codexHome, isSkill, skillsRevision, workspaceRoot]);
 
   const filteredSkills = useMemo(() => {
     if (!isSkill) return [];

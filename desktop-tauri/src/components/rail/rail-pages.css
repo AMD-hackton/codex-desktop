@@ -541,7 +541,7 @@
   border: 0;
   border-radius: var(--radius-pill);
   background: var(--border-input);
-  transition: background-color 0.12s ease;
+  transition: background-color var(--dur-fast) var(--ease-out-smooth);
 }
 
 .rail-switch[aria-checked="true"] {
@@ -564,7 +564,7 @@
   height: 16px;
   border-radius: var(--radius-pill);
   background: var(--bg-elevated);
-  transition: transform 0.12s ease;
+  transition: transform var(--dur-normal) var(--ease-spring);
 }
 
 .rail-switch[aria-checked="true"] .rail-switch__thumb {

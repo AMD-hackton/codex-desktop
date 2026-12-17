@@ -54,7 +54,9 @@
 .activity-group-chevron {
   flex: none;
   color: var(--text-faint);
-  transition: transform 120ms ease, color 120ms ease;
+  transition:
+    transform var(--dur-normal) var(--ease-out-expo),
+    color var(--dur-micro) var(--ease-out-smooth);
 }
 
 .activity-group-header:hover .activity-group-chevron,
