@@ -217,208 +217,213 @@ pub fn save_keep_in_menu_bar_to_dirs(dirs: &[PathBuf], enabled: bool) -> Result<
 }
 
 #[cfg(not(tray_standalone))]
-mod tauri_tray {
-    use super::*;
-    use crate::browser::BrowserWebviewManager;
-    use crate::rpc::Hub;
-    use serde::Serialize;
-    use std::sync::Arc;
-    use tauri::menu::{MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::browser::BrowserWebviewManager;
+#[cfg(not(tray_standalone))]
+use crate::rpc::Hub;
+#[cfg(not(tray_standalone))]
+use serde::Serialize;
+#[cfg(not(tray_standalone))]
+use std::sync::Arc;
+#[cfg(not(tray_standalone))]
+use tauri::menu::{MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder};
+#[cfg(not(tray_standalone))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(tray_standalone))]
+use tauri::{AppHandle, Emitter, Manager, Wry};
 
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct DesktopTrayStatus {
-        pub keep_in_menu_bar: bool,
-        pub tray_available: bool,
-    }
+#[cfg(not(tray_standalone))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopTrayStatus {
+    pub keep_in_menu_bar: bool,
+    pub tray_available: bool,
+}
 
-    pub fn load_initial_flags() -> Arc<TrayRuntimeFlags> {
-        let dirs = crate::provider::candidate_homes();
-        let keep = load_keep_in_menu_bar_from_dirs(&dirs);
-        Arc::new(TrayRuntimeFlags::new(keep))
-    }
+#[cfg(not(tray_standalone))]
+pub fn load_initial_flags() -> Arc<TrayRuntimeFlags> {
+    let dirs = crate::provider::candidate_homes();
+    let keep = load_keep_in_menu_bar_from_dirs(&dirs);
+    Arc::new(TrayRuntimeFlags::new(keep))
+}
 
-    pub fn restore_main_window<R: Runtime>(app: &AppHandle<R>) {
-        if let Some(win) = app.get_window("main") {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-        }
-    }
-
-    pub fn request_app_exit<R: Runtime>(app: &AppHandle<R>) {
-        if let Some(flags) = app.try_state::<Arc<TrayRuntimeFlags>>() {
-            flags.begin_quit();
-        }
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(browser_state) = handle.try_state::<Arc<BrowserWebviewManager>>() {
-                browser_state.inner().close_all(&handle).await;
-            }
-            if let Some(hub) = handle.try_state::<Arc<Hub>>() {
-                hub.inner().shutdown().await;
-            }
-            handle.exit(0);
-        });
-    }
-
-    fn tray_emitting_item<R: Runtime>(
-        app: &AppHandle<R>,
-        id: &str,
-        label: &str,
-        event_name: Option<&'static str>,
-    ) -> tauri::Result<MenuItem<R>> {
-        let handle = app.clone();
-        MenuItemBuilder::with_id(id, label)
-            .handler(move |_item: &MenuItem<R>, _event: MenuEvent| {
-                restore_main_window(&handle);
-                if let Some(ev) = event_name {
-                    let _ = handle.emit(ev, ());
-                }
-            })
-            .build(app)
-    }
-
-    pub fn install_tray<R: Runtime>(app: &AppHandle<R>, flags: &Arc<TrayRuntimeFlags>) {
-        let build_result: tauri::Result<()> = (|| {
-            let open_item = tray_emitting_item(app, "tray-open", "Open Codex Desktop", None)?;
-            let new_chat_item = tray_emitting_item(
-                app,
-                "tray-new-chat",
-                "New Chat",
-                Some("desktop://new-chat"),
-            )?;
-            let tasks_item = tray_emitting_item(
-                app,
-                "tray-tasks",
-                "Tasks & Automations",
-                Some("desktop://open-tasks"),
-            )?;
-            let settings_item = tray_emitting_item(
-                app,
-                "tray-settings",
-                "Settings…",
-                Some("desktop://settings"),
-            )?;
-
-            let quit_handle = app.clone();
-            let exit_item = MenuItemBuilder::with_id("tray-exit", "Exit Codex Desktop")
-                .handler(move |_item: &MenuItem<R>, _event: MenuEvent| {
-                    request_app_exit(&quit_handle);
-                })
-                .build(app)?;
-
-            let menu = MenuBuilder::new(app)
-                .item(&open_item)
-                .item(&new_chat_item)
-                .item(&tasks_item)
-                .item(&settings_item)
-                .separator()
-                .item(&exit_item)
-                .build()?;
-
-            let mut builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
-                .menu(&menu)
-                .tooltip("Codex Desktop")
-                .autosave_name("com.codex.desktop.tray")
-                .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                    | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        restore_main_window(tray.app_handle());
-                    }
-                    _ => {}
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                builder = builder.icon(icon.clone());
-            }
-
-            let tray = builder.build(app)?;
-            flags.set_tray_available(true);
-            let _ = tray.set_visible(flags.keep_in_menu_bar());
-            Ok(())
-        })();
-
-        if let Err(err) = build_result {
-            eprintln!("[tray] failed to initialize system tray: {err}");
-        }
-    }
-
-    #[tauri::command]
-    pub fn desktop_tray_status(
-        flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
-    ) -> DesktopTrayStatus {
-        DesktopTrayStatus {
-            keep_in_menu_bar: flags.keep_in_menu_bar(),
-            tray_available: flags.tray_available(),
-        }
-    }
-
-    #[tauri::command]
-    pub fn desktop_set_keep_in_menu_bar(
-        app: AppHandle,
-        flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
-        enabled: bool,
-    ) -> Result<DesktopTrayStatus, String> {
-        flags.set_keep_in_menu_bar(enabled);
-        let dirs = crate::provider::candidate_homes();
-        if !dirs.is_empty() {
-            let _ = save_keep_in_menu_bar_to_dirs(&dirs, enabled);
-        }
-        if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
-            let _ = tray.set_visible(enabled);
-        }
-        if !enabled {
-            if let Some(win) = app.get_window("main") {
-                if !win.is_visible().unwrap_or(true) {
-                    restore_main_window(&app);
-                }
-            }
-        }
-        Ok(DesktopTrayStatus {
-            keep_in_menu_bar: flags.keep_in_menu_bar(),
-            tray_available: flags.tray_available(),
-        })
-    }
-
-    #[tauri::command]
-    pub fn desktop_close_window(
-        app: AppHandle,
-        flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
-    ) -> Result<bool, String> {
-        let Some(win) = app.get_window("main") else {
-            return Ok(false);
-        };
-        if flags.should_hide_on_close() {
-            win.hide().map_err(|err| err.to_string())?;
-            Ok(true)
-        } else {
-            win.close().map_err(|err| err.to_string())?;
-            Ok(false)
-        }
-    }
-
-    #[tauri::command]
-    pub fn desktop_quit(app: AppHandle) {
-        request_app_exit(&app);
+#[cfg(not(tray_standalone))]
+pub fn restore_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
     }
 }
 
 #[cfg(not(tray_standalone))]
-pub use tauri_tray::{
-    desktop_close_window, desktop_quit, desktop_set_keep_in_menu_bar, desktop_tray_status,
-    install_tray, load_initial_flags, request_app_exit, restore_main_window,
-};
+pub fn request_app_exit(app: &AppHandle) {
+    if let Some(flags) = app.try_state::<Arc<TrayRuntimeFlags>>() {
+        flags.begin_quit();
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(browser_state) = handle.try_state::<Arc<BrowserWebviewManager>>() {
+            browser_state.inner().close_all(&handle).await;
+        }
+        if let Some(hub) = handle.try_state::<Arc<Hub>>() {
+            hub.inner().shutdown().await;
+        }
+        handle.exit(0);
+    });
+}
+
+#[cfg(not(tray_standalone))]
+fn tray_emitting_item(
+    app: &AppHandle,
+    id: &str,
+    label: &str,
+    event_name: Option<&'static str>,
+) -> tauri::Result<MenuItem<Wry>> {
+    let handle = app.clone();
+    MenuItemBuilder::with_id(id, label)
+        .handler(move |_item: &MenuItem<Wry>, _event: MenuEvent| {
+            restore_main_window(&handle);
+            if let Some(ev) = event_name {
+                let _ = handle.emit(ev, ());
+            }
+        })
+        .build(app)
+}
+
+#[cfg(not(tray_standalone))]
+pub fn install_tray(app: &AppHandle, flags: &Arc<TrayRuntimeFlags>) {
+    let build_result: tauri::Result<()> = (|| {
+        let open_item = tray_emitting_item(app, "tray-open", "Open Codex Desktop", None)?;
+        let new_chat_item = tray_emitting_item(
+            app,
+            "tray-new-chat",
+            "New Chat",
+            Some("desktop://new-chat"),
+        )?;
+        let tasks_item = tray_emitting_item(
+            app,
+            "tray-tasks",
+            "Tasks & Automations",
+            Some("desktop://open-tasks"),
+        )?;
+        let settings_item = tray_emitting_item(
+            app,
+            "tray-settings",
+            "Settings…",
+            Some("desktop://settings"),
+        )?;
+
+        let quit_handle = app.clone();
+        let exit_item = MenuItemBuilder::with_id("tray-exit", "Exit Codex Desktop")
+            .handler(move |_item: &MenuItem<Wry>, _event: MenuEvent| {
+                request_app_exit(&quit_handle);
+            })
+            .build(app)?;
+
+        let menu = MenuBuilder::new(app)
+            .item(&open_item)
+            .item(&new_chat_item)
+            .item(&tasks_item)
+            .item(&settings_item)
+            .separator()
+            .item(&exit_item)
+            .build()?;
+
+        let mut builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+            .menu(&menu)
+            .tooltip("Codex Desktop")
+            .autosave_name("com.codex.desktop.tray")
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    restore_main_window(tray.app_handle());
+                }
+                _ => {}
+            });
+
+        if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
+
+        let tray = builder.build(app)?;
+        flags.set_tray_available(true);
+        let _ = tray.set_visible(flags.keep_in_menu_bar());
+        Ok(())
+    })();
+
+    if let Err(err) = build_result {
+        eprintln!("[tray] failed to initialize system tray: {err}");
+    }
+}
+
+#[cfg(not(tray_standalone))]
+#[tauri::command]
+pub fn desktop_tray_status(flags: tauri::State<'_, Arc<TrayRuntimeFlags>>) -> DesktopTrayStatus {
+    DesktopTrayStatus {
+        keep_in_menu_bar: flags.keep_in_menu_bar(),
+        tray_available: flags.tray_available(),
+    }
+}
+
+#[cfg(not(tray_standalone))]
+#[tauri::command]
+pub fn desktop_set_keep_in_menu_bar(
+    app: AppHandle,
+    flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
+    enabled: bool,
+) -> Result<DesktopTrayStatus, String> {
+    flags.set_keep_in_menu_bar(enabled);
+    let dirs = crate::provider::candidate_homes();
+    if !dirs.is_empty() {
+        let _ = save_keep_in_menu_bar_to_dirs(&dirs, enabled);
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
+        let _ = tray.set_visible(enabled);
+    }
+    if !enabled {
+        if let Some(win) = app.get_window("main") {
+            if !win.is_visible().unwrap_or(true) {
+                restore_main_window(&app);
+            }
+        }
+    }
+    Ok(DesktopTrayStatus {
+        keep_in_menu_bar: flags.keep_in_menu_bar(),
+        tray_available: flags.tray_available(),
+    })
+}
+
+#[cfg(not(tray_standalone))]
+#[tauri::command]
+pub fn desktop_close_window(
+    app: AppHandle,
+    flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
+) -> Result<bool, String> {
+    let Some(win) = app.get_window("main") else {
+        return Ok(false);
+    };
+    if flags.should_hide_on_close() {
+        win.hide().map_err(|err| err.to_string())?;
+        Ok(true)
+    } else {
+        win.close().map_err(|err| err.to_string())?;
+        Ok(false)
+    }
+}
+
+#[cfg(not(tray_standalone))]
+#[tauri::command]
+pub fn desktop_quit(app: AppHandle) {
+    request_app_exit(&app);
+}
 
 #[cfg(test)]
 mod tests {

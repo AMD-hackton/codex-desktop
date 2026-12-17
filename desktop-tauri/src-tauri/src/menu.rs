@@ -29,19 +29,19 @@
 use tauri::menu::{
     Menu, MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
 };
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Wry};
 
 /// Build a custom item that emits `event` to every webview when activated.
 ///
 /// Ids and event names are passed by the caller so each item in [`build_menu`]
 /// reads as one line of the spec table.
-fn emitting_item<R: Runtime>(
-    app: &AppHandle<R>,
+fn emitting_item(
+    app: &AppHandle,
     id: &str,
     text: &str,
     accelerator: Option<&str>,
     event: &'static str,
-) -> tauri::Result<MenuItem<R>> {
+) -> tauri::Result<MenuItem<Wry>> {
     let mut builder = MenuItemBuilder::with_id(id, text);
     if let Some(accelerator) = accelerator {
         builder = builder.accelerator(accelerator);
@@ -49,7 +49,7 @@ fn emitting_item<R: Runtime>(
 
     let handle = app.clone();
     builder
-        .handler(move |_item: &MenuItem<R>, _event: MenuEvent| {
+        .handler(move |_item: &MenuItem<Wry>, _event: MenuEvent| {
             // The only realistic failure is a webview that is already gone while
             // the app is shutting down, and a native menu callback has no UI
             // surface to report it from.
@@ -62,7 +62,7 @@ fn emitting_item<R: Runtime>(
 ///
 /// The caller owns the returned menu; this function performs no side effects
 /// beyond registering item handlers with the app's menu manager.
-pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let new_chat = emitting_item(
         app,
         "new-chat",
@@ -86,7 +86,7 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let handle = app.clone();
         MenuItemBuilder::with_id("quit", "Quit")
             .accelerator("CmdOrCtrl+Q")
-            .handler(move |_item: &MenuItem<R>, _event: MenuEvent| {
+            .handler(move |_item: &MenuItem<Wry>, _event: MenuEvent| {
                 crate::tray::request_app_exit(&handle);
             })
             .build(app)?
