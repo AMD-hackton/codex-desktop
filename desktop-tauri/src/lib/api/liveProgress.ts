@@ -311,9 +311,39 @@ export function formatModelRerouteReason(
 const SYNTHETIC_MODEL_METADATA_WARNING_RE =
   /^Model metadata for `[^`]+` not found\. Defaulting to fallback metadata\b/i;
 const SKILLS_BUDGET_WARNING_RE = /^Exceeded skills context budget\b/i;
+export const MULTI_AGENT_DEPRECATION_WARNING_RE =
+  /`\[features\]\.multi_agent`\s+is deprecated\b/i;
+const DEPRECATED_CONFIG_KEY_WARNING_RE = /^`\[[^\]]+\][^`]*`\s+is deprecated\b/i;
+const IGNORED_MANAGED_CONFIG_WARNING_RE = /^Ignoring deprecated managed config file\b/i;
+const UNRECOGNIZED_CONFIG_WARNING_RE =
+  /^Codex is ignoring \d+ unrecognized configuration settings?\b/i;
 
 export function isSyntheticModelMetadataWarning(message: string): boolean {
   return SYNTHETIC_MODEL_METADATA_WARNING_RE.test(message.trim());
+}
+
+export function isMultiAgentDeprecationWarning(message: string): boolean {
+  return MULTI_AGENT_DEPRECATION_WARNING_RE.test(stripControlChars(message).trim());
+}
+
+export function isDeprecatedConfigStartupWarning(message: string): boolean {
+  const cleaned = stripControlChars(message).trim();
+  if (!cleaned) return false;
+  return (
+    DEPRECATED_CONFIG_KEY_WARNING_RE.test(cleaned) ||
+    IGNORED_MANAGED_CONFIG_WARNING_RE.test(cleaned) ||
+    UNRECOGNIZED_CONFIG_WARNING_RE.test(cleaned)
+  );
+}
+
+export function isConfigStartupWarningMessage(
+  message: string,
+  knownConfigWarnings?: ReadonlyArray<{ summary: string }>,
+): boolean {
+  const cleaned = stripControlChars(message).trim();
+  if (!cleaned) return false;
+  if (isDeprecatedConfigStartupWarning(cleaned)) return true;
+  return Boolean(knownConfigWarnings?.some((entry) => entry.summary.trim() === cleaned));
 }
 
 export function normalizeEngineWarningSignal(params: {

@@ -1218,7 +1218,7 @@ export async function saveExportToWorkspace({
 }
 
 export function buildDiagnosticBundle({
-  appVersion = "0.2.0",
+  appVersion = "0.2.3",
   osPlatform = null,
   transportStatus = "unknown",
   activeThreadId = null,
@@ -1227,7 +1227,7 @@ export function buildDiagnosticBundle({
 }: BuildDiagnosticBundleInput = {}): DiagnosticBundleResult {
   const shouldRedact = redact !== false;
   const rawPayload = {
-    appVersion: appVersion ?? "0.2.0",
+    appVersion: appVersion ?? "0.2.3",
     osPlatform: osPlatform ?? null,
     transportStatus: transportStatus ?? "unknown",
     activeThreadId: activeThreadId ?? null,

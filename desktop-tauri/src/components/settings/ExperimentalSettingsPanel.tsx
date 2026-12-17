@@ -1,21 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
+  batchWriteConfig,
   listAllExperimentalFeatures,
   readConfigRequirements,
   setExperimentalFeatureEnablement,
   writeConfigValue,
 } from "../../lib/api/config";
+import { isMultiAgentDeprecationWarning } from "../../lib/api/liveProgress";
+import type { JsonValue } from "../../lib/protocol/serde_json/JsonValue";
 import type { ConfigRequirements } from "../../lib/protocol/v2/ConfigRequirements";
 import type { ExperimentalFeature } from "../../lib/protocol/v2/ExperimentalFeature";
 import type { ExperimentalFeatureStage } from "../../lib/protocol/v2/ExperimentalFeatureStage";
 import { Icon } from "../icons";
+import type { ConfigWarningBanner } from "./ConfigSettingsPanel";
 
 export interface ExperimentalSettingsPanelProps {
   open: boolean;
   active: boolean;
   connected: boolean;
   threadId?: string | null;
+  configWarnings?: ConfigWarningBanner[];
+  onClearConfigWarnings?: (matcher: (warning: ConfigWarningBanner) => boolean) => void;
 }
+
+const FEATURE_FALLBACK_COPY: Record<string, { displayName: string; description: string }> = {
+  multi_agent: {
+    displayName: "Multi-agent (legacy V1)",
+    description:
+      "Deprecated V1 fallback flag ([features].multi_agent). Default sub-agents work without setting this key.",
+  },
+  multi_agent_v2: {
+    displayName: "Multi-agent V2 (Sub-agents)",
+    description:
+      "Enable the modern Multi-Agent V2 sub-agent collaboration runtime ([features].multi_agent_v2).",
+  },
+};
 
 type StageFilter = "all" | "beta" | "underDevelopment" | "stable" | "deprecated";
 
@@ -70,6 +89,8 @@ export function ExperimentalSettingsPanel({
   active,
   connected,
   threadId = null,
+  configWarnings = [],
+  onClearConfigWarnings,
 }: ExperimentalSettingsPanelProps): ReactElement {
   const [features, setFeatures] = useState<ExperimentalFeature[]>([]);
   const [requirements, setRequirements] = useState<ConfigRequirements | null>(null);
@@ -190,8 +211,8 @@ export function ExperimentalSettingsPanel({
       if (!needle) return true;
       const haystack = [
         feature.name,
-        feature.displayName ?? "",
-        feature.description ?? "",
+        feature.displayName ?? FEATURE_FALLBACK_COPY[feature.name]?.displayName ?? "",
+        feature.description ?? FEATURE_FALLBACK_COPY[feature.name]?.description ?? "",
         feature.announcement ?? "",
       ]
         .join("\n")
@@ -220,6 +241,25 @@ export function ExperimentalSettingsPanel({
     }
     return counts;
   }, [features]);
+
+  const multiAgentFeature = useMemo(
+    () => features.find((f) => f.name === "multi_agent") ?? null,
+    [features],
+  );
+  const multiAgentV2Feature = useMemo(
+    () => features.find((f) => f.name === "multi_agent_v2") ?? null,
+    [features],
+  );
+  const hasMultiAgentWarning = useMemo(
+    () => configWarnings.some((w) => isMultiAgentDeprecationWarning(w.summary)),
+    [configWarnings],
+  );
+  const v2LockedVal =
+    featureLocks && Object.hasOwn(featureLocks, "multi_agent_v2")
+      ? featureLocks.multi_agent_v2
+      : undefined;
+  const v2Locked = typeof v2LockedVal === "boolean";
+  const v2Enabled = v2Locked ? v2LockedVal : Boolean(multiAgentV2Feature?.enabled);
 
   const handleToggle = async (feature: ExperimentalFeature) => {
     if (!connected || loadingRef.current || busyRef.current.has(feature.name)) return;
@@ -260,12 +300,32 @@ export function ExperimentalSettingsPanel({
 
       // Persist into config.toml while holding the per-feature busy lock, without rolling back runtime state on failure/override.
       try {
-        const writeRes = await writeConfigValue({
-          keyPath: `features.${feature.name}`,
-          value: effectiveEnabled,
-          mergeStrategy: "upsert",
-        });
-        if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+        let writeRes;
+        if (feature.name === "multi_agent_v2" && effectiveEnabled) {
+          writeRes = await batchWriteConfig({
+            edits: [
+              { keyPath: "features.multi_agent", value: null, mergeStrategy: "replace" },
+              { keyPath: "features.multi_agent_v2", value: true, mergeStrategy: "upsert" },
+            ],
+            reloadUserConfig: true,
+          });
+          if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+          onClearConfigWarnings?.((w) => isMultiAgentDeprecationWarning(w.summary));
+        } else if (feature.name === "multi_agent" && effectiveEnabled === feature.defaultEnabled) {
+          writeRes = await batchWriteConfig({
+            edits: [{ keyPath: "features.multi_agent", value: null, mergeStrategy: "replace" }],
+            reloadUserConfig: true,
+          });
+          if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+          onClearConfigWarnings?.((w) => isMultiAgentDeprecationWarning(w.summary));
+        } else {
+          writeRes = await writeConfigValue({
+            keyPath: `features.${feature.name}`,
+            value: effectiveEnabled,
+            mergeStrategy: "upsert",
+          });
+          if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+        }
 
         if (writeRes?.status === "okOverridden") {
           const overrideDetail = writeRes.overriddenMetadata?.message
@@ -292,6 +352,53 @@ export function ExperimentalSettingsPanel({
     } finally {
       if (sessionGen === sessionGenRef.current) {
         busyRef.current.delete(feature.name);
+        if (mountedRef.current) {
+          setBusyFeatures(new Set(busyRef.current));
+        }
+      }
+    }
+  };
+
+  const handleQuickMultiAgentAction = async (enableV2: boolean) => {
+    const busyKey = enableV2 ? "multi_agent_v2" : "multi_agent";
+    if (!connected || loadingRef.current || busyRef.current.has(busyKey)) return;
+    const sessionGen = sessionGenRef.current;
+    busyRef.current.add(busyKey);
+    setBusyFeatures(new Set(busyRef.current));
+    setToggleError(null);
+    try {
+      const edits: Array<{ keyPath: string; value: JsonValue; mergeStrategy: "upsert" | "replace" }> = [
+        { keyPath: "features.multi_agent", value: null, mergeStrategy: "replace" },
+      ];
+      if (enableV2) {
+        await setExperimentalFeatureEnablement({ enablement: { multi_agent_v2: true } }).catch(
+          () => undefined,
+        );
+        if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+        edits.push({ keyPath: "features.multi_agent_v2", value: true, mergeStrategy: "upsert" });
+        setFeatures((current) =>
+          current.map((entry) =>
+            entry.name === "multi_agent_v2" ? { ...entry, enabled: true } : entry,
+          ),
+        );
+      }
+      const writeRes = await batchWriteConfig({ edits, reloadUserConfig: true });
+      if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+      onClearConfigWarnings?.((w) => isMultiAgentDeprecationWarning(w.summary));
+      if (writeRes?.status === "okOverridden") {
+        const overrideDetail = writeRes.overriddenMetadata?.message
+          ? ` (${writeRes.overriddenMetadata.message})`
+          : "";
+        setToggleError(
+          `Updated runtime state, but config.toml update was overridden by a higher-precedence layer${overrideDetail}.`,
+        );
+      }
+    } catch (err) {
+      if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
+      setToggleError(errorMessage(err));
+    } finally {
+      if (sessionGen === sessionGenRef.current) {
+        busyRef.current.delete(busyKey);
         if (mountedRef.current) {
           setBusyFeatures(new Set(busyRef.current));
         }
@@ -326,6 +433,55 @@ export function ExperimentalSettingsPanel({
           <p className="muted">Connect to the engine to inspect and toggle experimental features.</p>
         ) : (
           <>
+            {loaded && (multiAgentFeature || multiAgentV2Feature || hasMultiAgentWarning) && (
+              <div className="settings-multi-agent-callout" aria-label="Sub-agents (Multi-agent)">
+                <div className="settings-multi-agent-callout__body">
+                  <div className="settings-multi-agent-callout__title">
+                    <span>Sub-agents (Multi-agent)</span>
+                    <span
+                      className={
+                        v2Enabled
+                          ? "settings-badge settings-badge--success"
+                          : "settings-badge"
+                      }
+                    >
+                      {v2Enabled ? "Multi-Agent V2 (Stable)" : "Sub-agents V1 (Default)"}
+                    </span>
+                  </div>
+                  <p className="settings-multi-agent-callout__desc">
+                    {v2Enabled
+                      ? "Multi-Agent V2 is enabled by default in Codex Desktop without deprecated [features].multi_agent."
+                      : "Multi-Agent V2 is turned off (falling back to V1). Re-enable it for the default V2 sub-agent runtime."}
+                  </p>
+                </div>
+                <div className="settings-multi-agent-callout__actions">
+                  {!v2Enabled && !v2Locked ? (
+                    <button
+                      type="button"
+                      className="settings-btn settings-btn--primary"
+                      disabled={loading || busyFeatures.size > 0}
+                      onClick={() => void handleQuickMultiAgentAction(true)}
+                    >
+                      {busyFeatures.has("multi_agent_v2")
+                        ? "Enabling…"
+                        : "Enable Multi-Agent V2 & clean up legacy flag"}
+                    </button>
+                  ) : hasMultiAgentWarning ? (
+                    <button
+                      type="button"
+                      className="settings-btn settings-btn--secondary"
+                      disabled={loading || busyFeatures.size > 0}
+                      onClick={() => void handleQuickMultiAgentAction(false)}
+                    >
+                      {busyFeatures.has("multi_agent")
+                        ? "Removing…"
+                        : "Remove legacy multi_agent flag"}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            )}
+
             <div className="settings-exp-toolbar">
               <label className="settings-search">
                 <Icon name="search" size={14} />
@@ -401,7 +557,9 @@ export function ExperimentalSettingsPanel({
             ) : (
               <ul className="settings-feature-list" aria-label="Experimental features">
                 {filteredFeatures.map((feature) => {
-                  const title = feature.displayName || feature.name;
+                  const fallback = FEATURE_FALLBACK_COPY[feature.name];
+                  const title = feature.displayName || fallback?.displayName || feature.name;
+                  const description = feature.description || fallback?.description || null;
                   const lockedVal =
                     featureLocks && Object.hasOwn(featureLocks, feature.name)
                       ? featureLocks[feature.name]
@@ -432,8 +590,8 @@ export function ExperimentalSettingsPanel({
                           )}
                         </div>
 
-                        {feature.description && (
-                          <p className="settings-feature-row__desc">{feature.description}</p>
+                        {description && (
+                          <p className="settings-feature-row__desc">{description}</p>
                         )}
                         {feature.announcement && (
                           <p className="settings-feature-row__announcement">

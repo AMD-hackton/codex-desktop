@@ -22,6 +22,7 @@ import {
 } from "./lib/curatedSkills";
 import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig, readConfig, readConfigRequirements } from "./lib/api/config";
+import { isMultiAgentDeprecationWarning } from "./lib/api/liveProgress";
 import { listMcpServerStatus, listSkills } from "./lib/api/plugins";
 import {
   getAppearance,
@@ -691,6 +692,65 @@ async function syncDesktopAppearanceFromConfig(
   }
 }
 
+async function ensureDefaultMultiAgentV2(
+  cwd: string | null | undefined,
+  generation: number = bootGeneration,
+): Promise<void> {
+  if (generation !== bootGeneration) return;
+  try {
+    const cfg = await readConfig({ cwd: cwd || null, includeLayers: true });
+    if (generation !== bootGeneration) return;
+
+    const layers = Array.isArray(cfg?.layers) ? cfg.layers : [];
+    let hasExplicitV2 = false;
+    let userHasLegacyV1 = false;
+    let projectHasLegacyV1 = false;
+    for (const layer of layers) {
+      const layerCfg = layer?.config;
+      if (!layerCfg || typeof layerCfg !== "object" || Array.isArray(layerCfg)) continue;
+      const features = (layerCfg as Record<string, unknown>).features;
+      if (!features || typeof features !== "object" || Array.isArray(features)) continue;
+      const featuresRec = features as Record<string, unknown>;
+      if (featuresRec.multi_agent_v2 !== undefined && featuresRec.multi_agent_v2 !== null) {
+        hasExplicitV2 = true;
+      }
+      if (layer.name?.type === "user" && typeof featuresRec.multi_agent === "boolean") {
+        userHasLegacyV1 = true;
+      } else if (layer.name?.type === "project" && typeof featuresRec.multi_agent === "boolean") {
+        projectHasLegacyV1 = true;
+      }
+    }
+
+    const rawFeatures = cfg?.config?.features;
+    const effectiveV2 =
+      rawFeatures && typeof rawFeatures === "object" && !Array.isArray(rawFeatures)
+        ? (rawFeatures as Record<string, unknown>).multi_agent_v2 === true
+        : false;
+
+    if (!hasExplicitV2 && !effectiveV2) {
+      const edits: Array<{
+        keyPath: string;
+        value: boolean | null;
+        mergeStrategy: "upsert" | "replace";
+      }> = [{ keyPath: "features.multi_agent_v2", value: true, mergeStrategy: "upsert" }];
+      if (userHasLegacyV1) {
+        edits.push({ keyPath: "features.multi_agent", value: null, mergeStrategy: "replace" });
+      }
+      await batchWriteConfig({
+        reloadUserConfig: true,
+        edits,
+      }).catch(() => {});
+      if (generation !== bootGeneration) return;
+      if (userHasLegacyV1 && !projectHasLegacyV1) {
+        store.clearConfigWarningsMatching((w) => isMultiAgentDeprecationWarning(w.summary));
+      }
+    }
+  } catch (err) {
+    if (generation !== bootGeneration) return;
+    console.warn("ensureDefaultMultiAgentV2 failed:", err);
+  }
+}
+
 async function boot(
   workspace: string | null,
   generation: number,
@@ -805,6 +865,8 @@ async function boot(
     }).catch(() => {});
     if (generation !== bootGeneration) return null;
   }
+  await ensureDefaultMultiAgentV2(workspace ?? cwd, generation);
+  if (generation !== bootGeneration) return null;
   // `ephemeral` stays false: the desktop client must persist and resume
   // threads, not create a throwaway one per launch.
   let used = workspace;
@@ -3215,6 +3277,7 @@ export default function App() {
   };
 
   const handleRollbackTurn = async ({
+    turnId,
     turnsFromEnd,
   }: {
     turnId: string;
@@ -3237,8 +3300,9 @@ export default function App() {
     transcriptActionBusyRef.current = true;
     setTranscriptActionBusy(true);
     try {
-      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
       if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
+      sideChatRegistry.syncReplacedThread(targetThreadId, updated);
       void refreshThreads(gen);
     } catch (err) {
       if (gen === bootGeneration && !isStoreDead()) {
@@ -3253,6 +3317,7 @@ export default function App() {
   };
 
   const handleEditTurn = async ({
+    turnId,
     turnsFromEnd,
     promptText,
   }: {
@@ -3277,9 +3342,10 @@ export default function App() {
     transcriptActionBusyRef.current = true;
     setTranscriptActionBusy(true);
     try {
-      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
       if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
-      if (store.threadId !== targetThreadId) return;
+      sideChatRegistry.syncReplacedThread(targetThreadId, updated);
+      if (store.threadId !== updated.id) return;
       void refreshThreads(gen);
       transcriptActionBusyRef.current = false;
       setTranscriptActionBusy(false);
@@ -3297,6 +3363,7 @@ export default function App() {
   };
 
   const handleRetryTurn = async ({
+    turnId,
     turnsFromEnd,
     promptText,
   }: {
@@ -3324,13 +3391,16 @@ export default function App() {
     setTranscriptActionBusy(true);
     let rollbackSucceeded = false;
     let dispatchPendingSet = false;
+    let effectiveThreadId = targetThreadId;
     try {
-      await store.applyThreadRollback(targetThreadId, turnsFromEnd);
+      const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
+      effectiveThreadId = updated.id;
       rollbackSucceeded = true;
+      sideChatRegistry.syncReplacedThread(targetThreadId, updated);
       if (
         gen !== bootGeneration ||
         switchSeq !== switchSeqRef.current ||
-        store.threadId !== targetThreadId ||
+        store.threadId !== effectiveThreadId ||
         store.connection !== "ready"
       ) {
         return;
@@ -3338,7 +3408,7 @@ export default function App() {
 
       const sendingMode: ModeKind = store.collaborationMode;
       const needExplicitMode =
-        sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+        sendingMode === "plan" || store.needsDefaultCollaborationModeReset(effectiveThreadId);
       const effectiveModelId = store.model ?? store.provider?.model ?? null;
       const fallbackModelId = store.provider
         ? (store.routerModels[0]?.id ?? null)
@@ -3353,12 +3423,12 @@ export default function App() {
           )
         : undefined;
 
-      const completionSeqAtStart = store.getThreadCompletionSeq(targetThreadId);
-      store.setTurnDispatchPending(targetThreadId, true);
+      const completionSeqAtStart = store.getThreadCompletionSeq(effectiveThreadId);
+      store.setTurnDispatchPending(effectiveThreadId, true);
       dispatchPendingSet = true;
 
       await startTurn({
-        threadId: targetThreadId,
+        threadId: effectiveThreadId,
         input: [textInput(trimmed)],
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -3370,25 +3440,25 @@ export default function App() {
       if (
         needExplicitMode &&
         gen === bootGeneration &&
-        (store.threadId === targetThreadId ||
-          store.threads.some((entry) => entry.id === targetThreadId))
+        (store.threadId === effectiveThreadId ||
+          store.threads.some((entry) => entry.id === effectiveThreadId))
       ) {
-        store.markCollaborationModeSent(targetThreadId, sendingMode);
+        store.markCollaborationModeSent(effectiveThreadId, sendingMode);
       }
 
       const alreadyCompleted =
-        store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
-      if (alreadyCompleted || store.isThreadRunning(targetThreadId)) {
-        store.setTurnDispatchPending(targetThreadId, false);
+        store.getThreadCompletionSeq(effectiveThreadId) > completionSeqAtStart;
+      if (alreadyCompleted || store.isThreadRunning(effectiveThreadId)) {
+        store.setTurnDispatchPending(effectiveThreadId, false);
         dispatchPendingSet = false;
       } else if (gen === bootGeneration) {
         window.setTimeout(() => {
           if (
             gen === bootGeneration &&
-            !store.isThreadRunning(targetThreadId) &&
-            store.getThreadCompletionSeq(targetThreadId) === completionSeqAtStart
+            !store.isThreadRunning(effectiveThreadId) &&
+            store.getThreadCompletionSeq(effectiveThreadId) === completionSeqAtStart
           ) {
-            store.setTurnDispatchPending(targetThreadId, false);
+            store.setTurnDispatchPending(effectiveThreadId, false);
           }
         }, 600);
       }
@@ -3398,10 +3468,10 @@ export default function App() {
       }
     } catch (err) {
       if (dispatchPendingSet && gen === bootGeneration) {
-        store.setTurnDispatchPending(targetThreadId, false);
+        store.setTurnDispatchPending(effectiveThreadId, false);
       }
       if (gen === bootGeneration) {
-        if (rollbackSucceeded && store.threadId === targetThreadId) {
+        if (rollbackSucceeded && store.threadId === effectiveThreadId) {
           transcriptActionBusyRef.current = false;
           setTranscriptActionBusy(false);
           populateComposerDraft(promptText, true);
@@ -5125,6 +5195,7 @@ export default function App() {
             threadCount={store.threads.length}
             activeItemCount={store.items.length}
             configWarnings={store.configWarnings}
+            onClearConfigWarnings={(matcher) => store.clearConfigWarningsMatching(matcher)}
             externalImportStatus={store.externalImportStatus}
             onOpenCommandPalette={openCommandPalette}
             onOpenConfigFile={(filePath) => {
@@ -5150,6 +5221,7 @@ export default function App() {
               setSettingsOpen(false);
               openAutoUpdateDialog();
             }}
+            appVersion={updaterInfo?.currentVersion ?? updateCheckResult?.currentVersion ?? null}
           />
         </Suspense>
       ) : null}
@@ -5225,6 +5297,7 @@ export default function App() {
             }}
             thread={shareThread}
             workspaceRoot={activeWorkspace ?? (store.cwd || null)}
+            appVersion={updaterInfo?.currentVersion ?? updateCheckResult?.currentVersion ?? null}
           />
         </Suspense>
       ) : null}

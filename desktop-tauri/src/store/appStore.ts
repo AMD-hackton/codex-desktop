@@ -2,6 +2,7 @@ import type { RouterModel } from "../lib/api/provider";
 import {
   formatModelRerouteReason,
   isActionableMcpStartupStatus,
+  isConfigStartupWarningMessage,
   normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
@@ -27,7 +28,7 @@ import {
   setThreadGoal,
 } from "../lib/api/tasks";
 import { emitTerminalDisconnected, emitTerminalOutputDelta } from "../lib/api/terminal";
-import { rollbackThread } from "../lib/api/threads";
+import { cleanupReplacedRollbackThread, rollbackThread } from "../lib/api/threads";
 import { stripControlChars } from "../lib/format/safeText";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
 import type { ModeKind } from "../lib/protocol/ModeKind";
@@ -899,6 +900,9 @@ class AppStore {
 
   syncThreadAfterRollback(thread: Thread, previousThreadId?: string): void {
     if (!thread || typeof thread.id !== "string") return;
+    if (previousThreadId && previousThreadId !== thread.id) {
+      this.threads = this.threads.filter((entry) => entry.id !== previousThreadId);
+    }
     this.upsertThreadInternal(thread);
     this.runningThreadIds.delete(thread.id);
     this.clearLastTurnDiff(thread.id);
@@ -913,8 +917,35 @@ class AppStore {
       this.pruneFileChanges(previousThreadId);
       this.clearTurnDispatchPending(previousThreadId);
       this.clearThreadProgressOnRollback(previousThreadId);
+      this.clearThreadCompletionSeq(previousThreadId);
+      this.rollbackTokenByThread.delete(previousThreadId);
+      this.clearRollbackInFlight(previousThreadId);
+      this.bumpGoalSeq(previousThreadId);
+      const prevMemMode = this.memoryModeByThread.get(previousThreadId);
+      if (prevMemMode !== undefined) {
+        this.memoryModeByThread.set(thread.id, prevMemMode);
+        this.memoryModeByThread.delete(previousThreadId);
+      }
+      if (this.stickyCollaborationModeThreads.has(previousThreadId)) {
+        this.stickyCollaborationModeThreads.add(thread.id);
+        this.stickyCollaborationModeThreads.delete(previousThreadId);
+      }
+      if (Object.hasOwn(this.guardianReviewsByThread, previousThreadId)) {
+        const { [previousThreadId]: _removedReviews, ...restReviews } =
+          this.guardianReviewsByThread;
+        this.guardianReviewsByThread = restReviews;
+      }
+      if (Object.hasOwn(this.guardianWarningsByThread, previousThreadId)) {
+        const { [previousThreadId]: _removedWarnings, ...restWarnings } =
+          this.guardianWarningsByThread;
+        this.guardianWarningsByThread = restWarnings;
+      }
     }
     if (this.threadId === thread.id || (previousThreadId && this.threadId === previousThreadId)) {
+      this.threadId = thread.id;
+      if (typeof thread.cwd === "string" && thread.cwd) {
+        this.cwd = thread.cwd;
+      }
       this.turnStatus = "idle";
       this.activeTurnId = null;
       this.turnStartedAt = null;
@@ -1165,6 +1196,35 @@ class AppStore {
       this.dismissedWarningKeys.add(key);
     }
     this.realtimeSignals = this.realtimeSignals.filter((sig) => sig.id !== signalId);
+    this.bump();
+  }
+
+  recordConfigWarning(entry: ConfigWarningEntry, prepend = true): void {
+    const summary = entry.summary.trim();
+    if (!summary) return;
+    const normalized: ConfigWarningEntry = {
+      summary,
+      details: entry.details ?? null,
+      path: entry.path ?? null,
+    };
+    const deduped = this.configWarnings.filter(
+      (item) =>
+        !(
+          item.summary === normalized.summary &&
+          (item.details ?? null) === (normalized.details ?? null) &&
+          (item.path ?? null) === (normalized.path ?? null)
+        ),
+    );
+    this.configWarnings = prepend
+      ? [normalized, ...deduped].slice(0, 20)
+      : [...deduped, normalized].slice(-20);
+    this.bump();
+  }
+
+  clearConfigWarningsMatching(predicate: (entry: ConfigWarningEntry) => boolean): void {
+    const next = this.configWarnings.filter((entry) => !predicate(entry));
+    if (next.length === this.configWarnings.length) return;
+    this.configWarnings = next;
     this.bump();
   }
 
@@ -1455,7 +1515,11 @@ class AppStore {
     return true;
   }
 
-  async applyThreadRollback(threadId: string, numTurns: number): Promise<Thread> {
+  async applyThreadRollback(
+    threadId: string,
+    numTurns: number,
+    beforeTurnId?: string | null,
+  ): Promise<Thread> {
     if (typeof threadId !== "string" || !threadId.trim()) {
       throw new Error("A thread id is required to roll back.");
     }
@@ -1477,7 +1541,7 @@ class AppStore {
     this.setRollbackInFlight(threadId, true);
 
     try {
-      const response = await rollbackThread({ threadId, numTurns });
+      const response = await rollbackThread({ threadId, numTurns, beforeTurnId });
       if (this.rollbackTokenByThread.get(threadId) !== token) {
         throw new Error("Engine connection reset during rollback.");
       }
@@ -1487,6 +1551,9 @@ class AppStore {
       }
 
       this.syncThreadAfterRollback(updatedThread, threadId);
+      if (updatedThread.id !== threadId) {
+        void cleanupReplacedRollbackThread(threadId, updatedThread.id);
+      }
       return updatedThread;
     } finally {
       if (this.rollbackTokenByThread.get(threadId) === token) {
@@ -1951,21 +2018,14 @@ class AppStore {
     if (method === "configWarning") {
       const summary = typeof params.summary === "string" ? params.summary.trim() : "";
       if (summary) {
-        const entry: ConfigWarningEntry = {
-          summary,
-          details: typeof params.details === "string" ? params.details : null,
-          path: typeof params.path === "string" ? params.path : null,
-        };
-        const deduped = this.configWarnings.filter(
-          (item) =>
-            !(
-              item.summary === entry.summary &&
-              (item.details ?? null) === (entry.details ?? null) &&
-              (item.path ?? null) === (entry.path ?? null)
-            ),
+        this.recordConfigWarning(
+          {
+            summary,
+            details: typeof params.details === "string" ? params.details : null,
+            path: typeof params.path === "string" ? params.path : null,
+          },
+          true,
         );
-        this.configWarnings = [entry, ...deduped].slice(0, 20);
-        this.bump();
       }
       return;
     }
@@ -1973,20 +2033,13 @@ class AppStore {
     if (method === "deprecationNotice") {
       const summary = typeof params.summary === "string" ? params.summary.trim() : "";
       if (summary) {
-        const entry: ConfigWarningEntry = {
-          summary,
-          details: typeof params.details === "string" ? params.details : null,
-        };
-        const deduped = this.configWarnings.filter(
-          (item) =>
-            !(
-              item.summary === entry.summary &&
-              (item.details ?? null) === (entry.details ?? null) &&
-              (item.path ?? null) === null
-            ),
+        this.recordConfigWarning(
+          {
+            summary,
+            details: typeof params.details === "string" ? params.details : null,
+          },
+          false,
         );
-        this.configWarnings = [...deduped, entry].slice(-20);
-        this.bump();
       }
       return;
     }
@@ -2388,6 +2441,11 @@ class AppStore {
 
     if (method === "warning") {
       if (eventThreadId !== null && this.backgroundThreadIds.has(eventThreadId)) {
+        return;
+      }
+      const rawMessage = typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+      if (rawMessage && isConfigStartupWarningMessage(rawMessage, this.configWarnings)) {
+        this.recordConfigWarning({ summary: rawMessage, details: null, path: null }, true);
         return;
       }
       const signal = normalizeEngineWarningSignal({
@@ -2860,6 +2918,7 @@ class AppStore {
         if (threadId) this.removeThread(threadId);
         return;
       }
+      case "thread/reverted":
       case "thread/unarchived": {
         // The sidebar filters archived threads out, so an unarchived thread
         // can only reappear through a fresh listing.

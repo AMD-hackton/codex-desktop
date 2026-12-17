@@ -1541,6 +1541,7 @@ export function SideChatPane({
   };
 
   const handleRollbackTurn = async ({
+    turnId,
     turnsFromEnd,
   }: {
     turnId: string;
@@ -1569,7 +1570,14 @@ export function SideChatPane({
     actionInFlightRef.current = true;
     setActionInFlight(true);
     try {
-      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+      const updated = await sideChatRegistry.applyThreadRollback(
+        originSessionId,
+        turnsFromEnd,
+        turnId,
+      );
+      if (threadIdRef.current === activeThreadId) {
+        threadIdRef.current = updated.id;
+      }
     } catch (err) {
       if (
         mountedRef.current &&
@@ -1590,6 +1598,7 @@ export function SideChatPane({
   };
 
   const handleEditTurn = async ({
+    turnId,
     turnsFromEnd,
     promptText,
   }: {
@@ -1620,12 +1629,20 @@ export function SideChatPane({
     actionInFlightRef.current = true;
     setActionInFlight(true);
     try {
-      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+      const updated = await sideChatRegistry.applyThreadRollback(
+        originSessionId,
+        turnsFromEnd,
+        turnId,
+      );
+      const effectiveThreadId = updated.id;
+      if (threadIdRef.current === activeThreadId) {
+        threadIdRef.current = effectiveThreadId;
+      }
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
         sessionIdRef.current !== originSessionId ||
-        threadIdRef.current !== activeThreadId
+        threadIdRef.current !== effectiveThreadId
       ) {
         return;
       }
@@ -1652,6 +1669,7 @@ export function SideChatPane({
   };
 
   const handleRetryTurn = async ({
+    turnId,
     turnsFromEnd,
     promptText,
   }: {
@@ -1684,14 +1702,23 @@ export function SideChatPane({
     actionInFlightRef.current = true;
     setActionInFlight(true);
     let rollbackSucceeded = false;
+    let effectiveThreadId = activeThreadId;
     try {
-      await sideChatRegistry.applyThreadRollback(originSessionId, turnsFromEnd);
+      const updated = await sideChatRegistry.applyThreadRollback(
+        originSessionId,
+        turnsFromEnd,
+        turnId,
+      );
+      effectiveThreadId = updated.id;
+      if (threadIdRef.current === activeThreadId) {
+        threadIdRef.current = effectiveThreadId;
+      }
       rollbackSucceeded = true;
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
         sessionIdRef.current !== originSessionId ||
-        threadIdRef.current !== activeThreadId
+        threadIdRef.current !== effectiveThreadId
       ) {
         return;
       }
@@ -1706,7 +1733,7 @@ export function SideChatPane({
         mountedRef.current &&
         actionSeqRef.current === seq &&
         sessionIdRef.current === originSessionId &&
-        threadIdRef.current === activeThreadId
+        threadIdRef.current === effectiveThreadId
       ) {
         actionInFlightRef.current = false;
         setActionInFlight(false);
@@ -1721,7 +1748,7 @@ export function SideChatPane({
         mountedRef.current &&
         actionSeqRef.current === seq &&
         sessionIdRef.current === originSessionId &&
-        threadIdRef.current === activeThreadId
+        threadIdRef.current === effectiveThreadId
       ) {
         if (rollbackSucceeded) {
           actionInFlightRef.current = false;

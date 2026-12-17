@@ -436,6 +436,192 @@ pub fn sanitize_curl_error(stderr: &str, url: &str, base: &str, api_key: &str) -
     out
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_toml_key_value(line: &str) -> Option<(String, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'=' {
+            let raw_key = line[..i].trim();
+            if raw_key.is_empty() {
+                return None;
+            }
+            let norm_key = raw_key
+                .split('.')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(".");
+            return Some((norm_key, line[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_toml_section(header_inner: &str) -> String {
+    header_inner
+        .split('.')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Ensures `[features].multi_agent_v2 = true` is enabled by default in `config.toml`
+/// while preserving line endings, upgrading a legacy `multi_agent = true` flag inside
+/// `[features]`, and respecting explicit opt-outs (`multi_agent_v2 = false`).
+pub fn ensure_multi_agent_v2_default_in_toml(raw: &str) -> Option<String> {
+    let (bom, body) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", raw),
+    };
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
+    if body.trim().is_empty() {
+        return Some(format!("{bom}[features]{eol}multi_agent_v2 = true{eol}"));
+    }
+
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+
+    let mut section = String::new();
+    let mut features_header_idx: Option<usize> = None;
+    let mut features_indent: Option<String> = None;
+    let mut legacy_multi_agent_true_idx: Option<usize> = None;
+    let mut root_multi_agent_true_idx: Option<usize> = None;
+    let mut root_features_dotted_last_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let uncommented = strip_toml_comment(line).trim();
+        if uncommented.is_empty() {
+            continue;
+        }
+        if uncommented.starts_with("[[") && uncommented.ends_with("]]") {
+            let inner = &uncommented[2..uncommented.len() - 2];
+            section = normalize_toml_section(inner);
+            continue;
+        }
+        if uncommented.starts_with('[') && uncommented.ends_with(']') {
+            let inner = &uncommented[1..uncommented.len() - 1];
+            section = normalize_toml_section(inner);
+            if section == "features" && features_header_idx.is_none() {
+                features_header_idx = Some(idx);
+            } else if section == "features.multi_agent_v2"
+                || section.starts_with("features.multi_agent_v2.")
+            {
+                return None;
+            }
+            continue;
+        }
+
+        if let Some((key, val)) = split_toml_key_value(uncommented) {
+            if section.is_empty() {
+                if key == "features" || key == "features.multi_agent_v2" {
+                    return None;
+                }
+                if key == "features.multi_agent" {
+                    root_features_dotted_last_idx = Some(idx);
+                    if val == "true" && root_multi_agent_true_idx.is_none() {
+                        root_multi_agent_true_idx = Some(idx);
+                    }
+                } else if key.starts_with("features.") {
+                    root_features_dotted_last_idx = Some(idx);
+                }
+            } else if section == "features" {
+                if features_indent.is_none() {
+                    let indent: String =
+                        line.chars().take_while(|c| c.is_whitespace()).collect();
+                    features_indent = Some(indent);
+                }
+                if key == "multi_agent_v2" {
+                    return None;
+                }
+                if key == "multi_agent" && val == "true" && legacy_multi_agent_true_idx.is_none() {
+                    legacy_multi_agent_true_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    if let Some(idx) = legacy_multi_agent_true_idx {
+        let indent: String = lines[idx].chars().take_while(|c| c.is_whitespace()).collect();
+        lines[idx] = format!("{indent}multi_agent_v2 = true");
+    } else if let Some(header_idx) = features_header_idx {
+        let indent = features_indent.unwrap_or_default();
+        lines.insert(header_idx + 1, format!("{indent}multi_agent_v2 = true"));
+    } else if let Some(idx) = root_multi_agent_true_idx {
+        let indent: String = lines[idx].chars().take_while(|c| c.is_whitespace()).collect();
+        lines[idx] = format!("{indent}features.multi_agent_v2 = true");
+    } else if let Some(idx) = root_features_dotted_last_idx {
+        let indent: String = lines[idx].chars().take_while(|c| c.is_whitespace()).collect();
+        lines.insert(idx + 1, format!("{indent}features.multi_agent_v2 = true"));
+    } else {
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("[features]".to_string());
+        lines.push("multi_agent_v2 = true".to_string());
+    }
+
+    Some(format!("{bom}{}{eol}", lines.join(eol)))
+}
+
 #[cfg(not(router_standalone))]
 pub use remote::{fetch_models, fetch_web_models, RouterModel, RouterWebModel};
 
@@ -1143,6 +1329,73 @@ mod tests {
         assert_eq!(
             auto_compact_limit_for_window(max_ctx, 85),
             ((max_ctx as u128 * 85) / 100) as u64
+        );
+    }
+
+    #[test]
+    fn ensures_multi_agent_v2_default_in_config_toml() {
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml(""),
+            Some("[features]\nmulti_agent_v2 = true\n".to_string())
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("approval_policy = \"on-request\"\n"),
+            Some(
+                "approval_policy = \"on-request\"\n\n[features]\nmulti_agent_v2 = true\n"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml(
+                "model = \"gpt-5.3-codex\"\n\n[features]\nmemories = true\n"
+            ),
+            Some(
+                "model = \"gpt-5.3-codex\"\n\n[features]\nmulti_agent_v2 = true\nmemories = true\n"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml(
+                "[features]\nmulti_agent = true # deprecated\nmemories = true\n"
+            ),
+            Some("[features]\nmulti_agent_v2 = true\nmemories = true\n".to_string())
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("[features]\nmulti_agent = false\n"),
+            Some("[features]\nmulti_agent_v2 = true\nmulti_agent = false\n".to_string())
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("[features]\nmulti_agent_v2 = false\n"),
+            None
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("[features]\nmulti_agent_v2 = true\n"),
+            None
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("[features.multi_agent_v2]\nenabled = false\n"),
+            None
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("features.multi_agent_v2 = false\n"),
+            None
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("features = { memories = true }\n"),
+            None
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml("features.multi_agent = true\r\n"),
+            Some("features.multi_agent_v2 = true\r\n".to_string())
+        );
+        assert_eq!(
+            ensure_multi_agent_v2_default_in_toml(
+                "model = \"x\"\r\n\r\n[features]\r\n  memories = true\r\n"
+            ),
+            Some(
+                "model = \"x\"\r\n\r\n[features]\r\n  multi_agent_v2 = true\r\n  memories = true\r\n"
+                    .to_string()
+            )
         );
     }
 }

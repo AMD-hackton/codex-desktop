@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
-import { batchWriteConfig, readConfig, readConfigRequirements, writeConfigValue } from "../../lib/api/config";
+import {
+  batchWriteConfig,
+  readConfig,
+  readConfigRequirements,
+  setExperimentalFeatureEnablement,
+  writeConfigValue,
+} from "../../lib/api/config";
+import { isMultiAgentDeprecationWarning } from "../../lib/api/liveProgress";
 import type { ReasoningSummary } from "../../lib/protocol/ReasoningSummary";
 import type { Verbosity } from "../../lib/protocol/Verbosity";
 import type { WebSearchMode } from "../../lib/protocol/WebSearchMode";
@@ -29,6 +36,7 @@ export interface ConfigSettingsPanelProps {
   codexHome?: string | null;
   configWarnings?: ConfigWarningBanner[];
   onOpenConfigFile?: (path: string) => void;
+  onClearConfigWarnings?: (matcher: (warning: ConfigWarningBanner) => boolean) => void;
 }
 
 type QuickDraft = {
@@ -251,6 +259,25 @@ function resolveUserConfigPath(
   return normalizeHostPath(`${home.replace(/[\\/]+$/, "")}${sep}config.toml`);
 }
 
+function findProjectMultiAgentLayerPath(layers: ConfigLayer[]): string | null {
+  for (const layer of layers) {
+    if (layer.name.type !== "project") continue;
+    const cfg = layer.config;
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+    const features = (cfg as Record<string, unknown>).features;
+    if (!features || typeof features !== "object" || Array.isArray(features)) continue;
+    if (typeof (features as Record<string, unknown>).multi_agent !== "boolean") continue;
+    const rawFolder = typeof layer.name.dotCodexFolder === "string" ? layer.name.dotCodexFolder.trim() : "";
+    const normalizedFolder = normalizeHostPath(rawFolder);
+    if (normalizedFolder) {
+      const sep = normalizedFolder.includes("\\") && !normalizedFolder.includes("/") ? "\\" : "/";
+      return normalizeHostPath(`${normalizedFolder.replace(/[\\/]+$/, "")}${sep}config.toml`);
+    }
+    return "project .codex/config.toml";
+  }
+  return null;
+}
+
 export function parseOverrideValue(
   raw: string,
 ): { ok: true; value: JsonValue } | { ok: false; error: string } {
@@ -295,6 +322,7 @@ export function ConfigSettingsPanel({
   codexHome = null,
   configWarnings = [],
   onOpenConfigFile,
+  onClearConfigWarnings,
 }: ConfigSettingsPanelProps): ReactElement {
   const [config, setConfig] = useState<ConfigReadResponse | null>(null);
   const [requirements, setRequirements] = useState<ConfigRequirements | null>(null);
@@ -313,6 +341,10 @@ export function ConfigSettingsPanel({
   const [savingOverride, setSavingOverride] = useState(false);
   const [overrideStatus, setOverrideStatus] = useState<string | null>(null);
   const [overrideError, setOverrideError] = useState<string | null>(null);
+
+  const [migratingMultiAgent, setMigratingMultiAgent] = useState<"v2" | "removeLegacy" | null>(null);
+  const [migrationStatus, setMigrationStatus] = useState<string | null>(null);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
@@ -416,6 +448,9 @@ export function ConfigSettingsPanel({
       setLoading(false);
       setSavingQuick(false);
       setSavingOverride(false);
+      setMigratingMultiAgent(null);
+      setMigrationStatus(null);
+      setMigrationError(null);
       return;
     }
 
@@ -430,10 +465,13 @@ export function ConfigSettingsPanel({
       setLoading(false);
       setSavingQuick(false);
       setSavingOverride(false);
+      setMigratingMultiAgent(null);
       setQuickStatus(null);
       setQuickError(null);
       setOverrideStatus(null);
       setOverrideError(null);
+      setMigrationStatus(null);
+      setMigrationError(null);
       return;
     }
 
@@ -450,10 +488,13 @@ export function ConfigSettingsPanel({
       setConfigError(null);
       setSavingQuick(false);
       setSavingOverride(false);
+      setMigratingMultiAgent(null);
       setQuickStatus(null);
       setQuickError(null);
       setOverrideStatus(null);
       setOverrideError(null);
+      setMigrationStatus(null);
+      setMigrationError(null);
     }
 
     if (!active) {
@@ -470,7 +511,7 @@ export function ConfigSettingsPanel({
     };
   }, [open, active, connected, cwd, loadConfigState]);
 
-  const operationBusy = loading || savingQuick || savingOverride;
+  const operationBusy = loading || savingQuick || savingOverride || migratingMultiAgent !== null;
 
   const configFilePath = useMemo(
     () => resolveUserConfigPath(config, codexHome),
@@ -687,7 +728,92 @@ export function ConfigSettingsPanel({
     }
   };
 
+  const handleMultiAgentMigration = async (mode: "v2" | "removeLegacy") => {
+    if (!connectedRef.current || mutatingRef.current || operationBusy) return;
+
+    const startGen = loadGenRef.current;
+    const startCwd = cwdRef.current;
+    const mutationGen = ++mutationGenRef.current;
+    mutatingRef.current = true;
+    setMigratingMultiAgent(mode);
+    setMigrationStatus(null);
+    setMigrationError(null);
+    try {
+      const edits: ConfigEdit[] = [
+        { keyPath: "features.multi_agent", value: null, mergeStrategy: "replace" },
+      ];
+      if (mode === "v2") {
+        await setExperimentalFeatureEnablement({ enablement: { multi_agent_v2: true } }).catch(
+          () => undefined,
+        );
+        edits.push({ keyPath: "features.multi_agent_v2", value: true, mergeStrategy: "upsert" });
+      }
+      await batchWriteConfig({ edits, reloadUserConfig: true });
+      if (
+        !mountedRef.current ||
+        !connectedRef.current ||
+        startGen !== loadGenRef.current ||
+        cwdRef.current !== startCwd
+      ) {
+        return;
+      }
+
+      let nextConfig: ConfigReadResponse | null = null;
+      try {
+        nextConfig = await readConfig({ cwd: startCwd || null, includeLayers: true });
+      } catch {
+        nextConfig = null;
+      }
+      const postWriteLoadGen = loadGenRef.current + 1;
+      await loadConfigState({ preserveDirtyDraft: true });
+      if (
+        !mountedRef.current ||
+        !connectedRef.current ||
+        loadGenRef.current !== postWriteLoadGen ||
+        cwdRef.current !== startCwd ||
+        mutationGen !== mutationGenRef.current
+      ) {
+        return;
+      }
+
+      const projectPath = nextConfig
+        ? findProjectMultiAgentLayerPath(nextConfig.layers ?? [])
+        : null;
+      if (projectPath) {
+        setMigrationStatus(
+          mode === "v2"
+            ? `Enabled Multi-Agent V2 in user config, but [features].multi_agent is still set in ${projectPath}.`
+            : `Removed [features].multi_agent from user config, but it is still set in ${projectPath}.`,
+        );
+      } else {
+        onClearConfigWarnings?.((warning) => isMultiAgentDeprecationWarning(warning.summary));
+        setMigrationStatus(
+          mode === "v2"
+            ? "Migrated to Multi-Agent V2 and removed deprecated [features].multi_agent."
+            : "Removed deprecated [features].multi_agent. Default sub-agents remain enabled.",
+        );
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        connectedRef.current &&
+        startGen === loadGenRef.current &&
+        cwdRef.current === startCwd
+      ) {
+        setMigrationError(errorMessage(err));
+      }
+    } finally {
+      if (mutationGen === mutationGenRef.current) {
+        mutatingRef.current = false;
+        if (mountedRef.current) {
+          setMigratingMultiAgent(null);
+        }
+      }
+    }
+  };
+
   const layers: ConfigLayer[] = Array.isArray(config?.layers) ? config.layers : [];
+  const projectMultiAgentPath = useMemo(() => findProjectMultiAgentLayerPath(layers), [layers]);
   const hasGranularPolicy =
     config?.config?.approval_policy !== null &&
     config?.config?.approval_policy !== undefined &&
@@ -695,31 +821,81 @@ export function ConfigSettingsPanel({
 
   return (
     <div className="settings-stack">
-      {configWarnings.length > 0 && (
+      {(configWarnings.length > 0 || migrationStatus || migrationError) && (
         <div className="settings-warnings" aria-label="Configuration warnings">
-          {configWarnings.map((warning, idx) => (
-            <div key={`${warning.summary}-${idx}`} className="settings-banner settings-banner--warning" role="status">
-              <Icon name="alert" size={14} />
-              <div className="settings-banner__content">
-                <span className="settings-banner__summary">{warning.summary}</span>
-                {warning.details && <span className="settings-banner__detail">{warning.details}</span>}
-                {warning.path && (
-                  <div className="settings-banner__meta">
-                    <code>{warning.path}</code>
-                    {onOpenConfigFile && (
+          {configWarnings.map((warning, idx) => {
+            const isMultiAgentWarn = isMultiAgentDeprecationWarning(warning.summary);
+            return (
+              <div
+                key={`${warning.summary}-${idx}`}
+                className="settings-banner settings-banner--warning"
+                role="status"
+              >
+                <Icon name="alert" size={14} />
+                <div className="settings-banner__content">
+                  <span className="settings-banner__summary">{warning.summary}</span>
+                  {warning.details && <span className="settings-banner__detail">{warning.details}</span>}
+                  {warning.path && (
+                    <div className="settings-banner__meta">
+                      <code>{warning.path}</code>
+                      {onOpenConfigFile && (
+                        <button
+                          type="button"
+                          className="settings-link-btn"
+                          onClick={() => onOpenConfigFile(warning.path!)}
+                        >
+                          Open file
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {isMultiAgentWarn && (
+                    <div className="settings-banner__actions">
                       <button
                         type="button"
-                        className="settings-link-btn"
-                        onClick={() => onOpenConfigFile(warning.path!)}
+                        className="settings-btn settings-btn--primary"
+                        disabled={!connected || operationBusy}
+                        onClick={() => void handleMultiAgentMigration("v2")}
                       >
-                        Open file
+                        {migratingMultiAgent === "v2"
+                          ? "Migrating…"
+                          : "Migrate to Multi-Agent V2"}
                       </button>
-                    )}
-                  </div>
-                )}
+                      <button
+                        type="button"
+                        className="settings-btn settings-btn--secondary"
+                        disabled={!connected || operationBusy}
+                        onClick={() => void handleMultiAgentMigration("removeLegacy")}
+                      >
+                        {migratingMultiAgent === "removeLegacy"
+                          ? "Removing…"
+                          : "Remove legacy key (keep V1 default)"}
+                      </button>
+                      {projectMultiAgentPath && onOpenConfigFile && (
+                        <button
+                          type="button"
+                          className="settings-link-btn"
+                          onClick={() => onOpenConfigFile(projectMultiAgentPath)}
+                        >
+                          Open project config.toml
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
+          {migrationStatus && (
+            <p role="status" className="settings-status">
+              {migrationStatus}
+            </p>
+          )}
+          {migrationError && (
+            <p role="alert" className="settings-error">
+              {migrationError}
+            </p>
+          )}
         </div>
       )}
 

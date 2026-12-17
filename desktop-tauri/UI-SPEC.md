@@ -1975,7 +1975,7 @@ masked by default:
       <path>"`**.
 - **Distribution & Diagnostic Bundle (`components/SettingsDialog.tsx` `About` tab, `.github/workflows/desktop-release.yml`)**:
   - Extends `Settings > About` (retaining **`"Build information"`** [`fake-codex-app-server/0.142.5-verify`,
-    `Desktop app v0.2.0`] and **`"Performance & session diagnostics"`**) with **`"Distribution &
+    dynamic **`Desktop app v<currentVersion>`** from `desktopUpdaterInfo().currentVersion` falling back to `Desktop app v0.2.3`] and **`"Performance & session diagnostics"`**) with **`"Distribution &
     diagnostic bundle"`**.
   - Renders target platform pills (`aria-label="Release target platforms"`): **`macOS arm64`**,
     **`macOS x64`**, **`Windows x64`**, **`Linux x64`**, alongside SHA-256 verification rows

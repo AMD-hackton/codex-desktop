@@ -51,7 +51,14 @@ _DEFAULT_EXPERIMENTAL_FEATURES: dict[str, bool] = {
     "mcp_lazy_stdio_startup": True,
     "mcp_connection_sharing": False,
     "remote_control": False,
+    "multi_agent": True,
+    "multi_agent_v2": False,
 }
+_MULTI_AGENT_DEPRECATION_WARNING = (
+    "`[features].multi_agent` is deprecated. It still controls the V1 fallback. "
+    "`[agents].enabled = false` disables subagent tools even when the model selects a "
+    "subagent version, unless `[features].multi_agent_v2` is enabled."
+)
 _EXPERIMENTAL_FEATURE_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "memories",
@@ -100,6 +107,22 @@ _EXPERIMENTAL_FEATURE_SPECS: tuple[dict[str, Any], ...] = (
         "description": None,
         "announcement": None,
         "defaultEnabled": True,
+    },
+    {
+        "name": "multi_agent",
+        "stage": "deprecated",
+        "displayName": None,
+        "description": None,
+        "announcement": None,
+        "defaultEnabled": True,
+    },
+    {
+        "name": "multi_agent_v2",
+        "stage": "stable",
+        "displayName": None,
+        "description": None,
+        "announcement": None,
+        "defaultEnabled": False,
     },
 )
 _KNOWN_EXPERIMENTAL_FEATURE_NAMES = frozenset(
@@ -564,8 +587,32 @@ class FakeCodexServer:
             "windows_sandbox": self._default_windows_sandbox_state(),
             "remote_control": self._default_remote_control_state(),
         }
+        if os.environ.get("CODEX_FAKE_EMIT_MULTI_AGENT_DEPRECATION", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            state["config_overrides"] = {"features.multi_agent": True}
         self._write_state_unlocked(state)
         return state
+
+    def _has_legacy_multi_agent_override(self) -> bool:
+        if os.environ.get("CODEX_FAKE_EMIT_MULTI_AGENT_DEPRECATION", "").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return False
+        with self.state_lock:
+            overrides = self.state.get("config_overrides")
+            if not isinstance(overrides, dict):
+                return False
+            if isinstance(overrides.get("features.multi_agent"), bool):
+                return True
+            feats = overrides.get("features")
+            return isinstance(feats, dict) and isinstance(feats.get("multi_agent"), bool)
 
     def _make_thread_obj(
         self,
@@ -945,6 +992,19 @@ class FakeCodexServer:
 
                     if req_id is None:
                         # Notification (e.g., `initialized`)
+                        if (
+                            str(method) == "initialized"
+                            and self._has_legacy_multi_agent_override()
+                        ):
+                            self._notify(
+                                "configWarning",
+                                {
+                                    "summary": _MULTI_AGENT_DEPRECATION_WARNING,
+                                    "details": None,
+                                    "path": None,
+                                    "range": None,
+                                },
+                            )
                         continue
 
                     try:
@@ -1142,6 +1202,14 @@ class FakeCodexServer:
                 payload = self._thread_session_payload(record)
 
             self._notify("thread/started", {"thread": started_thread})
+            if self._has_legacy_multi_agent_override():
+                self._notify(
+                    "warning",
+                    {
+                        "threadId": thread_id,
+                        "message": _MULTI_AGENT_DEPRECATION_WARNING,
+                    },
+                )
             for idx, server_name in enumerate(
                 ("node_repl", "codex-security", "colab", "codex_apps", "cua_repl")
             ):
@@ -1269,8 +1337,24 @@ class FakeCodexServer:
             self._notify("thread/unarchived", {"threadId": thread_id})
             return {"thread": thread_copy}
 
+        if os.environ.get("CODEX_FAKE_REAL_ENGINE_RPC", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        } and method in ("thread/rollback", "thread/turns/items/list"):
+            raise MethodNotFoundError(method)
+
         if method == "thread/fork":
             return self._handle_thread_fork(params)
+
+        if method == "thread/turns/list":
+            return self._handle_thread_turns_list(params)
+
+        if method == "thread/items/list":
+            return self._handle_thread_items_list(params)
+
+        if method == "thread/revert":
+            return self._handle_thread_revert(params)
 
         if method == "thread/rollback":
             return self._handle_thread_rollback(params)
@@ -2774,8 +2858,77 @@ class FakeCodexServer:
             raise RpcInvalidRequestError("threadId must be a non-empty string")
         return raw_tid.strip()
 
+    def _preview_from_turns(self, turns: list[Any]) -> str:
+        for turn in turns:
+            if not isinstance(turn, dict):
+                continue
+            for item in turn.get("items", []):
+                if not isinstance(item, dict) or item.get("type") != "userMessage":
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                texts = [
+                    part["text"]
+                    for part in content
+                    if isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ]
+                candidate = "\n".join(texts).strip()
+                if candidate:
+                    return candidate
+                non_text_parts = [
+                    part
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") != "text"
+                ]
+                if non_text_parts:
+                    first = non_text_parts[0]
+                    first_name = first.get("name")
+                    first_path = first.get("path")
+                    first_type = first.get("type")
+                    first_label = (
+                        (
+                            first_name.strip()
+                            if isinstance(first_name, str) and first_name.strip()
+                            else None
+                        )
+                        or (
+                            Path(first_path).name
+                            if isinstance(first_path, str) and first_path.strip()
+                            else None
+                        )
+                        or (
+                            first_type.strip()
+                            if isinstance(first_type, str) and first_type.strip()
+                            else None
+                        )
+                        or "attachment"
+                    )
+                    return (
+                        f"{first_label} (+{len(non_text_parts) - 1} more)"
+                        if len(non_text_parts) > 1
+                        else str(first_label)
+                    )
+        return ""
+
     def _handle_thread_fork(self, params: dict[str, Any]) -> dict[str, Any]:
         thread_id = str(params.get("threadId") or "")
+        raw_before_turn = params.get("beforeTurnId")
+        raw_last_turn = params.get("lastTurnId")
+        before_turn_id = (
+            raw_before_turn.strip()
+            if isinstance(raw_before_turn, str) and raw_before_turn.strip()
+            else None
+        )
+        last_turn_id = (
+            raw_last_turn.strip()
+            if isinstance(raw_last_turn, str) and raw_last_turn.strip()
+            else None
+        )
+        if before_turn_id and last_turn_id:
+            raise RpcInvalidRequestError("`beforeTurnId` cannot be combined with `lastTurnId`")
         with self.state_lock:
             record = self.state["threads"].get(thread_id)
             if not record:
@@ -2786,6 +2939,41 @@ class FakeCodexServer:
             while new_id in self.state["threads"]:
                 self.thread_seq += 1
                 new_id = f"t-fork-{now}-{self.thread_seq}"
+
+            orig_turns = record.get("turns", [])
+            if not isinstance(orig_turns, list):
+                orig_turns = []
+
+            if before_turn_id is not None:
+                idx = next(
+                    (
+                        i
+                        for i, t in enumerate(orig_turns)
+                        if isinstance(t, dict) and t.get("id") == before_turn_id
+                    ),
+                    -1,
+                )
+                if idx < 0:
+                    raise RpcInvalidRequestError(
+                        f"turn {before_turn_id} not found in thread history"
+                    )
+                fork_turns = copy.deepcopy(orig_turns[:idx])
+            elif last_turn_id is not None:
+                idx = next(
+                    (
+                        i
+                        for i, t in enumerate(orig_turns)
+                        if isinstance(t, dict) and t.get("id") == last_turn_id
+                    ),
+                    -1,
+                )
+                if idx < 0:
+                    raise RpcInvalidRequestError(
+                        f"turn {last_turn_id} not found in thread history"
+                    )
+                fork_turns = copy.deepcopy(orig_turns[: idx + 1])
+            else:
+                fork_turns = copy.deepcopy(orig_turns)
 
             src_thread = record["thread"]
             raw_name = src_thread.get("name")
@@ -2827,7 +3015,13 @@ class FakeCodexServer:
             new_thread["recencyAt"] = now
             new_thread["status"] = {"type": "idle"}
             new_thread["path"] = str(self.codex_home / f"{new_id}.jsonl")
-            new_thread["name"] = f"{base_name} (Fork)"
+            if before_turn_id is not None or last_turn_id is not None:
+                new_thread["preview"] = self._preview_from_turns(fork_turns)
+                new_thread["name"] = (
+                    raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                )
+            else:
+                new_thread["name"] = f"{base_name} (Fork)"
             new_thread["turns"] = []
             if isinstance(params.get("ephemeral"), bool):
                 new_thread["ephemeral"] = params["ephemeral"]
@@ -2838,18 +3032,183 @@ class FakeCodexServer:
                 "effort": record.get("effort"),
                 "permissionProfile": fork_perms,
                 "archived": False,
-                "turns": copy.deepcopy(record.get("turns", [])),
+                "turns": fork_turns,
             }
             self.state["threads"][new_id] = new_record
+            if before_turn_id is not None or last_turn_id is not None:
+                self.state["last_rollback"] = {
+                    "method": "thread/fork",
+                    "sourceThreadId": thread_id,
+                    "threadId": new_id,
+                    "beforeTurnId": before_turn_id,
+                    "lastTurnId": last_turn_id,
+                    "remainingTurns": len(fork_turns),
+                }
             self._write_state_unlocked(self.state)
             started_thread = copy.deepcopy(new_thread)
             started_thread["turns"] = []
             payload = self._thread_session_payload(new_record)
             if not params.get("excludeTurns"):
-                payload["thread"]["turns"] = copy.deepcopy(new_record["turns"])
+                payload["thread"]["turns"] = copy.deepcopy(fork_turns)
 
         self._notify("thread/started", {"thread": started_thread})
         return payload
+
+    def _handle_thread_turns_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        sort_dir = str(params.get("sortDirection") or "desc").lower()
+        limit = params.get("limit")
+        cursor = params.get("cursor")
+        items_view = str(params.get("itemsView") or "summary").lower()
+        paginated_mode = (
+            os.environ.get("CODEX_FAKE_HISTORY_MODE", "legacy").strip().lower() == "paginated"
+        )
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            raw_turns = copy.deepcopy(record.get("turns", []))
+        if not isinstance(raw_turns, list):
+            raw_turns = []
+        if sort_dir == "desc":
+            raw_turns = list(reversed(raw_turns))
+        offset = 0
+        if isinstance(cursor, str) and cursor.startswith("offset:"):
+            try:
+                offset = max(0, int(cursor.split(":", 1)[1]))
+            except ValueError:
+                offset = 0
+        page_size = (
+            int(limit)
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            else len(raw_turns)
+        )
+        sliced = raw_turns[offset : offset + page_size] if page_size else []
+        if paginated_mode and items_view != "full":
+            for turn in sliced:
+                if isinstance(turn, dict):
+                    turn["items"] = []
+        next_cursor = (
+            f"offset:{offset + len(sliced)}" if offset + len(sliced) < len(raw_turns) else None
+        )
+        return {
+            "data": sliced,
+            "nextCursor": next_cursor,
+            "backwardsCursor": None,
+        }
+
+    def _handle_thread_items_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        raw_turn_id = params.get("turnId")
+        target_turn_id = (
+            raw_turn_id.strip()
+            if isinstance(raw_turn_id, str) and raw_turn_id.strip()
+            else None
+        )
+        sort_dir = str(params.get("sortDirection") or "asc").lower()
+        limit = params.get("limit")
+        cursor = params.get("cursor")
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            raw_turns = copy.deepcopy(record.get("turns", []))
+        entries: list[dict[str, Any]] = []
+        if isinstance(raw_turns, list):
+            for turn in raw_turns:
+                if not isinstance(turn, dict):
+                    continue
+                t_id = str(turn.get("id") or "")
+                if target_turn_id is not None and t_id != target_turn_id:
+                    continue
+                for item in turn.get("items", []):
+                    if not isinstance(item, dict):
+                        continue
+                    entries.append(
+                        {
+                            "turnId": t_id,
+                            "item": item,
+                            "outputDeferred": False,
+                            "startedAtMs": item.get("startedAtMs"),
+                            "completedAtMs": item.get("completedAtMs"),
+                        }
+                    )
+        if sort_dir == "desc":
+            entries = list(reversed(entries))
+        offset = 0
+        if isinstance(cursor, str) and cursor.startswith("offset:"):
+            try:
+                offset = max(0, int(cursor.split(":", 1)[1]))
+            except ValueError:
+                offset = 0
+        page_size = (
+            int(limit)
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+            else len(entries)
+        )
+        sliced = entries[offset : offset + page_size] if page_size else []
+        next_cursor = (
+            f"offset:{offset + len(sliced)}" if offset + len(sliced) < len(entries) else None
+        )
+        return {
+            "data": sliced,
+            "nextCursor": next_cursor,
+            "backwardsCursor": None,
+        }
+
+    def _handle_thread_revert(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_id = self._require_thread_id(params)
+        raw_before = params.get("beforeTurnId")
+        if not isinstance(raw_before, str) or not raw_before.strip():
+            raise RpcInvalidRequestError("beforeTurnId must be a non-empty string")
+        before_turn_id = raw_before.strip()
+        history_mode = os.environ.get("CODEX_FAKE_HISTORY_MODE", "legacy").strip().lower()
+        if history_mode != "paginated":
+            raise RpcInvalidRequestError("thread/revert only supports paginated threads")
+        with self.state_lock:
+            record = self.state["threads"].get(thread_id)
+            if not record:
+                raise KeyError(thread_id)
+            if any(
+                entry.get("thread_id") == thread_id
+                for entry in self.active_turns.values()
+            ):
+                raise RpcInvalidRequestError("cannot revert while turn is active")
+            turns = record.get("turns")
+            if not isinstance(turns, list):
+                turns = []
+            idx = next(
+                (
+                    i
+                    for i, t in enumerate(turns)
+                    if isinstance(t, dict) and t.get("id") == before_turn_id
+                ),
+                -1,
+            )
+            if idx < 0:
+                raise RpcInvalidRequestError(f"turn {before_turn_id} not found in thread history")
+            remaining_turns = turns[:idx]
+            record["turns"] = remaining_turns
+            preview = self._preview_from_turns(remaining_turns)
+            now = int(time.time())
+            record["thread"]["preview"] = preview
+            record["thread"]["updatedAt"] = now
+            record["thread"]["recencyAt"] = now
+            self.state["last_rollback"] = {
+                "method": "thread/revert",
+                "threadId": thread_id,
+                "beforeTurnId": before_turn_id,
+                "remainingTurns": len(remaining_turns),
+            }
+            self._write_state_unlocked(self.state)
+            thread_copy = copy.deepcopy(record["thread"])
+            thread_copy["turns"] = []
+        self._notify("thread/reverted", {"threadId": thread_id})
+        return {
+            "thread": thread_copy,
+            "turnsBackwardsCursor": None,
+            "itemsBackwardsCursor": None,
+        }
 
     def _handle_thread_rollback(self, params: dict[str, Any]) -> dict[str, Any]:
         thread_id = self._require_thread_id(params)
@@ -2872,63 +3231,7 @@ class FakeCodexServer:
                 raise RpcInvalidRequestError("numTurns exceeds turn count")
             remaining_turns = turns[:-num_turns]
             record["turns"] = remaining_turns
-            preview = ""
-            for turn in remaining_turns:
-                if not isinstance(turn, dict):
-                    continue
-                for item in turn.get("items", []):
-                    if not isinstance(item, dict) or item.get("type") != "userMessage":
-                        continue
-                    content = item.get("content")
-                    if not isinstance(content, list):
-                        continue
-                    texts = [
-                        part["text"]
-                        for part in content
-                        if isinstance(part, dict)
-                        and part.get("type") == "text"
-                        and isinstance(part.get("text"), str)
-                    ]
-                    candidate = "\n".join(texts).strip()
-                    if candidate:
-                        preview = candidate
-                        break
-                    non_text_parts = [
-                        part
-                        for part in content
-                        if isinstance(part, dict) and part.get("type") != "text"
-                    ]
-                    if non_text_parts:
-                        first = non_text_parts[0]
-                        first_name = first.get("name")
-                        first_path = first.get("path")
-                        first_type = first.get("type")
-                        first_label = (
-                            (
-                                first_name.strip()
-                                if isinstance(first_name, str) and first_name.strip()
-                                else None
-                            )
-                            or (
-                                Path(first_path).name
-                                if isinstance(first_path, str) and first_path.strip()
-                                else None
-                            )
-                            or (
-                                first_type.strip()
-                                if isinstance(first_type, str) and first_type.strip()
-                                else None
-                            )
-                            or "attachment"
-                        )
-                        preview = (
-                            f"{first_label} (+{len(non_text_parts) - 1} more)"
-                            if len(non_text_parts) > 1
-                            else str(first_label)
-                        )
-                        break
-                if preview:
-                    break
+            preview = self._preview_from_turns(remaining_turns)
             now = int(time.time())
             record["thread"]["preview"] = preview
             record["thread"]["updatedAt"] = now
@@ -5364,6 +5667,189 @@ class FakeCodexServer:
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
                     final_status = "interrupted"
+
+        elif "test multi agent v2" in low_prompt:
+            child_specs = [
+                (
+                    f"sub-atlas-{turn_id}",
+                    "Atlas",
+                    "explorer",
+                    "/root/atlas",
+                    "Inspect Multi-Agent V2 protocol wiring",
+                    "Summarize protocol item variants",
+                    "Verified V2 protocol variants & warning suppression.",
+                ),
+                (
+                    f"sub-curie-{turn_id}",
+                    "Curie",
+                    "worker",
+                    "/root/curie",
+                    "Validate Work and Codex sub-agent UI cards",
+                    "Confirm clean card labels without banner noise",
+                    "Confirmed Codex & Work sub-agent card rendering.",
+                ),
+            ]
+            with self.state_lock:
+                parent_rec = self.state["threads"].get(thread_id)
+                active_model = str((parent_rec or {}).get("model") or DEFAULT_MODEL)
+                parent_effort = (parent_rec or {}).get("effort")
+                child_threads_payload: list[dict[str, Any]] = []
+                child_ts = int(time.time())
+                for cid, nickname, role, agent_path, child_prompt, _, _ in child_specs:
+                    child_obj = self._make_thread_obj(
+                        thread_id=cid,
+                        cwd=cwd,
+                        preview=child_prompt,
+                        created_at=child_ts,
+                        updated_at=child_ts,
+                    )
+                    child_obj["parentThreadId"] = thread_id
+                    child_obj["threadSource"] = "subagent"
+                    child_obj["agentNickname"] = nickname
+                    child_obj["agentRole"] = role
+                    child_obj["model"] = active_model
+                    child_obj["source"] = {
+                        "subAgent": {
+                            "thread_spawn": {
+                                "parent_thread_id": thread_id,
+                                "depth": 1,
+                                "agent_path": agent_path,
+                                "agent_nickname": nickname,
+                                "agent_role": role,
+                            }
+                        }
+                    }
+                    self.state["threads"][cid] = {
+                        "thread": child_obj,
+                        "model": active_model,
+                        "effort": parent_effort,
+                        "permissionProfile": (parent_rec or {}).get("permissionProfile")
+                        or ":workspace",
+                        "archived": False,
+                        "turns": [],
+                    }
+                    child_threads_payload.append(copy.deepcopy(child_obj))
+                self._write_state_unlocked(self.state)
+
+            for child_obj in child_threads_payload:
+                self._notify("thread/started", {"thread": child_obj})
+
+            for cid, _nick, _role, agent_path, child_prompt, _, _ in child_specs:
+                spawn_id = f"item-{turn_id}-spawn{self._next_num('item')}"
+                spawn_item = {
+                    "type": "collabAgentToolCall",
+                    "id": spawn_id,
+                    "tool": "spawnAgent",
+                    "status": "inProgress",
+                    "senderThreadId": thread_id,
+                    "receiverThreadIds": [],
+                    "prompt": child_prompt,
+                    "model": active_model,
+                    "reasoningEffort": "medium",
+                    "agentsStates": {},
+                }
+                self._item_started(thread_id, turn_id, spawn_item)
+                spawn_done = {
+                    **spawn_item,
+                    "status": "completed",
+                    "receiverThreadIds": [cid],
+                    "agentsStates": {cid: {"status": "running", "message": None}},
+                }
+                self._item_completed(thread_id, turn_id, spawn_done)
+                turn_items.append(spawn_done)
+
+            c1_id = child_specs[0][0]
+            c2_id = child_specs[1][0]
+            all_cids = [c1_id, c2_id]
+
+            v2_events = [
+                (
+                    "sendMessage",
+                    "completed",
+                    [c1_id],
+                    child_specs[0][5],
+                    {c1_id: {"status": "running", "message": "Acknowledged"}},
+                ),
+                (
+                    "followupTask",
+                    "completed",
+                    [c2_id],
+                    child_specs[1][5],
+                    {c2_id: {"status": "running", "message": "Queued follow-up"}},
+                ),
+                (
+                    "wait",
+                    "completed",
+                    list(all_cids),
+                    None,
+                    {spec[0]: {"status": "completed", "message": spec[6]} for spec in child_specs},
+                ),
+                (
+                    "listAgents",
+                    "completed",
+                    [],
+                    None,
+                    {spec[0]: {"status": "completed", "message": spec[6]} for spec in child_specs},
+                ),
+                (
+                    "interruptAgent",
+                    "interrupted",
+                    [c2_id],
+                    None,
+                    {c2_id: {"status": "interrupted", "message": "Stopped worker turn"}},
+                ),
+                (
+                    "closeAgent",
+                    "completed",
+                    list(all_cids),
+                    None,
+                    {cid: {"status": "shutdown", "message": None} for cid in all_cids},
+                ),
+            ]
+            for tool_name, final_st, recvs, call_prompt, states in v2_events:
+                item_id = f"item-{turn_id}-{tool_name}{self._next_num('item')}"
+                started_payload = {
+                    "type": "collabAgentToolCall",
+                    "id": item_id,
+                    "tool": tool_name,
+                    "status": "inProgress",
+                    "senderThreadId": thread_id,
+                    "receiverThreadIds": recvs,
+                    "prompt": call_prompt,
+                    "model": None,
+                    "reasoningEffort": None,
+                    "agentsStates": {},
+                }
+                self._item_started(thread_id, turn_id, started_payload)
+                done_payload = {
+                    **started_payload,
+                    "status": final_st,
+                    "agentsStates": states,
+                }
+                self._item_completed(thread_id, turn_id, done_payload)
+                turn_items.append(done_payload)
+
+            with self.state_lock:
+                self.state["last_subagent_v2_run"] = {
+                    "parentThreadId": thread_id,
+                    "spawned": list(all_cids),
+                    "tools": [ev[0] for ev in v2_events],
+                }
+                self._write_state_unlocked(self.state)
+
+            reply_text = (
+                "Multi-Agent V2 sub-agent collaboration run complete.\n\n"
+                "| Sub-agent | Role | Result |\n"
+                "| --- | --- | --- |\n"
+                f"| **Atlas** | `explorer` | {child_specs[0][6]} |\n"
+                f"| **Curie** | `worker` | {child_specs[1][6]} |\n"
+            )
+            agent_item = self._stream_agent_message(
+                thread_id, turn_id, _format_reply(reply_text), interrupt_ev=interrupt_ev
+            )
+            turn_items.append(agent_item)
+            if interrupt_ev.is_set():
+                final_status = "interrupted"
 
         elif any(k in low_prompt for k in ("sub agent", "sub-agent", "subagent", "spawn agent")):
             child_specs = [

@@ -1,6 +1,7 @@
 import {
   formatModelRerouteReason,
   isActionableMcpStartupStatus,
+  isConfigStartupWarningMessage,
   normalizeEngineWarningSignal,
   normalizeHookRunNotification,
   normalizeMcpStartupStatus,
@@ -16,7 +17,14 @@ import {
 } from "../lib/api/liveProgress";
 import { DEFAULT_PERMISSION_ID } from "../lib/api/permissions";
 import { clearThreadGoal as clearThreadGoalRpc, setThreadGoal } from "../lib/api/tasks";
-import { readThread, resumeThread, rollbackThread, startThread, updateThreadSettings } from "../lib/api/threads";
+import {
+  cleanupReplacedRollbackThread,
+  readThread,
+  resumeThread,
+  rollbackThread,
+  startThread,
+  updateThreadSettings,
+} from "../lib/api/threads";
 import { clampText, stripControlChars } from "../lib/format/safeText";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { Thread } from "../lib/protocol/v2/Thread";
@@ -1340,7 +1348,11 @@ export class SideChatRegistry {
     return Boolean(threadId && this.rollbackInFlightByThread.has(threadId));
   }
 
-  async applyThreadRollback(sessionId: string, numTurns: number): Promise<Thread> {
+  async applyThreadRollback(
+    sessionId: string,
+    numTurns: number,
+    beforeTurnId?: string | null,
+  ): Promise<Thread> {
     if (!sessionId) {
       throw new Error("Side chat session id is required to roll back.");
     }
@@ -1379,8 +1391,14 @@ export class SideChatRegistry {
     this.rollbackTokenByThread.set(targetThreadId, rollbackToken);
     this.rollbackInFlightByThread.add(targetThreadId);
     store.setRollbackInFlight(targetThreadId, true);
+    let replacedOldThread = false;
+    let replacementThreadId = targetThreadId;
     try {
-      const response = await rollbackThread({ threadId: targetThreadId, numTurns });
+      const response = await rollbackThread({
+        threadId: targetThreadId,
+        numTurns,
+        beforeTurnId,
+      });
       if (
         gen !== this.registryGen ||
         this.rollbackTokenByThread.get(targetThreadId) !== rollbackToken
@@ -1392,10 +1410,18 @@ export class SideChatRegistry {
         throw new Error("Engine did not return an updated thread after rollback.");
       }
 
+      replacementThreadId = updatedThread.id;
+      replacedOldThread = updatedThread.id !== targetThreadId;
+
       store.syncThreadAfterRollback(updatedThread, targetThreadId);
       this.clearLastTurnDiff(targetThreadId);
-      if (updatedThread.id !== targetThreadId) {
+      if (replacedOldThread) {
         this.clearLastTurnDiff(updatedThread.id);
+        for (const [sid, candidate] of this.sessions.entries()) {
+          if (sid !== sessionId && candidate.threadId === targetThreadId) {
+            this.applyRolledBackSessionState(sid, candidate, updatedThread);
+          }
+        }
       }
 
       if (!this.isCurrentOp(sessionId, gen, seq)) {
@@ -1407,23 +1433,11 @@ export class SideChatRegistry {
         return updatedThread;
       }
 
-      this.hydrateItemsInternal(sessionId, currentSession, updatedThread.turns ?? []);
-      currentSession.lastTurnDiff = null;
-      currentSession.errorText = "";
-      currentSession.lastCompletedTurn = null;
-      currentSession.turnPlan = null;
-      currentSession.hookRuns = [];
-      this.clearSessionSafetyBuffering(currentSession);
-
-      const explicitName = updatedThread.name?.trim() || "";
-      const preview = updatedThread.preview?.trim() || "";
-      currentSession.title =
-        explicitName ||
-        formatTabTitle(preview) ||
-        this.extractTitleFromItems(currentSession.items) ||
-        DEFAULT_SIDE_CHAT_TITLE;
-
+      this.applyRolledBackSessionState(sessionId, currentSession, updatedThread);
       this.bump();
+      if (replacedOldThread) {
+        void cleanupReplacedRollbackThread(targetThreadId, replacementThreadId);
+      }
       return updatedThread;
     } finally {
       if (
@@ -1434,6 +1448,49 @@ export class SideChatRegistry {
         this.rollbackInFlightByThread.delete(targetThreadId);
         store.setRollbackInFlight(targetThreadId, false);
       }
+    }
+  }
+
+  private applyRolledBackSessionState(
+    sessionId: string,
+    session: SideChatSession,
+    updatedThread: Thread,
+  ): void {
+    session.threadId = updatedThread.id;
+    if (typeof updatedThread.cwd === "string" && updatedThread.cwd) {
+      session.cwd = updatedThread.cwd;
+    }
+    this.hydrateItemsInternal(sessionId, session, updatedThread.turns ?? []);
+    session.lastTurnDiff = null;
+    session.errorText = "";
+    session.lastCompletedTurn = null;
+    session.turnPlan = null;
+    session.hookRuns = [];
+    this.clearSessionSafetyBuffering(session);
+
+    const explicitName = updatedThread.name?.trim() || "";
+    const preview = updatedThread.preview?.trim() || "";
+    session.title =
+      explicitName ||
+      formatTabTitle(preview) ||
+      this.extractTitleFromItems(session.items) ||
+      DEFAULT_SIDE_CHAT_TITLE;
+  }
+
+  syncReplacedThread(previousThreadId: string, updatedThread: Thread): void {
+    if (!previousThreadId || !updatedThread?.id || previousThreadId === updatedThread.id) {
+      return;
+    }
+    let changed = false;
+    this.clearLastTurnDiff(previousThreadId);
+    this.clearLastTurnDiff(updatedThread.id);
+    for (const [sid, session] of this.sessions.entries()) {
+      if (session.threadId !== previousThreadId) continue;
+      this.applyRolledBackSessionState(sid, session, updatedThread);
+      changed = true;
+    }
+    if (changed) {
+      this.bump();
     }
   }
 
@@ -1669,6 +1726,12 @@ export class SideChatRegistry {
         break;
       }
       case "warning": {
+        const rawMessage =
+          typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
+        if (rawMessage && isConfigStartupWarningMessage(rawMessage, store.configWarnings)) {
+          store.recordConfigWarning({ summary: rawMessage, details: null, path: null }, true);
+          break;
+        }
         const signal = normalizeEngineWarningSignal({
           message: params.message,
           threadId,

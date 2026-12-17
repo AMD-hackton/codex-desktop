@@ -20,6 +20,7 @@ import {
 } from "../../lib/api/distribution";
 import { validateSingleEntryName } from "../../lib/api/files";
 import { readThread } from "../../lib/api/threads";
+import { desktopUpdaterInfo, normalizeDesktopVersion } from "../../lib/api/updater";
 import type { ConversationSummary } from "../../lib/protocol/ConversationSummary";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import { store } from "../../store/appStore";
@@ -31,6 +32,7 @@ export interface ShareConversationDialogProps {
   onClose: () => void;
   thread: Thread | null;
   workspaceRoot: string | null;
+  appVersion?: string | null;
 }
 
 const FORMAT_OPTIONS: ReadonlyArray<{
@@ -44,7 +46,6 @@ const FORMAT_OPTIONS: ReadonlyArray<{
 ];
 
 const COPY_FEEDBACK_MS = 1600;
-const APP_VERSION = "0.2.0";
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || String(err);
@@ -71,6 +72,7 @@ export function ShareConversationDialog({
   onClose,
   thread,
   workspaceRoot,
+  appVersion = null,
 }: ShareConversationDialogProps): ReactElement | null {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const firstTabRef = useRef<HTMLButtonElement | null>(null);
@@ -88,6 +90,7 @@ export function ShareConversationDialog({
   const [summary, setSummary] = useState<ConversationSummary | null>(null);
   const [hydratedThread, setHydratedThread] = useState<Thread | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(false);
+  const [fetchedVersion, setFetchedVersion] = useState<string | null>(null);
 
   const [filename, setFilename] = useState("");
   const [filenameEdited, setFilenameEdited] = useState(false);
@@ -112,6 +115,25 @@ export function ShareConversationDialog({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!open || appVersion || fetchedVersion) return;
+    let cancelled = false;
+    desktopUpdaterInfo()
+      .then((info) => {
+        if (!cancelled && info?.currentVersion) {
+          setFetchedVersion(info.currentVersion);
+        }
+      })
+      .catch(() => {
+        // Running outside Tauri shell falls back to FALLBACK_DESKTOP_VERSION.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, appVersion, fetchedVersion]);
+
+  const resolvedAppVersion = normalizeDesktopVersion(appVersion ?? fetchedVersion);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -218,7 +240,7 @@ export function ShareConversationDialog({
           thread: effectiveThread,
           summary,
           redact,
-          appVersion: APP_VERSION,
+          appVersion: resolvedAppVersion,
           items: liveItems,
         });
       case "html":
@@ -229,7 +251,7 @@ export function ShareConversationDialog({
           items: liveItems,
         });
     }
-  }, [open, effectiveThread, summary, redact, format, liveItems]);
+  }, [open, effectiveThread, summary, redact, format, liveItems, resolvedAppVersion]);
 
   useEffect(() => {
     if (!open || !exportResult) return;

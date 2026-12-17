@@ -40,16 +40,25 @@ function formatAgentDisplayName(threadId: string): string {
 /** The collab call verb; spawn is the common case the spec names. */
 function verbFor(tool: string): string {
   switch (tool) {
+    case "spawnAgent":
+      return "Spawned";
     case "resumeAgent":
       return "Resumed";
     case "sendInput":
+    case "sendMessage":
       return "Messaged";
+    case "followupTask":
+      return "Assigned follow-up";
     case "wait":
       return "Waiting for";
+    case "interruptAgent":
+      return "Interrupted";
+    case "listAgents":
+      return "Listed agents";
     case "closeAgent":
       return "Closed";
     default:
-      return "Spawned";
+      return "Sub-agent";
   }
 }
 
@@ -61,6 +70,7 @@ function rowStatus(status: string): "running" | "ok" | "error" | undefined {
       return "ok";
     case "failed":
       return "error";
+    case "interrupted":
     default:
       return undefined;
   }
@@ -121,14 +131,21 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
   const trimmedPrompt = prompt.trim();
 
   const receiverNames = receivers.map(formatAgentDisplayName).join(", ");
+  const hasPromptTool =
+    tool === "spawnAgent" ||
+    tool === "sendInput" ||
+    tool === "sendMessage" ||
+    tool === "followupTask";
   const label =
     receivers.length > 0
-      ? (tool === "spawnAgent" || tool === "sendInput") && trimmedPrompt
+      ? hasPromptTool && trimmedPrompt
         ? `${receiverNames} — ${oneLine(trimmedPrompt, MAX_PROMPT_CHARS)}`
         : receiverNames
       : trimmedPrompt
         ? oneLine(trimmedPrompt, MAX_PROMPT_CHARS)
-        : "no agents";
+        : tool === "listAgents"
+          ? "active sub-agents"
+          : "no agents";
 
   const modelName = typeof item.model === "string" ? item.model.trim() : "";
   const meta =
@@ -136,7 +153,9 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
       ? `${receivers.length} agents`
       : tool === "spawnAgent" && modelName
         ? modelName
-        : undefined;
+        : status === "interrupted"
+          ? "Interrupted"
+          : undefined;
 
   const hasDetail = trimmedPrompt.length > 0 || agents.length > 0;
   const detail = hasDetail ? (

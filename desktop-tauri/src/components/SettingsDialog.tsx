@@ -16,6 +16,7 @@ import type { PermissionProfileSummary } from "../lib/protocol/v2/PermissionProf
 import type { WindowsWorldWritableWarningNotification } from "../lib/protocol/v2/WindowsWorldWritableWarningNotification";
 import type { EngineProvider } from "../lib/rpc";
 import { reasoningEffortsFor } from "../lib/api/models";
+import { desktopUpdaterInfo, formatDesktopAppVersion } from "../lib/api/updater";
 import type { EngineInfo } from "../store/appStore";
 import { Icon } from "./icons";
 import { ModelPicker } from "./panels/ModelPicker";
@@ -318,6 +319,7 @@ export type SettingsDialogProps = {
   threadCount?: number;
   activeItemCount?: number;
   configWarnings?: ConfigWarningBanner[];
+  onClearConfigWarnings?: (matcher: (warning: ConfigWarningBanner) => boolean) => void;
   externalImportStatus?: ExternalImportStatusMap;
   onOpenCommandPalette?: () => void;
   onOpenConfigFile?: (path: string) => void;
@@ -331,6 +333,7 @@ export type SettingsDialogProps = {
   onInspectMcpServer?: (serverName: string) => void;
   onOpenAutoUpdate?: () => void;
   transportStatus?: string | null;
+  appVersion?: string | null;
 };
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -377,6 +380,7 @@ export function SettingsDialog({
   threadCount,
   activeItemCount,
   configWarnings,
+  onClearConfigWarnings,
   externalImportStatus,
   onOpenCommandPalette,
   onOpenConfigFile,
@@ -390,12 +394,14 @@ export function SettingsDialog({
   onInspectMcpServer,
   onOpenAutoUpdate,
   transportStatus = null,
+  appVersion = null,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab ?? "general");
   const [prevSync, setPrevSync] = useState({ initialTab, tabRequestKey });
   const [copiedChecksumId, setCopiedChecksumId] = useState<string | null>(null);
+  const [fetchedVersion, setFetchedVersion] = useState<string | null>(null);
   const [bundleStatus, setBundleStatus] = useState<{
     redactedCount: number;
     filename: string;
@@ -406,6 +412,25 @@ export function SettingsDialog({
     setActiveTab(initialTab ?? "general");
   }
   const appearance = useSyncExternalStore(subscribeAppearance, getAppearanceSnapshot);
+
+  useEffect(() => {
+    if (!open || appVersion || fetchedVersion) return;
+    let cancelled = false;
+    desktopUpdaterInfo()
+      .then((info) => {
+        if (!cancelled && info?.currentVersion) {
+          setFetchedVersion(info.currentVersion);
+        }
+      })
+      .catch(() => {
+        // Running outside Tauri shell falls back to FALLBACK_DESKTOP_VERSION.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, appVersion, fetchedVersion]);
+
+  const desktopAppLabel = formatDesktopAppVersion(appVersion ?? fetchedVersion);
 
   useEffect(() => {
     return () => {
@@ -449,7 +474,7 @@ export function SettingsDialog({
     try {
       setBundleError(null);
       const result = buildDiagnosticBundle({
-        appVersion: "Desktop app v0.2.0",
+        appVersion: desktopAppLabel,
         osPlatform:
           engine?.platformOs ??
           (typeof navigator !== "undefined" ? navigator.platform : null),
@@ -648,6 +673,7 @@ export function SettingsDialog({
                 codexHome={engine?.codexHome ?? null}
                 configWarnings={configWarnings}
                 onOpenConfigFile={onOpenConfigFile}
+                onClearConfigWarnings={onClearConfigWarnings}
               />
             }
             experimental={
@@ -656,6 +682,8 @@ export function SettingsDialog({
                 active={activeTab === "experimental"}
                 connected={connected}
                 threadId={threadId}
+                configWarnings={configWarnings}
+                onClearConfigWarnings={onClearConfigWarnings}
               />
             }
             about={
@@ -663,7 +691,7 @@ export function SettingsDialog({
                 <section className="settings-section">
                   <h3 className="settings-section-title">Build information</h3>
                   <dl className="settings-grid">
-                    <Field label="Codex Desktop">Desktop app v0.2.0</Field>
+                    <Field label="Codex Desktop">{desktopAppLabel}</Field>
                     <Field label="Engine">
                       {engine?.userAgent || "not connected"}
                     </Field>

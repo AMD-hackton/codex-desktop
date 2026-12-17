@@ -22,8 +22,9 @@
 //! never appears in the command line or in the engine's config file.
 
 use crate::router::{
-    auto_compact_limit_for_window, mask_key, normalize_auto_compact_percent,
-    positive_context_window, resolve_model_context_window, RouterModel, DEFAULT_BASE_URL,
+    auto_compact_limit_for_window, ensure_multi_agent_v2_default_in_toml, mask_key,
+    normalize_auto_compact_percent, positive_context_window, resolve_model_context_window,
+    RouterModel, DEFAULT_BASE_URL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,7 +42,7 @@ const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/mod
 const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n\
 OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
 const ROUTER_SUBAGENT_INSTRUCTIONS: &str = "# Sub-Agents (Multi-Agent Collaboration)\n\n\
-When `spawn_agent` and `wait_agent` are available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model), wait for their results with `wait_agent`, use `send_input` for follow-ups when needed, and call `close_agent` once each sub-agent's work is complete.";
+When `spawn_agent` is available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model). Coordinate with spawned sub-agents using the available collaboration tools (such as `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, or `close_agent`) and summarize their findings clearly once finished.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -785,6 +786,35 @@ fn active_writable_codex_home_dir_in(
         .cloned()
 }
 
+/// Ensures `[features].multi_agent_v2 = true` is set by default in `config.toml`
+/// before spawning `codex app-server`, without overriding explicit `false` opt-outs.
+pub fn ensure_default_multi_agent_v2_config(codex_home_override: Option<&Path>) -> bool {
+    let _guard = lock_file();
+    let dir = match codex_home_override {
+        Some(dir) if ensure_dir_writable(dir).is_ok() => dir.to_path_buf(),
+        _ => {
+            let (candidates, explicit_override) = candidate_codex_homes();
+            match active_writable_codex_home_dir_in(&candidates, explicit_override) {
+                Some(writable) => writable,
+                None => return false,
+            }
+        }
+    };
+
+    let config_path = dir.join("config.toml");
+    let existing = match read_to_string_resilient(&config_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return false,
+    };
+
+    let Some(updated) = ensure_multi_agent_v2_default_in_toml(&existing) else {
+        return true;
+    };
+
+    write_text_atomic(&config_path, "config", &updated).is_ok()
+}
+
 fn build_router_model_instructions(slug: &str) -> String {
     let trimmed = slug.trim();
     if trimmed.is_empty()
@@ -876,6 +906,7 @@ fn build_catalog_model_entry(
         "supports_search_tool": false,
         "deferred_message_user_tools": false,
         "supports_experimental_context": false,
+        "multi_agent_version": "v2",
         "use_responses_lite": false,
         "supports_reasoning_effort_updates": false,
         "compress_skill_paths": true
@@ -917,6 +948,10 @@ fn refresh_catalog_entry_metadata(
     }
     if obj.get("base_instructions").and_then(Value::as_str) != Some(desired_instructions.as_str()) {
         obj.insert("base_instructions".to_string(), json!(&desired_instructions));
+        changed = true;
+    }
+    if obj.get("multi_agent_version").and_then(Value::as_str).is_none() {
+        obj.insert("multi_agent_version".to_string(), json!("v2"));
         changed = true;
     }
     match obj.get_mut("model_messages") {
@@ -2953,6 +2988,7 @@ mod tests {
         assert!(luna_tmpl.contains("`gpt-6-luna[1m]`"));
         assert!(luna_base.contains("codex-web-search"));
         assert!(luna_base.contains("codex-web-fetch"));
+        assert_eq!(luna["multi_agent_version"].as_str(), Some("v2"));
 
         let auto = build_catalog_model_entry(
             "auto",
@@ -2963,6 +2999,7 @@ mod tests {
         );
         assert_eq!(auto["context_window"].as_u64(), Some(200_000));
         assert_eq!(auto["auto_compact_token_limit"].as_u64(), Some(170_000));
+        assert_eq!(auto["multi_agent_version"].as_str(), Some("v2"));
         let auto_base = auto["base_instructions"].as_str().unwrap();
         let auto_tmpl = auto["model_messages"]["instructions_template"]
             .as_str()
@@ -2993,6 +3030,7 @@ mod tests {
         ));
         assert_eq!(stale["context_window"].as_u64(), Some(1_000_000));
         assert_eq!(stale["auto_compact_token_limit"].as_u64(), Some(850_000));
+        assert_eq!(stale["multi_agent_version"].as_str(), Some("v2"));
         assert!(stale["base_instructions"]
             .as_str()
             .unwrap()

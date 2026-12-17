@@ -63,6 +63,17 @@ export interface UpdaterPrefs {
   autoCheck: boolean;
 }
 
+export const FALLBACK_DESKTOP_VERSION = "0.2.3";
+
+export function normalizeDesktopVersion(version?: string | null): string {
+  const trimmed = typeof version === "string" ? version.trim().replace(/^v/i, "") : "";
+  return trimmed || FALLBACK_DESKTOP_VERSION;
+}
+
+export function formatDesktopAppVersion(version?: string | null): string {
+  return `Desktop app v${normalizeDesktopVersion(version)}`;
+}
+
 const UPDATER_PREFS_STORAGE_KEY = "codex.desktop.updater.v1";
 
 export function readUpdaterPrefs(): UpdaterPrefs {

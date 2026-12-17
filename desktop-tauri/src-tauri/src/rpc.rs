@@ -114,7 +114,10 @@ impl Hub {
         self.teardown("restarting engine").await;
 
         let mut command = Command::new(bin);
-        if let Some(codex_home) = crate::provider::resolve_engine_codex_home() {
+        let codex_home = crate::provider::resolve_engine_codex_home();
+        let multi_agent_v2_configured =
+            crate::provider::ensure_default_multi_agent_v2_config(codex_home.as_deref());
+        if let Some(codex_home) = codex_home {
             command.env("CODEX_HOME", codex_home);
         }
         // `-c` globals must precede the subcommand; `app-server` then runs with
@@ -126,6 +129,9 @@ impl Hub {
             } else {
                 provider.apply(&mut command);
             }
+        }
+        if !multi_agent_v2_configured && include_extended {
+            command.arg("-c").arg("features.multi_agent_v2=true");
         }
         command
             .arg("app-server")
