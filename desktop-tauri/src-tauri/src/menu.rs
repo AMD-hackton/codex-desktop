@@ -19,6 +19,7 @@
 //! | `toggle-sidebar` | Toggle Sidebar | `CmdOrCtrl+B`       | emit `desktop://toggle-sidebar` |
 //! | `toggle-panel`   | Toggle Panel   | `CmdOrCtrl+Shift+B` | emit `desktop://toggle-panel`   |
 //! | `reload`         | Reload         | `CmdOrCtrl+R`       | emit `desktop://reload`    |
+//! | `check-updates`  | Check for Updates… | —               | emit `desktop://check-updates` |
 //! | `about`          | About Codex    | —                   | emit `desktop://about`     |
 //!
 //! The Edit menu uses `PredefinedMenuItem`, so the standard editing shortcuts
@@ -138,9 +139,18 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&reload)
         .build()?;
 
+    let check_updates = emitting_item(
+        app,
+        "check-updates",
+        "Check for Updates…",
+        None,
+        "desktop://check-updates",
+    )?;
     let about = emitting_item(app, "about", "About Codex", None, "desktop://about")?;
 
     let help = SubmenuBuilder::with_id(app, "help", "Help")
+        .item(&check_updates)
+        .separator()
         .item(&about)
         .build()?;
 

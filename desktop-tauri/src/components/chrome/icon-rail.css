@@ -97,6 +97,71 @@
   color: var(--text-inverse);
 }
 
+.icon-rail__update-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--update-btn-bg);
+  color: var(--update-btn-fg);
+  cursor: pointer;
+  animation: icon-rail-update-enter var(--dur-fast, 175ms) var(--ease-spring, ease);
+  transition:
+    background-color 0.14s ease,
+    transform 0.14s ease;
+}
+
+@keyframes icon-rail-update-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.icon-rail__update-btn svg {
+  display: block;
+}
+
+.icon-rail__update-btn:hover:not(:disabled) {
+  background: var(--update-btn-hover);
+}
+
+.icon-rail__update-btn:active:not(:disabled) {
+  background: var(--update-btn-active);
+}
+
+.icon-rail__update-btn:focus-visible:not(:disabled) {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg-rail),
+    0 0 0 4px var(--accent);
+}
+
+.icon-rail__update-btn[data-update-status="checking"],
+.icon-rail__update-btn[data-update-status="downloading"] {
+  animation: icon-rail-update-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes icon-rail-update-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.78;
+  }
+}
+
 .icon-rail__avatar {
   display: inline-flex;
   align-items: center;
@@ -104,18 +169,39 @@
   flex: 0 0 auto;
   width: 26px;
   height: 26px;
-  margin-top: 4px;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
   border-radius: var(--radius-pill);
   background: var(--avatar-bg);
   color: var(--text-inverse);
+  font-family: inherit;
   font-size: 10.5px;
   font-weight: 700;
   line-height: 1;
   letter-spacing: 0.02em;
+  cursor: pointer;
+  transition:
+    filter 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.icon-rail__avatar:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.icon-rail__avatar:focus-visible:not(:disabled) {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--bg-rail),
+    0 0 0 4px var(--accent);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .icon-rail__btn {
+  .icon-rail__btn,
+  .icon-rail__update-btn,
+  .icon-rail__avatar {
     transition: none;
+    animation: none;
   }
 }

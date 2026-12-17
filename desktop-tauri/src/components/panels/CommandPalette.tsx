@@ -130,6 +130,8 @@ function scoreCommand(
 const FALLBACK_FOCUS_SELECTORS = [
   ".composer-textarea:not(:disabled)",
   "[data-open-settings]:not(:disabled)",
+  '.icon-rail__avatar[aria-label="Settings"]:not(:disabled)',
+  '.icon-rail__update-btn:not(:disabled)',
   '.icon-rail__btn[aria-label="Settings"]:not(:disabled)',
   ".top-bar__btn:not(:disabled)",
   ".window-bar__icon-btn:not(:disabled)",

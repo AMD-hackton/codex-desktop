@@ -379,6 +379,13 @@ const paths = {
   "window-minimize": <path d="M6 12h12" />,
   "window-maximize": <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />,
   "window-close": <path d="M6 6l12 12M18 6 6 18" />,
+  "auto-update": (
+    <>
+      <path d="M12 5.2v9.2" />
+      <path d="m8.4 10.9 3.6 3.7 3.6-3.7" />
+      <path d="M5.8 13.8v2.5a2.4 2.4 0 0 0 2.4 2.4h7.6a2.4 2.4 0 0 0 2.4-2.4v-2.5" />
+    </>
+  ),
 } as const;
 
 export type IconName = keyof typeof paths;

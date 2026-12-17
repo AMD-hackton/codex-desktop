@@ -60,6 +60,21 @@ import { resolveRepoFilePath, type GitDiffScope } from "./lib/api/git";
 import { pickFolder, workspaceProjects } from "./lib/api/workspaces";
 import { normalizePathForEquality } from "./lib/api/worktrees";
 import {
+  desktopUpdaterCheck,
+  desktopUpdaterDownload,
+  desktopUpdaterInfo,
+  desktopUpdaterInstall,
+  formatUpdaterError,
+  readUpdaterPrefs,
+  writeUpdaterPrefs,
+  type DownloadedUpdateInfo,
+  type InstallUpdateResult,
+  type ReleaseAssetInfo,
+  type UpdateCheckResult,
+  type UpdaterLocalInfo,
+  type UpdaterStatus,
+} from "./lib/api/updater";
+import {
   loadActiveWorkspace,
   loadHiddenWorkspaces,
   loadWorkspaces,
@@ -141,6 +156,11 @@ const RemoteControlDialog = lazy(() =>
 const McpInspectorDialog = lazy(() =>
   import("./components/panels/McpInspectorDialog").then((m) => ({
     default: m.McpInspectorDialog,
+  })),
+);
+const AutoUpdateDialog = lazy(() =>
+  import("./components/panels/AutoUpdateDialog").then((m) => ({
+    default: m.AutoUpdateDialog,
   })),
 );
 const PluginsPage = lazy(() =>
@@ -1777,6 +1797,178 @@ export default function App() {
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const mcpLoadSeqRef = useRef(0);
 
+  const [autoUpdateMounted, setAutoUpdateMounted] = useState(false);
+  const [autoUpdateOpen, setAutoUpdateOpen] = useState(false);
+  const autoUpdateOpenRef = useRef(autoUpdateOpen);
+  useLayoutEffect(() => {
+    autoUpdateOpenRef.current = autoUpdateOpen;
+  }, [autoUpdateOpen]);
+
+  const [updaterInfo, setUpdaterInfo] = useState<UpdaterLocalInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdaterStatus>("idle");
+  const updateStatusRef = useRef(updateStatus);
+  updateStatusRef.current = updateStatus;
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [downloadedUpdate, setDownloadedUpdate] = useState<DownloadedUpdateInfo | null>(null);
+  const [installResult, setInstallResult] = useState<InstallUpdateResult | null>(null);
+  const [updaterError, setUpdaterError] = useState<string | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => readUpdaterPrefs().autoCheck);
+  const updaterReqSeqRef = useRef(0);
+
+  const runUpdaterCheck = async (options?: { silent?: boolean }) => {
+    if (
+      updateStatusRef.current === "downloading" ||
+      updateStatusRef.current === "installing"
+    ) {
+      return;
+    }
+    const seq = ++updaterReqSeqRef.current;
+    const prevResult = updateCheckResult;
+    const prevStatus = updateStatusRef.current;
+    setUpdaterError(null);
+    if (!options?.silent || prevStatus === "idle") {
+      setUpdateStatus("checking");
+    }
+    try {
+      const result = await desktopUpdaterCheck();
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      setUpdateCheckResult(result);
+      if (result.updateAvailable) {
+        const preservedDownload =
+          downloadedUpdate &&
+          result.platformAssets.some(
+            (a) =>
+              a.name === downloadedUpdate.fileName &&
+              a.sha256.toLowerCase() === downloadedUpdate.sha256.toLowerCase(),
+          )
+            ? downloadedUpdate
+            : null;
+        setDownloadedUpdate(preservedDownload);
+        setInstallResult((prev) =>
+          prevResult?.tag === result.tag && preservedDownload ? prev : null,
+        );
+        setUpdateStatus(preservedDownload ? "downloaded" : "available");
+      } else {
+        setDownloadedUpdate(null);
+        setInstallResult(null);
+        setUpdateStatus("up_to_date");
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      if (options?.silent) {
+        if (prevStatus === "downloaded" && prevResult?.updateAvailable) {
+          setUpdateStatus("downloaded");
+        } else if (prevResult?.updateAvailable) {
+          setUpdateStatus("available");
+        } else {
+          setUpdateStatus("idle");
+        }
+        return;
+      }
+      setUpdaterError(formatUpdaterError(err));
+      setUpdateStatus("error");
+    }
+  };
+
+  const handleToggleAutoCheckUpdates = (enabled: boolean) => {
+    setAutoCheckUpdates(enabled);
+    writeUpdaterPrefs({ autoCheck: enabled });
+  };
+
+  const handleDownloadUpdateAsset = async (asset: ReleaseAssetInfo) => {
+    const tag = updateCheckResult?.tag;
+    if (!tag) return;
+    if (
+      updateStatusRef.current === "downloading" ||
+      updateStatusRef.current === "installing"
+    ) {
+      return;
+    }
+    const seq = ++updaterReqSeqRef.current;
+    setUpdaterError(null);
+    setInstallResult(null);
+    setUpdateStatus("downloading");
+    try {
+      const downloaded = await desktopUpdaterDownload({
+        assetName: asset.name,
+        downloadUrl: asset.downloadUrl,
+        expectedSha256: asset.sha256,
+        tag,
+      });
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      setDownloadedUpdate(downloaded);
+      setUpdateStatus("downloaded");
+    } catch (err) {
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      setDownloadedUpdate(null);
+      setUpdaterError(formatUpdaterError(err));
+      setUpdateStatus(updateCheckResult?.updateAvailable ? "available" : "error");
+    }
+  };
+
+  const handleInstallDownloadedUpdate = async (downloaded: DownloadedUpdateInfo) => {
+    if (
+      updateStatusRef.current === "downloading" ||
+      updateStatusRef.current === "installing"
+    ) {
+      return;
+    }
+    const seq = ++updaterReqSeqRef.current;
+    setUpdaterError(null);
+    setUpdateStatus("installing");
+    try {
+      const result = await desktopUpdaterInstall({
+        filePath: downloaded.filePath,
+        expectedSha256: downloaded.sha256,
+      });
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      setInstallResult(result);
+      setUpdateStatus("downloaded");
+    } catch (err) {
+      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      setUpdaterError(formatUpdaterError(err));
+      setUpdateStatus("downloaded");
+    }
+  };
+
+  const runUpdaterCheckRef = useRef(runUpdaterCheck);
+  runUpdaterCheckRef.current = runUpdaterCheck;
+
+  useEffect(() => {
+    let cancelled = false;
+    void desktopUpdaterInfo()
+      .then((info) => {
+        if (!cancelled && mountedRef.current) {
+          setUpdaterInfo(info);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!autoCheckUpdates) return undefined;
+    const startupTimer = window.setTimeout(() => {
+      if (mountedRef.current) {
+        void runUpdaterCheckRef.current({ silent: true });
+      }
+    }, 600);
+    const intervalId = window.setInterval(
+      () => {
+        if (mountedRef.current) {
+          void runUpdaterCheckRef.current({ silent: true });
+        }
+      },
+      4 * 60 * 60 * 1000,
+    );
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [autoCheckUpdates]);
+
   const runBoot = () => {
     bootStarted = true;
     const generation = ++bootGeneration;
@@ -2899,6 +3091,8 @@ export default function App() {
   const openSettings = (tab: SettingsTabKey = "general") => {
     commandPaletteOpenRef.current = false;
     setCommandPaletteOpen(false);
+    autoUpdateOpenRef.current = false;
+    setAutoUpdateOpen(false);
     settingsOpenRef.current = true;
     setSettingsMounted(true);
     setSettingsTab(tab);
@@ -2935,6 +3129,8 @@ export default function App() {
     setRemoteControlOpen(false);
     mcpInspectorOpenRef.current = false;
     setMcpInspectorOpen(false);
+    autoUpdateOpenRef.current = false;
+    setAutoUpdateOpen(false);
     commandPaletteOpenRef.current = true;
     setCommandPaletteOpen(true);
   };
@@ -2982,6 +3178,19 @@ export default function App() {
     setMcpInspectorMounted(true);
     setMcpInspectorOpen(true);
     void refreshMcpServers();
+  };
+
+  const openAutoUpdateDialog = () => {
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
+    settingsOpenRef.current = false;
+    setSettingsOpen(false);
+    autoUpdateOpenRef.current = true;
+    setAutoUpdateMounted(true);
+    setAutoUpdateOpen(true);
+    if (updateStatusRef.current === "idle") {
+      void runUpdaterCheck();
+    }
   };
 
   const forkCurrentThread = () => {
@@ -3254,6 +3463,7 @@ export default function App() {
     shareOpenRef.current ||
     remoteControlOpenRef.current ||
     mcpInspectorOpenRef.current ||
+    autoUpdateOpenRef.current ||
     store.serverRequests.length > 0 ||
     document.querySelector("dialog[open], :not(dialog)[aria-modal='true']") !== null;
 
@@ -3307,6 +3517,7 @@ export default function App() {
     openShare: openShareDialog,
     openRemoteControl: openRemoteControlDialog,
     openMcpInspector: openMcpInspectorDialog,
+    openAutoUpdate: openAutoUpdateDialog,
     openCommandPalette,
     closeCommandPalette,
     toggleDarkMode: handleToggleDarkMode,
@@ -3332,6 +3543,7 @@ export default function App() {
       openShare: openShareDialog,
       openRemoteControl: openRemoteControlDialog,
       openMcpInspector: openMcpInspectorDialog,
+      openAutoUpdate: openAutoUpdateDialog,
       openCommandPalette,
       closeCommandPalette,
       toggleDarkMode: handleToggleDarkMode,
@@ -3416,6 +3628,10 @@ export default function App() {
         case "command-palette":
           actions.current.openCommandPalette();
           break;
+        case "update":
+        case "check-updates":
+          actions.current.openAutoUpdate();
+          break;
         default:
           break;
       }
@@ -3483,6 +3699,10 @@ export default function App() {
         await bind("desktop://settings", () => {
           if (isModalOpen()) return;
           actions.current.openSettings();
+        });
+        await bind("desktop://check-updates", () => {
+          if (isModalOpen()) return;
+          actions.current.openAutoUpdate();
         });
         await bind("desktop://about", () => {
           if (isModalOpen()) return;
@@ -4011,6 +4231,14 @@ export default function App() {
       onSelect: () => openSettings("about"),
     },
     {
+      id: "check-for-updates",
+      label: "Check for Updates",
+      category: "Settings",
+      description: "Check GitHub releases and install SHA-256 verified updates",
+      keywords: ["auto update", "upgrade", "version", "release", "download"],
+      onSelect: openAutoUpdateDialog,
+    },
+    {
       id: "toggle-theme",
       label:
         appearance.resolvedTheme === "dark"
@@ -4173,6 +4401,7 @@ export default function App() {
         onExportConversation={() => openShareDialog()}
         canExportConversation={Boolean(store.threadId)}
         onOpenSettings={() => openSettings()}
+        onCheckForUpdates={openAutoUpdateDialog}
         onOpenAbout={() => openSettings("about")}
         onRestart={restart}
         onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
@@ -4198,6 +4427,10 @@ export default function App() {
           onSelect={selectRailSection}
           onToggleSplit={toggleSplit}
           onOpenSettings={() => openSettings()}
+          onOpenAutoUpdate={openAutoUpdateDialog}
+          updateAvailable={Boolean(updateCheckResult?.updateAvailable)}
+          updateStatus={updateStatus}
+          updateVersion={updateCheckResult?.tag ?? null}
         />
 
         {sidebarOpen && (
@@ -4912,6 +5145,11 @@ export default function App() {
               setSettingsOpen(false);
               openMcpInspectorDialog(serverName);
             }}
+            onOpenAutoUpdate={() => {
+              settingsOpenRef.current = false;
+              setSettingsOpen(false);
+              openAutoUpdateDialog();
+            }}
           />
         </Suspense>
       ) : null}
@@ -5015,6 +5253,29 @@ export default function App() {
             threadId={store.threadId}
             servers={mcpServers}
             initialServerName={mcpInspectorServer}
+          />
+        </Suspense>
+      ) : null}
+      {autoUpdateMounted ? (
+        <Suspense fallback={null}>
+          <AutoUpdateDialog
+            open={autoUpdateOpen && store.serverRequests.length === 0}
+            onClose={() => {
+              autoUpdateOpenRef.current = false;
+              setAutoUpdateOpen(false);
+            }}
+            updaterInfo={updaterInfo}
+            status={updateStatus}
+            checkResult={updateCheckResult}
+            downloadedUpdate={downloadedUpdate}
+            installResult={installResult}
+            error={updaterError}
+            autoCheckUpdates={autoCheckUpdates}
+            onToggleAutoCheck={handleToggleAutoCheckUpdates}
+            onCheckForUpdates={() => void runUpdaterCheck()}
+            onDownloadAsset={(asset) => void handleDownloadUpdateAsset(asset)}
+            onInstallUpdate={(downloaded) => void handleInstallDownloadedUpdate(downloaded)}
+            onClearError={() => setUpdaterError(null)}
           />
         </Suspense>
       ) : null}

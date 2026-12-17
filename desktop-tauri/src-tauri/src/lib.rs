@@ -5,6 +5,7 @@ mod provider;
 mod router;
 mod rpc;
 mod tray;
+mod updater;
 
 use provider::{ProviderConfig, ProviderStatus};
 use router::{RouterError, RouterModel, RouterWebModel};
@@ -554,7 +555,7 @@ fn shell_execute_open_wide(target: &std::ffi::OsStr) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
+pub(crate) fn open_resolved_windows(resolved: &std::path::Path) -> Result<(), String> {
     let shell_path = shell_friendly_path(resolved)?;
     shell_execute_open_wide(&shell_path)
 }
@@ -691,6 +692,10 @@ pub fn run() {
             tray::desktop_set_keep_in_menu_bar,
             tray::desktop_close_window,
             tray::desktop_quit,
+            updater::desktop_updater_info,
+            updater::desktop_updater_check,
+            updater::desktop_updater_download,
+            updater::desktop_updater_install,
             browser::browser_webview_supported,
             browser::browser_webview_sync,
             browser::browser_webview_reload,

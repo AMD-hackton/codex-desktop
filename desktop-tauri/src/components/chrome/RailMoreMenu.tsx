@@ -284,6 +284,13 @@ export function RailMoreMenu({
       icon: "cursor",
       run: () => actions.onOpenSettings("computer-use"),
     },
+    {
+      kind: "item",
+      id: "open-settings",
+      label: "Settings…",
+      icon: "gear",
+      run: () => actions.onOpenSettings(),
+    },
   ];
 
   if (actions.onRestart) {

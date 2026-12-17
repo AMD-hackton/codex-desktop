@@ -329,6 +329,7 @@ export type SettingsDialogProps = {
   configRequirements?: ConfigRequirements | null;
   managedRequirements?: ManagedRequirementEntry[] | null;
   onInspectMcpServer?: (serverName: string) => void;
+  onOpenAutoUpdate?: () => void;
   transportStatus?: string | null;
 };
 
@@ -387,6 +388,7 @@ export function SettingsDialog({
   configRequirements = null,
   managedRequirements,
   onInspectMcpServer,
+  onOpenAutoUpdate,
   transportStatus = null,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -821,6 +823,16 @@ export function SettingsDialog({
                       <Icon name="documents" size={13} />
                       <span>Export redacted diagnostic bundle</span>
                     </button>
+                    {onOpenAutoUpdate ? (
+                      <button
+                        type="button"
+                        className="settings-btn settings-btn--secondary"
+                        onClick={onOpenAutoUpdate}
+                      >
+                        <Icon name="auto-update" size={13} />
+                        <span>Check for updates…</span>
+                      </button>
+                    ) : null}
                     {bundleStatus && (
                       <span
                         className="settings-badge settings-badge--success"

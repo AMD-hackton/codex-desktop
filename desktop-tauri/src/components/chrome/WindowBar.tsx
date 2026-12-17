@@ -18,6 +18,7 @@ export type WindowBarProps = {
   onExportConversation?(): void;
   canExportConversation?: boolean;
   onOpenSettings(): void;
+  onCheckForUpdates?(): void;
   onOpenAbout(): void;
   onRestart(): void;
   onToggleRightPanel(): void;
@@ -172,6 +173,7 @@ export function WindowBar({
   onExportConversation,
   canExportConversation = true,
   onOpenSettings,
+  onCheckForUpdates,
   onOpenAbout,
   onRestart,
   onToggleRightPanel,
@@ -701,6 +703,20 @@ export function WindowBar({
       id: "help",
       label: "Help",
       entries: [
+        ...(onCheckForUpdates
+          ? [
+              {
+                type: "item" as const,
+                id: "check-updates",
+                label: "Check for Updates…",
+                onSelect: () => runAction("help", onCheckForUpdates),
+              },
+              {
+                type: "separator" as const,
+                id: "help-sep",
+              },
+            ]
+          : []),
         {
           type: "item",
           id: "about",

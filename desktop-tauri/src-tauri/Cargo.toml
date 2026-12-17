@@ -1,6 +1,6 @@
 [package]
 name = "codex-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "Codex Desktop — native shell around the Codex app-server"
 edition = "2021"
 
@@ -21,7 +21,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
 
 [lints.rust]
-# `router_standalone` / `browser_standalone` / `tray_standalone` let
-# `rustc --test --cfg ...` check the dependency-free halves of those modules
+# `router_standalone` / `browser_standalone` / `tray_standalone` / `updater_standalone`
+# let `rustc --test --cfg ...` check the dependency-free halves of those modules
 # without building Tauri.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(router_standalone)', 'cfg(browser_standalone)', 'cfg(tray_standalone)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(router_standalone)', 'cfg(browser_standalone)', 'cfg(tray_standalone)', 'cfg(updater_standalone)'] }

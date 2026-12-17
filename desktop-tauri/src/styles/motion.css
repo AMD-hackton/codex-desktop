@@ -234,6 +234,8 @@ details[open] > :not(summary) {
 }
 
 .icon-rail__btn,
+.icon-rail__update-btn,
+.icon-rail__avatar,
 .thread-list-icon-button,
 .thread-list-workspace-new,
 .thread-list-group-menu-button,
@@ -252,6 +254,8 @@ details[open] > :not(summary) {
 }
 
 .icon-rail__btn:active:not(:disabled):not([aria-disabled="true"]),
+.icon-rail__update-btn:active:not(:disabled):not([aria-disabled="true"]),
+.icon-rail__avatar:active:not(:disabled):not([aria-disabled="true"]),
 .thread-list-icon-button:active:not(:disabled):not([aria-disabled="true"]),
 .thread-list-workspace-new:active:not(:disabled):not([aria-disabled="true"]),
 .thread-list-group-menu-button:active:not(:disabled):not([aria-disabled="true"]),

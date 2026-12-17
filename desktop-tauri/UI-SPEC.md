@@ -110,7 +110,7 @@ monospace `12–12.5px` (inline code `13px`).
 
 ## Icons
 
-`src/components/icons.tsx` exports 67 icons (`IconName`) plus `Icon` and `CodexMark`:
+`src/components/icons.tsx` exports 68 icons (`IconName`) plus `Icon` and `CodexMark`:
 
 ```ts
 type IconName =
@@ -124,7 +124,7 @@ type IconName =
   | "code" | "external" | "link" | "file-plus" | "home-filled" | "home" | "pages"
   | "calendar-check" | "history-cycle" | "git-branch" | "filter" | "sparkle"
   | "quota-gauge" | "user" | "shield" | "flask" | "info" | "cursor" | "eye"
-  | "window-minimize" | "window-maximize" | "window-close";
+  | "window-minimize" | "window-maximize" | "window-close" | "auto-update";
 
 <Icon name="search" size={16} />              // decorative (aria-hidden)
 <Icon name="search" size={16} title="Search" /> // labelled (role="img")
@@ -312,7 +312,8 @@ export type WindowBarProps = {
   - **View** (`hasChecks`): `Toggle Sidebar` (`Ctrl+B`), `Toggle Right Panel`
     (`Ctrl+Shift+B`), `Toggle Split View`, separator, `Reload` (`Ctrl+R`); checked items
     show a 14px slot with `check` `13px`.
-  - **Help**: `About Codex` (opens Settings `About` tab).
+  - **Help**: `Check for Updates…` (when `onCheckForUpdates` provided, opens Auto Update),
+    `About Codex` (opens Settings `About` tab).
 - **Drag region (`.window-bar__drag`)**: `flex: 1 1 auto; height: 100%`,
   `data-tauri-drag-region`, double-click calls `win.toggleMaximize()`.
 - **Windows caption controls (`.window-bar__caption`)**: three `38×32` buttons
@@ -338,6 +339,16 @@ export type RailSectionId =
 
 export type RailView = RailSectionId;
 
+export type IconRailUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "installing"
+  | "error";
+
 export type IconRailProps = {
   active?: RailSectionId | "agent" | "projects" | null;
   splitOpen?: boolean;
@@ -348,6 +359,10 @@ export type IconRailProps = {
   onSelect?(id: RailSectionId): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
+  onOpenAutoUpdate?(): void;
+  updateAvailable?: boolean;
+  updateStatus?: IconRailUpdateStatus;
+  updateVersion?: string | null;
   badgeCount?: number;                  // badge on the Chats item, hidden when 0 (caps at "99+")
   initials?: string;                    // default "AS"
   interfaceMode?: InterfaceMode;        // defaults to appearance.interfaceMode; hides Worktrees when "work"
@@ -389,9 +404,13 @@ active (`aria-current="page"` or `aria-pressed="true"`) `--bg-selected` + `--tex
   - **Apps** (`grid`): `aria-current="page"` while `active === "apps"`; toggles between
     `AppsPage` (§30) and the chat (`onSelect("apps")`).
 - Bottom group (`.icon-rail__group--bottom`, `margin-top: auto`):
-  - **Settings** (`help`, calls `onOpenSettings`).
-  - **Avatar**: `26×26` circle (`margin-top: 4px`, `background: var(--avatar-bg)` `#b85a00`,
-    `color: var(--text-inverse)`, `10.5px 700` initials, `role="img"`).
+  - **Auto update**: `26×26` circular terracotta button (`.icon-rail__update-btn`,
+    `background: var(--update-btn-bg)`, `color: var(--update-btn-fg)`, `<Icon name="auto-update" size={14} strokeWidth={1.9} />`,
+    `aria-label="Auto update"`), rendered **only when `updateAvailable` is `true`** (hidden
+    when up-to-date, idle, or offline), invoking `onOpenAutoUpdate` (or falling back to `onOpenSettings`).
+  - **Settings avatar button**: `26×26` circular button (`.icon-rail__avatar`, `margin-top: 6px`,
+    `background: var(--avatar-bg)`, `color: var(--text-inverse)`, `10.5px 700` initials,
+    `aria-label="Settings"`, calls `onOpenSettings`).
 
 ### 2. Sidebar (`ThreadList.tsx`)
 
@@ -1274,8 +1293,8 @@ Menus: **File** (New Chat `CmdOrCtrl+N` → emit `desktop://new-chat`, Settings�
 → emit `desktop://settings`, Quit `CmdOrCtrl+Q`), **Edit** (Undo, Redo, —, Cut, Copy,
 Paste, Select All — all predefined items so standard shortcuts work), **View** (Toggle
 Sidebar `CmdOrCtrl+B` → `desktop://toggle-sidebar`, Toggle Panel `CmdOrCtrl+Shift+B` →
-`desktop://toggle-panel`, Reload `CmdOrCtrl+R` → `desktop://reload`), **Help** (About Codex
-→ `desktop://about`). Use `tauri::menu::{MenuBuilder, SubmenuBuilder, MenuItemBuilder,
+`desktop://toggle-panel`, Reload `CmdOrCtrl+R` → `desktop://reload`), **Help** (Check for Updates…
+→ `desktop://check-updates`, About Codex → `desktop://about`). Use `tauri::menu::{MenuBuilder, SubmenuBuilder, MenuItemBuilder,
 PredefinedMenuItem}` and `tauri::Emitter` for events. Keep every id stable and documented
 in a comment. Do not edit `lib.rs` — the integrator wires `build_menu` in `setup` and adds
 the event listeners. Keep the file warning-free under `cargo check` on Windows.
@@ -2461,12 +2480,12 @@ activity collapsed during active turns, and persisting across restarts under Lig
 - **Work-Mode Surface Hiding Across Shell & Navigation**:
   - **`IconRail` (`components/chrome/IconRail.tsx`)**: omits the `Worktrees` rail button
     (`aria-label="Worktrees"`) when `interfaceMode === "work"` while preserving `Chats`,
-    `Workspace files`, `Plugins`, `Tasks`, `History`, `More`, `Apps`, `Settings`, and avatar.
+    `Workspace files`, `Plugins`, `Tasks`, `History`, `More`, `Apps`, `Auto update`, and avatar `Settings`.
   - **`RailMoreMenu` (`components/chrome/RailMoreMenu.tsx`)**: omits `Open Git diff` and
     `Open terminal` (`onOpenGitDiff` / `onOpenTerminal` omitted/hidden) when
     `interfaceMode === "work"` while preserving `New chat`, `New project…`, `Open folder…`,
     `Open side chat`, `Open browser preview`, `Outputs and sources`, `Web tools`, `Computer use`,
-    and `Restart engine`.
+    `Settings…`, and `Restart engine`.
   - **`FileBrowser` (`components/panels/FileBrowser.tsx`)**: hides the `Terminal` and `Git diff`
     tiles under `Open` when `interfaceMode === "work"` while keeping `Side chat`, `Page`, search,
     and workspace file operations intact.
@@ -2534,4 +2553,15 @@ activity collapsed during active turns, and persisting across restarts under Lig
   - Pure GPU-composited (`opacity`, `transform`) entrances terminating at `opacity: 1; transform: none;` across `<dialog[open]>` modals + `::backdrop`, floating popovers/menus, `.app-sidebar` / `.app-browser` / `.right-panel` / rail pages, `.transcript-entry`, accordions (`details[open]`, `.activity-group-body`), approval/live progress/banner cards, switch springs, `300ms` context meter fill glides, document card hover lift, and smooth breathing caret pulse (`agent-message.css`).
   - Zero hardcoded color literals (`motion.css`) and `overflow: hidden` clipping on `.app-shell` / `.app-body` so layout bounds (`horizontal_overflow: false`) stay untouched.
 
+---
 
+### 51. Cross-Platform Auto-Update & IconRail Update Trigger (`src-tauri/src/updater.rs`, `lib/api/updater.ts`, `AutoUpdateDialog.tsx`, `IconRail.tsx`)
+
+- **Rust Dependency-Free Updater (`src-tauri/src/updater.rs`)**:
+  - Commands registered at module root (`desktop_updater_info`, `desktop_updater_check`, `desktop_updater_download`, `desktop_updater_install`) with standalone tests runnable via `rustc --edition 2021 --test --cfg updater_standalone`.
+  - Queries `https://github.com/AMD-hackton/codex-desktop/releases/latest/download/release-manifest.json` (configurable via `CODEX_DESKTOP_UPDATE_MANIFEST_URL` with loopback HTTP support for local verification, falling back to `https://api.github.com/repos/AMD-hackton/codex-desktop/releases/latest`), compares semver against `CARGO_PKG_VERSION`, selects platform assets (`Windows x64` `-setup.exe`/`.msi`, `macOS arm64` `aarch64.dmg`, `macOS x64` `x64.dmg`, `Linux x64` `.AppImage`/`.deb`/`.rpm`), downloads via `curl -q -K -`, enforces pure-Rust FIPS 180-4 SHA-256 checksum verification (deleting `.part` files on mismatch), and installs/launches OS-appropriate packages after re-verifying SHA-256.
+- **IconRail Replacement & Settings Trigger (`IconRail.tsx`, `icon-rail.css`, `tokens.css`)**:
+  - Replaces the bottom `help` `(!)` button with `.icon-rail__update-btn` (`26×26` circular terracotta button using `--update-btn-bg` / `--update-btn-fg`, `<Icon name="auto-update" />`, `aria-label="Auto update"`), rendered **only when a newer release version is available** (`updateAvailable === true`) and hidden when up-to-date, idle, or offline.
+  - Promotes `.icon-rail__avatar` below it to a clickable `<button aria-label="Settings">` triggering `onOpenSettings`, paired with `RailMoreMenu` `Settings…`, `TopBar` → `More` → `Settings`, `WindowBar` `File` → `Settings…`, `Help` → `Check for Updates…`, `CommandPalette` `Check for Updates`, and `Settings > About > Check for updates…`.
+- **Auto-Update Modal (`components/panels/AutoUpdateDialog.tsx`, `auto-update-dialog.css`)**:
+  - Displays current/latest versions, platform label, status badge (`Up to date`, `Update <tag> available`, `Downloading & verifying SHA-256…`, `Verified & ready to install`, `Update error`), `<select aria-label="Installer package">`, copyable expected SHA-256 checksum, `Download & verify update` → verified path + `Install update` + copyable `commandHint`, release notes viewer, GitHub Releases link (`open_external_url`), and persisted `Automatically check for updates` switch (`codex.desktop.updater.v1`, default `true`, checking on startup + every 4h in `App.tsx`).

@@ -28,6 +28,16 @@ export type RailSectionId =
 
 export type RailView = RailSectionId;
 
+export type IconRailUpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "installing"
+  | "error";
+
 export type IconRailProps = {
   active?: RailSectionId | "agent" | "projects" | null;
   splitOpen?: boolean;
@@ -38,6 +48,10 @@ export type IconRailProps = {
   onSelect?(id: RailSectionId): void;
   onToggleSplit?(): void;
   onOpenSettings(): void;
+  onOpenAutoUpdate?(): void;
+  updateAvailable?: boolean;
+  updateStatus?: IconRailUpdateStatus;
+  updateVersion?: string | null;
   badgeCount?: number;
   initials?: string;
   interfaceMode?: InterfaceMode;
@@ -65,6 +79,10 @@ export function IconRail({
   onSelect,
   onToggleSplit,
   onOpenSettings,
+  onOpenAutoUpdate,
+  updateAvailable,
+  updateStatus = "idle",
+  updateVersion = null,
   badgeCount = 0,
   initials = "AS",
   interfaceMode,
@@ -249,24 +267,53 @@ export function IconRail({
       </div>
 
       <div className="icon-rail__group icon-rail__group--bottom">
+        {(() => {
+          const showUpdateButton =
+            typeof updateAvailable === "boolean"
+              ? updateAvailable
+              : updateStatus === "available" ||
+                updateStatus === "downloading" ||
+                updateStatus === "downloaded" ||
+                updateStatus === "installing";
+          if (!showUpdateButton) return null;
+          const versionSuffix = updateVersion ? ` ${updateVersion}` : "";
+          const updateTitle =
+            updateStatus === "downloaded"
+              ? `Auto update · Ready to install${versionSuffix}`
+              : updateStatus === "downloading"
+                ? `Auto update · Downloading${versionSuffix}…`
+                : updateStatus === "installing"
+                  ? `Auto update · Installing${versionSuffix}…`
+                  : updateStatus === "checking"
+                    ? "Auto update · Checking for updates…"
+                    : `Auto update · Update${versionSuffix} available`;
+          const updateDescription = updateVersion
+            ? `Update ${updateVersion} available`
+            : "Update available";
+          return (
+            <button
+              type="button"
+              className="icon-rail__update-btn"
+              data-update-status={updateStatus}
+              aria-label="Auto update"
+              aria-description={updateDescription}
+              title={updateTitle}
+              onClick={() => (onOpenAutoUpdate ? onOpenAutoUpdate() : onOpenSettings())}
+            >
+              <Icon name="auto-update" size={14} strokeWidth={1.9} />
+            </button>
+          );
+        })()}
+
         <button
           type="button"
-          className="icon-rail__btn"
+          className="icon-rail__avatar"
           aria-label="Settings"
-          title="Settings"
+          title={`Settings (${avatarText})`}
           onClick={onOpenSettings}
         >
-          <Icon name="help" size={18} />
-        </button>
-
-        <div
-          className="icon-rail__avatar"
-          role="img"
-          aria-label={`Account ${avatarText}`}
-          title={avatarText}
-        >
           {avatarText}
-        </div>
+        </button>
       </div>
 
       {moreOpen && moreState && resolvedMoreActions ? (

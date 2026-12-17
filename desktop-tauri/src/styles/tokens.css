@@ -49,6 +49,10 @@
   --send-hover: #cf6530;
   --send-disabled: #f6bd9b;
   --avatar-bg: #b85a00;
+  --update-btn-bg: #b85322;
+  --update-btn-hover: #a2471b;
+  --update-btn-active: #8f3e17;
+  --update-btn-fg: #ffffff;
   --danger: #c9332b;
   --warning: #9a6105;
   --success: #187a3b;
@@ -177,6 +181,10 @@
   --send-hover: #f08c58;
   --send-disabled: #343844;
   --avatar-bg: #c96610;
+  --update-btn-bg: #b55224;
+  --update-btn-hover: #c95d2b;
+  --update-btn-active: #9f471e;
+  --update-btn-fg: #ffffff;
   --danger: #f5766e;
   --warning: #e5a93c;
   --success: #3fb969;
