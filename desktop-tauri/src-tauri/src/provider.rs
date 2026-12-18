@@ -42,7 +42,7 @@ const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/mod
 const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n\
 OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
 const ROUTER_SUBAGENT_INSTRUCTIONS: &str = "# Sub-Agents (Multi-Agent Collaboration)\n\n\
-When `spawn_agent` is available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model). Coordinate with spawned sub-agents using the available collaboration tools (such as `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, or `close_agent`) and summarize their findings clearly once finished.";
+When `spawn_agent` is available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model; when `fork_turns` is supported, pass `fork_turns: \"none\"` for independent subtasks with a self-contained `message` and lowercase `task_name`). Coordinate with spawned sub-agents using the available collaboration tools (such as `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, or `close_agent`) and summarize their findings clearly once finished.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,13 +204,24 @@ impl ProviderConfig {
     }
 
     /// `key=value` pairs for `codex -c`, in the engine's TOML override syntax.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn overrides(&self) -> Vec<String> {
+        self.overrides_with_base_url(None)
+    }
+
+    /// `key=value` pairs for `codex -c`, optionally overriding the wire-level
+    /// `model_providers.<id>.base_url` (e.g. a local `RouterNamespaceBridge`).
+    pub fn overrides_with_base_url(&self, wire_base_url: Option<&str>) -> Vec<String> {
         let id = sanitize_id(&self.id);
         let table = format!("model_providers.{id}");
+        let resolved_base_url = wire_base_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(&self.base_url);
         let mut overrides = vec![
             format!("model_provider={}", toml_string(&id)),
             format!("{table}.name={}", toml_string(&self.name)),
-            format!("{table}.base_url={}", toml_string(&self.base_url)),
+            format!("{table}.base_url={}", toml_string(resolved_base_url)),
             // The engine only speaks the Responses wire protocol, but state it
             // explicitly so a future default change cannot silently break this.
             format!("{table}.wire_api=\"responses\""),
@@ -239,8 +250,16 @@ impl ProviderConfig {
     }
 
     /// Applies the overrides and credentials to the child command.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply(&self, command: &mut Command) {
-        for pair in self.overrides() {
+        self.apply_with_base_url(command, None);
+    }
+
+    /// Applies the overrides (with an optional wire-level `base_url` override)
+    /// and credentials to the child command, keeping `CODEX_PROVIDER_BASE_URL`
+    /// pointed at the upstream router URL for web search/fetch skills.
+    pub fn apply_with_base_url(&self, command: &mut Command, wire_base_url: Option<&str>) {
+        for pair in self.overrides_with_base_url(wire_base_url) {
             // Globals must precede the subcommand for `codex`'s clap parser.
             command.arg("-c").arg(pair);
         }
@@ -255,8 +274,21 @@ impl ProviderConfig {
 
     /// Applies baseline provider overrides plus extended router catalog and
     /// skills metadata token budget flags for newer `codex` CLI builds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_extended(&self, command: &mut Command, catalog_path: Option<&Path>) {
-        self.apply(command);
+        self.apply_extended_with_base_url(command, catalog_path, None);
+    }
+
+    /// Applies baseline provider overrides (with an optional wire-level `base_url`
+    /// override) plus extended router catalog and skills metadata token budget flags
+    /// for newer `codex` CLI builds.
+    pub fn apply_extended_with_base_url(
+        &self,
+        command: &mut Command,
+        catalog_path: Option<&Path>,
+        wire_base_url: Option<&str>,
+    ) {
+        self.apply_with_base_url(command, wire_base_url);
         command
             .arg("-c")
             .arg(format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}"))
@@ -906,7 +938,7 @@ fn build_catalog_model_entry(
         "supports_search_tool": false,
         "deferred_message_user_tools": false,
         "supports_experimental_context": false,
-        "multi_agent_version": "v2",
+        "multi_agent_version": null,
         "use_responses_lite": false,
         "supports_reasoning_effort_updates": false,
         "compress_skill_paths": true
@@ -950,8 +982,8 @@ fn refresh_catalog_entry_metadata(
         obj.insert("base_instructions".to_string(), json!(&desired_instructions));
         changed = true;
     }
-    if obj.get("multi_agent_version").and_then(Value::as_str).is_none() {
-        obj.insert("multi_agent_version".to_string(), json!("v2"));
+    if obj.get("multi_agent_version").is_some_and(|v| !v.is_null()) {
+        obj.insert("multi_agent_version".to_string(), Value::Null);
         changed = true;
     }
     match obj.get_mut("model_messages") {
@@ -2988,7 +3020,7 @@ mod tests {
         assert!(luna_tmpl.contains("`gpt-6-luna[1m]`"));
         assert!(luna_base.contains("codex-web-search"));
         assert!(luna_base.contains("codex-web-fetch"));
-        assert_eq!(luna["multi_agent_version"].as_str(), Some("v2"));
+        assert_eq!(luna["multi_agent_version"], Value::Null);
 
         let auto = build_catalog_model_entry(
             "auto",
@@ -2999,7 +3031,7 @@ mod tests {
         );
         assert_eq!(auto["context_window"].as_u64(), Some(200_000));
         assert_eq!(auto["auto_compact_token_limit"].as_u64(), Some(170_000));
-        assert_eq!(auto["multi_agent_version"].as_str(), Some("v2"));
+        assert_eq!(auto["multi_agent_version"], Value::Null);
         let auto_base = auto["base_instructions"].as_str().unwrap();
         let auto_tmpl = auto["model_messages"]["instructions_template"]
             .as_str()
@@ -3007,6 +3039,7 @@ mod tests {
         assert!(auto_base.contains("codex-web-search"));
         assert!(auto_base.contains("codex-web-fetch"));
         assert!(auto_base.contains("spawn_agent"));
+        assert!(auto_base.contains("fork_turns"));
         assert!(!auto_base.contains("# Runtime Model Identity"));
         assert!(auto_tmpl.contains("codex-web-search"));
         assert!(auto_tmpl.contains("codex-web-fetch"));
@@ -3030,7 +3063,7 @@ mod tests {
         ));
         assert_eq!(stale["context_window"].as_u64(), Some(1_000_000));
         assert_eq!(stale["auto_compact_token_limit"].as_u64(), Some(850_000));
-        assert_eq!(stale["multi_agent_version"].as_str(), Some("v2"));
+        assert!(stale["multi_agent_version"].is_null());
         assert!(stale["base_instructions"]
             .as_str()
             .unwrap()
@@ -3039,6 +3072,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("codex-web-search"));
+        assert!(!refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            DEFAULT_AUTO_COMPACT_PERCENT
+        ));
+
+        // Previously stamped `"multi_agent_version": "v2"` migrates back to `null`.
+        stale
+            .as_object_mut()
+            .unwrap()
+            .insert("multi_agent_version".to_string(), json!("v2"));
+        assert!(refresh_catalog_entry_metadata(
+            &mut stale,
+            "gpt-6-luna[1m]",
+            None,
+            DEFAULT_AUTO_COMPACT_PERCENT
+        ));
+        assert_eq!(stale.get("multi_agent_version"), Some(&Value::Null));
         assert!(!refresh_catalog_entry_metadata(
             &mut stale,
             "gpt-6-luna[1m]",
@@ -3119,5 +3171,65 @@ mod tests {
         assert_eq!(updated_entries[1]["auto_compact_token_limit"].as_u64(), Some(750_000));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overrides_with_base_url_redirects_wire_endpoint_while_keeping_upstream_env() {
+        let cfg = sample();
+        let loopback = "http://127.0.0.1:54321/v1";
+
+        let wire_overrides = cfg.overrides_with_base_url(Some(loopback));
+        assert!(wire_overrides.contains(&format!(
+            "model_providers.router.base_url=\"{loopback}\""
+        )));
+        assert!(!wire_overrides.contains(
+            &"model_providers.router.base_url=\"https://router.example/v1\"".to_string()
+        ));
+
+        let trimmed_overrides = cfg.overrides_with_base_url(Some("  http://127.0.0.1:54321/v1  "));
+        assert!(trimmed_overrides.contains(&format!(
+            "model_providers.router.base_url=\"{loopback}\""
+        )));
+
+        assert_eq!(cfg.overrides_with_base_url(None), cfg.overrides());
+        assert_eq!(cfg.overrides_with_base_url(Some("   ")), cfg.overrides());
+
+        let mut cmd = Command::new("codex");
+        cfg.apply_with_base_url(&mut cmd, Some(loopback));
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .filter_map(|arg| arg.to_str().map(str::to_string))
+            .collect();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert!(args.contains(&format!("model_providers.router.base_url=\"{loopback}\"")));
+        assert_eq!(
+            envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
+            Some("https://router.example/v1")
+        );
+
+        let mut ext_cmd = Command::new("codex");
+        let catalog = Path::new("/tmp/desktop-router-catalog.json");
+        cfg.apply_extended_with_base_url(&mut ext_cmd, Some(catalog), Some(loopback));
+        let ext_args: Vec<String> = ext_cmd
+            .as_std()
+            .get_args()
+            .filter_map(|arg| arg.to_str().map(str::to_string))
+            .collect();
+        let ext_envs: std::collections::HashMap<_, _> = ext_cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert!(ext_args.contains(&format!("model_providers.router.base_url=\"{loopback}\"")));
+        assert!(ext_args.iter().any(|a| a.starts_with("model_catalog_json=")));
+        assert_eq!(
+            ext_envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
+            Some("https://router.example/v1")
+        );
     }
 }

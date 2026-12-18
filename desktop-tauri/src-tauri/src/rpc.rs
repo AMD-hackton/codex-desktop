@@ -48,6 +48,7 @@ pub struct Hub {
     shared: Arc<Shared>,
     stdin: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,
     child: Arc<tokio::sync::Mutex<Option<(u64, Child)>>>,
+    bridge: Arc<tokio::sync::Mutex<Option<(u64, crate::proxy::RouterNamespaceBridge)>>>,
     start_lock: tokio::sync::Mutex<()>,
     next_id: AtomicI64,
 }
@@ -58,6 +59,7 @@ impl Hub {
             shared: Arc::new(Shared::default()),
             stdin: Arc::new(tokio::sync::Mutex::new(None)),
             child: Arc::new(tokio::sync::Mutex::new(None)),
+            bridge: Arc::new(tokio::sync::Mutex::new(None)),
             start_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicI64::new(1),
         }
@@ -122,14 +124,23 @@ impl Hub {
         }
         // `-c` globals must precede the subcommand; `app-server` then runs with
         // the selected provider for every thread it manages.
-        if let Some(provider) = provider {
+        let local_bridge = if let Some(provider) = provider {
+            let local_bridge = crate::proxy::RouterNamespaceBridge::start(&provider.base_url)
+                .map_err(|err| format!("failed to start router namespace bridge: {err}"))?;
             if include_extended {
                 let catalog_path = crate::provider::ensure_router_catalog_for_spawn(provider);
-                provider.apply_extended(&mut command, catalog_path.as_deref());
+                provider.apply_extended_with_base_url(
+                    &mut command,
+                    catalog_path.as_deref(),
+                    Some(local_bridge.local_base_url()),
+                );
             } else {
-                provider.apply(&mut command);
+                provider.apply_with_base_url(&mut command, Some(local_bridge.local_base_url()));
             }
-        }
+            Some(local_bridge)
+        } else {
+            None
+        };
         if !multi_agent_v2_configured && include_extended {
             command.arg("-c").arg("features.multi_agent_v2=true");
         }
@@ -172,6 +183,7 @@ impl Hub {
 
         *self.stdin.lock().await = Some((generation, stdin));
         *self.child.lock().await = Some((generation, child));
+        *self.bridge.lock().await = local_bridge.map(|bridge| (generation, bridge));
 
         if self.shared.state().generation != generation {
             self.teardown("engine shut down").await;
@@ -182,6 +194,7 @@ impl Hub {
             self.shared.clone(),
             self.stdin.clone(),
             self.child.clone(),
+            self.bridge.clone(),
             stdout,
             generation,
         ));
@@ -262,10 +275,22 @@ impl Hub {
             }
         }
 
-        let mut guard = self.stdin.lock().await;
-        if matches!(&*guard, Some((g, _)) if *g < generation) {
-            *guard = None;
+        {
+            let mut guard = self.stdin.lock().await;
+            if matches!(&*guard, Some((g, _)) if *g < generation) {
+                *guard = None;
+            }
         }
+
+        let taken_bridge = {
+            let mut guard = self.bridge.lock().await;
+            if matches!(&*guard, Some((g, _)) if *g < generation) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        drop(taken_bridge);
     }
 
     pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
@@ -369,6 +394,7 @@ async fn reader_task(
     shared: Arc<Shared>,
     stdin_slot: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,
     child_slot: Arc<tokio::sync::Mutex<Option<(u64, Child)>>>,
+    bridge_slot: Arc<tokio::sync::Mutex<Option<(u64, crate::proxy::RouterNamespaceBridge)>>>,
     stdout: ChildStdout,
     generation: u64,
 ) {
@@ -472,6 +498,16 @@ async fn reader_task(
     if let Some((_, mut child)) = taken {
         let _ = child.wait().await;
     }
+
+    let taken_bridge = {
+        let mut g = bridge_slot.lock().await;
+        if matches!(&*g, Some((id, _)) if *id == generation) {
+            g.take()
+        } else {
+            None
+        }
+    };
+    drop(taken_bridge);
 
     // Drop the sink afterwards by setting `channel = None` so the channel pump
     // task exits; the next `start` installs a fresh one.

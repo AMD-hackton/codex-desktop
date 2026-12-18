@@ -38,7 +38,7 @@ function formatAgentDisplayName(threadId: string): string {
 }
 
 /** The collab call verb; spawn is the common case the spec names. */
-function verbFor(tool: string): string {
+function verbFor(tool: string, status?: string): string {
   switch (tool) {
     case "spawnAgent":
       return "Spawned";
@@ -50,7 +50,7 @@ function verbFor(tool: string): string {
     case "followupTask":
       return "Assigned follow-up";
     case "wait":
-      return "Waiting for";
+      return status === "completed" ? "Waited for" : "Waiting for";
     case "interruptAgent":
       return "Interrupted";
     case "listAgents":
@@ -145,7 +145,9 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
         ? oneLine(trimmedPrompt, MAX_PROMPT_CHARS)
         : tool === "listAgents"
           ? "active sub-agents"
-          : "no agents";
+          : tool === "wait"
+            ? "sub-agents"
+            : "no agents";
 
   const modelName = typeof item.model === "string" ? item.model.trim() : "";
   const meta =
@@ -182,7 +184,7 @@ export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactEleme
   return (
     <ToolRow
       icon="agent"
-      verb={verbFor(tool)}
+      verb={verbFor(tool, status)}
       label={label}
       status={rowStatus(status)}
       meta={meta}

@@ -3,6 +3,7 @@
 mod browser;
 mod menu;
 mod projects;
+mod proxy;
 mod provider;
 mod router;
 mod rpc;

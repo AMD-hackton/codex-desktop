@@ -1099,6 +1099,9 @@ plus `thread/settings/update` while `provider_set_auto_compact_percent` (default
 `60%–90%` in `ContextWindowMeter` and **Settings → General**) updates both `desktop-provider.json`
 and catalog `auto_compact_token_limit` entries, recalculating the context meter; `AccountPanel`
 **Log out** clears those overrides via `config/batchWrite` (`reloadUserConfig: false`) before `provider_logout`.
+When spawning `codex app-server` with a router provider, `Hub::start_inner` routes wire requests
+through a per-generation localhost `RouterNamespaceBridge` (`src-tauri/src/proxy.rs`, mirrored in
+`router_bridge.py`) while keeping `CODEX_PROVIDER_BASE_URL` pointed at the upstream router URL (§52).
 
 ### 19. ApprovalStack
 
@@ -1146,8 +1149,8 @@ All three become `ToolRow`-based rows (no cards):
 
 - ImageView: image thumbnails 132×88, radius 10, border `--border`, object-fit cover,
   path caption 11.5px `--text-muted`, truncate; row gap 8; click opens nothing.
-- CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`/`Messaged`/`Waiting for`/`Closed`,
-  label = resolved sub-agent nickname (`role`) + optional prompt preview, optional `meta` (model or
+- CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`/`Messaged`/`Waiting for` (`Waited for` when completed)/`Closed`,
+  label = resolved sub-agent nickname (`role`) + optional prompt preview (falling back to `sub-agents` for `wait` when receivers are omitted), optional `meta` (model or
   agent count), detail = optional task prompt + agent list (name + status + message) 12.5px.
 - SubAgentRow: single 28px line (`small` variant), icon `agent`, 12.5px, `--text-muted`
   label `activity`, agent name `--text-secondary`.
@@ -2565,3 +2568,20 @@ activity collapsed during active turns, and persisting across restarts under Lig
   - Promotes `.icon-rail__avatar` below it to a clickable `<button aria-label="Settings">` triggering `onOpenSettings`, paired with `RailMoreMenu` `Settings…`, `TopBar` → `More` → `Settings`, `WindowBar` `File` → `Settings…`, `Help` → `Check for Updates…`, `CommandPalette` `Check for Updates`, and `Settings > About > Check for updates…`.
 - **Auto-Update Modal (`components/panels/AutoUpdateDialog.tsx`, `auto-update-dialog.css`)**:
   - Displays current/latest versions, platform label, status badge (`Up to date`, `Update <tag> available`, `Downloading & verifying SHA-256…`, `Verified & ready to install`, `Update error`), `<select aria-label="Installer package">`, copyable expected SHA-256 checksum, `Download & verify update` → verified path + `Install update` + copyable `commandHint`, release notes viewer, GitHub Releases link (`open_external_url`), and persisted `Automatically check for updates` switch (`codex.desktop.updater.v1`, default `true`, checking on startup + every 4h in `App.tsx`).
+
+---
+
+### 52. Router Namespace Compatibility Bridge & Multi-Agent Runtime (`src-tauri/src/proxy.rs`, `src-tauri/src/provider.rs`, `src-tauri/src/rpc.rs`)
+
+- **Localhost `RouterNamespaceBridge` (`src-tauri/src/proxy.rs`, mirrored in `.cursor/skills/verify-codex-desktop/scripts/router_bridge.py`)**:
+  - Binds an ephemeral loopback HTTP server (`127.0.0.1:0`, exposing `local_base_url()` preserving any upstream base path such as `/v1`) when `Hub::start_inner` spawns `codex app-server` for a configured router provider.
+  - `ProviderConfig::overrides_with_base_url` / `apply_with_base_url` / `apply_extended_with_base_url` inject `model_providers.<id>.base_url = <local_base_url>` for the engine wire transport while **keeping `CODEX_PROVIDER_BASE_URL` pointed at the real upstream router URL** (`ProviderConfig.base_url`) so `codex-web-search` (`/v1/search`) and `codex-web-fetch` (`/v1/web/fetch`) skills call the upstream router directly.
+  - Stored per-generation inside `Hub.bridge` (`Arc<Mutex<Option<(u64, RouterNamespaceBridge)>>>`), automatically dropped on failed spawn, superseded restart / `Hub::teardown` (`provider_logout`, window close, tray quit), and `reader_task` EOF exit.
+- **Request Flattening & Response Unflattening**:
+  - Translates OpenAI Responses API `"type": "namespace"` tool declarations into flat top-level function/custom tool specs for third-party routers: `functions` unwraps bare without prefix; first non-`mcp__*` namespace keeps bare names unless colliding; `mcp__*` namespaces and collisions prefix `<ns>__<name>` (enforcing a 64-character cap with FNV-1a hash fallback and collision numbering).
+  - Strips `defer_loading` and recursively strips boolean `"encrypted"` schema markers (without deleting property names inside `"properties"` / `"$defs"` / `"definitions"`), rewrites `input` history items and `tool_choice` tool names to match wire names, strips `"namespace"`, `"encrypted_function_args"`, and `"internal_chat_message_metadata_passthrough"` on outgoing requests, and translates V2 `"type": "agent_message"` input items (concatenating `input_text`/`output_text`/`encrypted_content` segments or falling back to `Message from <author> to <recipient>`) into standard `{"type": "message", "role": "user", "content": [{"type": "input_text", "text": ...}]}` items without `amsg_` `id`/`author`/`recipient` fields.
+  - Streams upstream requests through `curl -q -sS -N -D - -K -` (credentials sent only over stdin `-K -` and request bodies via mode `0600` temp files, never in `argv`, filtering `host`/`content-length`/`transfer-encoding`/`connection`/`expect`/`accept-encoding`, and skipping `1xx` / `200 Connection established` status blocks), unflattening SSE events (`response.output_item.added`, `response.output_item.done`, `response.completed`, `response.incomplete`, etc.) and non-streaming JSON responses back to `"name"` + `"namespace"`. When unflattening a `"type": "function_call"` back to `namespace == "collaboration"` for `spawn_agent`, `send_message`, or `followup_task` with `encrypted_function_args` missing/`null`, injects `"encrypted_function_args": []` so Codex reads the plaintext arguments directly.
+- **Multi-Agent v2 Defaults & Card Polish (`src-tauri/src/router.rs`, `src-tauri/src/provider.rs`, `router_bridge.py`, `CollabAgentCard.tsx`, `tool-row.css`)**:
+  - `ensure_default_multi_agent_v2_config` upgrades legacy `[features].multi_agent = true` to `multi_agent_v2 = true` or inserts `multi_agent_v2 = true` under `[features]` in `$CODEX_HOME/config.toml` before spawning `codex app-server` (while respecting explicit `multi_agent_v2 = false` / `[features.multi_agent_v2]` / inline `features = { ... }` opt-outs, and falling back to `-c features.multi_agent_v2=true` if `config.toml` is not writable).
+  - `desktop-router-catalog.json` entries publish `"multi_agent_version": null` (and `refresh_catalog_entry_metadata` migrates any previously stamped non-null value back to `null`) so `/root` uses `features.multi_agent_v2` from config while spawned workers avoid recursively inheriting `wait_agent`/`spawn_agent` loops and toggling `multi_agent_v2 = false` remains unobstructed. Sub-agent instructions include `fork_turns: "none"` guidance for independent subtasks alongside V1/V2 collaboration tools (`spawn_agent`, `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, `close_agent`).
+  - `CollabAgentCard` distinguishes active vs completed waits (`Waiting for sub-agents` / `Waited for sub-agents` when `receivers` are empty) and `.tool-row__head` uses `line-height: 1.35` (`min-height: 28px`) so descenders in sub-agent/tool rows are not bottom-clipped.
