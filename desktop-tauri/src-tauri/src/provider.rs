@@ -50,6 +50,9 @@ const ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS: &str = "# Workspace Scoping & C
 - Keep file reads, directory listings, and searches (`rg`, `find`, `ls`) strictly inside the active workspace (`cwd`) unless the user explicitly specifies an external path, a clearly relevant skill under `$CODEX_HOME/skills` requires reading its files, or temporary outputs in `/tmp` are needed.\n\
 - Never scan parent directories or `$HOME` hunting for `AGENTS.md` or unrelated project files.\n\
 - Open a skill's `SKILL.md` only when the user's request clearly matches that skill's description; read only the needed section/workflow once, and never repeatedly re-read `SKILL.md` or `WORKFLOW.md` in loops or after context compaction.";
+const ROUTER_PYTHON_RUNTIME_INSTRUCTIONS: &str = "# Portable Python & Document Runtime\n\n\
+- Portable Python 3.12 (`$CODEX_PYTHON_BIN`, or `python3` / `python`) and `uv` (`$CODEX_UV_BIN`, or `uv run --with <pkg>`) are bundled on `PATH` with pre-installed document packages (`reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`).\n\
+- Use them directly when generating PDF, DOCX, XLSX, PPTX, journals, or scripts instead of wasting turns searching for LibreOffice, Pandoc, LaTeX, or system Python.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,6 +828,14 @@ fn active_writable_codex_home_dir_in(
         .cloned()
 }
 
+/// Returns the active writable `CODEX_HOME` directory (honoring explicit
+/// `CODEX_HOME`, fallback homes holding `desktop-provider.json`, or `~/.codex`).
+pub fn resolve_active_codex_home() -> Option<PathBuf> {
+    let _guard = lock_file();
+    let (candidates, explicit_override) = candidate_codex_homes();
+    active_writable_codex_home_dir_in(&candidates, explicit_override)
+}
+
 /// Ensures `[features].multi_agent_v2 = true` is set by default in `config.toml`
 /// before spawning `codex app-server`, without overriding explicit `false` opt-outs.
 pub fn ensure_default_multi_agent_v2_config(codex_home_override: Option<&Path>) -> bool {
@@ -889,6 +900,14 @@ fn collect_desktop_writable_cache_dirs(codex_home_override: Option<&Path>) -> Ve
         let _ = std::fs::create_dir_all(&codex_tmp);
         if codex_tmp.is_dir() {
             push_checked(codex_tmp);
+        }
+        let runtime_root = codex_home.join("runtime");
+        for sub in ["uv-cache", "uv-tools", "python", "venv"] {
+            let dir = runtime_root.join(sub);
+            let _ = std::fs::create_dir_all(&dir);
+            if dir.is_dir() {
+                push_checked(dir);
+            }
         }
     }
 
@@ -1012,11 +1031,11 @@ fn build_router_model_instructions(slug: &str) -> String {
         || trimmed.eq_ignore_ascii_case("default")
     {
         return format!(
-            "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}"
+            "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}\n\n{ROUTER_PYTHON_RUNTIME_INSTRUCTIONS}"
         );
     }
     format!(
-        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}\n\n{ROUTER_PYTHON_RUNTIME_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
     )
 }
 
@@ -3808,5 +3827,92 @@ mod tests {
 
         let icacls_path = resolve_windows_icacls_path();
         assert!(icacls_path.ends_with(Path::new("System32").join("icacls.exe")));
+    }
+
+    #[test]
+    fn collect_desktop_writable_cache_dirs_includes_runtime_dirs_and_excludes_bin() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-runtime-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dirs = collect_desktop_writable_cache_dirs(Some(&dir));
+        let runtime_root = dir.join("runtime");
+        for sub in ["uv-cache", "uv-tools", "python", "venv"] {
+            let expected = runtime_root.join(sub);
+            assert!(expected.is_dir(), "expected {} to be created", expected.display());
+            assert!(
+                dirs.contains(&expected),
+                "expected {} in writable cache dirs: {dirs:?}",
+                expected.display()
+            );
+        }
+        assert!(dirs.contains(&dir.join("tmp")));
+
+        let bin_dir = runtime_root.join("bin");
+        assert!(!bin_dir.exists(), "runtime/bin must not be created as writable");
+        assert!(!dirs.contains(&bin_dir), "runtime/bin must stay read-only");
+
+        let overrides = desktop_permission_profile_overrides(Some(&dir));
+        let fs_override = overrides
+            .iter()
+            .find(|item| item.contains(".filesystem="))
+            .expect("filesystem override emitted");
+        assert!(fs_override.contains("uv-cache"));
+        assert!(fs_override.contains("uv-tools"));
+        assert!(fs_override.contains("python"));
+        assert!(fs_override.contains("venv"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn router_instructions_include_python_runtime_guidance() {
+        let auto_instructions = build_router_model_instructions("auto");
+        assert!(auto_instructions.contains(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS));
+        for token in [
+            "$CODEX_PYTHON_BIN",
+            "$CODEX_UV_BIN",
+            "reportlab",
+            "pypdf",
+            "python-docx",
+            "openpyxl",
+            "python-pptx",
+            "pillow",
+        ] {
+            assert!(
+                auto_instructions.contains(token),
+                "expected {token} in auto router instructions"
+            );
+        }
+        assert!(!auto_instructions.contains("# Runtime Model Identity"));
+
+        let explicit_instructions = build_router_model_instructions("gpt-5");
+        assert!(explicit_instructions.contains(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS));
+        let py_idx = explicit_instructions
+            .find(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS)
+            .expect("python instructions present");
+        let id_idx = explicit_instructions
+            .find("# Runtime Model Identity")
+            .expect("runtime identity present");
+        assert!(py_idx < id_idx);
+
+        let entry = build_catalog_model_entry(
+            "gpt-5",
+            Some("openai"),
+            None,
+            0,
+            DEFAULT_AUTO_COMPACT_PERCENT,
+        );
+        assert!(entry["base_instructions"]
+            .as_str()
+            .unwrap()
+            .contains(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS));
+        assert!(entry["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap()
+            .contains(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS));
     }
 }

@@ -61,6 +61,14 @@ component design contract.
   Plugins / Web tools / Computer use tabs (`Config` and `Experimental` hidden in `Work` mode),
   plus SHA-256 verified cross-platform Auto Update (`updater.rs`) and System Tray / Keep in menu
   bar background mode (`tray.rs`).
+- **Bundled portable Python 3.12 + `uv` runtime** (`python_runtime.rs`): CI release installers
+  for Linux (`.deb`, `.rpm`, `.AppImage`), macOS (Apple Silicon `arm64` & Intel `x64` `.dmg`),
+  and Windows (`x64`) bundle portable CPython 3.12 (`resources/python-runtime.tar.gz` from
+  `python-build-standalone`) and the `codex-uv` sidecar (`binaries/codex-uv`), provision an
+  isolated OS/arch-scoped virtual environment under `$CODEX_HOME/runtime/` (pre-installing
+  `reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`), export
+  `CODEX_PYTHON_BIN` / `CODEX_UV_BIN` to `codex app-server`, and expose setup status & on-demand
+  provisioning in `Settings > About`.
 - Transcript renders the full item catalogue: messages, reasoning, plans, commands, file changes,
   MCP / dynamic tool calls, collab agents, web searches, images (with lightbox), hooks, review
   banners, document deliverable cards, and compaction dividers. A run of tool/reasoning rows folds
@@ -100,10 +108,20 @@ The working directory passed to `thread/start` is resolved in this order:
 2. The directory the app was launched from; GUI launches from `/` fall back to the user home
    directory (`USERPROFILE` or `HOME`) unless `CODEX_CWD` is set.
 
-> In dev mode the sidecar is **not bundled** (`bundle.externalBin` is `[]` in
-> `src-tauri/tauri.conf.json`). Release packaging merges `src-tauri/tauri.release.conf.json` so
-> Tauri bundles `codex-<target-triple>[.exe]` from `src-tauri/binaries/`. Manual cross-platform
-> GitHub Release builds can be run via `.github/workflows/desktop-release.yml` (`workflow_dispatch`).
+The portable Python + `uv` runtime is managed by `src-tauri/src/python_runtime.rs` under
+`$CODEX_HOME/runtime/` across Linux (`.deb`/`.rpm`/`AppImage`), macOS (`arm64`/`x64` `.dmg`),
+and Windows, pre-installing document libraries (`reportlab`, `pypdf`, `python-docx`, `openpyxl`,
+`python-pptx`, `pillow`) and exporting `CODEX_PYTHON_BIN` and `CODEX_UV_BIN` (overridable via
+those environment variables, or falling back to `$CODEX_HOME/runtime/` / bundled `codex-uv` and
+`python-runtime.tar.gz`).
+
+> In dev mode neither the engine sidecar nor the portable Python runtime is bundled
+> (`bundle.externalBin` is `[]` in `src-tauri/tauri.conf.json`). Release packaging merges
+> `src-tauri/tauri.release.conf.json` (or CI-generated `src-tauri/tauri.ci.conf.json` in
+> `.github/workflows/desktop-release.yml` via `workflow_dispatch`) so Tauri bundles
+> `codex-<target-triple>[.exe]` and `codex-uv-<target-triple>[.exe]` from `src-tauri/binaries/`
+> (avoiding Linux `/usr/bin/uv` system package conflicts) alongside `python-runtime.tar.gz` from
+> `src-tauri/resources/` when `bundle_python=true`.
 
 ## Custom provider (router)
 
@@ -180,10 +198,10 @@ thread uses the first model by default.
 - **Rust crate & standalone tests**:
   - `cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked` (requires Linux
     WebKitGTK / desktop system dependencies).
-  - Dependency-free standalone unit test targets can also be compiled directly with `rustc` even
-    without GTK/WebKit headers:
+  - Dependency-free standalone unit test targets (including `python_runtime_standalone`) can
+    also be compiled directly with `rustc` even without GTK/WebKit headers:
     ```bash
-    for target in router browser tray updater; do
+    for target in router browser tray updater python_runtime; do
       rustc --edition 2021 --test --cfg "${target}_standalone" "desktop-tauri/src-tauri/src/${target}.rs" -o "/tmp/${target}_test"
       "/tmp/${target}_test"
     done
@@ -224,6 +242,7 @@ desktop-tauri/
     │   ├── projects.rs      workspace git-root grouping (`workspace_projects`)
     │   ├── provider.rs      custom-provider `-c` overrides, catalog sync & stored login
     │   ├── proxy.rs         local `RouterNamespaceBridge` (Responses API namespace/schema/SSE normalization)
+    │   ├── python_runtime.rs  portable CPython 3.12 + `uv` runtime under `$CODEX_HOME/runtime/` & doc libs
     │   ├── router.rs        router `/models` & `/models/web` discovery over curl
     │   ├── browser.rs       embedded Split View child WebView & URL policy enforcement
     │   ├── tray.rs          system tray icon, menu & keep-in-menu-bar background lifecycle

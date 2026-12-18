@@ -22,7 +22,13 @@ import {
   toPermissionPickerOptions,
 } from "../lib/api/permissions";
 import { desktopUpdaterInfo, formatDesktopAppVersion } from "../lib/api/updater";
-import type { EngineInfo } from "../store/appStore";
+import {
+  desktopPythonRuntimePrepare,
+  desktopPythonRuntimeStatus,
+  formatPythonRuntimeSummary,
+  type PythonRuntimeStatus,
+} from "../lib/api/pythonRuntime";
+import { store, type EngineInfo } from "../store/appStore";
 import { Icon } from "./icons";
 import { ModelPicker } from "./panels/ModelPicker";
 import { AccountPanel } from "./panels/AccountPanel";
@@ -416,11 +422,18 @@ export function SettingsDialog({
   const [prevSync, setPrevSync] = useState({ initialTab, tabRequestKey });
   const [copiedChecksumId, setCopiedChecksumId] = useState<string | null>(null);
   const [fetchedVersion, setFetchedVersion] = useState<string | null>(null);
+  const [pythonRuntime, setPythonRuntime] = useState<PythonRuntimeStatus | null>(null);
+  const [pythonPreparing, setPythonPreparing] = useState(false);
+  const [pythonPrepareError, setPythonPrepareError] = useState<string | null>(null);
   const [bundleStatus, setBundleStatus] = useState<{
     redactedCount: number;
     filename: string;
   } | null>(null);
   const [bundleError, setBundleError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const prepareSeqRef = useRef(0);
+  const pythonPreparingRef = useRef(false);
   if (prevSync.initialTab !== initialTab || prevSync.tabRequestKey !== tabRequestKey) {
     setPrevSync({ initialTab, tabRequestKey });
     const nextTab = initialTab ?? "general";
@@ -435,6 +448,15 @@ export function SettingsDialog({
     isWorkMode && (activeTab === "config" || activeTab === "experimental")
       ? "general"
       : activeTab;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      prepareSeqRef.current += 1;
+      pythonPreparingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isWorkMode && (activeTab === "config" || activeTab === "experimental")) {
@@ -458,6 +480,106 @@ export function SettingsDialog({
       cancelled = true;
     };
   }, [open, appVersion, fetchedVersion]);
+
+  const effectivePythonRuntime = pythonRuntime ?? engine?.pythonRuntime ?? null;
+
+  useEffect(() => {
+    openRef.current = open;
+    if (!open) {
+      prepareSeqRef.current += 1;
+      pythonPreparingRef.current = false;
+      setPythonPreparing(false);
+      setPythonRuntime(null);
+      setPythonPrepareError(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || effectiveTab !== "about") return;
+    let cancelled = false;
+    const seq = prepareSeqRef.current;
+    desktopPythonRuntimeStatus()
+      .then((next) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          !openRef.current ||
+          prepareSeqRef.current !== seq
+        ) {
+          return;
+        }
+        setPythonRuntime(next);
+        setPythonPrepareError(null);
+        store.setPythonRuntime(next);
+      })
+      .catch(() => {
+        // Running outside Tauri shell or unavailable backend keeps existing fallback.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, effectiveTab]);
+
+  const shouldPollPythonRuntime =
+    open &&
+    effectiveTab === "about" &&
+    !pythonPreparing &&
+    effectivePythonRuntime !== null &&
+    (effectivePythonRuntime.state === "installing" ||
+      (effectivePythonRuntime.ready &&
+        !effectivePythonRuntime.docPackagesReady &&
+        !effectivePythonRuntime.message));
+
+  useEffect(() => {
+    if (!shouldPollPythonRuntime) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      const seq = prepareSeqRef.current;
+      void desktopPythonRuntimeStatus()
+        .then((next) => {
+          if (
+            cancelled ||
+            !mountedRef.current ||
+            !openRef.current ||
+            prepareSeqRef.current !== seq
+          ) {
+            return;
+          }
+          setPythonRuntime(next);
+          setPythonPrepareError(null);
+          store.setPythonRuntime(next);
+        })
+        .catch(() => {
+          // Ignore transient poll errors.
+        });
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [shouldPollPythonRuntime]);
+
+  const handlePreparePythonRuntime = async () => {
+    if (pythonPreparingRef.current || effectivePythonRuntime?.state === "installing") return;
+    const seq = (prepareSeqRef.current += 1);
+    pythonPreparingRef.current = true;
+    setPythonPreparing(true);
+    setPythonPrepareError(null);
+    try {
+      const next = await desktopPythonRuntimePrepare();
+      if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonRuntime(next);
+      store.setPythonRuntime(next);
+    } catch (err) {
+      if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonPrepareError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current && prepareSeqRef.current === seq) {
+        pythonPreparingRef.current = false;
+        setPythonPreparing(false);
+      }
+    }
+  };
 
   const desktopAppLabel = formatDesktopAppVersion(appVersion ?? fetchedVersion);
 
@@ -746,6 +868,55 @@ export function SettingsDialog({
                       ) : (
                         "built-in OpenAI backend"
                       )}
+                    </Field>
+                    <Field label="Portable Python (uv)">
+                      {(() => {
+                        const summary = formatPythonRuntimeSummary(effectivePythonRuntime);
+                        const runtimeMessage = effectivePythonRuntime?.message?.trim() || "";
+                        const showRuntimeNote =
+                          Boolean(runtimeMessage) &&
+                          effectivePythonRuntime?.state !== "error" &&
+                          summary !== runtimeMessage;
+                        const needsPrepare =
+                          !effectivePythonRuntime ||
+                          !effectivePythonRuntime.ready ||
+                          !effectivePythonRuntime.docPackagesReady;
+                        const isPreparingNow =
+                          pythonPreparing || effectivePythonRuntime?.state === "installing";
+                        const isRetryState =
+                          effectivePythonRuntime?.state === "error" ||
+                          effectivePythonRuntime?.state === "unavailable";
+                        const buttonLabel = isPreparingNow
+                          ? "Preparing…"
+                          : isRetryState
+                            ? "Retry setup"
+                            : "Prepare Python";
+                        return (
+                          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                            <div className="settings-actions">
+                              <span>{summary}</span>
+                              {needsPrepare ? (
+                                <button
+                                  type="button"
+                                  className="settings-btn settings-btn--secondary"
+                                  disabled={isPreparingNow}
+                                  onClick={() => void handlePreparePythonRuntime()}
+                                >
+                                  {buttonLabel}
+                                </button>
+                              ) : null}
+                            </div>
+                            {showRuntimeNote ? (
+                              <p className="muted">{runtimeMessage}</p>
+                            ) : null}
+                            {pythonPrepareError ? (
+                              <p className="settings-error" role="alert">
+                                {pythonPrepareError}
+                              </p>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
                     </Field>
                   </dl>
                 </section>

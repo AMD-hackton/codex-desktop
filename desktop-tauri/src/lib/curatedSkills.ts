@@ -19,6 +19,7 @@ import {
 import type { CommandExecResponse } from "./protocol/v2/CommandExecResponse";
 import type { SkillMetadata } from "./protocol/v2/SkillMetadata";
 import type { SkillScope } from "./protocol/v2/SkillScope";
+import { store } from "../store/appStore";
 
 export interface CuratedInstallResult {
   status: "installed" | "exists";
@@ -1702,6 +1703,7 @@ export async function installSkillFromGitHub(params: {
   codexHome: string;
   cwd?: string;
   overwrite?: boolean;
+  pythonBin?: string | null;
 }): Promise<CuratedInstallResult> {
   const home = requireCodexHome(params.codexHome);
   const parsed = parseGitHubSkillSource(params.source);
@@ -1758,7 +1760,16 @@ export async function installSkillFromGitHub(params: {
     },
   };
 
-  const runWithInterpreter = (pythonBin: "python3" | "python") =>
+  const bundledPython =
+    params.pythonBin?.trim() || store.engine?.pythonRuntime?.pythonBin?.trim() || "";
+  const pythonCandidates: string[] = [];
+  for (const candidate of [bundledPython, "python3", "python"]) {
+    if (candidate && !pythonCandidates.includes(candidate)) {
+      pythonCandidates.push(candidate);
+    }
+  }
+
+  const runWithInterpreter = (pythonBin: string) =>
     execCommand({
       ...execParams,
       command: [
@@ -1773,18 +1784,32 @@ export async function installSkillFromGitHub(params: {
       ],
     });
 
-  let res: CommandExecResponse;
-  try {
-    res = await runWithInterpreter("python3");
-    if (shouldFallbackToPython(res)) {
-      res = await runWithInterpreter("python");
-    }
-  } catch (err) {
-    const detail = extractErrorMessage(err);
-    if (!looksLikeMissingPython(detail)) {
+  let res: CommandExecResponse | null = null;
+  let lastMissingErr: unknown = null;
+  for (let i = 0; i < pythonCandidates.length; i += 1) {
+    const candidate = pythonCandidates[i];
+    const hasNext = i < pythonCandidates.length - 1;
+    try {
+      const attempt = await runWithInterpreter(candidate);
+      if (shouldFallbackToPython(attempt) && hasNext) {
+        continue;
+      }
+      res = attempt;
+      break;
+    } catch (err) {
+      const detail = extractErrorMessage(err);
+      if (looksLikeMissingPython(detail) && hasNext) {
+        lastMissingErr = err;
+        continue;
+      }
       throw err;
     }
-    res = await runWithInterpreter("python");
+  }
+
+  if (!res) {
+    throw lastMissingErr instanceof Error
+      ? lastMissingErr
+      : new Error("Python 3 was not found to install skill from GitHub.");
   }
 
   if (res.exitCode !== 0) {

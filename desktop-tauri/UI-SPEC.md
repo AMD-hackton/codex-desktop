@@ -1999,7 +1999,8 @@ masked by default:
       <path>"`**.
 - **Distribution & Diagnostic Bundle (`components/SettingsDialog.tsx` `About` tab, `.github/workflows/desktop-release.yml`)**:
   - Extends `Settings > About` (retaining **`"Build information"`** [`fake-codex-app-server/0.142.5-verify`,
-    dynamic **`Desktop app v<currentVersion>`** from `desktopUpdaterInfo().currentVersion` falling back to `Desktop app v0.2.3`] and **`"Performance & session diagnostics"`**) with **`"Distribution &
+    dynamic **`Desktop app v<currentVersion>`** from `desktopUpdaterInfo().currentVersion` falling back to `Desktop app v0.2.3`,
+    and **`Portable Python (uv)`** status row with **`Prepare Python`** button] and **`"Performance & session diagnostics"`**) with **`"Distribution &
     diagnostic bundle"`**.
   - Renders target platform pills (`aria-label="Release target platforms"`): **`macOS arm64`**,
     **`macOS x64`**, **`Windows x64`**, **`Linux x64`**, alongside SHA-256 verification rows
@@ -2013,10 +2014,12 @@ masked by default:
     `redactText()` from `lib/security/redaction.ts`) and displays `role="status"` **`"Bundle
     downloaded · Redacted <N> secret(s)"`** or **`"Bundle downloaded · 0 secrets redacted"`**.
   - Release workflow (`.github/workflows/desktop-release.yml`): `workflow_dispatch` inputs (`tag`,
-    `codex_engine_tag`, `bundle_sidecar`, `prerelease`) build `linux-x64` (`deb,rpm,appimage`),
-    `windows-x64` (`nsis,msi`), `macos-arm64` (`dmg`), and `macos-x64` (`dmg`), verify sidecar
-    SHA-256 against the `openai/codex` release asset digest, and output `release-manifest.json`,
-    `SHA256SUMS.txt`, and `RELEASE_NOTES.md`.
+    `codex_engine_tag`, `bundle_sidecar`, `bundle_python`, `uv_version`, `python_standalone_tag`,
+    `python_version`, `prerelease`) build `linux-x64` (`deb,rpm,appimage`), `windows-x64` (`nsis,msi`),
+    `macos-arm64` (`dmg`), and `macos-x64` (`dmg`), SHA-256 verify the `openai/codex` sidecar plus
+    bundled `binaries/uv` (`astral-sh/uv`) and `resources/python-runtime.tar.gz`
+    (`astral-sh/python-build-standalone`) against GitHub release asset digests, and output
+    `release-manifest.json`, `SHA256SUMS.txt`, and `RELEASE_NOTES.md`.
 
 ### 41. Keamanan: Guardian Auto-Review, Windows Sandbox & Hardening Preview
 
@@ -2667,3 +2670,7 @@ persisting across restarts under Light and Dark themes:
   - Router catalog metadata (`provider.rs` and `router_bridge.py`) appends workspace & single-read skill discipline (`ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS`) into `base_instructions` and `model_messages.instructions_template`, while `RouterNamespaceBridge` (`proxy.rs` and `router_bridge.py`) handles chunked SSE stream framing, normalizes `response.completed` / `response.incomplete` token usage (including Anthropic `cache_creation_input_tokens` and split-cache folding when `cached_tokens > input_tokens`, `prompt_tokens`/`completion_tokens` backfill, and cache double-count deduplication in `total_tokens`), and rewrites HTTP `400`/`413` context-overflow errors (including `413` + `context_length_exceeded`) to HTTP `400` `invalid_request_error` / `context_length_exceeded`.
   - `AppStore` (`store/appStore.ts`) caches per-thread usage in `threadUsageById` across thread switches, `activeContextTokens` (`lib/format/tokens.ts`) handles zero `last.totalTokens` via `last.inputTokens + last.outputTokens` without falling through to cumulative `total`, and `Composer` / `SideChatPane` trigger auto-compaction on context-overflow turn failures (`isContextOverflowErrorText`) when the thread queue is empty.
   - `lib/security/redaction.ts` expands `TOKEN_PATTERNS` and text/JSON secret detection to cover JWTs, Stripe, GitLab (`glpat-`), npm (`npm_`), PyPI (`pypi-`), HuggingFace (`hf_`), SendGrid (`SG.`), Azure SAS (`?sig=...`), and `Cookie:` / `Set-Cookie:` headers while preserving safe placeholders (`<YOUR_KEY>`, `***`).
+- **Portable Python 3.12 + `uv` Runtime & `Settings > About` Setup (`src-tauri/src/python_runtime.rs`, `src-tauri/src/lib.rs`, `components/SettingsDialog.tsx`, `.github/workflows/desktop-release.yml`, `desktop-tauri/.gitignore`)**:
+  - Release packaging (`.github/workflows/desktop-release.yml`, `bundle_python=true` default) SHA-256 verifies and bundles `binaries/uv` (`astral-sh/uv`, `externalBin`) alongside `resources/python-runtime.tar.gz` (`astral-sh/python-build-standalone`, `bundle.resources`, excluded from git via `src-tauri/resources/` in `desktop-tauri/.gitignore`), recording `uv_version`, `python_version`, and `python_standalone_tag` in `release-manifest.json` and `RELEASE_NOTES.md`.
+  - `src-tauri/src/python_runtime.rs` (standalone unit tests runnable via `rustc --edition 2021 --test --cfg python_runtime_standalone`) unpacks and provisions an isolated runtime environment under `$CODEX_HOME/runtime/` with pre-installed document libraries (`reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`) and exports `CODEX_PYTHON_BIN` and `CODEX_UV_BIN` to `codex app-server` (while honoring explicit `CODEX_PYTHON_BIN` / `CODEX_UV_BIN` overrides).
+  - Exposes Tauri commands `desktop_python_runtime_status` and `desktop_python_runtime_prepare`; **`Settings > About > Build information`** (`components/SettingsDialog.tsx`) renders a **`Portable Python (uv)`** status field and a **`Prepare Python`** button to inspect or initialize/repair the `$CODEX_HOME/runtime/` environment on demand.

@@ -1,4 +1,5 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
+import type { PythonRuntimeStatus } from "./api/pythonRuntime";
 
 export type JsonRpcError = {
   code: number;
@@ -30,6 +31,7 @@ export type EngineBoot = {
   init?: unknown;
   /** Set when the shell spawned the sidecar against a non-default provider. */
   provider?: EngineProvider | null;
+  pythonRuntime?: PythonRuntimeStatus | null;
 };
 
 let connectPromise: Promise<EngineBoot> | null = null;

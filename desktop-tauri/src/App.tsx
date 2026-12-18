@@ -16,6 +16,7 @@ import {
   type RouterModel,
 } from "./lib/api/provider";
 import { desktopSetKeepInMenuBar, desktopTrayStatus } from "./lib/api/tray";
+import type { PythonRuntimeStatus } from "./lib/api/pythonRuntime";
 import {
   ensureBuiltInSkillsInstalled,
   syncRouterSkillsAgentsIndex,
@@ -347,7 +348,10 @@ function normalizeHostPath(raw: string): string {
   return raw;
 }
 
-function engineInfo(init: unknown): EngineInfo | null {
+function engineInfo(
+  init: unknown,
+  pythonRuntime?: PythonRuntimeStatus | null,
+): EngineInfo | null {
   if (!init || typeof init !== "object") return null;
   const record = init as Record<string, unknown>;
   const text = (value: unknown): string =>
@@ -357,6 +361,7 @@ function engineInfo(init: unknown): EngineInfo | null {
     codexHome: normalizeHostPath(text(record.codexHome)),
     platformOs: text(record.platformOs),
     platformFamily: text(record.platformFamily),
+    pythonRuntime: pythonRuntime ?? null,
   };
 }
 
@@ -419,7 +424,7 @@ function rebaseFilePath(candidate: string, oldPath: string, newPath: string): st
 }
 
 const WORK_MODE_DEVELOPER_INSTRUCTIONS =
-  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked.";
+  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked. Portable Python 3.12 ($CODEX_PYTHON_BIN / python3) and uv ($CODEX_UV_BIN / uv run --with <pkg>) with pre-installed reportlab, pypdf, python-docx, openpyxl, python-pptx, and pillow are bundled—use them directly for PDF, DOCX, XLSX, PPTX, reports, and journals without probing for LibreOffice, Pandoc, LaTeX, or system Python.";
 
 function buildRetryCollaborationMode(
   mode: ModeKind,
@@ -817,10 +822,10 @@ async function boot(
   onConnectedCwd?: (cwd: string) => void,
   getTargetWorkspace?: () => { changed: boolean; workspace: string | null },
 ): Promise<string | null> {
-  const { cwd, init, provider } = await connect(handleEngineMessage);
+  const { cwd, init, provider, pythonRuntime } = await connect(handleEngineMessage);
   if (generation !== bootGeneration) return null;
   onConnectedCwd?.(cwd);
-  const engine = engineInfo(init);
+  const engine = engineInfo(init, pythonRuntime);
   store.setEngine(engine);
   let activeProvider = provider ?? null;
   if (activeProvider) {

@@ -33,6 +33,7 @@ import { userInputContentSignature } from "../lib/api/turns";
 import { getAppearanceSnapshot } from "../lib/appearance";
 import { stripControlChars } from "../lib/format/safeText";
 import type { UserInput } from "../lib/protocol/v2/UserInput";
+import type { PythonRuntimeStatus } from "../lib/api/pythonRuntime";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ThreadMemoryMode } from "../lib/protocol/ThreadMemoryMode";
@@ -81,6 +82,7 @@ export type EngineInfo = {
   codexHome: string;
   platformOs: string;
   platformFamily: string;
+  pythonRuntime?: PythonRuntimeStatus | null;
 };
 
 /** Thread meta the engine reports on start/resume and settings updates. */
@@ -1940,6 +1942,12 @@ class AppStore {
 
   setEngine(engine: EngineInfo | null): void {
     this.engine = engine;
+    this.bump();
+  }
+
+  setPythonRuntime(pythonRuntime: PythonRuntimeStatus | null): void {
+    if (!this.engine) return;
+    this.engine = { ...this.engine, pythonRuntime };
     this.bump();
   }
 

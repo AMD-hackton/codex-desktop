@@ -2497,8 +2497,19 @@ if __name__ == "__main__":
 `;
 }
 
+export function formatPythonHelperInvocation(
+  scriptPath: string,
+  safePath: string = scriptPath.replace(/"/g, '\\"'),
+): string {
+  const isWindows = /^[A-Za-z]:[\\/]/.test(scriptPath) || scriptPath.startsWith("\\\\");
+  return isWindows
+    ? `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) "${safePath}"`
+    : `"\${CODEX_PYTHON_BIN:-python3}" "${safePath}"`;
+}
+
 export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: string): string {
   const safePath = helperPath.replace(/"/g, '\\"');
+  const pythonInvocation = formatPythonHelperInvocation(helperPath, safePath);
   switch (kind) {
     case "browser":
       return [
@@ -2515,15 +2526,15 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
         "",
         "## Commands",
         "",
-        `- Check policy and readiness: \`python3 "${safePath}" status\``,
-        `- Check a specific browser: \`python3 "${safePath}" check --browser chrome\``,
-        `- Ping / Test connection: \`python3 "${safePath}" serve-once --browser chrome --action ping --timeout 3.5\``,
-        `- List open tabs: \`python3 "${safePath}" serve-once --browser chrome --action list_tabs\``,
-        `- Read active tab text: \`python3 "${safePath}" serve-once --browser chrome --action extract_page --payload-json '{}'\``,
-        `- Open a URL: \`python3 "${safePath}" serve-once --browser chrome --action open_url --payload-json '{"url":"https://example.com"}'\``,
-        `- Click an element: \`python3 "${safePath}" serve-once --browser chrome --action click --payload-json '{"selector":"button.submit"}'\``,
-        `- Fill an input: \`python3 "${safePath}" serve-once --browser chrome --action fill --payload-json '{"selector":"input[name=q]","value":"codex"}'\``,
-        `- Capture visible tab PNG: \`python3 "${safePath}" serve-once --browser chrome --action capture_visible_tab\``,
+        `- Check policy and readiness: \`${pythonInvocation} status\``,
+        `- Check a specific browser: \`${pythonInvocation} check --browser chrome\``,
+        `- Ping / Test connection: \`${pythonInvocation} serve-once --browser chrome --action ping --timeout 3.5\``,
+        `- List open tabs: \`${pythonInvocation} serve-once --browser chrome --action list_tabs\``,
+        `- Read active tab text: \`${pythonInvocation} serve-once --browser chrome --action extract_page --payload-json '{}'\``,
+        `- Open a URL: \`${pythonInvocation} serve-once --browser chrome --action open_url --payload-json '{"url":"https://example.com"}'\``,
+        `- Click an element: \`${pythonInvocation} serve-once --browser chrome --action click --payload-json '{"selector":"button.submit"}'\``,
+        `- Fill an input: \`${pythonInvocation} serve-once --browser chrome --action fill --payload-json '{"selector":"input[name=q]","value":"codex"}'\``,
+        `- Capture visible tab PNG: \`${pythonInvocation} serve-once --browser chrome --action capture_visible_tab\``,
         "",
         "If `status` or `check` exits with code 2, ask the user to install and enable the browser extension in Settings -> Integrations -> Computer use (or run Test connection in Manage).",
         "",
@@ -2544,11 +2555,11 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
         "",
         "## Commands",
         "",
-        `- Check policy status: \`python3 "${safePath}" status\``,
-        `- Inspect workbook sheets: \`python3 "${safePath}" inspect "/path/to/workbook.xlsx"\``,
-        `- Read worksheet rows: \`python3 "${safePath}" read "/path/to/workbook.xlsx" --sheet Sheet1 --limit 100\``,
-        `- Write a workbook: \`python3 "${safePath}" write "/path/to/output.xlsx" --sheet Sheet1 --rows-json '[["Item","Qty"],["GPU",4]]'\``,
-        `- Check Windows Excel COM availability: \`python3 "${safePath}" com-status\``,
+        `- Check policy status: \`${pythonInvocation} status\``,
+        `- Inspect workbook sheets: \`${pythonInvocation} inspect "/path/to/workbook.xlsx"\``,
+        `- Read worksheet rows: \`${pythonInvocation} read "/path/to/workbook.xlsx" --sheet Sheet1 --limit 100\``,
+        `- Write a workbook: \`${pythonInvocation} write "/path/to/output.xlsx" --sheet Sheet1 --rows-json '[["Item","Qty"],["GPU",4]]'\``,
+        `- Check Windows Excel COM availability: \`${pythonInvocation} com-status\``,
         "",
         "If the helper exits with code 2, Excel control is disabled in Settings -> Integrations -> Computer use.",
         "",
@@ -2569,10 +2580,10 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
         "",
         "## Commands",
         "",
-        `- Check policy status: \`python3 "${safePath}" status\``,
-        `- Read paragraphs and tables: \`python3 "${safePath}" read "/path/to/document.docx"\``,
-        `- Write a document: \`python3 "${safePath}" write "/path/to/output.docx" --paragraphs-json '["Title","Body paragraph"]'\``,
-        `- Check Windows Word COM availability: \`python3 "${safePath}" com-status\``,
+        `- Check policy status: \`${pythonInvocation} status\``,
+        `- Read paragraphs and tables: \`${pythonInvocation} read "/path/to/document.docx"\``,
+        `- Write a document: \`${pythonInvocation} write "/path/to/output.docx" --paragraphs-json '["Title","Body paragraph"]'\``,
+        `- Check Windows Word COM availability: \`${pythonInvocation} com-status\``,
         "",
         "If the helper exits with code 2, Word control is disabled in Settings -> Integrations -> Computer use.",
         "",
@@ -2593,14 +2604,14 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
         "",
         "## Commands",
         "",
-        `- Check policy status: \`python3 "${safePath}" status\``,
-        `- Verify an app is permitted: \`python3 "${safePath}" check-app "Slack"\``,
-        `- List visible windows: \`python3 "${safePath}" list-windows\``,
-        `- Focus an allowed app: \`python3 "${safePath}" focus-app "Slack"\``,
-        `- Capture screenshot: \`python3 "${safePath}" screenshot "/tmp/screen.png" --app "Slack"\``,
-        `- Click coordinates: \`python3 "${safePath}" click 400 300 --app "Slack"\``,
-        `- Type text: \`python3 "${safePath}" type "hello" --app "Slack"\``,
-        `- Send key chord: \`python3 "${safePath}" key "ctrl+c" --app "Slack"\``,
+        `- Check policy status: \`${pythonInvocation} status\``,
+        `- Verify an app is permitted: \`${pythonInvocation} check-app "Slack"\``,
+        `- List visible windows: \`${pythonInvocation} list-windows\``,
+        `- Focus an allowed app: \`${pythonInvocation} focus-app "Slack"\``,
+        `- Capture screenshot: \`${pythonInvocation} screenshot "/tmp/screen.png" --app "Slack"\``,
+        `- Click coordinates: \`${pythonInvocation} click 400 300 --app "Slack"\``,
+        `- Type text: \`${pythonInvocation} type "hello" --app "Slack"\``,
+        `- Send key chord: \`${pythonInvocation} key "ctrl+c" --app "Slack"\``,
         "",
         "When `anyApp` is off, always pass `--app` matching an entry in `alwaysAllowedApps` (otherwise the helper exits with code 2).",
         "",

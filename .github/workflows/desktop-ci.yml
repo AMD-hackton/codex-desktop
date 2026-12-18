@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p desktop-tauri/src-tauri/target
-          for target in router browser tray updater; do
+          for target in router browser tray updater python_runtime; do
             bin="desktop-tauri/src-tauri/target/${target}_standalone_test"
             rustc --edition 2021 --test --cfg "${target}_standalone" \
               "desktop-tauri/src-tauri/src/${target}.rs" \

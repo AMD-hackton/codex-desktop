@@ -505,6 +505,30 @@ def _updater_install(codex_home: Path, file_path: str, expected_sha256: str) -> 
     }
 
 
+def _mock_python_runtime_status() -> dict[str, Any]:
+    return {
+        "ready": True,
+        "state": "ready",
+        "uvBin": "/mock/runtime/bin/uv",
+        "uvVersion": "0.14.0",
+        "uvBundled": True,
+        "pythonBin": "/mock/runtime/venv/bin/python3",
+        "pythonVersion": "3.12.16",
+        "pythonBundled": True,
+        "venvDir": "/mock/runtime/venv",
+        "docPackagesReady": True,
+        "docPackages": [
+            "reportlab",
+            "pypdf",
+            "python-docx",
+            "openpyxl",
+            "python-pptx",
+            "pillow",
+        ],
+        "message": None,
+    }
+
+
 def git_rev() -> str:
     try:
         out = subprocess.check_output(
@@ -1167,6 +1191,7 @@ class DaemonRuntime:
                     "cwd": str(self.workspace_dir),
                     "init": init_result,
                     "provider": self.provider.provider_summary(),
+                    "pythonRuntime": _mock_python_runtime_status(),
                 },
             }
         )
@@ -1448,6 +1473,12 @@ class DaemonRuntime:
 
         if cmd == "desktop_updater_info":
             self.deliver_queue.put({"kind": "resolve", "callId": call_id, "value": _updater_local_info()})
+            return
+
+        if cmd in ("desktop_python_runtime_status", "desktop_python_runtime_prepare"):
+            self.deliver_queue.put(
+                {"kind": "resolve", "callId": call_id, "value": _mock_python_runtime_status()}
+            )
             return
 
         if cmd in ("desktop_updater_check", "desktop_updater_download", "desktop_updater_install"):

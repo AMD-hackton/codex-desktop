@@ -1425,10 +1425,10 @@ export function buildWebSearchSkillMd(helperPath: string, ps1HelperPath?: string
   const escapedPs1 = escapeDoubleQuotedArg(ps1Path);
   const searchCmd = windows
     ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" search --query "your search query"`
-    : `python3 -B "${escapedPy}" search --query "your search query"`;
+    : `"\${CODEX_PYTHON_BIN:-python3}" -B "${escapedPy}" search --query "your search query"`;
   const modelsCmd = windows
     ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" models --kind webSearch`
-    : `python3 -B "${escapedPy}" models --kind webSearch`;
+    : `"\${CODEX_PYTHON_BIN:-python3}" -B "${escapedPy}" models --kind webSearch`;
 
   return [
     "---",
@@ -1443,7 +1443,7 @@ export function buildWebSearchSkillMd(helperPath: string, ps1HelperPath?: string
     "",
     "## Commands",
     "",
-    windows ? "Run via Windows PowerShell:" : "Run with `python3 -B`:",
+    windows ? "Run via Windows PowerShell:" : "Run with Python (`$CODEX_PYTHON_BIN` or `python3 -B`):",
     "",
     "```bash",
     searchCmd,
@@ -1455,7 +1455,10 @@ export function buildWebSearchSkillMd(helperPath: string, ps1HelperPath?: string
     modelsCmd,
     "```",
     ...(windows
-      ? ["", `(Python fallback if installed: \`python -B "${escapedPy}" search --query "..."\`)`]
+      ? [
+          "",
+          `(Python fallback if installed: \`& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) -B "${escapedPy}" search --query "..."\` or \`python -B "${escapedPy}" search --query "..."\`)`,
+        ]
       : []),
     "",
     "## Optional Flags",
@@ -1480,10 +1483,10 @@ export function buildWebFetchSkillMd(helperPath: string, ps1HelperPath?: string)
   const escapedPs1 = escapeDoubleQuotedArg(ps1Path);
   const fetchCmd = windows
     ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" fetch --url "https://example.com"`
-    : `python3 -B "${escapedPy}" fetch --url "https://example.com"`;
+    : `"\${CODEX_PYTHON_BIN:-python3}" -B "${escapedPy}" fetch --url "https://example.com"`;
   const modelsCmd = windows
     ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedPs1}" models --kind webFetch`
-    : `python3 -B "${escapedPy}" models --kind webFetch`;
+    : `"\${CODEX_PYTHON_BIN:-python3}" -B "${escapedPy}" models --kind webFetch`;
 
   return [
     "---",
@@ -1498,7 +1501,7 @@ export function buildWebFetchSkillMd(helperPath: string, ps1HelperPath?: string)
     "",
     "## Commands",
     "",
-    windows ? "Run via Windows PowerShell:" : "Run with `python3 -B`:",
+    windows ? "Run via Windows PowerShell:" : "Run with Python (`$CODEX_PYTHON_BIN` or `python3 -B`):",
     "",
     "```bash",
     fetchCmd,
@@ -1510,7 +1513,10 @@ export function buildWebFetchSkillMd(helperPath: string, ps1HelperPath?: string)
     modelsCmd,
     "```",
     ...(windows
-      ? ["", `(Python fallback if installed: \`python -B "${escapedPy}" fetch --url "https://example.com"\`)`]
+      ? [
+          "",
+          `(Python fallback if installed: \`& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) -B "${escapedPy}" fetch --url "https://example.com"\` or \`python -B "${escapedPy}" fetch --url "https://example.com"\`)`,
+        ]
       : []),
     "",
     "## Optional Flags",

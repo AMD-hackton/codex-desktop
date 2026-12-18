@@ -141,6 +141,7 @@ impl Hub {
         bin: &str,
         cwd: &str,
         provider: Option<ProviderConfig>,
+        python_env: Option<&crate::python_runtime::PythonRuntimeEnv>,
         channel: Channel<String>,
     ) -> Result<Value, String> {
         let (sink, mut rx) = mpsc::unbounded_channel::<String>();
@@ -149,7 +150,8 @@ impl Hub {
                 let _ = channel.send(line);
             }
         });
-        self.start_with_sink(bin, cwd, provider, sink).await
+        self.start_with_sink(bin, cwd, provider, python_env, sink)
+            .await
     }
 
     async fn start_with_sink(
@@ -157,6 +159,7 @@ impl Hub {
         bin: &str,
         cwd: &str,
         provider: Option<ProviderConfig>,
+        python_env: Option<&crate::python_runtime::PythonRuntimeEnv>,
         sink: UnboundedSender<String>,
     ) -> Result<Value, String> {
         // Serialize the whole start sequence: two concurrent `app_start` calls
@@ -164,7 +167,7 @@ impl Hub {
         let _start_guard = self.start_lock.lock().await;
 
         match self
-            .start_inner(bin, cwd, provider.as_ref(), true, sink.clone())
+            .start_inner(bin, cwd, provider.as_ref(), python_env, true, sink.clone())
             .await
         {
             Ok(init) => Ok(init),
@@ -173,7 +176,7 @@ impl Hub {
                     "[engine] extended engine spawn failed ({err}); retrying with baseline overrides"
                 );
                 let init = self
-                    .start_inner(bin, cwd, provider.as_ref(), false, sink.clone())
+                    .start_inner(bin, cwd, provider.as_ref(), python_env, false, sink.clone())
                     .await?;
                 let _ = sink.send(
                     json!({
@@ -193,6 +196,7 @@ impl Hub {
         bin: &str,
         cwd: &str,
         provider: Option<&ProviderConfig>,
+        python_env: Option<&crate::python_runtime::PythonRuntimeEnv>,
         include_extended: bool,
         sink: UnboundedSender<String>,
     ) -> Result<Value, String> {
@@ -233,6 +237,9 @@ impl Hub {
         }
         if let Some(codex_home) = codex_home {
             command.env("CODEX_HOME", codex_home);
+        }
+        if let Some(py_env) = python_env {
+            crate::python_runtime::apply_python_runtime_env(&mut command, py_env);
         }
         command
             .arg("app-server")
@@ -724,7 +731,7 @@ mod tests {
     async fn start_hub() -> Result<(Hub, tokio::sync::mpsc::UnboundedReceiver<String>), String> {
         let hub = Hub::new();
         let (sink, rx) = mpsc::unbounded_channel();
-        hub.start_inner(&codex_bin(), &test_cwd(), None, false, sink)
+        hub.start_inner(&codex_bin(), &test_cwd(), None, None, false, sink)
             .await?;
         Ok((hub, rx))
     }
@@ -767,7 +774,7 @@ mod tests {
         // `app_start` is the restart path; a live child must be replaced, not
         // rejected with "engine is already started".
         let (sink, _rx2) = mpsc::unbounded_channel();
-        hub.start_inner(&codex_bin(), &test_cwd(), None, false, sink)
+        hub.start_inner(&codex_bin(), &test_cwd(), None, None, false, sink)
             .await
             .expect("restart after a live child");
 
@@ -926,7 +933,7 @@ exit 7
         let hub = Hub::new();
         let (sink, mut rx) = mpsc::unbounded_channel();
         let cwd = tmp.to_string_lossy().into_owned();
-        hub.start_inner(&script, &cwd, None, false, sink)
+        hub.start_inner(&script, &cwd, None, None, false, sink)
             .await
             .expect("mock initialize");
 
@@ -986,7 +993,7 @@ sleep 2
         let (sink, mut rx) = mpsc::unbounded_channel();
         let cwd = tmp.to_string_lossy().into_owned();
         let init = hub
-            .start_with_sink(&script, &cwd, None, sink)
+            .start_with_sink(&script, &cwd, None, None, sink)
             .await
             .expect("fallback initialize should succeed");
         assert_eq!(init["userAgent"], json!("mock"));
@@ -1009,6 +1016,96 @@ sleep 2
             reason.contains("unsupported extended flag"),
             "unexpected degraded reason: {reason}"
         );
+
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_engine_receives_python_runtime_env_without_virtual_env() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-rpc-test-pyrt-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let env_dump = tmp.join("env_dump.txt");
+        let script = write_mock_engine_script(
+            &tmp,
+            "mock_pyrt_env.sh",
+            &format!(
+                r#"
+cat <<EOF > "{dump}"
+PATH=$PATH
+CODEX_UV_BIN=$CODEX_UV_BIN
+CODEX_PYTHON_BIN=$CODEX_PYTHON_BIN
+UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR
+UV_CACHE_DIR=$UV_CACHE_DIR
+UV_TOOL_DIR=$UV_TOOL_DIR
+UV_PYTHON_PREFERENCE=$UV_PYTHON_PREFERENCE
+HAS_VIRTUAL_ENV=${{VIRTUAL_ENV:+yes}}
+EOF
+IFS= read -r init_line
+req_id=$(printf '%s' "$init_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"userAgent":"mock"}}}}\n' "$req_id"
+IFS= read -r _initialized
+sleep 1
+"#,
+                dump = env_dump.display()
+            ),
+        );
+
+        let venv_bin = tmp.join("runtime").join("venv").join("bin");
+        let rt_bin = tmp.join("runtime").join("bin");
+        let py_env = crate::python_runtime::PythonRuntimeEnv {
+            prepend_path_dirs: vec![venv_bin.clone(), rt_bin.clone()],
+            codex_uv_bin: Some(rt_bin.join("uv")),
+            codex_python_bin: Some(venv_bin.join("python3")),
+            uv_python_install_dir: Some(tmp.join("runtime").join("python")),
+            uv_cache_dir: Some(tmp.join("runtime").join("uv-cache")),
+            uv_tool_dir: Some(tmp.join("runtime").join("uv-tools")),
+        };
+
+        let hub = Hub::new();
+        let (sink, _rx) = mpsc::unbounded_channel();
+        let cwd = tmp.to_string_lossy().into_owned();
+        let init = hub
+            .start_with_sink(&script, &cwd, None, Some(&py_env), sink)
+            .await
+            .expect("mock initialize with python_env");
+        assert_eq!(init["userAgent"], json!("mock"));
+
+        let dumped = std::fs::read_to_string(&env_dump).expect("read env dump");
+        let expected_prefix = format!("{}:{}:", venv_bin.display(), rt_bin.display());
+        assert!(
+            dumped.contains(&format!("PATH={expected_prefix}")),
+            "expected PATH prefix {expected_prefix} in:\n{dumped}"
+        );
+        assert!(dumped.contains(&format!("CODEX_UV_BIN={}", rt_bin.join("uv").display())));
+        assert!(dumped.contains(&format!(
+            "CODEX_PYTHON_BIN={}",
+            venv_bin.join("python3").display()
+        )));
+        assert!(dumped.contains(&format!(
+            "UV_PYTHON_INSTALL_DIR={}",
+            tmp.join("runtime").join("python").display()
+        )));
+        assert!(dumped.contains(&format!(
+            "UV_CACHE_DIR={}",
+            tmp.join("runtime").join("uv-cache").display()
+        )));
+        assert!(dumped.contains(&format!(
+            "UV_TOOL_DIR={}",
+            tmp.join("runtime").join("uv-tools").display()
+        )));
+        assert!(dumped.contains("UV_PYTHON_PREFERENCE=managed"));
+        if std::env::var_os("VIRTUAL_ENV").is_none() {
+            assert!(dumped.contains("HAS_VIRTUAL_ENV=\n"));
+        }
 
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

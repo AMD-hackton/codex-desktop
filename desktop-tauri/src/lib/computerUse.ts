@@ -20,6 +20,7 @@ import {
   type ComputerUseSkillKind,
 } from "./computerUseRuntimeAssets";
 import type { JsonValue } from "./protocol/serde_json/JsonValue";
+import { store } from "../store/appStore";
 
 export type BrowserId = "chrome" | "edge";
 
@@ -500,6 +501,27 @@ function pythonCommandForPlatform(platformOs?: string | null): string {
   return "python3";
 }
 
+function pythonCandidatesForPlatform(
+  platformOs?: string | null,
+  bundledPython?: string | null,
+): string[] {
+  const isWin =
+    typeof platformOs === "string" && platformOs.trim().toLowerCase().startsWith("win");
+  const raw = [
+    bundledPython?.trim() || "",
+    pythonCommandForPlatform(platformOs),
+    isWin ? "python3" : "python",
+  ];
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const candidate of raw) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    candidates.push(candidate);
+  }
+  return candidates;
+}
+
 function looksLikeMissingPython(message: string): boolean {
   const lower = message.toLowerCase();
   return (
@@ -694,41 +716,69 @@ export async function testBrowserExtensionConnection(
     );
   }
 
-  const pythonBin = pythonCommandForPlatform(platformOs);
-  let execResult;
-  try {
-    execResult = await execCommand({
-      command: [
-        pythonBin,
-        "-B",
-        assetsInfo.helperPath,
-        "serve-once",
-        "--browser",
-        browser,
-        "--action",
-        "ping",
-        "--timeout",
-        "3.5",
-        "--allow-disabled-probe",
-      ],
-      cwd: assetsInfo.binDir,
-      env: { PYTHONDONTWRITEBYTECODE: "1" },
-      timeoutMs: 8000,
-      sandboxPolicy: { type: "readOnly", networkAccess: true },
-    });
-  } catch (err) {
-    const detail =
-      err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err);
-    if (looksLikeMissingPython(detail)) {
+  const bundledPython = store.engine?.pythonRuntime?.pythonBin?.trim();
+  const pythonCandidates = pythonCandidatesForPlatform(platformOs, bundledPython);
+  const missingPythonMessage = `Python (${pythonCandidates.join(", ")}) was not found. Prepare portable Python in Settings > About or install Python 3 on PATH to test or use the ${browserLabel} bridge.`;
+
+  const extractExecError = (res: { stdout: string; stderr: string }) => {
+    const out = parseLastJsonObject(res.stdout);
+    const err = parseLastJsonObject(res.stderr);
+    return (
+      (err && typeof err.error === "string" && err.error.trim()) ||
+      (out && typeof out.error === "string" && out.error.trim()) ||
+      res.stderr.trim() ||
+      res.stdout.trim()
+    );
+  };
+
+  let execResult: Awaited<ReturnType<typeof execCommand>> | null = null;
+  for (let i = 0; i < pythonCandidates.length; i += 1) {
+    const candidate = pythonCandidates[i];
+    const hasNext = i < pythonCandidates.length - 1;
+    try {
+      const attempt = await execCommand({
+        command: [
+          candidate,
+          "-B",
+          assetsInfo.helperPath,
+          "serve-once",
+          "--browser",
+          browser,
+          "--action",
+          "ping",
+          "--timeout",
+          "3.5",
+          "--allow-disabled-probe",
+        ],
+        cwd: assetsInfo.binDir,
+        env: { PYTHONDONTWRITEBYTECODE: "1" },
+        timeoutMs: 8000,
+        sandboxPolicy: { type: "readOnly", networkAccess: true },
+      });
+      if (attempt.exitCode !== 0) {
+        const errMsg = extractExecError(attempt);
+        if ((attempt.exitCode === 127 || looksLikeMissingPython(errMsg)) && hasNext) {
+          continue;
+        }
+      }
+      execResult = attempt;
+      break;
+    } catch (err) {
+      const detail =
+        err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err);
+      if (looksLikeMissingPython(detail)) {
+        if (hasNext) continue;
+        return makeFailure(missingPythonMessage, { port: assetsInfo.port });
+      }
       return makeFailure(
-        `Python (${pythonBin}) was not found on PATH. Install Python 3 to test or use the ${browserLabel} bridge.`,
+        `Failed to run ${browserLabel} connection test: ${detail || "RPC request failed"}`,
         { port: assetsInfo.port },
       );
     }
-    return makeFailure(
-      `Failed to run ${browserLabel} connection test: ${detail || "RPC request failed"}`,
-      { port: assetsInfo.port },
-    );
+  }
+
+  if (!execResult) {
+    return makeFailure(missingPythonMessage, { port: assetsInfo.port });
   }
 
   const stdoutObj = parseLastJsonObject(execResult.stdout);
@@ -846,10 +896,7 @@ export async function testBrowserExtensionConnection(
   }
 
   if (execResult.exitCode === 127 || looksLikeMissingPython(parsedError)) {
-    return makeFailure(
-      `Python (${pythonBin}) was not found on PATH. Install Python 3 to test or use the ${browserLabel} bridge.`,
-      { port: resolvedPort, latencyMs },
-    );
+    return makeFailure(missingPythonMessage, { port: resolvedPort, latencyMs });
   }
 
   if (parsedError.toLowerCase().includes("unsupported bridge action")) {

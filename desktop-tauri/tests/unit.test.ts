@@ -18,6 +18,19 @@ import {
   formatDesktopAppVersion,
   normalizeDesktopVersion,
 } from "../src/lib/api/updater";
+import {
+  formatPythonRuntimeSummary,
+  type PythonRuntimeStatus,
+} from "../src/lib/api/pythonRuntime";
+import {
+  buildSkillMarkdown,
+  formatPythonHelperInvocation,
+  type ComputerUseSkillKind,
+} from "../src/lib/computerUseRuntimeAssets";
+import {
+  buildWebFetchSkillMd,
+  buildWebSearchSkillMd,
+} from "../src/lib/webToolsAssets";
 import type { ThreadTokenUsage } from "../src/lib/protocol/v2/ThreadTokenUsage";
 import type { TokenUsageBreakdown } from "../src/lib/protocol/v2/TokenUsageBreakdown";
 
@@ -503,4 +516,288 @@ test("updater version normalization and formatting", () => {
   assert.equal(formatDesktopAppVersion("0.2.8"), "Desktop app v0.2.8");
   assert.equal(formatDesktopAppVersion("v0.3.1"), "Desktop app v0.3.1");
   assert.equal(formatDesktopAppVersion(null), "Desktop app v0.2.8");
+});
+
+// ---------------------------------------------------------------------------
+// pythonRuntime.ts
+// ---------------------------------------------------------------------------
+
+function makePythonRuntimeStatus(
+  overrides: Partial<PythonRuntimeStatus> = {},
+): PythonRuntimeStatus {
+  return {
+    ready: false,
+    state: "unavailable",
+    uvBin: null,
+    uvVersion: null,
+    uvBundled: false,
+    pythonBin: null,
+    pythonVersion: null,
+    pythonBundled: false,
+    venvDir: null,
+    docPackagesReady: false,
+    docPackages: [],
+    message: null,
+    ...overrides,
+  };
+}
+
+test("formatPythonRuntimeSummary formats all runtime states", () => {
+  assert.equal(formatPythonRuntimeSummary(null), "Checking runtime…");
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: true,
+        state: "ready",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+        pythonBin: "/mock/python3",
+        pythonVersion: "3.12.16",
+        docPackagesReady: true,
+        docPackages: ["reportlab", "pypdf"],
+      }),
+    ),
+    "Python 3.12.16 · uv 0.14.0 · Document libraries ready",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "installing",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+      }),
+    ),
+    "Installing portable Python via uv 0.14.0…",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "installing",
+      }),
+    ),
+    "Installing portable Python…",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: true,
+        state: "installing",
+        pythonBin: "/mock/python3",
+        pythonVersion: "3.12.16",
+      }),
+    ),
+    "Python 3.12.16 · Installing document libraries…",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: true,
+        state: "ready",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+        pythonBin: "/mock/python3",
+        pythonVersion: "3.12.16",
+        docPackagesReady: false,
+        message: "Offline mode: PyPI unreachable",
+      }),
+    ),
+    "Python 3.12.16 · uv 0.14.0 · Offline (base runtime ready)",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: true,
+        state: "ready",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+        pythonBin: "/mock/python3",
+        pythonVersion: "3.12.16",
+        docPackagesReady: false,
+        message: "Portable Python is ready; document packages are not installed yet.",
+      }),
+    ),
+    "Python 3.12.16 · uv 0.14.0 · Base runtime ready · Document libraries pending",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: true,
+        state: "ready",
+        pythonBin: "/mock/python3",
+        uvBin: "/mock/uv",
+        docPackagesReady: false,
+        message: null,
+      }),
+    ),
+    "Python · uv · Preparing document libraries…",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "bundled_only",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+      }),
+    ),
+    "uv 0.14.0 · Archive staged (prepare required)",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "bundled_only",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+        message: "Portable Python setup is deferred.",
+      }),
+    ),
+    "uv 0.14.0 · Archive staged (prepare required)",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "bundled_only",
+        uvBin: "/mock/uv",
+        uvVersion: "0.14.0",
+        message: "Network OFFLINE: archive staged locally",
+      }),
+    ),
+    "uv 0.14.0 · Offline (archive staged · prepare required)",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "error",
+        message: "Checksum verification failed",
+      }),
+    ),
+    "Checksum verification failed",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "error",
+        message: "   ",
+      }),
+    ),
+    "Setup failed",
+  );
+
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({
+        ready: false,
+        state: "unavailable",
+      }),
+    ),
+    "Unavailable (Python & uv not found)",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// computerUseRuntimeAssets.ts & webToolsAssets.ts
+// ---------------------------------------------------------------------------
+
+test("formatPythonHelperInvocation and buildSkillMarkdown emit PowerShell-safe Windows and POSIX commands", () => {
+  const winPath = "C:\\Users\\alice\\.codex\\computer-use\\bin\\helper.py";
+  const uncPath = "\\\\server\\share\\codex\\helper.py";
+  const posixPath = "/Users/alice/.codex/computer-use/bin/helper.py";
+
+  assert.equal(
+    formatPythonHelperInvocation(winPath, winPath),
+    `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) "${winPath}"`,
+  );
+  assert.equal(
+    formatPythonHelperInvocation(uncPath, uncPath),
+    `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) "${uncPath}"`,
+  );
+  assert.equal(
+    formatPythonHelperInvocation(posixPath, posixPath),
+    `"\${CODEX_PYTHON_BIN:-python3}" "${posixPath}"`,
+  );
+
+  const kinds: ComputerUseSkillKind[] = ["browser", "excel", "word", "computer"];
+  for (const kind of kinds) {
+    const winMd = buildSkillMarkdown(kind, winPath);
+    assert.ok(
+      winMd.includes(
+        `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) "${winPath}" status`,
+      ),
+      `expected Windows PowerShell invocation for ${kind}`,
+    );
+    assert.equal(
+      winMd.includes("${CODEX_PYTHON_BIN:-python3}"),
+      false,
+      `did not expect POSIX expansion in Windows SKILL.md for ${kind}`,
+    );
+
+    const posixMd = buildSkillMarkdown(kind, posixPath);
+    assert.ok(
+      posixMd.includes(`"\${CODEX_PYTHON_BIN:-python3}" "${posixPath}" status`),
+      `expected POSIX invocation for ${kind}`,
+    );
+    assert.equal(
+      posixMd.includes("$env:CODEX_PYTHON_BIN"),
+      false,
+      `did not expect PowerShell env lookup in POSIX SKILL.md for ${kind}`,
+    );
+  }
+});
+
+test("webToolsAssets skill markdown emits PowerShell-safe Python fallback on Windows and POSIX command on Unix", () => {
+  const winPy = "C:\\Users\\alice\\.codex\\skills\\web-tools\\web_tools.py";
+  const winPs1 = "C:\\Users\\alice\\.codex\\skills\\web-tools\\web_tools.ps1";
+  const posixPy = "/home/alice/.codex/skills/web-tools/web_tools.py";
+
+  const winSearchMd = buildWebSearchSkillMd(winPy, winPs1);
+  assert.ok(
+    winSearchMd.includes(
+      `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${winPs1}" search`,
+    ),
+  );
+  assert.ok(
+    winSearchMd.includes(
+      `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) -B "${winPy}" search --query "..."`,
+    ),
+  );
+  assert.equal(winSearchMd.includes("`& $env:CODEX_PYTHON_BIN -B"), false);
+
+  const winFetchMd = buildWebFetchSkillMd(winPy, winPs1);
+  assert.ok(
+    winFetchMd.includes(
+      `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${winPs1}" fetch`,
+    ),
+  );
+  assert.ok(
+    winFetchMd.includes(
+      `& $(if ($env:CODEX_PYTHON_BIN) { $env:CODEX_PYTHON_BIN } else { "python3" }) -B "${winPy}" fetch --url "https://example.com"`,
+    ),
+  );
+  assert.equal(winFetchMd.includes("`& $env:CODEX_PYTHON_BIN -B"), false);
+
+  const posixSearchMd = buildWebSearchSkillMd(posixPy);
+  assert.ok(posixSearchMd.includes(`"\${CODEX_PYTHON_BIN:-python3}" -B "${posixPy}" search`));
+  assert.equal(posixSearchMd.includes("$env:CODEX_PYTHON_BIN"), false);
+
+  const posixFetchMd = buildWebFetchSkillMd(posixPy);
+  assert.ok(posixFetchMd.includes(`"\${CODEX_PYTHON_BIN:-python3}" -B "${posixPy}" fetch`));
+  assert.equal(posixFetchMd.includes("$env:CODEX_PYTHON_BIN"), false);
 });

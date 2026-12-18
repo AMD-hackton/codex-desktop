@@ -5,6 +5,7 @@ mod menu;
 mod projects;
 mod proxy;
 mod provider;
+mod python_runtime;
 mod router;
 mod rpc;
 mod tray;
@@ -115,6 +116,7 @@ fn resolve_default_cwd() -> String {
 #[tauri::command]
 async fn app_start(
     state: tauri::State<'_, Arc<Hub>>,
+    python_mgr: tauri::State<'_, Arc<python_runtime::PythonRuntimeManager>>,
     channel: Channel<String>,
 ) -> Result<Value, String> {
     let bin = resolve_codex_bin();
@@ -155,8 +157,19 @@ async fn app_start(
         })
     });
 
-    let init = state.start(&bin, &cwd, provider, channel).await?;
-    Ok(json!({ "cwd": cwd, "init": init, "provider": provider_summary }))
+    let codex_home =
+        provider::resolve_engine_codex_home().or_else(provider::resolve_active_codex_home);
+    let (py_env, py_status) = python_mgr.prepare_for_boot(codex_home.as_deref()).await;
+
+    let init = state
+        .start(&bin, &cwd, provider, Some(&py_env), channel)
+        .await?;
+    Ok(json!({
+        "cwd": cwd,
+        "init": init,
+        "provider": provider_summary,
+        "pythonRuntime": py_status,
+    }))
 }
 
 /// Login state for the gate and Settings > Account.
@@ -798,6 +811,8 @@ fn open_path(caller: tauri::Webview, path: String, root: Option<String>) -> Resu
 pub fn run() {
     let tray_flags = tray::load_initial_flags();
     let setup_tray_flags = tray_flags.clone();
+    let python_mgr = Arc::new(python_runtime::PythonRuntimeManager::new());
+    let setup_python_mgr = python_mgr.clone();
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -807,6 +822,7 @@ pub fn run() {
             if let Some(win) = app.get_window("main") {
                 let _ = win.set_resizable(true);
             }
+            setup_python_mgr.set_resource_dir(app.path().resource_dir().ok());
             tray::install_tray(app.handle(), &setup_tray_flags);
             Ok(())
         })
@@ -818,6 +834,7 @@ pub fn run() {
         .manage(Arc::new(Hub::new()))
         .manage(Arc::new(browser::BrowserWebviewManager::new()))
         .manage(tray_flags)
+        .manage(python_mgr)
         .invoke_handler(tauri::generate_handler![
             app_start,
             rpc_request,
@@ -846,7 +863,9 @@ pub fn run() {
             browser::browser_webview_supported,
             browser::browser_webview_sync,
             browser::browser_webview_reload,
-            browser::browser_webview_close
+            browser::browser_webview_close,
+            python_runtime::desktop_python_runtime_status,
+            python_runtime::desktop_python_runtime_prepare
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

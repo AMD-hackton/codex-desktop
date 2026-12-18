@@ -18,6 +18,26 @@ on:
         required: false
         default: true
         description: "Bundle prebuilt codex app-server sidecar into installers"
+      bundle_python:
+        type: boolean
+        required: false
+        default: true
+        description: "Bundle portable Python 3.12 + uv runtime into installers"
+      uv_version:
+        type: string
+        required: false
+        default: "0.14.0"
+        description: "Upstream astral-sh/uv release tag"
+      python_standalone_tag:
+        type: string
+        required: false
+        default: "20261215"
+        description: "Upstream astral-sh/python-build-standalone release tag"
+      python_version:
+        type: string
+        required: false
+        default: "3.12.16"
+        description: "CPython version to bundle from python-build-standalone"
       prerelease:
         type: boolean
         required: false
@@ -43,6 +63,9 @@ jobs:
             upstream_asset: codex-x86_64-unknown-linux-musl.tar.gz
             upstream_member: codex-x86_64-unknown-linux-musl
             sidecar_dest: codex-x86_64-unknown-linux-gnu
+            uv_asset: uv-x86_64-unknown-linux-musl.tar.gz
+            uv_sidecar_dest: codex-uv-x86_64-unknown-linux-gnu
+            python_triple: x86_64-unknown-linux-gnu
             run_cargo_test: true
           - platform: windows-x64
             runner: windows-latest
@@ -51,6 +74,9 @@ jobs:
             upstream_asset: codex-x86_64-pc-windows-msvc.exe.tar.gz
             upstream_member: codex-x86_64-pc-windows-msvc.exe
             sidecar_dest: codex-x86_64-pc-windows-msvc.exe
+            uv_asset: uv-x86_64-pc-windows-msvc.zip
+            uv_sidecar_dest: codex-uv-x86_64-pc-windows-msvc.exe
+            python_triple: x86_64-pc-windows-msvc
             run_cargo_test: true
           - platform: macos-arm64
             runner: macos-latest
@@ -59,6 +85,9 @@ jobs:
             upstream_asset: codex-aarch64-apple-darwin.tar.gz
             upstream_member: codex-aarch64-apple-darwin
             sidecar_dest: codex-aarch64-apple-darwin
+            uv_asset: uv-aarch64-apple-darwin.tar.gz
+            uv_sidecar_dest: codex-uv-aarch64-apple-darwin
+            python_triple: aarch64-apple-darwin
             run_cargo_test: true
           - platform: macos-x64
             runner: macos-latest
@@ -67,11 +96,18 @@ jobs:
             upstream_asset: codex-x86_64-apple-darwin.tar.gz
             upstream_member: codex-x86_64-apple-darwin
             sidecar_dest: codex-x86_64-apple-darwin
+            uv_asset: uv-x86_64-apple-darwin.tar.gz
+            uv_sidecar_dest: codex-uv-x86_64-apple-darwin
+            python_triple: x86_64-apple-darwin
             run_cargo_test: false
     env:
       INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+      INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
+      INPUT_UV_VERSION: ${{ inputs.uv_version || '0.14.0' }}
+      INPUT_PYTHON_STANDALONE_TAG: ${{ inputs.python_standalone_tag || '20261215' }}
+      INPUT_PYTHON_VERSION: ${{ inputs.python_version || '3.12.16' }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
     steps:
       - name: Validate inputs
@@ -81,6 +117,10 @@ jobs:
           INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
           INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+          INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
+          INPUT_UV_VERSION: ${{ inputs.uv_version || '0.14.0' }}
+          INPUT_PYTHON_STANDALONE_TAG: ${{ inputs.python_standalone_tag || '20261215' }}
+          INPUT_PYTHON_VERSION: ${{ inputs.python_version || '3.12.16' }}
           INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
         run: |
           set -euo pipefail
@@ -103,10 +143,28 @@ jobs:
             echo "Error: codex_engine_tag '$INPUT_ENGINE_TAG' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
             exit 1
           fi
+          for var_name in INPUT_UV_VERSION INPUT_PYTHON_STANDALONE_TAG INPUT_PYTHON_VERSION; do
+            val="${!var_name}"
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *".."* || "$val" == *"/"* || "$val" == *"\\"* ]]; then
+              echo "Error: ${var_name} contains unsafe characters" >&2
+              exit 1
+            fi
+            if [[ ! "$val" =~ $engine_re ]]; then
+              echo "Error: ${var_name} '$val' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
+              exit 1
+            fi
+          done
           case "$INPUT_BUNDLE_SIDECAR" in
             true|false) ;;
             *)
               echo "Error: invalid bundle_sidecar value: $INPUT_BUNDLE_SIDECAR" >&2
+              exit 1
+              ;;
+          esac
+          case "$INPUT_BUNDLE_PYTHON" in
+            true|false) ;;
+            *)
+              echo "Error: invalid bundle_python value: $INPUT_BUNDLE_PYTHON" >&2
               exit 1
               ;;
           esac
@@ -118,7 +176,7 @@ jobs:
               ;;
           esac
           echo "app_version=$app_version" >> "$GITHUB_OUTPUT"
-          echo "Validated tag=$INPUT_TAG (app_version=$app_version), codex_engine_tag=$INPUT_ENGINE_TAG, bundle_sidecar=$INPUT_BUNDLE_SIDECAR, prerelease=$INPUT_PRERELEASE"
+          echo "Validated tag=$INPUT_TAG (app_version=$app_version), codex_engine_tag=$INPUT_ENGINE_TAG, bundle_sidecar=$INPUT_BUNDLE_SIDECAR, bundle_python=$INPUT_BUNDLE_PYTHON, uv_version=$INPUT_UV_VERSION, python_standalone_tag=$INPUT_PYTHON_STANDALONE_TAG, python_version=$INPUT_PYTHON_VERSION, prerelease=$INPUT_PRERELEASE"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -270,6 +328,12 @@ jobs:
             -o "$updater_standalone_bin"
           "$updater_standalone_bin"
           rm -f "$updater_standalone_bin"
+          python_runtime_standalone_bin="desktop-tauri/src-tauri/target/python_runtime_standalone_test${exe_suffix}"
+          rustc --edition 2021 --test --cfg python_runtime_standalone \
+            desktop-tauri/src-tauri/src/python_runtime.rs \
+            -o "$python_runtime_standalone_bin"
+          "$python_runtime_standalone_bin"
+          rm -f "$python_runtime_standalone_bin"
 
       - name: Stage and SHA-256 verify upstream codex sidecar
         if: inputs.bundle_sidecar != false
@@ -360,6 +424,205 @@ jobs:
           fi
           ls -lh "desktop-tauri/src-tauri/binaries/${SIDECAR_DEST}"
 
+      - name: Stage and SHA-256 verify bundled uv and portable Python runtime
+        if: inputs.bundle_python != false
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UV_VERSION: ${{ inputs.uv_version || '0.14.0' }}
+          PYTHON_STANDALONE_TAG: ${{ inputs.python_standalone_tag || '20261215' }}
+          PYTHON_VERSION: ${{ inputs.python_version || '3.12.16' }}
+          UV_ASSET: ${{ matrix.uv_asset }}
+          UV_SIDECAR_DEST: ${{ matrix.uv_sidecar_dest }}
+          PYTHON_TRIPLE: ${{ matrix.python_triple }}
+        run: |
+          set -euo pipefail
+          safe_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          for var_name in UV_VERSION PYTHON_STANDALONE_TAG PYTHON_VERSION UV_ASSET UV_SIDECAR_DEST PYTHON_TRIPLE; do
+            val="${!var_name}"
+            if [[ -z "$val" || "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *".."* || "$val" == *"/"* || "$val" == *"\\"* ]]; then
+              echo "Error: ${var_name} contains empty or unsafe characters" >&2
+              exit 1
+            fi
+            if [[ ! "$val" =~ $safe_re ]]; then
+              echo "Error: ${var_name} '$val' does not match ${safe_re}" >&2
+              exit 1
+            fi
+          done
+
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          stage_dir="${RUNNER_TEMP}/python-runtime"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+
+          python_asset="cpython-${PYTHON_VERSION}+${PYTHON_STANDALONE_TAG}-${PYTHON_TRIPLE}-install_only_stripped.tar.gz"
+
+          gh release view "$UV_VERSION" --repo astral-sh/uv --json assets > "${stage_dir}/uv-assets.json"
+          gh release download "$UV_VERSION" --repo astral-sh/uv \
+            --pattern "$UV_ASSET" \
+            --dir "$stage_dir" \
+            --clobber
+
+          gh release view "$PYTHON_STANDALONE_TAG" --repo astral-sh/python-build-standalone --json assets > "${stage_dir}/python-assets.json"
+          gh release download "$PYTHON_STANDALONE_TAG" --repo astral-sh/python-build-standalone \
+            --pattern "$python_asset" \
+            --dir "$stage_dir" \
+            --clobber
+
+          "$PY" - "$stage_dir" "$UV_ASSET" "$UV_SIDECAR_DEST" "$python_asset" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          stage_dir = Path(sys.argv[1])
+          uv_asset = sys.argv[2]
+          uv_sidecar_dest = sys.argv[3]
+          python_asset = sys.argv[4]
+
+          def verify_sha256(assets_path: Path, archive_path: Path, asset_name: str) -> None:
+              if not archive_path.is_file():
+                  raise SystemExit(f"Downloaded asset missing: {archive_path}")
+              data = json.loads(assets_path.read_text(encoding="utf-8"))
+              assets = data.get("assets") or []
+              matched = [a for a in assets if a.get("name") == asset_name]
+              if len(matched) != 1:
+                  raise SystemExit(
+                      f"Expected 1 asset named {asset_name!r}, found {len(matched)}"
+                  )
+              raw_digest = matched[0].get("digest") or ""
+              if not isinstance(raw_digest, str) or not raw_digest.startswith("sha256:"):
+                  raise SystemExit(
+                      f"Missing or unsupported sha256 digest for {asset_name!r}: {raw_digest!r}"
+                  )
+              expected = raw_digest.split(":", 1)[1].strip().lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                  raise SystemExit(f"Malformed sha256 digest for {asset_name!r}: {raw_digest!r}")
+
+              h = hashlib.sha256()
+              with archive_path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual = h.hexdigest().lower()
+              if actual != expected:
+                  raise SystemExit(
+                      f"SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}"
+                  )
+              print(f"Verified {asset_name} sha256={actual}")
+
+          uv_archive = stage_dir / uv_asset
+          verify_sha256(stage_dir / "uv-assets.json", uv_archive, uv_asset)
+
+          expected_uv_bin = (
+              "uv.exe"
+              if os.environ.get("RUNNER_OS") == "Windows" or uv_sidecar_dest.endswith(".exe")
+              else "uv"
+          )
+          uv_dest = Path("desktop-tauri/src-tauri/binaries") / uv_sidecar_dest
+          uv_dest.parent.mkdir(parents=True, exist_ok=True)
+
+          if uv_asset.endswith(".tar.gz"):
+              with tarfile.open(uv_archive, "r:gz") as tf:
+                  matches = []
+                  for member in tf.getmembers():
+                      posix_path = PurePosixPath(member.name)
+                      if posix_path.is_absolute() or ".." in posix_path.parts:
+                          raise SystemExit(
+                              f"Unsafe tar member path in {uv_asset}: {member.name!r}"
+                          )
+                      if member.isfile() and posix_path.name == expected_uv_bin:
+                          matches.append(member)
+                  if len(matches) != 1:
+                      raise SystemExit(
+                          f"Expected 1 regular file named {expected_uv_bin!r} in {uv_asset}, found {len(matches)}"
+                      )
+                  src = tf.extractfile(matches[0])
+                  if src is None:
+                      raise SystemExit(f"Failed to extract {matches[0].name!r} from {uv_asset}")
+                  with src, uv_dest.open("wb") as dst:
+                      shutil.copyfileobj(src, dst)
+          elif uv_asset.endswith(".zip"):
+              with zipfile.ZipFile(uv_archive, "r") as zf:
+                  matches = []
+                  for info in zf.infolist():
+                      posix_path = PurePosixPath(info.filename)
+                      if posix_path.is_absolute() or ".." in posix_path.parts:
+                          raise SystemExit(
+                              f"Unsafe zip member path in {uv_asset}: {info.filename!r}"
+                          )
+                      if info.is_dir():
+                          continue
+                      mode = (info.external_attr >> 16) & 0o170000
+                      if mode == 0o120000:
+                          continue
+                      if posix_path.name == expected_uv_bin:
+                          matches.append(info)
+                  if len(matches) != 1:
+                      raise SystemExit(
+                          f"Expected 1 file named {expected_uv_bin!r} in {uv_asset}, found {len(matches)}"
+                      )
+                  with zf.open(matches[0], "r") as src, uv_dest.open("wb") as dst:
+                      shutil.copyfileobj(src, dst)
+          else:
+              raise SystemExit(f"Unsupported uv archive format: {uv_asset!r}")
+
+          if not uv_dest.is_file() or uv_dest.stat().st_size == 0:
+              raise SystemExit(f"Extracted uv binary is missing or empty: {uv_dest}")
+          print(f"Staged uv sidecar -> {uv_dest} ({uv_dest.stat().st_size} bytes)")
+
+          py_archive = stage_dir / python_asset
+          verify_sha256(stage_dir / "python-assets.json", py_archive, python_asset)
+
+          with tarfile.open(py_archive, "r:gz") as tf:
+              members = tf.getmembers()
+              if not members:
+                  raise SystemExit(f"Portable Python archive is empty: {python_asset}")
+              for member in members:
+                  posix_path = PurePosixPath(member.name)
+                  if posix_path.is_absolute() or ".." in posix_path.parts:
+                      raise SystemExit(
+                          f"Unsafe tar member path in {python_asset}: {member.name!r}"
+                      )
+              has_python_bin = any(
+                  (m.isfile() or m.issym())
+                  and (
+                      PurePosixPath(m.name).name in {"python", "python3", "python.exe"}
+                      or re.fullmatch(r"python3\.[0-9]+", PurePosixPath(m.name).name) is not None
+                  )
+                  for m in members
+              )
+              if not has_python_bin:
+                  raise SystemExit(
+                      f"Portable Python archive {python_asset} does not contain a python executable"
+                  )
+
+          py_dest = Path("desktop-tauri/src-tauri/resources/python-runtime.tar.gz")
+          py_dest.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(py_archive, py_dest)
+          if not py_dest.is_file() or py_dest.stat().st_size == 0:
+              raise SystemExit(f"Staged Python runtime archive is missing or empty: {py_dest}")
+          print(f"Staged portable Python runtime -> {py_dest} ({py_dest.stat().st_size} bytes)")
+          PY
+
+          if [[ "${RUNNER_OS:-}" != "Windows" ]]; then
+            chmod +x "desktop-tauri/src-tauri/binaries/${UV_SIDECAR_DEST}"
+          fi
+          ls -lh "desktop-tauri/src-tauri/binaries/${UV_SIDECAR_DEST}"
+          ls -lh "desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
+
       - name: Generate CI Tauri config and build installers
         working-directory: desktop-tauri
         shell: bash
@@ -367,6 +630,7 @@ jobs:
           CI: "true"
           INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+          INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
@@ -396,11 +660,21 @@ jobs:
               raise SystemExit(f"Invalid INPUT_TAG: {raw_tag!r}")
 
           bundle_sidecar = os.environ["INPUT_BUNDLE_SIDECAR"].strip().lower() == "true"
+          bundle_python = os.environ["INPUT_BUNDLE_PYTHON"].strip().lower() == "true"
+          external_bins = (
+              (["binaries/codex"] if bundle_sidecar else [])
+              + (["binaries/codex-uv"] if bundle_python else [])
+          )
+          bundle_config = {
+              "externalBin": external_bins,
+          }
+          if bundle_python:
+              bundle_config["resources"] = {
+                  "resources/python-runtime.tar.gz": "python-runtime.tar.gz"
+              }
           config = {
               "version": match.group(1),
-              "bundle": {
-                  "externalBin": ["binaries/codex"] if bundle_sidecar else [],
-              },
+              "bundle": bundle_config,
           }
           out_path = Path("src-tauri/tauri.ci.conf.json")
           out_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -408,6 +682,121 @@ jobs:
           PY
 
           pnpm tauri build --ci --target "$RUST_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.ci.conf.json
+
+      - name: Verify bundled Python & uv in built bundles
+        if: inputs.bundle_python != false
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          bundle_root="desktop-tauri/src-tauri/target/${RUST_TARGET}/release/bundle"
+
+          if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
+            deb_count=0
+            shopt -s nullglob
+            for deb in "${bundle_root}/deb/"*.deb; do
+              deb_count=$((deb_count + 1))
+              deb_list="$(dpkg-deb -c "$deb")"
+              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/bin/codex-uv$'; then
+                echo "Error: $deb is missing /usr/bin/codex-uv" >&2
+                exit 1
+              fi
+              if printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/bin/uv$'; then
+                echo "Error: $deb must not install /usr/bin/uv (use codex-uv to avoid distro conflicts)" >&2
+                exit 1
+              fi
+              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                echo "Error: $deb is missing python-runtime.tar.gz under /usr/lib or /usr/share" >&2
+                exit 1
+              fi
+              echo "Verified .deb contents: $deb"
+            done
+            if (( deb_count == 0 )); then
+              echo "Error: expected at least one built .deb in ${bundle_root}/deb" >&2
+              exit 1
+            fi
+
+            if command -v rpm >/dev/null 2>&1; then
+              rpm_count=0
+              for rpm_pkg in "${bundle_root}/rpm/"*.rpm; do
+                rpm_count=$((rpm_count + 1))
+                rpm_list="$(rpm -qlp "$rpm_pkg")"
+                if ! printf '%s\n' "$rpm_list" | grep -qE '^/usr/bin/codex-uv$'; then
+                  echo "Error: $rpm_pkg is missing /usr/bin/codex-uv" >&2
+                  exit 1
+                fi
+                if printf '%s\n' "$rpm_list" | grep -qE '^/usr/bin/uv$'; then
+                  echo "Error: $rpm_pkg must not install /usr/bin/uv" >&2
+                  exit 1
+                fi
+                if ! printf '%s\n' "$rpm_list" | grep -qE '^/usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                  echo "Error: $rpm_pkg is missing python-runtime.tar.gz" >&2
+                  exit 1
+                fi
+                echo "Verified .rpm contents: $rpm_pkg"
+              done
+              if [[ "$BUNDLES" == *"rpm"* ]] && (( rpm_count == 0 )); then
+                echo "Error: expected at least one built .rpm in ${bundle_root}/rpm" >&2
+                exit 1
+              fi
+            fi
+
+            for appdir_pkg in "${bundle_root}/appimage/"*.AppDir; do
+              if [[ ! -x "${appdir_pkg}/usr/bin/codex-uv" ]]; then
+                echo "Error: ${appdir_pkg} is missing executable usr/bin/codex-uv" >&2
+                exit 1
+              fi
+              if [[ -e "${appdir_pkg}/usr/bin/uv" ]]; then
+                echo "Error: ${appdir_pkg} must not contain usr/bin/uv" >&2
+                exit 1
+              fi
+              if ! find "${appdir_pkg}/usr" -type f -name 'python-runtime.tar.gz' | grep -q .; then
+                echo "Error: ${appdir_pkg} is missing python-runtime.tar.gz under usr/" >&2
+                exit 1
+              fi
+              echo "Verified AppImage AppDir contents: ${appdir_pkg}"
+            done
+          elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            app_bundle="${bundle_root}/macos/Codex Desktop.app"
+            if [[ ! -d "$app_bundle" ]]; then
+              echo "Error: expected macOS bundle at ${app_bundle}" >&2
+              exit 1
+            fi
+            uv_bin="${app_bundle}/Contents/MacOS/codex-uv"
+            py_res="${app_bundle}/Contents/Resources/python-runtime.tar.gz"
+            if [[ ! -x "$uv_bin" ]]; then
+              echo "Error: missing executable ${uv_bin}" >&2
+              exit 1
+            fi
+            uv_file_info="$(file "$uv_bin")"
+            expected_arch="arm64"
+            if [[ "$RUST_TARGET" == "x86_64-apple-darwin" ]]; then
+              expected_arch="x86_64"
+            fi
+            if [[ "$uv_file_info" != *"$expected_arch"* ]]; then
+              echo "Error: expected ${expected_arch} binary at ${uv_bin}, got: ${uv_file_info}" >&2
+              exit 1
+            fi
+            if [[ ! -s "$py_res" ]]; then
+              echo "Error: missing or empty macOS resource ${py_res}" >&2
+              exit 1
+            fi
+            echo "Verified macOS bundle (${expected_arch}): ${app_bundle}"
+          elif [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            uv_bin="desktop-tauri/src-tauri/binaries/codex-uv-x86_64-pc-windows-msvc.exe"
+            py_res="desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
+            if [[ ! -s "$uv_bin" ]]; then
+              echo "Error: missing or empty Windows uv sidecar ${uv_bin}" >&2
+              exit 1
+            fi
+            if [[ ! -s "$py_res" ]]; then
+              echo "Error: missing or empty Windows Python archive ${py_res}" >&2
+              exit 1
+            fi
+            echo "Verified Windows staged sidecar & archive: ${uv_bin}, ${py_res}"
+          fi
 
       - name: Stage and normalize installer filenames
         shell: bash
@@ -503,6 +892,10 @@ jobs:
       INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+      INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
+      INPUT_UV_VERSION: ${{ inputs.uv_version || '0.14.0' }}
+      INPUT_PYTHON_STANDALONE_TAG: ${{ inputs.python_standalone_tag || '20261215' }}
+      INPUT_PYTHON_VERSION: ${{ inputs.python_version || '3.12.16' }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
     steps:
       - name: Checkout repository
@@ -537,10 +930,28 @@ jobs:
             echo "Error: codex_engine_tag '$INPUT_ENGINE_TAG' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
             exit 1
           fi
+          for var_name in INPUT_UV_VERSION INPUT_PYTHON_STANDALONE_TAG INPUT_PYTHON_VERSION; do
+            val="${!var_name}"
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *".."* || "$val" == *"/"* || "$val" == *"\\"* ]]; then
+              echo "Error: ${var_name} contains unsafe characters" >&2
+              exit 1
+            fi
+            if [[ ! "$val" =~ $engine_re ]]; then
+              echo "Error: ${var_name} '$val' does not match ^[A-Za-z0-9][A-Za-z0-9._-]*$" >&2
+              exit 1
+            fi
+          done
           case "$INPUT_BUNDLE_SIDECAR" in
             true|false) ;;
             *)
               echo "Error: invalid bundle_sidecar value: $INPUT_BUNDLE_SIDECAR" >&2
+              exit 1
+              ;;
+          esac
+          case "$INPUT_BUNDLE_PYTHON" in
+            true|false) ;;
+            *)
+              echo "Error: invalid bundle_python value: $INPUT_BUNDLE_PYTHON" >&2
               exit 1
               ;;
           esac
@@ -588,13 +999,18 @@ jobs:
           if not artifacts:
               raise SystemExit("Error: no release artifacts found to include in release-manifest.json")
 
+          bundle_python = os.environ["INPUT_BUNDLE_PYTHON"].strip().lower() == "true"
           manifest = {
               "tag": os.environ["INPUT_TAG"],
               "codex_engine_tag": os.environ["INPUT_ENGINE_TAG"],
               "prerelease": os.environ["INPUT_PRERELEASE"].strip().lower() == "true",
               "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "artifacts": artifacts,
           }
+          if bundle_python:
+              manifest["uv_version"] = os.environ["INPUT_UV_VERSION"].strip()
+              manifest["python_version"] = os.environ["INPUT_PYTHON_VERSION"].strip()
+              manifest["python_standalone_tag"] = os.environ["INPUT_PYTHON_STANDALONE_TAG"].strip()
+          manifest["artifacts"] = artifacts
 
           manifest_path = dist_dir / "release-manifest.json"
           manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -616,6 +1032,10 @@ jobs:
           tag = os.environ["INPUT_TAG"]
           engine_tag = os.environ["INPUT_ENGINE_TAG"]
           bundle_sidecar = os.environ["INPUT_BUNDLE_SIDECAR"].strip().lower() == "true"
+          bundle_python = os.environ["INPUT_BUNDLE_PYTHON"].strip().lower() == "true"
+          uv_version = os.environ["INPUT_UV_VERSION"].strip()
+          python_version = os.environ["INPUT_PYTHON_VERSION"].strip()
+          python_standalone_tag = os.environ["INPUT_PYTHON_STANDALONE_TAG"].strip()
 
           dist_dir = Path("dist-release")
           sums_lines = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
@@ -678,11 +1098,24 @@ jobs:
                   "Ensure `codex` is available on `PATH` or configure `CODEX_BIN`."
               )
 
+          if bundle_python:
+              python_summary = (
+                  f"- **Bundled portable Python & uv runtime:** Included (uv {uv_version} + "
+                  f"CPython {python_version} from python-build-standalone {python_standalone_tag}, "
+                  "SHA-256 verified during CI)."
+              )
+          else:
+              python_summary = (
+                  "- **Bundled portable Python & uv runtime:** Not bundled (`bundle_python=false`). "
+                  "Configure `CODEX_PYTHON_BIN` / `CODEX_UV_BIN` or ensure `python3` and `uv` are available on `PATH`."
+              )
+
           notes = "\n".join(
               [
                   f"# Codex Desktop {tag}",
                   "",
                   sidecar_summary,
+                  python_summary,
                   "",
                   "## Installers",
                   "",
