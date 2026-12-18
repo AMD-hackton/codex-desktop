@@ -173,7 +173,7 @@ export function AutoUpdateDialog({
     ? `v${checkResult.currentVersion}`
     : updaterInfo?.currentVersion
       ? `v${updaterInfo.currentVersion}`
-      : "v0.2.4";
+      : "v0.2.5";
   const latestVersionLabel = checkResult?.tag
     ? checkResult.tag
     : status === "checking"
