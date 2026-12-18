@@ -699,16 +699,19 @@ jobs:
             for deb in "${bundle_root}/deb/"*.deb; do
               deb_count=$((deb_count + 1))
               deb_list="$(dpkg-deb -c "$deb")"
-              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/bin/codex-uv$'; then
-                echo "Error: $deb is missing /usr/bin/codex-uv" >&2
+              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/codex-uv$'; then
+                echo "Error: $deb is missing usr/bin/codex-uv" >&2
+                printf '%s\n' "$deb_list" >&2
                 exit 1
               fi
-              if printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/bin/uv$'; then
-                echo "Error: $deb must not install /usr/bin/uv (use codex-uv to avoid distro conflicts)" >&2
+              if printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/uv$'; then
+                echo "Error: $deb must not install usr/bin/uv (use codex-uv to avoid distro conflicts)" >&2
+                printf '%s\n' "$deb_list" >&2
                 exit 1
               fi
-              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])\.?/usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
-                echo "Error: $deb is missing python-runtime.tar.gz under /usr/lib or /usr/share" >&2
+              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                echo "Error: $deb is missing python-runtime.tar.gz under usr/lib or usr/share" >&2
+                printf '%s\n' "$deb_list" >&2
                 exit 1
               fi
               echo "Verified .deb contents: $deb"
@@ -723,16 +726,19 @@ jobs:
               for rpm_pkg in "${bundle_root}/rpm/"*.rpm; do
                 rpm_count=$((rpm_count + 1))
                 rpm_list="$(rpm -qlp "$rpm_pkg")"
-                if ! printf '%s\n' "$rpm_list" | grep -qE '^/usr/bin/codex-uv$'; then
+                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/codex-uv$'; then
                   echo "Error: $rpm_pkg is missing /usr/bin/codex-uv" >&2
+                  printf '%s\n' "$rpm_list" >&2
                   exit 1
                 fi
-                if printf '%s\n' "$rpm_list" | grep -qE '^/usr/bin/uv$'; then
+                if printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/uv$'; then
                   echo "Error: $rpm_pkg must not install /usr/bin/uv" >&2
+                  printf '%s\n' "$rpm_list" >&2
                   exit 1
                 fi
-                if ! printf '%s\n' "$rpm_list" | grep -qE '^/usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
                   echo "Error: $rpm_pkg is missing python-runtime.tar.gz" >&2
+                  printf '%s\n' "$rpm_list" >&2
                   exit 1
                 fi
                 echo "Verified .rpm contents: $rpm_pkg"
@@ -746,14 +752,17 @@ jobs:
             for appdir_pkg in "${bundle_root}/appimage/"*.AppDir; do
               if [[ ! -x "${appdir_pkg}/usr/bin/codex-uv" ]]; then
                 echo "Error: ${appdir_pkg} is missing executable usr/bin/codex-uv" >&2
+                ls -la "${appdir_pkg}/usr/bin" >&2 || true
                 exit 1
               fi
               if [[ -e "${appdir_pkg}/usr/bin/uv" ]]; then
                 echo "Error: ${appdir_pkg} must not contain usr/bin/uv" >&2
+                ls -la "${appdir_pkg}/usr/bin" >&2 || true
                 exit 1
               fi
               if ! find "${appdir_pkg}/usr" -type f -name 'python-runtime.tar.gz' | grep -q .; then
                 echo "Error: ${appdir_pkg} is missing python-runtime.tar.gz under usr/" >&2
+                find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
                 exit 1
               fi
               echo "Verified AppImage AppDir contents: ${appdir_pkg}"
