@@ -6,8 +6,8 @@ on:
       tag:
         type: string
         required: false
-        default: "v0.2.7"
-        description: "Git tag & release version (e.g. v0.2.7)"
+        default: "v0.2.8"
+        description: "Git tag & release version (e.g. v0.2.8)"
       codex_engine_tag:
         type: string
         required: false
@@ -69,7 +69,7 @@ jobs:
             sidecar_dest: codex-x86_64-apple-darwin
             run_cargo_test: false
     env:
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.7' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
@@ -78,7 +78,7 @@ jobs:
         id: validate
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.7' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
           INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
@@ -365,7 +365,7 @@ jobs:
         shell: bash
         env:
           CI: "true"
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.7' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
@@ -500,7 +500,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.7' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_PRERELEASE: ${{ inputs.prerelease == true }}
