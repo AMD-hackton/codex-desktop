@@ -1892,20 +1892,21 @@ mod tests {
             r#"{{
                 "tag": "v0.2.8",
                 "artifacts": [
-                    {{ "name": "Codex-Desktop_0.2.8_amd64.deb", "sha256": "{digest}", "size": 1234 }}
+                    {{ "name": "Codex-Desktop_0.2.8_amd64.deb", "sha256": "{digest}", "size": 1234 }},
+                    {{ "name": "Codex-Desktop_0.2.8_arm64.deb", "sha256": "{digest}", "size": 1234 }},
+                    {{ "name": "Codex-Desktop_0.2.8_aarch64.dmg", "sha256": "{digest}", "size": 1234 }},
+                    {{ "name": "Codex-Desktop_0.2.8_x64.dmg", "sha256": "{digest}", "size": 1234 }},
+                    {{ "name": "Codex-Desktop_0.2.8_x64-setup.exe", "sha256": "{digest}", "size": 1234 }},
+                    {{ "name": "Codex-Desktop_0.2.8_arm64-setup.exe", "sha256": "{digest}", "size": 1234 }}
                 ]
             }}"#
         );
 
         let default_res = parse_release_manifest_json(&manifest, None).unwrap();
-        let default_asset = default_res
-            .platform_assets
-            .iter()
-            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
-            .unwrap();
+        let default_asset = default_res.recommended_asset.as_ref().unwrap();
         assert_eq!(
             default_asset.download_url,
-            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb")
+            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/{}", default_asset.name)
         );
 
         let https_res = parse_release_manifest_json(
@@ -1913,40 +1914,28 @@ mod tests {
             Some("https://github.com/fork/codex-desktop/releases/download/v0.2.8/release-manifest.json"),
         )
         .unwrap();
-        let https_asset = https_res
-            .platform_assets
-            .iter()
-            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
-            .unwrap();
+        let https_asset = https_res.recommended_asset.as_ref().unwrap();
         assert_eq!(
             https_asset.download_url,
-            "https://github.com/fork/codex-desktop/releases/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb"
+            format!("https://github.com/fork/codex-desktop/releases/download/v0.2.8/{}", https_asset.name)
         );
 
         let http_res =
             parse_release_manifest_json(&manifest, Some("http://127.0.0.1:8123/manifest.json"))
                 .unwrap();
-        let http_asset = http_res
-            .platform_assets
-            .iter()
-            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
-            .unwrap();
+        let http_asset = http_res.recommended_asset.as_ref().unwrap();
         assert_eq!(
             http_asset.download_url,
-            "http://127.0.0.1:8123/Codex-Desktop_0.2.8_amd64.deb"
+            format!("http://127.0.0.1:8123/{}", http_asset.name)
         );
 
         let untrusted_res =
             parse_release_manifest_json(&manifest, Some("https://evil.example/manifest.json"))
                 .unwrap();
-        let untrusted_asset = untrusted_res
-            .platform_assets
-            .iter()
-            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
-            .unwrap();
+        let untrusted_asset = untrusted_res.recommended_asset.as_ref().unwrap();
         assert_eq!(
             untrusted_asset.download_url,
-            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb")
+            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/{}", untrusted_asset.name)
         );
     }
 }
