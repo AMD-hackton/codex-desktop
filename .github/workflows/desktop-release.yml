@@ -6,8 +6,8 @@ on:
       tag:
         type: string
         required: false
-        default: "v0.2.8"
-        description: "Git tag & release version (e.g. v0.2.8)"
+        default: "v0.2.9"
+        description: "Git tag & release version (e.g. v0.2.9)"
       codex_engine_tag:
         type: string
         required: false
@@ -101,7 +101,7 @@ jobs:
             python_triple: x86_64-apple-darwin
             run_cargo_test: false
     env:
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.9' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
@@ -114,7 +114,7 @@ jobs:
         id: validate
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.9' }}
           INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
@@ -628,7 +628,7 @@ jobs:
         shell: bash
         env:
           CI: "true"
-          INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
+          INPUT_TAG: ${{ inputs.tag || 'v0.2.9' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
@@ -889,7 +889,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      INPUT_TAG: ${{ inputs.tag || 'v0.2.8' }}
+      INPUT_TAG: ${{ inputs.tag || 'v0.2.9' }}
       INPUT_ENGINE_TAG: ${{ inputs.codex_engine_tag || 'rust-v0.178.0' }}
       INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
       INPUT_BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
