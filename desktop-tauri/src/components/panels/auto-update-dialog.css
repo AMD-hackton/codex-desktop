@@ -140,113 +140,6 @@
   overscroll-behavior: contain;
 }
 
-.auto-update-dialog__summary {
-  display: grid;
-  flex: 0 0 auto;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 14px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-inset);
-}
-
-.auto-update-dialog__stat {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.auto-update-dialog__stat-label {
-  color: var(--text-muted);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.auto-update-dialog__stat-value {
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.auto-update-dialog__pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  width: fit-content;
-  max-width: 100%;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.4;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-}
-
-.auto-update-dialog__pill--available {
-  background: var(--accent-soft);
-  border-color: var(--accent-soft-hover);
-  color: var(--accent);
-}
-
-.auto-update-dialog__pill--verified,
-.auto-update-dialog__pill--up_to_date {
-  background: var(--doc-excel-bg);
-  border-color: var(--doc-excel-border);
-  color: var(--doc-excel-text);
-}
-
-.auto-update-dialog__pill--error {
-  background: var(--banner-error-bg);
-  border-color: var(--banner-error-border);
-  color: var(--banner-error-text);
-}
-
-.auto-update-dialog__package {
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg);
-}
-
-.auto-update-dialog__field-label {
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.auto-update-dialog__select {
-  width: 100%;
-  height: 34px;
-  padding: 0 10px;
-  border: 1px solid var(--border-input);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  color: var(--text);
-  font-family: inherit;
-  font-size: 13px;
-}
-
-.auto-update-dialog__meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
 .auto-update-dialog__sha-row {
   display: flex;
   align-items: center;
@@ -280,23 +173,10 @@
   line-height: 1.45;
 }
 
-.auto-update-dialog__banner--status {
-  border: 1px solid var(--doc-excel-border);
-  background: var(--doc-excel-bg);
-  color: var(--doc-excel-text);
-}
-
 .auto-update-dialog__banner--error {
   border: 1px solid var(--banner-error-border);
   background: var(--banner-error-bg);
   color: var(--banner-error-text);
-}
-
-.auto-update-dialog__banner-path {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  word-break: break-all;
-  color: var(--text);
 }
 
 .auto-update-dialog__actions {
@@ -417,27 +297,135 @@
   background: var(--text-inverse);
 }
 
-.auto-update-dialog__notes {
+.auto-update-dialog__headline {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.auto-update-dialog__progress {
+  position: relative;
+  flex: 0 0 auto;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.auto-update-dialog__progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.auto-update-dialog__progress--busy .auto-update-dialog__progress-bar {
+  width: 38%;
+  animation: auto-update-indeterminate 1.3s ease-in-out infinite;
+}
+
+.auto-update-dialog__progress--done .auto-update-dialog__progress-bar {
+  background: var(--doc-excel-text);
+}
+
+.auto-update-dialog__progress--error .auto-update-dialog__progress-bar {
+  background: var(--banner-error-text);
+}
+
+.auto-update-dialog__steps {
   display: flex;
   flex: 0 0 auto;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 12px;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-inset);
 }
 
-.auto-update-dialog__notes-body {
-  margin: 0;
-  max-height: 110px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: var(--font-ui);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
+.auto-update-dialog__step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.auto-update-dialog__step[data-state="active"],
+.auto-update-dialog__step[data-state="done"] {
+  color: var(--text);
+}
+
+.auto-update-dialog__step[data-state="error"] {
+  color: var(--banner-error-text);
+}
+
+.auto-update-dialog__step-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.auto-update-dialog__step[data-state="active"] .auto-update-dialog__step-icon {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.auto-update-dialog__step[data-state="done"] .auto-update-dialog__step-icon {
+  border-color: var(--doc-excel-border);
+  background: var(--doc-excel-bg);
+  color: var(--doc-excel-text);
+}
+
+.auto-update-dialog__step[data-state="error"] .auto-update-dialog__step-icon {
+  border-color: var(--banner-error-border);
+  background: var(--banner-error-bg);
+  color: var(--banner-error-text);
+}
+
+.auto-update-dialog__step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  opacity: 0.5;
+}
+
+.auto-update-dialog__spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--accent-soft-hover);
+  border-top-color: var(--accent);
+  border-radius: var(--radius-pill);
+  animation: auto-update-spin 0.8s linear infinite;
+}
+
+@keyframes auto-update-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(263%);
+  }
+}
+
+@keyframes auto-update-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -446,5 +434,10 @@
   .auto-update-dialog__switch,
   .auto-update-dialog__switch-thumb {
     transition: none;
+  }
+
+  .auto-update-dialog__progress--busy .auto-update-dialog__progress-bar,
+  .auto-update-dialog__spinner {
+    animation-duration: 2.4s;
   }
 }

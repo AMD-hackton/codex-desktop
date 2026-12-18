@@ -862,13 +862,20 @@ Popover opens **upward** (`bottom: calc(100% + 8px); left: 0`), `width: 280px`,
 `--text-muted` description; active `--bg-hover`, selected `--bg-selected` + `check` `14px`.
 Preserve keyboard navigation, Escape, and focus return.
 
-The engine names its presets with a leading colon and sends no copy, so the picker owns the
-English names: `:read-only` → **Read only**, `:workspace` → **Approve for me**,
+The engine names its built-in presets with a leading colon (`:read-only`, `:workspace`,
+`:danger-full-access`) while the shell registers `desktop-workspace` (`extends = ":workspace"`,
+`network.enabled = true`, and safe OS tool-cache writable roots so `codex-web-search`,
+`codex-web-fetch`, and local CLI caches work inside `Approve for me`). The picker owns
+the English copy: `:read-only` → **Read only**, `desktop-workspace` / `:workspace` →
+**Approve for me** (deduplicating `:workspace` when `desktop-workspace` is allowed),
 `:danger-full-access` → **Full access**, each with a one-line muted description. Unknown
-ids fall back to the humanised id. New chats start in **Approve for me**
-(`DEFAULT_PERMISSION_ID`, `src/lib/api/permissions.ts`) — `App` applies it with
-`thread/settings/update` right after a thread starts, and a rejected profile keeps the
-engine's own default instead of failing the chat.
+ids fall back to the humanised id. First-time chats start in **Approve for me**
+(`desktop-workspace`, falling back to `:workspace`), while explicit profile picks persist
+via `localStorage` (`codex.desktop.defaultPermissionProfile`) across new chats, side chats,
+and app restarts (`src/lib/api/permissions.ts`). Switching profiles also pairs
+`approvalPolicy` (`"never"` for `:danger-full-access`, `"on-request"` otherwise, retrying
+without `approvalPolicy` if managed requirements lock it), and a rejected profile falls
+back safely instead of failing the chat.
 
 ### 15. UsageLimitCard
 
@@ -1702,10 +1709,19 @@ All surfaces reuse `tokens.css` variables (`--bg-elevated`, `--bg-inset`, `--bg-
 `--border`, `--text`, `--accent`, `--send`) and keep `Composer` / `SlashCommandPalette` accessible
 patterns (§12, §25):
 
-- **Turn Steering & Queueing (`turn/steer`, `turnQueue.ts`)**:
-  - `steerTurn({ threadId, expectedTurnId, input })` sends mid-turn guidance without interrupting
-    the active turn while `Stop generating` remains visible; `turnQueue.ts` tracks FIFO queued
-    follow-up drafts while a turn is running.
+- **Turn Steering & Queueing (`turn/steer`, `turnQueue.ts`, `turns.ts`)**:
+  - Both `startTurn` and `steerTurn` (including queued `"Steer"` / `"Send now"` / auto-drain in
+    Main `Composer` and `SideChatPane` across both `Code` and `Work` interface modes, plus
+    retry/edit in `App.tsx`) pass a generated `clientUserMessageId` (`createClientUserMessageId`),
+    immediately clear the active composer draft (`clearSentDraft`), and insert an optimistic
+    `userMessage` (`renderKey: "optimistic:<clientId>"`, `optimistic: true`, `UserPromptActions`
+    hidden until confirmed) while `Stop generating` / `Stop side chat` remains visible.
+  - When `item/started` or `item/completed` arrives, `appStore.upsert` / `sideChatRegistry.upsertItem`
+    reconciles the optimistic bubble in-place via `raw.clientId` (or a FIFO
+    `userInputContentSignature` fallback) without duplicate bubbles or DOM remount; RPC errors remove
+    the optimistic item and restore unsent draft state (`restoreFailedDraft`), while
+    `turn/completed` / `detachSessionThread` prunes any unconfirmed optimistic items.
+  - `turnQueue.ts` tracks FIFO queued follow-up drafts while a turn is running.
 - **Collaboration / Plan Mode (`collaborationMode/list`, `appStore.collaborationMode`)**:
   - `listCollaborationModes` fetches `Default` / `Plan` `CollaborationModeMask` presets via
     `collaborationMode/list`; `appStore` and `sideChatStore` track `collaborationMode` (`"default"` |
@@ -2566,8 +2582,9 @@ activity collapsed during active turns, and persisting across restarts under Lig
 - **IconRail Replacement & Settings Trigger (`IconRail.tsx`, `icon-rail.css`, `tokens.css`)**:
   - Replaces the bottom `help` `(!)` button with `.icon-rail__update-btn` (`26×26` circular terracotta button using `--update-btn-bg` / `--update-btn-fg`, `<Icon name="auto-update" />`, `aria-label="Auto update"`), rendered **only when a newer release version is available** (`updateAvailable === true`) and hidden when up-to-date, idle, or offline.
   - Promotes `.icon-rail__avatar` below it to a clickable `<button aria-label="Settings">` triggering `onOpenSettings`, paired with `RailMoreMenu` `Settings…`, `TopBar` → `More` → `Settings`, `WindowBar` `File` → `Settings…`, `Help` → `Check for Updates…`, `CommandPalette` `Check for Updates`, and `Settings > About > Check for updates…`.
-- **Auto-Update Modal (`components/panels/AutoUpdateDialog.tsx`, `auto-update-dialog.css`)**:
-  - Displays current/latest versions, platform label, status badge (`Up to date`, `Update <tag> available`, `Downloading & verifying SHA-256…`, `Verified & ready to install`, `Update error`), `<select aria-label="Installer package">`, copyable expected SHA-256 checksum, `Download & verify update` → verified path + `Install update` + copyable `commandHint`, release notes viewer, GitHub Releases link (`open_external_url`), and persisted `Automatically check for updates` switch (`codex.desktop.updater.v1`, default `true`, checking on startup + every 4h in `App.tsx`).
+- **Auto-Update Modal (`components/panels/AutoUpdateDialog.tsx`, `auto-update-dialog.css`)** — fully automatic, progress-only:
+  - Opening the dialog (rail `Auto update`, `Help → Check for Updates…`, Settings › About, Command Palette) immediately runs `runAutoUpdateFlow()` in `App.tsx`: (re)check if no newer release is cached → pick `recommendedAsset` (backend already filters by OS/arch: Windows `-setup.exe`/`.msi`, macOS `aarch64`/`x64` `.dmg`, Linux `.deb`/`.AppImage`/`.rpm`) → `desktop_updater_download` (SHA-256 verified, tampered files deleted) → `desktop_updater_install`. **No Download / Install buttons**; a `useRef` guard prevents double starts, background checks are skipped while it runs, and closing the dialog does not cancel it (reopening shows live progress; an already-installed update is not restarted).
+  - UI: header `Auto Update` (`v<current> → <tag> · <platform>`), `role="status"` headline (`Downloading <asset> (<size>)…` → `Installing update…` → installer message), indeterminate `role="progressbar"` (`Update progress`, turns green when done / red on error) and a 2-step list (`Downloading & verifying SHA-256…` → `Downloaded & verified`, `Installing…` → `Installed`). On success shows the optional copyable `commandHint` (e.g. `sudo apt install …`) plus `Close`; on failure shows `role="alert"` (e.g. `SHA-256 mismatch`), `Try again`, `View releases on GitHub`, `Close`. `Up to date` is shown when no newer release exists. Controls (`Close`, persisted `Automatically check for updates` switch, `codex.desktop.updater.v1`) are hidden while busy.
 
 ---
 
@@ -2585,3 +2602,13 @@ activity collapsed during active turns, and persisting across restarts under Lig
   - `ensure_default_multi_agent_v2_config` upgrades legacy `[features].multi_agent = true` to `multi_agent_v2 = true` or inserts `multi_agent_v2 = true` under `[features]` in `$CODEX_HOME/config.toml` before spawning `codex app-server` (while respecting explicit `multi_agent_v2 = false` / `[features.multi_agent_v2]` / inline `features = { ... }` opt-outs, and falling back to `-c features.multi_agent_v2=true` if `config.toml` is not writable).
   - `desktop-router-catalog.json` entries publish `"multi_agent_version": null` (and `refresh_catalog_entry_metadata` migrates any previously stamped non-null value back to `null`) so `/root` uses `features.multi_agent_v2` from config while spawned workers avoid recursively inheriting `wait_agent`/`spawn_agent` loops and toggling `multi_agent_v2 = false` remains unobstructed. Sub-agent instructions include `fork_turns: "none"` guidance for independent subtasks alongside V1/V2 collaboration tools (`spawn_agent`, `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, `close_agent`).
   - `CollabAgentCard` distinguishes active vs completed waits (`Waiting for sub-agents` / `Waited for sub-agents` when `receivers` are empty) and `.tool-row__head` uses `line-height: 1.35` (`min-height: 28px`) so descenders in sub-agent/tool rows are not bottom-clipped.
+
+---
+
+### 53. Streaming Render Isolation — Two-Revision Store (`store/appStore.ts`)
+
+- `AppStore` exposes two `useSyncExternalStore` sources: `subscribe`/`getSnapshot` (bumps on **every** change, incl. per-token deltas) and `subscribeShell`/`getShellSnapshot` (`shellRevision`, bumps on everything **except** hot deltas to an already-existing item: `item/agentMessage/delta`, `item/reasoning/textDelta`/`summaryTextDelta`, `item/plan/delta`, `item/commandExecution/outputDelta`, `item/fileChange/outputDelta`, `item/mcpToolCall/progress`, `item/commandExecution/terminalInteraction`). Both are flushed in the same `requestAnimationFrame` batch.
+- **Shell subscribers** (must not depend on streaming text): `App.tsx`, `Composer.tsx`, `ApprovalStack.tsx`, `InlineMentionPalette.tsx`, `PluginsPage.tsx`, `SkillsTab.tsx`, `SettingsPluginsPanel.tsx`.
+- **Full subscribers** (render item text): `Transcript.tsx`, `SideChatPane.tsx`, `SubAgentRow.tsx`, `CollabAgentCard.tsx`, `ShareConversationDialog.tsx`.
+- Rule: a component that reads item text/output that changes via the deltas above must use `store.subscribe`; anything else should use `store.subscribeShell`. Measured with the `stream benchmark` fixture (400 deltas): `App` renders 154 → 12, `Composer` 160 → 16 per turn.
+- **Per-frame coalescing.** Store notifications were already batched per `requestAnimationFrame` (one `subscribe`/`subscribeShell` notification per frame). State writes are now coalesced too: `items` is a getter that marks the array as shared; `updateItemRef` / `appendItem` copy the array only on the first write after a read and patch that private copy for every further delta in the same frame (item objects are still replaced, never mutated). With the `stream burst` fixture (1,500 items + 3,000 deltas in bursts of 50/frame) this is 10 array copies instead of ~7,500. Internal store code must use `this._items` for reads; assigning `this.items = …` marks the new array as shared.

@@ -93,7 +93,7 @@ export function SettingsPluginsPanel({
   onTryPrompt,
   onInspectMcpServer,
 }: SettingsPluginsPanelProps): ReactElement {
-  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const storeRevision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   void storeRevision;
   const codexHome = store.engine?.codexHome ?? null;
 

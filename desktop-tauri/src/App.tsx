@@ -52,9 +52,15 @@ import {
   unarchiveThread,
   updateThreadSettings,
 } from "./lib/api/threads";
-import { startTurn, textInput } from "./lib/api/turns";
+import { createClientUserMessageId, startTurn, textInput } from "./lib/api/turns";
 import { listModels, reasoningEffortsFor } from "./lib/api/models";
-import { DEFAULT_PERMISSION_ID, listPermissionProfiles } from "./lib/api/permissions";
+import {
+  applyPermissionToThread,
+  applyPreferredPermissionToThread,
+  listPermissionProfiles,
+  savePermissionPreference,
+  toPermissionPickerOptions,
+} from "./lib/api/permissions";
 import { openExternalUrl } from "./lib/api/browserWebview";
 import { openPath } from "./lib/api/files";
 import { resolveRepoFilePath, type GitDiffScope } from "./lib/api/git";
@@ -70,7 +76,6 @@ import {
   writeUpdaterPrefs,
   type DownloadedUpdateInfo,
   type InstallUpdateResult,
-  type ReleaseAssetInfo,
   type UpdateCheckResult,
   type UpdaterLocalInfo,
   type UpdaterStatus,
@@ -658,22 +663,28 @@ async function refreshRouterModels(generation: number = bootGeneration): Promise
 }
 
 /**
- * New chats start in "Approve for me" (`:workspace`). The engine's own default
- * is read-only, and a managed requirement can forbid this profile, so a failed
- * update leaves the engine's choice in place rather than failing the chat.
+ * Applies the user's saved permission preference (or "Approve for me" on first
+ * run), resolving against engine profiles and falling back safely if managed
+ * requirements disallow the saved profile.
  */
 async function applyDefaultPermission(
   threadId?: string,
   isCurrent: () => boolean = () => true,
+  cwd?: string | null,
 ): Promise<void> {
   if (!threadId || !isCurrent()) return;
-  try {
-    await updateThreadSettings({ threadId, permissions: DEFAULT_PERMISSION_ID });
-    if (isCurrent() && store.threadId === threadId) {
-      store.setThreadMeta({ permissionProfile: DEFAULT_PERMISSION_ID });
-    }
-  } catch (err) {
-    console.warn("default permission profile failed:", err);
+  const appliedId = await applyPreferredPermissionToThread({
+    threadId,
+    profiles: store.permissionProfiles,
+    cwd,
+    onProfilesLoaded: (loaded) => {
+      if (isCurrent() && store.permissionProfiles.length === 0) {
+        store.setPermissionProfiles(loaded);
+      }
+    },
+  });
+  if (appliedId && isCurrent() && store.threadId === threadId) {
+    store.setThreadMeta({ permissionProfile: appliedId });
   }
 }
 
@@ -902,7 +913,7 @@ async function boot(
   if (typeof result?.thread?.id === "string") {
     onThreadAttached?.(result.thread.id);
   }
-  await applyDefaultPermission(result?.thread?.id, () => generation === bootGeneration);
+  await applyDefaultPermission(result?.thread?.id, () => generation === bootGeneration, used);
   if (generation !== bootGeneration) return null;
   // Catalogue calls are independent of the chat surface: a failure here must
   // never fail the boot.
@@ -916,7 +927,7 @@ async function boot(
 }
 
 export default function App() {
-  const revision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const revision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   const appearance = useSyncExternalStore(
     subscribeAppearance,
     getAppearanceSnapshot,
@@ -1873,12 +1884,16 @@ export default function App() {
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [downloadedUpdate, setDownloadedUpdate] = useState<DownloadedUpdateInfo | null>(null);
   const [installResult, setInstallResult] = useState<InstallUpdateResult | null>(null);
+  const installResultRef = useRef(installResult);
+  installResultRef.current = installResult;
   const [updaterError, setUpdaterError] = useState<string | null>(null);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => readUpdaterPrefs().autoCheck);
   const updaterReqSeqRef = useRef(0);
+  const autoUpdateRunningRef = useRef(false);
 
   const runUpdaterCheck = async (options?: { silent?: boolean }) => {
     if (
+      autoUpdateRunningRef.current ||
       updateStatusRef.current === "downloading" ||
       updateStatusRef.current === "installing"
     ) {
@@ -1937,59 +1952,66 @@ export default function App() {
     writeUpdaterPrefs({ autoCheck: enabled });
   };
 
-  const handleDownloadUpdateAsset = async (asset: ReleaseAssetInfo) => {
-    const tag = updateCheckResult?.tag;
-    if (!tag) return;
-    if (
-      updateStatusRef.current === "downloading" ||
-      updateStatusRef.current === "installing"
-    ) {
-      return;
-    }
-    const seq = ++updaterReqSeqRef.current;
+  // Fully automatic update: (re)check when needed -> download the installer that
+  // matches this machine (`recommendedAsset`, chosen by OS/arch in the backend) ->
+  // SHA-256 verify -> install. The dialog only renders progress for these steps.
+  const runAutoUpdateFlow = async () => {
+    if (autoUpdateRunningRef.current) return;
+    autoUpdateRunningRef.current = true;
+    ++updaterReqSeqRef.current;
     setUpdaterError(null);
     setInstallResult(null);
-    setUpdateStatus("downloading");
     try {
-      const downloaded = await desktopUpdaterDownload({
-        assetName: asset.name,
-        downloadUrl: asset.downloadUrl,
-        expectedSha256: asset.sha256,
-        tag,
-      });
-      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
-      setDownloadedUpdate(downloaded);
-      setUpdateStatus("downloaded");
-    } catch (err) {
-      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
-      setDownloadedUpdate(null);
-      setUpdaterError(formatUpdaterError(err));
-      setUpdateStatus(updateCheckResult?.updateAvailable ? "available" : "error");
-    }
-  };
-
-  const handleInstallDownloadedUpdate = async (downloaded: DownloadedUpdateInfo) => {
-    if (
-      updateStatusRef.current === "downloading" ||
-      updateStatusRef.current === "installing"
-    ) {
-      return;
-    }
-    const seq = ++updaterReqSeqRef.current;
-    setUpdaterError(null);
-    setUpdateStatus("installing");
-    try {
-      const result = await desktopUpdaterInstall({
+      let result = updateCheckResult;
+      if (!result?.updateAvailable) {
+        setUpdateStatus("checking");
+        result = await desktopUpdaterCheck();
+        if (!mountedRef.current) return;
+        setUpdateCheckResult(result);
+        if (!result.updateAvailable) {
+          setDownloadedUpdate(null);
+          setUpdateStatus("up_to_date");
+          return;
+        }
+      }
+      const asset = result.recommendedAsset ?? result.platformAssets[0] ?? null;
+      if (!asset) {
+        setUpdaterError("No installer for this platform was listed in this release.");
+        setUpdateStatus("error");
+        return;
+      }
+      let downloaded =
+        downloadedUpdate &&
+        downloadedUpdate.fileName === asset.name &&
+        downloadedUpdate.sha256.toLowerCase() === asset.sha256.toLowerCase()
+          ? downloadedUpdate
+          : null;
+      if (!downloaded) {
+        setDownloadedUpdate(null);
+        setUpdateStatus("downloading");
+        downloaded = await desktopUpdaterDownload({
+          assetName: asset.name,
+          downloadUrl: asset.downloadUrl,
+          expectedSha256: asset.sha256,
+          tag: result.tag,
+        });
+        if (!mountedRef.current) return;
+        setDownloadedUpdate(downloaded);
+      }
+      setUpdateStatus("installing");
+      const installed = await desktopUpdaterInstall({
         filePath: downloaded.filePath,
         expectedSha256: downloaded.sha256,
       });
-      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
-      setInstallResult(result);
+      if (!mountedRef.current) return;
+      setInstallResult(installed);
       setUpdateStatus("downloaded");
     } catch (err) {
-      if (!mountedRef.current || seq !== updaterReqSeqRef.current) return;
+      if (!mountedRef.current) return;
       setUpdaterError(formatUpdaterError(err));
-      setUpdateStatus("downloaded");
+      setUpdateStatus("error");
+    } finally {
+      autoUpdateRunningRef.current = false;
     }
   };
 
@@ -2240,6 +2262,7 @@ export default function App() {
       await applyDefaultPermission(
         result?.thread?.id,
         () => gen === bootGeneration && seq === switchSeqRef.current,
+        attachedCwd,
       );
       if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       void refreshThreads(gen);
@@ -2950,7 +2973,7 @@ export default function App() {
         return;
       }
 
-      await applyDefaultPermission(newThreadId, () => gen === bootGeneration);
+      await applyDefaultPermission(newThreadId, () => gen === bootGeneration, targetCwd);
       if (gen !== bootGeneration) {
         resetAbortedByRestart();
         return;
@@ -3137,9 +3160,15 @@ export default function App() {
   const selectPermission = async (id: string) => {
     const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || store.connection !== "ready") return;
+    if (store.connection !== "ready") return;
+    if (!threadId) {
+      savePermissionPreference(id);
+      store.setThreadMeta({ permissionProfile: id });
+      return;
+    }
     try {
-      await updateThreadSettings({ threadId, permissions: id });
+      await applyPermissionToThread(threadId, id);
+      savePermissionPreference(id);
       if (gen === bootGeneration && store.threadId === threadId) {
         store.setThreadMeta({ permissionProfile: id });
       }
@@ -3250,8 +3279,10 @@ export default function App() {
     autoUpdateOpenRef.current = true;
     setAutoUpdateMounted(true);
     setAutoUpdateOpen(true);
-    if (updateStatusRef.current === "idle") {
-      void runUpdaterCheck();
+    const status = updateStatusRef.current;
+    const alreadyInstalled = status === "downloaded" && installResultRef.current !== null;
+    if (!alreadyInstalled && status !== "downloading" && status !== "installing") {
+      void runAutoUpdateFlow();
     }
   };
 
@@ -3426,17 +3457,31 @@ export default function App() {
       const completionSeqAtStart = store.getThreadCompletionSeq(effectiveThreadId);
       store.setTurnDispatchPending(effectiveThreadId, true);
       dispatchPendingSet = true;
-
-      await startTurn({
+      const clientUserMessageId = createClientUserMessageId();
+      const retryInput = [textInput(trimmed)];
+      store.addOptimisticUserMessage({
         threadId: effectiveThreadId,
-        input: [textInput(trimmed)],
-        ...(collaborationModePayload
-          ? { collaborationMode: collaborationModePayload }
-          : {
-              ...(effectiveModelId ? { model: effectiveModelId } : {}),
-              ...(store.effort ? { effort: store.effort } : {}),
-            }),
+        clientId: clientUserMessageId,
+        content: retryInput,
+        turnId: null,
       });
+
+      try {
+        await startTurn({
+          threadId: effectiveThreadId,
+          clientUserMessageId,
+          input: retryInput,
+          ...(collaborationModePayload
+            ? { collaborationMode: collaborationModePayload }
+            : {
+                ...(effectiveModelId ? { model: effectiveModelId } : {}),
+                ...(store.effort ? { effort: store.effort } : {}),
+              }),
+        });
+      } catch (startErr) {
+        store.removeOptimisticUserMessage(clientUserMessageId, effectiveThreadId);
+        throw startErr;
+      }
       if (
         needExplicitMode &&
         gen === bootGeneration &&
@@ -3928,13 +3973,7 @@ export default function App() {
         description: entry.description || undefined,
       }));
 
-  const profileOptions = store.permissionProfiles
-    .filter((profile) => profile.allowed)
-    .map((profile) => ({
-      id: profile.id,
-      label: profile.id,
-      description: profile.description ?? undefined,
-    }));
+  const profileOptions = toPermissionPickerOptions(store.permissionProfiles);
 
   const outputs = useMemo(() => outputsOf(store.items), [revision]);
   const sources = useMemo(() => sourcesOf(store.items), [revision]);
@@ -5345,10 +5384,7 @@ export default function App() {
             error={updaterError}
             autoCheckUpdates={autoCheckUpdates}
             onToggleAutoCheck={handleToggleAutoCheckUpdates}
-            onCheckForUpdates={() => void runUpdaterCheck()}
-            onDownloadAsset={(asset) => void handleDownloadUpdateAsset(asset)}
-            onInstallUpdate={(downloaded) => void handleInstallDownloadedUpdate(downloaded)}
-            onClearError={() => setUpdaterError(null)}
+            onRetry={() => void runAutoUpdateFlow()}
           />
         </Suspense>
       ) : null}

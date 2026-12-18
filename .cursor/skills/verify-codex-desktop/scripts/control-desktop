@@ -474,6 +474,12 @@ def _updater_install(codex_home: Path, file_path: str, expected_sha256: str) -> 
     if not resolved.is_file():
         raise _UpdaterBridgeError("io", "update installer path is not a regular file")
     clean_name = _sanitize_updater_filename(resolved.name)
+    try:
+        install_delay = float(os.environ.get("CODEX_DESKTOP_VERIFY_INSTALL_DELAY", "0") or 0)
+    except ValueError:
+        install_delay = 0.0
+    if install_delay > 0:
+        time.sleep(min(install_delay, 30.0))
     actual_hex = _sha256_file_hex(resolved)
     if actual_hex != expected_hex:
         raise _UpdaterBridgeError(

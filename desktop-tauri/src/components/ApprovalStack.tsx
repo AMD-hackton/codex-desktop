@@ -1015,7 +1015,7 @@ function validateAndBuildMcpFormContent(
 }
 
 export function ApprovalStack() {
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   const [deciding, setDeciding] = useState<Record<string, boolean>>({});
   const [failures, setFailures] = useState<Record<string, string>>({});
   const [userInputDrafts, setUserInputDrafts] = useState<

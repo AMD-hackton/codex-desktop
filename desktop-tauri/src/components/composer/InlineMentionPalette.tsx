@@ -165,7 +165,7 @@ export function InlineMentionPalette({
     };
   }, [isFile, workspaceRoot, triggerQuery, cancellationToken]);
 
-  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const storeRevision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   void storeRevision;
   const skillsRevision = store.skillsRevision;
   const codexHome = store.engine?.codexHome?.trim() || "";

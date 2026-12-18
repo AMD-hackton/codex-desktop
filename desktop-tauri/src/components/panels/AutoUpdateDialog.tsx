@@ -1,9 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
+import { useEffect, useId, useRef, useState, type ReactElement } from "react";
 import {
   openUpdaterExternalUrl,
   type DownloadedUpdateInfo,
   type InstallUpdateResult,
-  type ReleaseAssetInfo,
   type UpdateCheckResult,
   type UpdaterLocalInfo,
   type UpdaterStatus,
@@ -22,14 +21,14 @@ export interface AutoUpdateDialogProps {
   error: string | null;
   autoCheckUpdates: boolean;
   onToggleAutoCheck(enabled: boolean): void;
-  onCheckForUpdates(): void;
-  onDownloadAsset(asset: ReleaseAssetInfo): void;
-  onInstallUpdate(downloaded: DownloadedUpdateInfo): void;
-  onClearError?(): void;
+  /** Re-runs the automatic check → download → install flow (shown only after an error). */
+  onRetry(): void;
 }
 
+type StepState = "pending" | "active" | "done" | "error";
+
 function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "Size unknown";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
   }
@@ -53,32 +52,13 @@ function formatPlatform(info: UpdaterLocalInfo | null): string {
   return `${info.os} ${info.arch}`;
 }
 
-function statusPillInfo(
-  status: UpdaterStatus,
-  checkResult: UpdateCheckResult | null,
-): { label: string; tone: string } {
-  switch (status) {
-    case "checking":
-      return { label: "Checking…", tone: "neutral" };
-    case "downloading":
-      return { label: "Downloading & verifying SHA-256…", tone: "available" };
-    case "downloaded":
-      return { label: "Verified & ready to install", tone: "verified" };
-    case "installing":
-      return { label: "Launching installer…", tone: "available" };
-    case "available":
-      return {
-        label: checkResult?.tag ? `Update ${checkResult.tag} available` : "Update available",
-        tone: "available",
-      };
-    case "up_to_date":
-      return { label: "Up to date", tone: "up_to_date" };
-    case "error":
-      return { label: "Update error", tone: "error" };
-    case "idle":
-    default:
-      return { label: "Ready to check", tone: "neutral" };
+function StepIcon({ state }: { state: StepState }): ReactElement {
+  if (state === "done") return <Icon name="check" size={13} strokeWidth={2.2} />;
+  if (state === "error") return <Icon name="x" size={13} strokeWidth={2.2} />;
+  if (state === "active") {
+    return <span className="auto-update-dialog__spinner" aria-hidden="true" />;
   }
+  return <span className="auto-update-dialog__step-dot" aria-hidden="true" />;
 }
 
 export function AutoUpdateDialog({
@@ -92,20 +72,13 @@ export function AutoUpdateDialog({
   error,
   autoCheckUpdates,
   onToggleAutoCheck,
-  onCheckForUpdates,
-  onDownloadAsset,
-  onInstallUpdate,
-  onClearError,
+  onRetry,
 }: AutoUpdateDialogProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pointerDownOnBackdropRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
-
-  const [selectedAssetName, setSelectedAssetName] = useState<string>("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
+  const [copied, setCopied] = useState(false);
   const titleId = useId();
-  const selectId = useId();
 
   useEffect(() => {
     return () => {
@@ -125,77 +98,70 @@ export function AutoUpdateDialog({
     }
   }, [open]);
 
-  const platformAssets = useMemo(
-    () => checkResult?.platformAssets ?? [],
-    [checkResult],
-  );
+  const asset = checkResult?.recommendedAsset ?? checkResult?.platformAssets[0] ?? null;
+  const hasUpdate = Boolean(checkResult?.updateAvailable);
+  const failed = status === "error";
+  const finished = status === "downloaded" && installResult !== null;
+  const upToDate = status === "up_to_date";
+  const checking = status === "checking" || status === "idle" || status === "available";
+  const busy = status === "downloading" || status === "installing" || checking;
+  const downloaded = downloadedUpdate !== null;
 
-  useEffect(() => {
-    if (platformAssets.length === 0) {
-      setSelectedAssetName("");
-      return;
-    }
-    const stillExists = platformAssets.some((a) => a.name === selectedAssetName);
-    if (!stillExists) {
-      setSelectedAssetName(
-        checkResult?.recommendedAsset?.name ?? platformAssets[0]?.name ?? "",
-      );
-    }
-  }, [platformAssets, selectedAssetName, checkResult?.recommendedAsset?.name]);
+  const downloadState: StepState =
+    status === "downloading"
+      ? "active"
+      : downloaded || status === "installing" || finished
+        ? "done"
+        : failed
+          ? "error"
+          : "pending";
+  const installState: StepState =
+    status === "installing"
+      ? "active"
+      : finished
+        ? "done"
+        : failed && downloaded
+          ? "error"
+          : "pending";
 
-  const selectedAsset = useMemo(
-    () =>
-      platformAssets.find((a) => a.name === selectedAssetName) ??
-      checkResult?.recommendedAsset ??
-      platformAssets[0] ??
-      null,
-    [platformAssets, selectedAssetName, checkResult?.recommendedAsset],
-  );
-
-  const activeDownload =
-    downloadedUpdate &&
-    selectedAsset &&
-    downloadedUpdate.fileName === selectedAsset.name &&
-    downloadedUpdate.sha256.toLowerCase() === selectedAsset.sha256.toLowerCase()
-      ? downloadedUpdate
-      : null;
-
-  const activeInstall =
-    installResult && activeDownload && installResult.filePath === activeDownload.filePath
-      ? installResult
-      : installResult && !activeDownload
-        ? installResult
-        : null;
-
-  const pill = statusPillInfo(status, checkResult);
-  const busy = status === "checking" || status === "downloading" || status === "installing";
-  const currentVersionLabel = checkResult?.currentVersion
-    ? `v${checkResult.currentVersion}`
-    : updaterInfo?.currentVersion
-      ? `v${updaterInfo.currentVersion}`
-      : "v0.2.5";
-  const latestVersionLabel = checkResult?.tag
-    ? checkResult.tag
-    : status === "checking"
-      ? "Checking…"
-      : "Not checked";
+  const sizeLabel = asset ? formatBytes(asset.size) : "";
+  const assetLabel = asset ? `${asset.name}${sizeLabel ? ` (${sizeLabel})` : ""}` : "";
+  const fromVersion = checkResult?.currentVersion || updaterInfo?.currentVersion || "";
+  const toVersion = checkResult?.tag || "";
   const releasesUrl =
     checkResult?.releaseUrl ||
     updaterInfo?.releasesUrl ||
     "https://github.com/AMD-hackton/codex-desktop/releases";
 
-  const handleCopy = async (id: string, value: string) => {
+  let headline: string;
+  if (failed) {
+    headline = "Update failed";
+  } else if (finished) {
+    headline = installResult?.message || "Update installed";
+  } else if (upToDate) {
+    headline = "You're up to date";
+  } else if (status === "installing") {
+    headline = "Installing update…";
+  } else if (status === "downloading") {
+    headline = assetLabel ? `Downloading ${assetLabel}…` : "Downloading update…";
+  } else {
+    headline = "Checking for updates…";
+  }
+
+  const progressTone = failed ? "error" : finished || upToDate ? "done" : "busy";
+
+  const handleCopy = async (value: string) => {
     try {
       await navigator.clipboard?.writeText(value);
     } catch {
       // Ignore clipboard failures in headless / restricted contexts.
     }
-    setCopiedId(id);
+    setCopied(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
     }
     copyTimerRef.current = window.setTimeout(() => {
-      setCopiedId(null);
+      setCopied(false);
       copyTimerRef.current = null;
     }, 1800);
   };
@@ -231,7 +197,11 @@ export function AutoUpdateDialog({
                 Auto Update
               </h2>
               <p className="auto-update-dialog__subtitle">
-                {updaterInfo?.releaseRepo ?? "AMD-hackton/codex-desktop"} · SHA-256 verified releases
+                {fromVersion && toVersion && hasUpdate
+                  ? `v${fromVersion.replace(/^v/i, "")} → ${toVersion}`
+                  : `v${(fromVersion || "").replace(/^v/i, "")}`}
+                {" · "}
+                {formatPlatform(updaterInfo)}
               </p>
             </div>
           </div>
@@ -248,33 +218,56 @@ export function AutoUpdateDialog({
         </header>
 
         <div className="auto-update-dialog__body">
-          <div className="auto-update-dialog__summary">
-            <div className="auto-update-dialog__stat">
-              <span className="auto-update-dialog__stat-label">Current version</span>
-              <span className="auto-update-dialog__stat-value">{currentVersionLabel}</span>
-            </div>
-            <div className="auto-update-dialog__stat">
-              <span className="auto-update-dialog__stat-label">Platform</span>
-              <span className="auto-update-dialog__stat-value">{formatPlatform(updaterInfo)}</span>
-            </div>
-            <div className="auto-update-dialog__stat">
-              <span className="auto-update-dialog__stat-label">Latest release</span>
-              <span className="auto-update-dialog__stat-value">
-                {latestVersionLabel}
-                {checkResult?.codexEngineTag ? ` · ${checkResult.codexEngineTag}` : ""}
-              </span>
-            </div>
-            <div className="auto-update-dialog__stat">
-              <span className="auto-update-dialog__stat-label">Status</span>
-              <span
-                className={`auto-update-dialog__pill auto-update-dialog__pill--${pill.tone}`}
-                role="status"
-                aria-live="polite"
-              >
-                {pill.label}
-              </span>
-            </div>
+          <p
+            className="auto-update-dialog__headline"
+            role="status"
+            aria-live="polite"
+            data-status={status}
+          >
+            {headline}
+          </p>
+
+          <div
+            className={`auto-update-dialog__progress auto-update-dialog__progress--${progressTone}`}
+            role="progressbar"
+            aria-label="Update progress"
+            aria-busy={busy}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={busy ? undefined : finished || upToDate ? 100 : 0}
+            aria-valuetext={headline}
+          >
+            <span className="auto-update-dialog__progress-bar" />
           </div>
+
+          {hasUpdate ? (
+            <ol className="auto-update-dialog__steps" aria-label="Update steps">
+              <li className="auto-update-dialog__step" data-state={downloadState}>
+                <span className="auto-update-dialog__step-icon">
+                  <StepIcon state={downloadState} />
+                </span>
+                <span className="auto-update-dialog__step-label">
+                  {downloadState === "active"
+                    ? "Downloading & verifying SHA-256…"
+                    : downloadState === "done"
+                      ? "Downloaded & verified"
+                      : "Download"}
+                </span>
+              </li>
+              <li className="auto-update-dialog__step" data-state={installState}>
+                <span className="auto-update-dialog__step-icon">
+                  <StepIcon state={installState} />
+                </span>
+                <span className="auto-update-dialog__step-label">
+                  {installState === "active"
+                    ? "Installing…"
+                    : installState === "done"
+                      ? "Installed"
+                      : "Install"}
+                </span>
+              </li>
+            </ol>
+          ) : null}
 
           {error ? (
             <div className="auto-update-dialog__banner auto-update-dialog__banner--error" role="alert">
@@ -283,180 +276,69 @@ export function AutoUpdateDialog({
             </div>
           ) : null}
 
-          {checkResult?.updateAvailable ? (
-            <div className="auto-update-dialog__package">
-              {selectedAsset ? (
-                <>
-                  <label htmlFor={selectId} className="auto-update-dialog__field-label">
-                    Installer package
-                  </label>
-                  <select
-                    id={selectId}
-                    aria-label="Installer package"
-                    className="auto-update-dialog__select"
-                    value={selectedAsset.name}
-                    disabled={busy}
-                    onChange={(event) => {
-                      setSelectedAssetName(event.target.value);
-                      onClearError?.();
-                    }}
-                  >
-                    {platformAssets.map((asset) => (
-                      <option key={asset.name} value={asset.name}>
-                        {asset.name} ({asset.packageKind} · {formatBytes(asset.size)})
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="auto-update-dialog__meta-row">
-                    <span>{selectedAsset.platformLabel}</span>
-                    <span>{selectedAsset.packageKind}</span>
-                    <span>{formatBytes(selectedAsset.size)}</span>
-                  </div>
-
-                  <div className="auto-update-dialog__sha-row">
-                    <code className="auto-update-dialog__sha-code" title={selectedAsset.sha256}>
-                      SHA-256: {selectedAsset.sha256}
-                    </code>
-                    <button
-                      type="button"
-                      className="auto-update-dialog__btn auto-update-dialog__btn--sm"
-                      aria-label="Copy SHA-256 checksum"
-                      onClick={() => void handleCopy("sha256", selectedAsset.sha256)}
-                    >
-                      <Icon name={copiedId === "sha256" ? "check" : "copy"} size={12} />
-                      <span>{copiedId === "sha256" ? "Copied" : "Copy SHA-256"}</span>
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p className="auto-update-dialog__subtitle">
-                  No prebuilt installer for this platform was listed in this release.
-                </p>
-              )}
-
-              {activeDownload ? (
-                <div
-                  className="auto-update-dialog__banner auto-update-dialog__banner--status"
-                  role="status"
-                  aria-live="polite"
-                >
-                  <strong>
-                    SHA-256 checksum verified ({formatBytes(activeDownload.sizeBytes)})
-                  </strong>
-                  <span className="auto-update-dialog__banner-path">{activeDownload.filePath}</span>
-                </div>
-              ) : null}
-
-              {activeInstall ? (
-                <div
-                  className="auto-update-dialog__banner auto-update-dialog__banner--status"
-                  role="status"
-                  aria-live="polite"
-                >
-                  <strong>{activeInstall.message}</strong>
-                  {activeInstall.commandHint ? (
-                    <div className="auto-update-dialog__sha-row">
-                      <code className="auto-update-dialog__sha-code">
-                        {activeInstall.commandHint}
-                      </code>
-                      <button
-                        type="button"
-                        className="auto-update-dialog__btn auto-update-dialog__btn--sm"
-                        aria-label="Copy install command"
-                        onClick={() => void handleCopy("install-cmd", activeInstall.commandHint ?? "")}
-                      >
-                        <Icon name={copiedId === "install-cmd" ? "check" : "copy"} size={12} />
-                        <span>{copiedId === "install-cmd" ? "Copied" : "Copy"}</span>
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {selectedAsset ? (
-                <div className="auto-update-dialog__actions">
-                  {!activeDownload ? (
-                    <button
-                      type="button"
-                      className="auto-update-dialog__btn auto-update-dialog__btn--primary"
-                      disabled={busy}
-                      onClick={() => onDownloadAsset(selectedAsset)}
-                    >
-                      <Icon name="auto-update" size={14} />
-                      <span>
-                        {status === "downloading"
-                          ? "Downloading & verifying…"
-                          : "Download & verify update"}
-                      </span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="auto-update-dialog__btn auto-update-dialog__btn--primary"
-                      disabled={busy}
-                      onClick={() => onInstallUpdate(activeDownload)}
-                    >
-                      <Icon name="check" size={14} />
-                      <span>
-                        {status === "installing" ? "Installing…" : "Install update"}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              ) : null}
+          {finished && installResult?.commandHint ? (
+            <div className="auto-update-dialog__sha-row">
+              <code className="auto-update-dialog__sha-code">{installResult.commandHint}</code>
+              <button
+                type="button"
+                className="auto-update-dialog__btn auto-update-dialog__btn--sm"
+                aria-label="Copy install command"
+                onClick={() => void handleCopy(installResult.commandHint ?? "")}
+              >
+                <Icon name={copied ? "check" : "copy"} size={12} />
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
             </div>
           ) : null}
 
-          <div className="auto-update-dialog__pref-row">
-            <div>
-              <div className="auto-update-dialog__pref-title">
-                Automatically check for updates
-              </div>
-              <div className="auto-update-dialog__pref-desc">
-                Checks latest GitHub releases on launch and periodically in the background.
-              </div>
+          {!busy ? (
+            <div className="auto-update-dialog__actions">
+              {failed ? (
+                <button
+                  type="button"
+                  className="auto-update-dialog__btn auto-update-dialog__btn--primary"
+                  onClick={onRetry}
+                >
+                  <Icon name="refresh" size={14} />
+                  <span>Try again</span>
+                </button>
+              ) : null}
+              {failed ? (
+                <button
+                  type="button"
+                  className="auto-update-dialog__btn"
+                  onClick={() => void openUpdaterExternalUrl(releasesUrl)}
+                >
+                  <Icon name="external" size={14} />
+                  <span>View releases on GitHub</span>
+                </button>
+              ) : null}
+              <button type="button" className="auto-update-dialog__btn" onClick={onClose}>
+                <span>Close</span>
+              </button>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoCheckUpdates}
-              aria-label="Automatically check for updates"
-              className="auto-update-dialog__switch"
-              onClick={() => onToggleAutoCheck(!autoCheckUpdates)}
-            >
-              <span className="auto-update-dialog__switch-thumb" aria-hidden="true" />
-            </button>
-          </div>
-
-          {checkResult?.releaseNotes ? (
-            <section className="auto-update-dialog__notes" aria-label="Release notes">
-              <span className="auto-update-dialog__field-label">Release notes</span>
-              <pre className="auto-update-dialog__notes-body">{checkResult.releaseNotes}</pre>
-            </section>
           ) : null}
 
-          <div className="auto-update-dialog__actions">
-            <button
-              type="button"
-              className="auto-update-dialog__btn"
-              aria-label="Check for updates"
-              disabled={busy}
-              onClick={onCheckForUpdates}
-            >
-              <Icon name="refresh" size={14} />
-              <span>{status === "checking" ? "Checking…" : "Check for updates"}</span>
-            </button>
-
-            <button
-              type="button"
-              className="auto-update-dialog__btn"
-              onClick={() => void openUpdaterExternalUrl(releasesUrl)}
-            >
-              <Icon name="external" size={14} />
-              <span>View releases on GitHub</span>
-            </button>
-          </div>
+          {!busy ? (
+            <div className="auto-update-dialog__pref-row">
+              <div>
+                <div className="auto-update-dialog__pref-title">Automatically check for updates</div>
+                <div className="auto-update-dialog__pref-desc">
+                  Checks latest GitHub releases on launch and periodically in the background.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoCheckUpdates}
+                aria-label="Automatically check for updates"
+                className="auto-update-dialog__switch"
+                onClick={() => onToggleAutoCheck(!autoCheckUpdates)}
+              >
+                <span className="auto-update-dialog__switch-thumb" aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     </dialog>

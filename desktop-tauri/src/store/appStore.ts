@@ -29,7 +29,9 @@ import {
 } from "../lib/api/tasks";
 import { emitTerminalDisconnected, emitTerminalOutputDelta } from "../lib/api/terminal";
 import { cleanupReplacedRollbackThread, rollbackThread } from "../lib/api/threads";
+import { userInputContentSignature } from "../lib/api/turns";
 import { stripControlChars } from "../lib/format/safeText";
+import type { UserInput } from "../lib/protocol/v2/UserInput";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ThreadMemoryMode } from "../lib/protocol/ThreadMemoryMode";
@@ -113,6 +115,12 @@ export type UiItem = {
    * that arrived before the engine announced a turn.
    */
   turnId: string | null;
+  /** Stable React key kept across optimistic -> server-confirmed item replacement. */
+  renderKey?: string;
+  /** True while awaiting sidecar `item/started` / `item/completed` confirmation. */
+  optimistic?: boolean;
+  /** Client correlation id (`clientUserMessageId`) echoed back as `raw.clientId`. */
+  clientId?: string | null;
 };
 
 export type PendingServerRequest = {
@@ -345,13 +353,40 @@ function makeItem(
  * Plain external store. React reads it through useSyncExternalStore keyed on
  * `revision`; delta streams replace updated UiItem objects immutably and bump
  * the revision once per animation frame instead of re-rendering per token.
+ *
+ * A second, coarser `shellRevision` (`subscribeShell` / `getShellSnapshot`)
+ * skips hot in-place item updates (text/output deltas, MCP progress, terminal
+ * interactions on an item that already exists). The App shell subscribes to it
+ * so a streaming turn re-renders only the components that render item content
+ * (Transcript, Side Chat, …), not the whole 5k-line App tree.
  */
 class AppStore {
   connection: ConnStatus = "starting";
   errorText = "";
   cwd = "";
   threadId: string | null = null;
-  items: UiItem[] = [];
+  /**
+   * Transcript items. Readers always get an immutable-by-convention snapshot:
+   * reading `items` marks the current array as shared, so the next update
+   * copies it again. Between two reads — i.e. inside one animation frame of
+   * streaming deltas — `updateItemRef` keeps patching the private copy it
+   * already made, so N deltas per frame cost one O(items) array copy instead
+   * of N. Item objects themselves are still replaced, never mutated.
+   */
+  private _items: UiItem[] = [];
+  /** True once `_items` may be referenced outside the store (read or replaced). */
+  private itemsShared = true;
+
+  get items(): UiItem[] {
+    this.itemsShared = true;
+    return this._items;
+  }
+
+  set items(next: UiItem[]) {
+    this._items = next;
+    this.itemsShared = true;
+  }
+
   serverRequests: PendingServerRequest[] = [];
   turnStatus: "idle" | "inProgress" = "idle";
   /** Turn id of the in-flight turn, needed to interrupt it. */
@@ -425,6 +460,7 @@ class AppStore {
 
   private byId = new Map<string, UiItem>();
   private indexById = new Map<string, number>();
+  private clientIdToItemId = new Map<string, string>();
   private fileChangesByItem = new Map<string, { threadId: string | null; changes: any[] }>();
   private memoryModeByThread = new Map<string, ThreadMemoryMode>();
   private stickyCollaborationModeThreads = new Set<string>();
@@ -441,6 +477,9 @@ class AppStore {
   private threadRemovedListeners = new Set<ThreadRemovedListener>();
   private revision = 0;
   private notifiedRevision = -1;
+  private shellListeners = new Set<Listener>();
+  private shellRevision = 0;
+  private notifiedShellRevision = -1;
   private notifyScheduled = false;
   private completedTurnSeq = 0;
   private engineEpoch = 0;
@@ -483,12 +522,31 @@ class AppStore {
 
   getSnapshot = (): number => this.revision;
 
-  private bump(): void {
+  /** Like `subscribe`, but not woken by hot in-place item updates (see class doc). */
+  subscribeShell = (listener: Listener): (() => void) => {
+    this.shellListeners.add(listener);
+    return () => {
+      this.shellListeners.delete(listener);
+    };
+  };
+
+  getShellSnapshot = (): number => this.shellRevision;
+
+  /**
+   * `"items"` = only the content of an already-rendered item changed (streamed
+   * text, output, progress). Everything else must use the default `"all"`.
+   */
+  private bump(scope: "all" | "items" = "all"): void {
     this.revision += 1;
+    if (scope === "all") this.shellRevision += 1;
     if (this.notifyScheduled) return;
     this.notifyScheduled = true;
     requestAnimationFrame(() => {
       this.notifyScheduled = false;
+      if (this.notifiedShellRevision !== this.shellRevision) {
+        this.notifiedShellRevision = this.shellRevision;
+        for (const listener of this.shellListeners) listener();
+      }
       if (this.notifiedRevision === this.revision) return;
       this.notifiedRevision = this.revision;
       for (const listener of this.listeners) listener();
@@ -499,25 +557,140 @@ class AppStore {
     this.items = [];
     this.byId.clear();
     this.indexById.clear();
+    this.clientIdToItemId.clear();
     this.truncatedItems.clear();
     this.turnDurations = {};
+  }
+
+  private rebuildIndexById(): void {
+    this.indexById.clear();
+    for (let i = 0; i < this._items.length; i++) {
+      this.indexById.set(this._items[i].id, i);
+    }
+  }
+
+  private pruneOptimisticItemsForTurn(resolvedTurnId?: string): boolean {
+    let changed = false;
+    const kept: UiItem[] = [];
+    for (const entry of this._items) {
+      const belongsToTurn =
+        entry.optimistic === true &&
+        (entry.turnId === null ||
+          (typeof resolvedTurnId === "string" &&
+            resolvedTurnId.length > 0 &&
+            entry.turnId === resolvedTurnId));
+      if (belongsToTurn) {
+        changed = true;
+        this.byId.delete(entry.id);
+        if (entry.clientId) {
+          this.clientIdToItemId.delete(entry.clientId);
+        }
+        continue;
+      }
+      kept.push(entry);
+    }
+    if (!changed) return false;
+    this.items = kept;
+    this.rebuildIndexById();
+    return true;
+  }
+
+  addOptimisticUserMessage(opts: {
+    threadId: string | null;
+    clientId: string;
+    content: UserInput[];
+    turnId?: string | null;
+  }): string | null {
+    if (!opts.clientId || !opts.threadId || this.threadId !== opts.threadId) {
+      return null;
+    }
+    const existingId = this.clientIdToItemId.get(opts.clientId);
+    if (existingId && this.byId.has(existingId)) {
+      return existingId;
+    }
+    const id = `optimistic:${opts.clientId}`;
+    const raw = {
+      type: "userMessage",
+      id,
+      clientId: opts.clientId,
+      content: opts.content,
+    };
+    const resolvedTurnId =
+      typeof opts.turnId === "string" && opts.turnId.length > 0
+        ? opts.turnId
+        : opts.turnId === null
+          ? null
+          : this.activeTurnId;
+    const base = makeItem(
+      id,
+      "userMessage",
+      raw,
+      this.truncatedItems,
+      resolvedTurnId,
+      false,
+    );
+    const item: UiItem = {
+      ...base,
+      renderKey: id,
+      optimistic: true,
+      clientId: opts.clientId,
+    };
+    this.byId.set(id, item);
+    this.indexById.set(id, this._items.length);
+    this.clientIdToItemId.set(opts.clientId, id);
+    this.appendItem(item);
+    this.bump();
+    return id;
+  }
+
+  removeOptimisticUserMessage(clientId: string, threadId?: string | null): boolean {
+    if (!clientId) return false;
+    if (threadId && this.threadId !== threadId) return false;
+    const itemId = this.clientIdToItemId.get(clientId) ?? `optimistic:${clientId}`;
+    const existing = this.byId.get(itemId);
+    this.clientIdToItemId.delete(clientId);
+    if (!existing || !existing.optimistic) {
+      return false;
+    }
+    this.byId.delete(existing.id);
+    this.items = this._items.filter((entry) => entry.id !== existing.id);
+    this.rebuildIndexById();
+    this.bump();
+    return true;
+  }
+
+  /** Append with the same copy-on-write rule as `updateItemRef`. */
+  private appendItem(item: UiItem): void {
+    if (this.itemsShared) {
+      this._items = [...this._items, item];
+      this.itemsShared = false;
+    } else {
+      this._items.push(item);
+    }
   }
 
   private updateItemRef(existing: UiItem, patch: Partial<UiItem>): UiItem {
     const updated: UiItem = { ...existing, ...patch };
     this.byId.set(existing.id, updated);
     let idx = this.indexById.get(existing.id);
-    if (idx === undefined || this.items[idx] !== existing) {
-      idx = this.items.lastIndexOf(existing);
+    if (idx === undefined || this._items[idx] !== existing) {
+      idx = this._items.lastIndexOf(existing);
       if (idx === -1) {
-        idx = this.items.findIndex((entry) => entry.id === existing.id);
+        idx = this._items.findIndex((entry) => entry.id === existing.id);
       }
       if (idx !== -1) this.indexById.set(existing.id, idx);
     }
     if (idx !== -1) {
-      const nextItems = [...this.items];
-      nextItems[idx] = updated;
-      this.items = nextItems;
+      if (this.itemsShared) {
+        // First update since the array was last handed out: copy once, then
+        // keep patching this private copy until somebody reads `items` again.
+        const nextItems = [...this._items];
+        nextItems[idx] = updated;
+        this._items = nextItems;
+        this.itemsShared = false;
+      } else {
+        this._items[idx] = updated;
+      }
     }
     return updated;
   }
@@ -601,7 +774,7 @@ class AppStore {
       if (cached) return cached.changes;
       if (threadId !== this.threadId) return [];
     }
-    const active = this.items.find((c) => c.id === itemId && c.type === "fileChange");
+    const active = this._items.find((c) => c.id === itemId && c.type === "fileChange");
     const rawChanges = (active?.raw as { changes?: unknown } | undefined)?.changes;
     if (Array.isArray(rawChanges)) return rawChanges;
     return this.fileChangesByItem.get(`:${itemId}`)?.changes ?? [];
@@ -655,6 +828,76 @@ class AppStore {
             ? { ...raw }
             : raw
           : syntheticItem(id, resolved);
+
+      if (resolved === "userMessage") {
+        const incomingClientId =
+          initialRaw &&
+          typeof initialRaw === "object" &&
+          typeof initialRaw.clientId === "string" &&
+          initialRaw.clientId.length > 0
+            ? initialRaw.clientId
+            : null;
+        let matchedCandidate: UiItem | undefined;
+        if (incomingClientId) {
+          const mappedId = this.clientIdToItemId.get(incomingClientId);
+          if (mappedId) {
+            const candidate = this.byId.get(mappedId);
+            if (candidate?.optimistic === true) {
+              matchedCandidate = candidate;
+            }
+          }
+        } else {
+          const incomingSig = userInputContentSignature(initialRaw?.content);
+          if (incomingSig) {
+            for (const entry of this._items) {
+              if (
+                entry.optimistic === true &&
+                entry.type === "userMessage" &&
+                userInputContentSignature(entry.raw?.content) === incomingSig
+              ) {
+                matchedCandidate = entry;
+                break;
+              }
+            }
+          }
+        }
+
+        if (matchedCandidate) {
+          const candidateIdx =
+            this.indexById.get(matchedCandidate.id) ?? this._items.indexOf(matchedCandidate);
+          if (candidateIdx >= 0) {
+            this.byId.delete(matchedCandidate.id);
+            this.indexById.delete(matchedCandidate.id);
+            if (matchedCandidate.clientId) {
+              this.clientIdToItemId.delete(matchedCandidate.clientId);
+            }
+            if (incomingClientId) {
+              this.clientIdToItemId.delete(incomingClientId);
+            }
+            const base = makeItem(
+              id,
+              resolved,
+              initialRaw,
+              this.truncatedItems,
+              resolvedTurnId ?? matchedCandidate.turnId ?? this.activeTurnId,
+              completed ?? false,
+            );
+            const upgraded: UiItem = {
+              ...base,
+              renderKey: matchedCandidate.renderKey ?? matchedCandidate.id,
+              optimistic: false,
+              clientId: incomingClientId ?? matchedCandidate.clientId ?? null,
+            };
+            this.byId.set(id, upgraded);
+            this.indexById.set(id, candidateIdx);
+            const next = this._items.slice();
+            next[candidateIdx] = upgraded;
+            this.items = next;
+            return upgraded;
+          }
+        }
+      }
+
       const item = makeItem(
         id,
         resolved,
@@ -666,8 +909,8 @@ class AppStore {
         completed ?? false,
       );
       this.byId.set(id, item);
-      this.indexById.set(id, this.items.length);
-      this.items = [...this.items, item];
+      this.indexById.set(id, this._items.length);
+      this.appendItem(item);
       return item;
     }
 
@@ -2597,6 +2840,11 @@ class AppStore {
       return;
     }
 
+    // Hot in-place updates of an item that is already rendered only wake
+    // full-revision subscribers; a newly created item still bumps the shell.
+    let bumpScope: "all" | "items" = "all";
+    const hotItemExists = () =>
+      typeof params?.itemId === "string" && this.byId.has(params.itemId);
     switch (method) {
       case "thread/started": {
         const thread = params.thread;
@@ -2663,6 +2911,21 @@ class AppStore {
           this.pruneThreadRequests(targetThreadId);
           this.pruneFileChanges(targetThreadId);
           this.clearThreadLiveProgressOnTurnStart(targetThreadId, resolvedNewTurnId);
+        }
+        if (resolvedNewTurnId && targetThreadId === this.threadId) {
+          let changed = false;
+          const next = this._items.map((item) => {
+            if (item.optimistic && item.turnId === null) {
+              changed = true;
+              const updated: UiItem = { ...item, turnId: resolvedNewTurnId };
+              this.byId.set(updated.id, updated);
+              return updated;
+            }
+            return item;
+          });
+          if (changed) {
+            this.items = next;
+          }
         }
         if (typeof turnId === "string") this.activeTurnId = turnId;
         this.turnStartedAt = Date.now();
@@ -2736,6 +2999,7 @@ class AppStore {
             this.upsert(item.id, item.type, item, true, resolvedTurnId);
           }
         }
+        this.pruneOptimisticItemsForTurn(resolvedTurnId);
         // A finished turn is what materialises a thread on disk (preview,
         // recency, title), so the sidebar is stale even if nothing else fires.
         this.threadsStale = true;
@@ -2788,6 +3052,7 @@ class AppStore {
         break;
       }
       case "item/agentMessage/delta": {
+        if (hotItemExists()) bumpScope = "items";
         if (
           !this.applyTextDelta(
             params,
@@ -2802,6 +3067,7 @@ class AppStore {
       }
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta": {
+        if (hotItemExists()) bumpScope = "items";
         if (
           !this.applyTextDelta(
             params,
@@ -2815,6 +3081,7 @@ class AppStore {
         break;
       }
       case "item/plan/delta": {
+        if (hotItemExists()) bumpScope = "items";
         if (
           !this.applyTextDelta(
             params,
@@ -2828,6 +3095,7 @@ class AppStore {
         break;
       }
       case "item/commandExecution/outputDelta": {
+        if (hotItemExists()) bumpScope = "items";
         if (
           !this.applyTextDelta(
             params,
@@ -2841,12 +3109,14 @@ class AppStore {
         break;
       }
       case "item/fileChange/outputDelta": {
+        if (hotItemExists()) bumpScope = "items";
         if (!this.applyTextDelta(params, "fileChange", "outputText", null)) {
           return;
         }
         break;
       }
       case "item/mcpToolCall/progress": {
+        if (hotItemExists()) bumpScope = "items";
         const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const message =
           typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
@@ -2873,6 +3143,7 @@ class AppStore {
         break;
       }
       case "item/commandExecution/terminalInteraction": {
+        if (hotItemExists()) bumpScope = "items";
         const itemId = typeof params.itemId === "string" ? params.itemId : "";
         const processId =
           typeof params.processId === "string" ? stripControlChars(params.processId) : "";
@@ -2949,7 +3220,7 @@ class AppStore {
       default:
         return; // not rendered yet; intentionally ignored, not fatal
     }
-    this.bump();
+    this.bump(bumpScope);
   };
 }
 

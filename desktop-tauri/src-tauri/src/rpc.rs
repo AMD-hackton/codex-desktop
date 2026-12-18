@@ -84,20 +84,18 @@ impl Hub {
                 let _ = channel.send(line);
             }
         });
-        let has_provider = provider.is_some();
         match self
-            .start_inner(bin, cwd, provider.as_ref(), has_provider, sink.clone())
+            .start_inner(bin, cwd, provider.as_ref(), true, sink.clone())
             .await
         {
             Ok(init) => Ok(init),
-            Err(err) if has_provider => {
+            Err(err) => {
                 eprintln!(
-                    "[engine] extended provider spawn failed ({err}); retrying with baseline overrides"
+                    "[engine] extended engine spawn failed ({err}); retrying with baseline overrides"
                 );
                 self.start_inner(bin, cwd, provider.as_ref(), false, sink)
                     .await
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -119,9 +117,6 @@ impl Hub {
         let codex_home = crate::provider::resolve_engine_codex_home();
         let multi_agent_v2_configured =
             crate::provider::ensure_default_multi_agent_v2_config(codex_home.as_deref());
-        if let Some(codex_home) = codex_home {
-            command.env("CODEX_HOME", codex_home);
-        }
         // `-c` globals must precede the subcommand; `app-server` then runs with
         // the selected provider for every thread it manages.
         let local_bridge = if let Some(provider) = provider {
@@ -141,8 +136,14 @@ impl Hub {
         } else {
             None
         };
-        if !multi_agent_v2_configured && include_extended {
-            command.arg("-c").arg("features.multi_agent_v2=true");
+        if include_extended {
+            crate::provider::apply_desktop_permission_profile(&mut command, codex_home.as_deref());
+            if !multi_agent_v2_configured {
+                command.arg("-c").arg("features.multi_agent_v2=true");
+            }
+        }
+        if let Some(codex_home) = codex_home {
+            command.env("CODEX_HOME", codex_home);
         }
         command
             .arg("app-server")

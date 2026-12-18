@@ -137,7 +137,7 @@ function segmentItems(items: UiItem[]): Segment[] {
       continue;
     }
     flush();
-    if (!empty) segments.push({ kind: "item", key: item.id, item });
+    if (!empty) segments.push({ kind: "item", key: item.renderKey ?? item.id, item });
   }
   flush();
   return segments;
@@ -596,7 +596,7 @@ export function TranscriptView({
           const turnMeta = item.turnId ? turnMetaById.get(item.turnId) : undefined;
           const showMessageActions = isLastAgentMessage && !running;
           const showUserPromptActions =
-            !running && item.type === "userMessage" && showPromptActions;
+            !running && !item.optimistic && item.type === "userMessage" && showPromptActions;
 
           return (
             <TranscriptItemRow

@@ -16,6 +16,11 @@ import type { PermissionProfileSummary } from "../lib/protocol/v2/PermissionProf
 import type { WindowsWorldWritableWarningNotification } from "../lib/protocol/v2/WindowsWorldWritableWarningNotification";
 import type { EngineProvider } from "../lib/rpc";
 import { reasoningEffortsFor } from "../lib/api/models";
+import {
+  DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION,
+  filterVisiblePermissionProfiles,
+  toPermissionPickerOptions,
+} from "../lib/api/permissions";
 import { desktopUpdaterInfo, formatDesktopAppVersion } from "../lib/api/updater";
 import type { EngineInfo } from "../store/appStore";
 import { Icon } from "./icons";
@@ -625,27 +630,33 @@ export function SettingsDialog({
                     managed requirements.
                   </p>
                   <PermissionPicker
-                    profiles={profiles
-                      .filter((profile) => profile.allowed)
-                      .map((profile) => ({
-                        id: profile.id,
-                        label: profile.id,
-                        description: profile.description ?? undefined,
-                      }))}
+                    profiles={toPermissionPickerOptions(profiles)}
                     selectedId={permissionProfile}
                     onSelect={onSelectPermission}
                     disabled={!connected}
                   />
                   <ul className="profile-list">
-                    {profiles.map((profile) => (
-                      <li key={profile.id} className="profile-item">
-                        <code>{profile.id}</code>
-                        <span className="muted">
-                          {profile.description ?? "No description"}
-                          {profile.allowed ? "" : " · blocked by requirements"}
-                        </span>
-                      </li>
-                    ))}
+                    {filterVisiblePermissionProfiles(profiles).map((profile) => {
+                      const fallbackDescription =
+                        profile.id === ":read-only"
+                          ? "Codex can read files but cannot edit them or run commands."
+                          : profile.id === ":workspace"
+                            ? "Codex can edit files in this workspace and asks before running commands."
+                            : profile.id === "desktop-workspace"
+                              ? DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION
+                              : profile.id === ":danger-full-access"
+                                ? "Codex can edit any file and run commands without asking."
+                                : "No description";
+                      return (
+                        <li key={profile.id} className="profile-item">
+                          <code>{profile.id}</code>
+                          <span className="muted">
+                            {profile.description ?? fallbackDescription}
+                            {profile.allowed ? "" : " · blocked by requirements"}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
 

@@ -15,7 +15,7 @@ import {
   type ThreadGoal,
   type TurnPlanState,
 } from "../lib/api/liveProgress";
-import { DEFAULT_PERMISSION_ID } from "../lib/api/permissions";
+import { applyPreferredPermissionToThread } from "../lib/api/permissions";
 import { clearThreadGoal as clearThreadGoalRpc, setThreadGoal } from "../lib/api/tasks";
 import {
   cleanupReplacedRollbackThread,
@@ -25,10 +25,12 @@ import {
   startThread,
   updateThreadSettings,
 } from "../lib/api/threads";
+import { userInputContentSignature } from "../lib/api/turns";
 import { clampText, stripControlChars } from "../lib/format/safeText";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { Thread } from "../lib/protocol/v2/Thread";
 import type { ThreadTokenUsage } from "../lib/protocol/v2/ThreadTokenUsage";
+import type { UserInput } from "../lib/protocol/v2/UserInput";
 import type { JsonRpcMessage } from "../lib/rpc";
 import { MAX_QUEUED_MESSAGES, type QueuedTurnMessage } from "../lib/turnQueue";
 import { store, type UiItem } from "./appStore";
@@ -329,6 +331,7 @@ export class SideChatRegistry {
   private sessions = new Map<string, SideChatSession>();
   private byId = new Map<string, Map<string, UiItem>>();
   private indexById = new Map<string, Map<string, number>>();
+  private clientIdToItemId = new Map<string, Map<string, string>>();
   private truncatedItems = new Map<string, Set<string>>();
   private stickyPlanThreadIds = new Set<string>();
   private rollbackInFlightByThread = new Set<string>();
@@ -491,7 +494,140 @@ export class SideChatRegistry {
     session.turnDurations = {};
     this.byId.get(sessionId)?.clear();
     this.indexById.get(sessionId)?.clear();
+    this.clientIdToItemId.get(sessionId)?.clear();
     this.truncatedItems.get(sessionId)?.clear();
+  }
+
+  private getClientIdMap(sessionId: string): Map<string, string> {
+    let map = this.clientIdToItemId.get(sessionId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.clientIdToItemId.set(sessionId, map);
+    }
+    return map;
+  }
+
+  private rebuildIndexById(sessionId: string, session: SideChatSession): void {
+    const indexMap = this.getIndexByIdMap(sessionId);
+    indexMap.clear();
+    for (let i = 0; i < session.items.length; i++) {
+      indexMap.set(session.items[i].id, i);
+    }
+  }
+
+  private pruneOptimisticItemsForTurn(
+    sessionId: string,
+    session: SideChatSession,
+    resolvedTurnId?: string,
+  ): boolean {
+    const byId = this.getByIdMap(sessionId);
+    const clientIdMap = this.getClientIdMap(sessionId);
+    let changed = false;
+    const kept: UiItem[] = [];
+    for (const entry of session.items) {
+      const belongsToTurn =
+        entry.optimistic === true &&
+        (entry.turnId === null ||
+          (typeof resolvedTurnId === "string" &&
+            resolvedTurnId.length > 0 &&
+            entry.turnId === resolvedTurnId));
+      if (belongsToTurn) {
+        changed = true;
+        byId.delete(entry.id);
+        if (entry.clientId) {
+          clientIdMap.delete(entry.clientId);
+        }
+        continue;
+      }
+      kept.push(entry);
+    }
+    if (!changed) return false;
+    session.items = kept;
+    this.rebuildIndexById(sessionId, session);
+    return true;
+  }
+
+  addOptimisticUserMessage(opts: {
+    sessionId: string;
+    threadId?: string | null;
+    clientId: string;
+    content: UserInput[];
+    turnId?: string | null;
+  }): string | null {
+    const session = this.sessions.get(opts.sessionId);
+    if (!session || !opts.clientId) return null;
+    if (opts.threadId && session.threadId !== opts.threadId) return null;
+    const byId = this.getByIdMap(opts.sessionId);
+    const indexMap = this.getIndexByIdMap(opts.sessionId);
+    const clientIdMap = this.getClientIdMap(opts.sessionId);
+    const existingId = clientIdMap.get(opts.clientId);
+    if (existingId && byId.has(existingId)) {
+      return existingId;
+    }
+    const id = `optimistic:${opts.clientId}`;
+    const raw = {
+      type: "userMessage",
+      id,
+      clientId: opts.clientId,
+      content: opts.content,
+    };
+    const resolvedTurnId =
+      typeof opts.turnId === "string" && opts.turnId.length > 0
+        ? opts.turnId
+        : opts.turnId === null
+          ? null
+          : session.activeTurnId;
+    let truncatedSet = this.truncatedItems.get(opts.sessionId);
+    if (!truncatedSet) {
+      truncatedSet = new Set<string>();
+      this.truncatedItems.set(opts.sessionId, truncatedSet);
+    }
+    const seeded = makeItem(id, "userMessage", raw, truncatedSet);
+    const item: UiItem = {
+      ...seeded,
+      turnId: resolvedTurnId,
+      completed: false,
+      renderKey: id,
+      optimistic: true,
+      clientId: opts.clientId,
+    };
+    byId.set(id, item);
+    indexMap.set(id, session.items.length);
+    clientIdMap.set(opts.clientId, id);
+    session.items = [...session.items, item];
+    this.maybeUpdateTitleFromUserMessage(session, raw);
+    this.bumpImmediate();
+    return id;
+  }
+
+  removeOptimisticUserMessage(opts: {
+    sessionId: string;
+    threadId?: string | null;
+    clientId: string;
+  }): boolean {
+    if (!opts.clientId) return false;
+    const session = this.sessions.get(opts.sessionId);
+    const clientIdMap = this.clientIdToItemId.get(opts.sessionId);
+    if (!session) {
+      clientIdMap?.delete(opts.clientId);
+      return false;
+    }
+    if (opts.threadId && session.threadId !== opts.threadId) {
+      clientIdMap?.delete(opts.clientId);
+      return false;
+    }
+    const itemId = clientIdMap?.get(opts.clientId) ?? `optimistic:${opts.clientId}`;
+    clientIdMap?.delete(opts.clientId);
+    const byId = this.getByIdMap(opts.sessionId);
+    const existing = byId.get(itemId);
+    if (!existing || !existing.optimistic) {
+      return false;
+    }
+    byId.delete(existing.id);
+    session.items = session.items.filter((entry) => entry.id !== existing.id);
+    this.rebuildIndexById(opts.sessionId, session);
+    this.bumpImmediate();
+    return true;
   }
 
   private commitUpdatedItem(
@@ -553,6 +689,70 @@ export class SideChatRegistry {
       if (typeof initialRaw.type !== "string") {
         initialRaw = { ...initialRaw, type: resolved };
       }
+
+      if (resolved === "userMessage") {
+        const incomingClientId =
+          typeof initialRaw.clientId === "string" && initialRaw.clientId.length > 0
+            ? initialRaw.clientId
+            : null;
+        const clientIdMap = this.getClientIdMap(sessionId);
+        let matchedCandidate: UiItem | undefined;
+        if (incomingClientId) {
+          const mappedId = clientIdMap.get(incomingClientId);
+          if (mappedId) {
+            const candidate = byId.get(mappedId);
+            if (candidate?.optimistic === true) {
+              matchedCandidate = candidate;
+            }
+          }
+        } else {
+          const incomingSig = userInputContentSignature(initialRaw.content);
+          if (incomingSig) {
+            for (const entry of session.items) {
+              if (
+                entry.optimistic === true &&
+                entry.type === "userMessage" &&
+                userInputContentSignature(entry.raw?.content) === incomingSig
+              ) {
+                matchedCandidate = entry;
+                break;
+              }
+            }
+          }
+        }
+
+        if (matchedCandidate) {
+          const indexMap = this.getIndexByIdMap(sessionId);
+          const candidateIdx =
+            indexMap.get(matchedCandidate.id) ?? session.items.indexOf(matchedCandidate);
+          if (candidateIdx >= 0) {
+            byId.delete(matchedCandidate.id);
+            indexMap.delete(matchedCandidate.id);
+            if (matchedCandidate.clientId) {
+              clientIdMap.delete(matchedCandidate.clientId);
+            }
+            if (incomingClientId) {
+              clientIdMap.delete(incomingClientId);
+            }
+            const seeded = makeItem(id, resolved, initialRaw, truncatedSet);
+            const upgraded: UiItem = {
+              ...seeded,
+              turnId: resolvedTurnId ?? matchedCandidate.turnId ?? session.activeTurnId,
+              completed: completed ?? false,
+              renderKey: matchedCandidate.renderKey ?? matchedCandidate.id,
+              optimistic: false,
+              clientId: incomingClientId ?? matchedCandidate.clientId ?? null,
+            };
+            byId.set(id, upgraded);
+            indexMap.set(id, candidateIdx);
+            const next = session.items.slice();
+            next[candidateIdx] = upgraded;
+            session.items = next;
+            return upgraded;
+          }
+        }
+      }
+
       const seeded = makeItem(id, resolved, initialRaw, truncatedSet);
       const item: UiItem = {
         ...seeded,
@@ -751,6 +951,7 @@ export class SideChatRegistry {
     this.sessions.delete(sessionId);
     this.byId.delete(sessionId);
     this.indexById.delete(sessionId);
+    this.clientIdToItemId.delete(sessionId);
     this.truncatedItems.delete(sessionId);
     this.opSeq.delete(sessionId);
     this.bumpImmediate();
@@ -765,6 +966,11 @@ export class SideChatRegistry {
       store.unregisterBackgroundThread(session.threadId);
       this.clearLastTurnDiff(session.threadId);
     }
+    this.pruneOptimisticItemsForTurn(
+      sessionId,
+      session,
+      session.activeTurnId ?? undefined,
+    );
     session.threadId = null;
     session.loading = false;
     session.turnStatus = "idle";
@@ -878,6 +1084,7 @@ export class SideChatRegistry {
     this.sessions.clear();
     this.byId.clear();
     this.indexById.clear();
+    this.clientIdToItemId.clear();
     this.truncatedItems.clear();
     this.stickyPlanThreadIds.clear();
     this.rollbackInFlightByThread.clear();
@@ -1156,21 +1363,23 @@ export class SideChatRegistry {
       currentSession.loading = false;
       this.bump();
 
-      await updateThreadSettings({
+      await applyPreferredPermissionToThread({
         threadId: newThreadId,
-        permissions: DEFAULT_PERMISSION_ID,
-      })
-        .then(() => {
-          if (!this.isCurrentOp(sessionId, gen, seq)) return;
-          const activeSession = this.sessions.get(sessionId);
-          if (activeSession && activeSession.threadId === newThreadId) {
-            activeSession.permissionProfile = DEFAULT_PERMISSION_ID;
-            this.bump();
+        profiles: store.permissionProfiles,
+        cwd: currentSession.cwd,
+        onProfilesLoaded: (loaded) => {
+          if (store.permissionProfiles.length === 0) {
+            store.setPermissionProfiles(loaded);
           }
-        })
-        .catch((err: unknown) => {
-          console.warn("side chat default permission profile failed:", err);
-        });
+        },
+      }).then((appliedId) => {
+        if (!appliedId || !this.isCurrentOp(sessionId, gen, seq)) return;
+        const activeSession = this.sessions.get(sessionId);
+        if (activeSession && activeSession.threadId === newThreadId) {
+          activeSession.permissionProfile = appliedId;
+          this.bump();
+        }
+      });
 
       return this.isCurrentOp(sessionId, gen, seq) ? newThreadId : null;
     } catch (err) {
@@ -1791,7 +2000,23 @@ export class SideChatRegistry {
         session.errorText = "";
         const turn = isRecord(params.turn) ? params.turn : null;
         const turnId = turn && typeof turn.id === "string" ? turn.id : null;
-        if (turnId) session.activeTurnId = turnId;
+        if (turnId) {
+          session.activeTurnId = turnId;
+          const byId = this.getByIdMap(sessionId);
+          let changed = false;
+          const next = session.items.map((item) => {
+            if (item.optimistic && item.turnId === null) {
+              changed = true;
+              const updated: UiItem = { ...item, turnId };
+              byId.set(updated.id, updated);
+              return updated;
+            }
+            return item;
+          });
+          if (changed) {
+            session.items = next;
+          }
+        }
         session.turnStartedAt = Date.now();
         this.clearSessionSafetyBuffering(session);
         if (session.hookRuns.length > 0) {
@@ -1870,6 +2095,7 @@ export class SideChatRegistry {
             this.maybeUpdateTitleFromUserMessage(session, rawItem);
           }
         }
+        this.pruneOptimisticItemsForTurn(sessionId, session, resolvedCompletedId);
         break;
       }
       case "error": {

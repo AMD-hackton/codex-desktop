@@ -2,6 +2,10 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { Icon } from "../icons";
+import {
+  DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION,
+  isWorkspacePermissionId,
+} from "../../lib/api/permissions";
 import "./permission-picker.css";
 
 export type PermissionProfileOption = {
@@ -31,8 +35,8 @@ function lastPathSegment(value: string): string {
 /**
  * Profile ids are engine presets with a leading colon (`:read-only`). The app
  * speaks plain English, and the engine sends no names or descriptions, so the
- * copy for the three built-ins lives here. Unknown ids fall back to the id
- * itself, humanised, so a new preset still reads as words.
+ * copy for the built-ins and `desktop-workspace` lives here. Unknown ids fall
+ * back to the id itself, humanised, so a new preset still reads as words.
  */
 const PROFILE_COPY: Record<string, { label: string; description: string }> = {
   ":read-only": {
@@ -42,6 +46,10 @@ const PROFILE_COPY: Record<string, { label: string; description: string }> = {
   ":workspace": {
     label: "Approve for me",
     description: "Codex can edit files in this workspace and asks before running commands.",
+  },
+  "desktop-workspace": {
+    label: "Approve for me",
+    description: DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION,
   },
   ":danger-full-access": {
     label: "Full access",
@@ -74,6 +82,19 @@ function visibleDescription(profile: PermissionProfileOption): string {
   return description || PROFILE_COPY[profile.id]?.description || "";
 }
 
+function matchesSelectedProfile(
+  profileId: string,
+  selectedId: string | null,
+  hasExactMatch: boolean,
+): boolean {
+  if (!selectedId) return false;
+  if (profileId === selectedId) return true;
+  if (!hasExactMatch && isWorkspacePermissionId(selectedId) && isWorkspacePermissionId(profileId)) {
+    return true;
+  }
+  return false;
+}
+
 export function PermissionPicker({
   profiles: rawProfiles,
   selectedId,
@@ -92,15 +113,29 @@ export function PermissionPicker({
   // The engine can answer with `undefined` before the catalogue loads.
   const profiles = Array.isArray(rawProfiles) ? rawProfiles.filter(Boolean) : [];
 
-  const selectedProfile = profiles.find((profile) => profile.id === selectedId) ?? null;
+  const exactSelectedProfile = profiles.find((profile) => profile.id === selectedId) ?? null;
+  const hasExactMatch = exactSelectedProfile !== null;
+  const selectedProfile =
+    exactSelectedProfile ??
+    (selectedId
+      ? profiles.find((profile) =>
+          matchesSelectedProfile(profile.id, selectedId, false),
+        ) ?? null
+      : null);
 
   const selectedSegment = selectedProfile ? visibleLabel(selectedProfile) : "";
   const unlistedSegment = typeof selectedId === "string" ? lastPathSegment(selectedId) : "";
-  const triggerLabel = selectedSegment || humanize(unlistedSegment) || FALLBACK_LABEL;
+  const triggerLabel =
+    selectedSegment ||
+    (isWorkspacePermissionId(selectedId) ? FALLBACK_LABEL : "") ||
+    humanize(unlistedSegment) ||
+    FALLBACK_LABEL;
 
   const openList = (preferredIndex?: number) => {
     if (disabled) return;
-    const selectedIndex = profiles.findIndex((profile) => profile.id === selectedId);
+    const selectedIndex = profiles.findIndex((profile) =>
+      matchesSelectedProfile(profile.id, selectedId, hasExactMatch),
+    );
     const requested = preferredIndex ?? (selectedIndex >= 0 ? selectedIndex : 0);
     const nextIndex =
       profiles.length === 0 ? -1 : Math.min(Math.max(requested, 0), profiles.length - 1);
@@ -227,11 +262,17 @@ export function PermissionPicker({
           open && activeOption ? `${baseId}-option-${activeIndex}` : undefined
         }
         aria-label={
-          selectedProfile
-            ? `Permission profile: ${selectedProfile.label?.trim() || selectedProfile.id}`
-            : "Permission profile"
+          exactSelectedProfile
+            ? `Permission profile: ${exactSelectedProfile.label?.trim() || exactSelectedProfile.id}`
+            : selectedId
+              ? `Permission profile: ${selectedId}`
+              : "Permission profile"
         }
-        title={selectedProfile ? selectedProfile.label?.trim() || selectedProfile.id : undefined}
+        title={
+          exactSelectedProfile
+            ? exactSelectedProfile.label?.trim() || exactSelectedProfile.id
+            : selectedId || undefined
+        }
         disabled={disabled}
         onClick={() => {
           if (open) setOpen(false);
@@ -262,7 +303,11 @@ export function PermissionPicker({
               </li>
             ) : (
               profiles.map((profile, index) => {
-                const isSelected = profile.id === selectedId;
+                const isSelected = matchesSelectedProfile(
+                  profile.id,
+                  selectedId,
+                  hasExactMatch,
+                );
                 const isActive = index === activeIndex;
                 const description = visibleDescription(profile);
                 const label = visibleLabel(profile) || FALLBACK_LABEL;

@@ -86,7 +86,7 @@ function PluginRow({ entry, data, onOpen }: PluginRowProps): ReactElement {
 }
 
 export function PluginsPage({ cwd, onExit, onTryPrompt }: PluginsPageProps): ReactElement {
-  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const storeRevision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   void storeRevision;
   const codexHome = store.engine?.codexHome ?? null;
 

@@ -42,6 +42,10 @@ DEFAULT_BASE_URL = "https://router.mesosfer.cloud/v1"
 ROUTER_CATALOG_FILENAME = "desktop-router-catalog.json"
 DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000
 MAX_SKILLS_CONTEXT_TOKENS = 10_000
+DESKTOP_WORKSPACE_PERMISSION_PROFILE = "desktop-workspace"
+DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION = (
+    "Codex can edit files in this workspace, use network and local tool caches, and asks before running outside commands."
+)
 _BASE_PROMPT_PATH = (
     Path(__file__).resolve().parents[4] / "codex-rs" / "models-manager" / "prompt.md"
 )
@@ -644,6 +648,131 @@ def ensure_default_multi_agent_v2_config(codex_home: Path | None) -> bool:
             except OSError:
                 pass
             return False
+
+
+def _toml_string(value: str) -> str:
+    escaped = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == '"':
+            escaped.append('\\"')
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif ch == "\b":
+            escaped.append("\\b")
+        elif ch == "\f":
+            escaped.append("\\f")
+        elif code < 0x20 or code == 0x7F:
+            escaped.append(f"\\u{code:04X}")
+        else:
+            escaped.append(ch)
+    escaped.append('"')
+    return "".join(escaped)
+
+
+def _is_valid_permission_path_text(raw: str) -> bool:
+    return bool(raw) and "\0" not in raw and not any(ch in "*?[]" for ch in raw)
+
+
+def _collect_desktop_writable_cache_dirs(codex_home: Path | None) -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def push_checked(path: Path) -> None:
+        if not path.is_absolute():
+            return
+        text = str(path)
+        if not _is_valid_permission_path_text(text):
+            return
+        key = text.lower() if os.name == "nt" else text
+        if key in seen:
+            return
+        seen.add(key)
+        dirs.append(path)
+
+    if codex_home is not None and codex_home.is_absolute():
+        codex_tmp = codex_home / "tmp"
+        try:
+            codex_tmp.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if codex_tmp.is_dir():
+            push_checked(codex_tmp)
+
+    home_raw = (os.environ.get("HOME") or "").strip() or (os.environ.get("USERPROFILE") or "").strip()
+    if home_raw:
+        home = Path(home_raw)
+        if home.is_absolute():
+            if os.name != "nt":
+                dot_cache = home / ".cache"
+                try:
+                    dot_cache.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+                if dot_cache.is_dir():
+                    push_checked(dot_cache)
+                lib_caches = home / "Library" / "Caches"
+                if sys.platform == "darwin" or lib_caches.is_dir():
+                    push_checked(lib_caches)
+                for optional in (".npm", ".matplotlib", ".fontconfig"):
+                    candidate = home / optional
+                    if candidate.is_dir():
+                        push_checked(candidate)
+            else:
+                local_raw = (os.environ.get("LOCALAPPDATA") or "").strip()
+                if local_raw:
+                    local = Path(local_raw)
+                    if local.is_absolute():
+                        for candidate, create in (
+                            (local / "Temp", False),
+                            (local / "pip" / "Cache", True),
+                            (local / "uv" / "cache", False),
+                            (local / "npm-cache", False),
+                        ):
+                            if create:
+                                try:
+                                    candidate.mkdir(parents=True, exist_ok=True)
+                                except OSError:
+                                    pass
+                            if candidate.is_dir():
+                                push_checked(candidate)
+    return dirs
+
+
+def desktop_permission_profile_overrides(codex_home: Path | None) -> list[str]:
+    """Mirror of `provider.rs::desktop_permission_profile_overrides`."""
+    overrides = [
+        "-c",
+        f"default_permissions={_toml_string(DESKTOP_WORKSPACE_PERMISSION_PROFILE)}",
+        "-c",
+        f"permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.description={_toml_string(DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION)}",
+        "-c",
+        f'permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.extends=":workspace"',
+        "-c",
+        f"permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.network.enabled=true",
+    ]
+    entries: list[str] = []
+    seen: set[str] = set()
+    for cache_dir in _collect_desktop_writable_cache_dirs(codex_home):
+        raw = str(cache_dir)
+        if not _is_valid_permission_path_text(raw) or raw in seen:
+            continue
+        seen.add(raw)
+        entries.append(f'{_toml_string(raw)} = "write"')
+    if entries:
+        overrides.extend(
+            [
+                "-c",
+                f"permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.filesystem={{ {', '.join(entries)} }}",
+            ]
+        )
+    return overrides
 
 
 def _env_context_window() -> int | None:
@@ -2023,9 +2152,12 @@ class ProviderBridge:
         multi_agent_v2_configured = ensure_default_multi_agent_v2_config(self.path.parent)
         key = self.stored_key()
         if not self.gate or not key:
-            if not multi_agent_v2_configured and extended:
-                return ["-c", "features.multi_agent_v2=true"]
-            return []
+            if not extended:
+                return []
+            args = list(desktop_permission_profile_overrides(self.path.parent))
+            if not multi_agent_v2_configured:
+                args.extend(["-c", "features.multi_agent_v2=true"])
+            return args
         data = self._read()
         raw_id = str(data.get("provider") or "router")
         pid = re.sub(r"[^A-Za-z0-9_-]", "_", raw_id) or "router"
@@ -2071,6 +2203,7 @@ class ProviderBridge:
                     "sandbox_workspace_write.network_access=true",
                 ]
             )
+            args.extend(desktop_permission_profile_overrides(self.path.parent))
             catalog_path = self.ensure_router_catalog_for_spawn()
             if catalog_path is not None:
                 args.extend(["-c", f"model_catalog_json={json.dumps(str(catalog_path))}"])

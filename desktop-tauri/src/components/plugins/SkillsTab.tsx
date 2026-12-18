@@ -112,7 +112,7 @@ export function SkillsTab({
   installOpen,
   onInstallOpenChange,
 }: SkillsTabProps): ReactElement {
-  const storeRevision = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const storeRevision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   void storeRevision;
   const skillsRevision = store.skillsRevision;
 

@@ -25,7 +25,7 @@ import {
 import { listCollaborationModes } from "../lib/api/interactions";
 import { runThreadShellCommand } from "../lib/api/advanced";
 import { compactThread } from "../lib/api/threads";
-import { interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
+import { createClientUserMessageId, interruptTurn, startTurn, steerTurn } from "../lib/api/turns";
 import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
 import {
@@ -190,7 +190,7 @@ export function Composer({
   onDraftApplied,
   onDispatchPendingChange,
 }: ComposerProps) {
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   const appearance = useSyncExternalStore(
     subscribeAppearance,
     getAppearanceSnapshot,
@@ -889,8 +889,40 @@ export function Composer({
     }
   };
 
+  const clearSentDraft = (sentAttachments: ComposerAttachment[]) => {
+    textRef.current = "";
+    setText("");
+    setCaret(0);
+    setDismissedMentionKey(null);
+    if (sentAttachments.length > 0) {
+      const sentIds = new Set(sentAttachments.map((item) => item.id));
+      const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
+      attachmentsRef.current = remaining;
+      setAttachments(remaining);
+    }
+  };
+
+  const restoreFailedDraft = (rawDraft: string, sentAttachments: ComposerAttachment[]) => {
+    if (rawDraft && textRef.current.trim().length === 0) {
+      textRef.current = rawDraft;
+      setText(rawDraft);
+      setCaret(rawDraft.length);
+      setDismissedMentionKey(null);
+    }
+    if (sentAttachments.length > 0) {
+      const existingIds = new Set(attachmentsRef.current.map((item) => item.id));
+      const missing = sentAttachments.filter((item) => !existingIds.has(item.id));
+      if (missing.length > 0) {
+        const merged = [...missing, ...attachmentsRef.current];
+        attachmentsRef.current = merged;
+        setAttachments(merged);
+      }
+    }
+  };
+
   const send = async () => {
-    const value = text.trim();
+    const rawDraft = text;
+    const value = rawDraft.trim();
     const sentAttachments = attachmentsRef.current;
     if (
       sentAttachments.length === 0 &&
@@ -956,7 +988,7 @@ export function Composer({
       return;
     }
 
-    const input = buildTurnInputs(text, sentAttachments);
+    const input = buildTurnInputs(rawDraft, sentAttachments);
     if (input.length === 0) return;
 
     if (dictating) {
@@ -990,9 +1022,18 @@ export function Composer({
     compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
     setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
+    const clientUserMessageId = createClientUserMessageId();
+    store.addOptimisticUserMessage({
+      threadId: targetThreadId,
+      clientId: clientUserMessageId,
+      content: input,
+      turnId: null,
+    });
+    clearSentDraft(sentAttachments);
     try {
       await startTurn({
         threadId: targetThreadId,
+        clientUserMessageId,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -1030,22 +1071,11 @@ export function Composer({
         awaitingTurnStartThreadRef.current = targetThreadId;
         setAwaitingTurnStart(true);
       }
-      // Only clear what was actually sent; text typed or files attached while
-      // the request was in flight must survive.
-      if (textRef.current.trim() === value) {
-        setText("");
-        setCaret(0);
-        setDismissedMentionKey(null);
-      }
-      if (sentAttachments.length > 0) {
-        const sentIds = new Set(sentAttachments.map((item) => item.id));
-        const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
-        attachmentsRef.current = remaining;
-        setAttachments(remaining);
-      }
     } catch (err) {
+      store.removeOptimisticUserMessage(clientUserMessageId, targetThreadId);
       store.setTurnDispatchPending(targetThreadId, false);
       if (mountedRef.current && seq === sendSeqRef.current && store.threadId === targetThreadId) {
+        restoreFailedDraft(rawDraft, sentAttachments);
         store.pushError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -1059,7 +1089,8 @@ export function Composer({
   };
 
   const steer = async () => {
-    const value = text.trim();
+    const rawDraft = text;
+    const value = rawDraft.trim();
     const sentAttachments = attachmentsRef.current;
     const threadId = store.threadId;
     const expectedTurnId = store.activeTurnId;
@@ -1086,7 +1117,7 @@ export function Composer({
       return;
     }
 
-    const input = buildTurnInputs(text, sentAttachments);
+    const input = buildTurnInputs(rawDraft, sentAttachments);
     if (input.length === 0) return;
 
     if (dictating) {
@@ -1097,24 +1128,20 @@ export function Composer({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    const clientUserMessageId = createClientUserMessageId();
+    store.addOptimisticUserMessage({
+      threadId,
+      clientId: clientUserMessageId,
+      content: input,
+      turnId: expectedTurnId,
+    });
+    clearSentDraft(sentAttachments);
     try {
-      await steerTurn({ threadId, expectedTurnId, input });
-      if (!mountedRef.current || seq !== sendSeqRef.current || store.threadId !== threadId) {
-        return;
-      }
-      if (textRef.current.trim() === value) {
-        setText("");
-        setCaret(0);
-        setDismissedMentionKey(null);
-      }
-      if (sentAttachments.length > 0) {
-        const sentIds = new Set(sentAttachments.map((item) => item.id));
-        const remaining = attachmentsRef.current.filter((item) => !sentIds.has(item.id));
-        attachmentsRef.current = remaining;
-        setAttachments(remaining);
-      }
+      await steerTurn({ threadId, expectedTurnId, clientUserMessageId, input });
     } catch (err) {
+      store.removeOptimisticUserMessage(clientUserMessageId, threadId);
       if (mountedRef.current && seq === sendSeqRef.current && store.threadId === threadId) {
+        restoreFailedDraft(rawDraft, sentAttachments);
         store.pushError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -1199,9 +1226,17 @@ export function Composer({
     const seq = ++sendSeqRef.current;
     inFlight.current = true;
     setSending(true);
+    const clientUserMessageId = createClientUserMessageId();
+    store.addOptimisticUserMessage({
+      threadId,
+      clientId: clientUserMessageId,
+      content: input,
+      turnId: expectedTurnId,
+    });
     try {
-      await steerTurn({ threadId, expectedTurnId, input });
+      await steerTurn({ threadId, expectedTurnId, clientUserMessageId, input });
     } catch (err) {
+      store.removeOptimisticUserMessage(clientUserMessageId, threadId);
       if (
         mountedRef.current &&
         (store.threadId === threadId || store.threads.some((entry) => entry.id === threadId))
@@ -1273,9 +1308,17 @@ export function Composer({
     compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
     setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
+    const clientUserMessageId = createClientUserMessageId();
+    store.addOptimisticUserMessage({
+      threadId: targetThreadId,
+      clientId: clientUserMessageId,
+      content: input,
+      turnId: null,
+    });
     try {
       await startTurn({
         threadId: targetThreadId,
+        clientUserMessageId,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -1314,6 +1357,7 @@ export function Composer({
         setAwaitingTurnStart(true);
       }
     } catch (err) {
+      store.removeOptimisticUserMessage(clientUserMessageId, targetThreadId);
       store.setTurnDispatchPending(targetThreadId, false);
       if (
         mountedRef.current &&
@@ -1571,8 +1615,16 @@ export function Composer({
     compactionsAtTurnStartRef.current.set(targetThreadId, compactionCount);
     setPendingAutoCompactThreadId((curr) => (curr === targetThreadId ? null : curr));
     store.setTurnDispatchPending(targetThreadId, true);
+    const clientUserMessageId = createClientUserMessageId();
+    store.addOptimisticUserMessage({
+      threadId: targetThreadId,
+      clientId: clientUserMessageId,
+      content: input,
+      turnId: null,
+    });
     void startTurn({
       threadId: targetThreadId,
+      clientUserMessageId,
       input,
       ...(collaborationModePayload
         ? { collaborationMode: collaborationModePayload }
@@ -1613,6 +1665,7 @@ export function Composer({
         }
       })
       .catch((err: unknown) => {
+        store.removeOptimisticUserMessage(clientUserMessageId, targetThreadId);
         store.setTurnDispatchPending(targetThreadId, false);
         if (
           mountedRef.current &&

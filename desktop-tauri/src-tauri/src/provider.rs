@@ -38,6 +38,9 @@ const PROVIDER_FILENAME: &str = "desktop-provider.json";
 const ROUTER_CATALOG_FILENAME: &str = "desktop-router-catalog.json";
 const DEFAULT_ROUTER_CONTEXT_WINDOW: u64 = 200_000;
 const MAX_SKILLS_CONTEXT_TOKENS: usize = 10_000;
+pub const DESKTOP_WORKSPACE_PERMISSION_PROFILE: &str = "desktop-workspace";
+pub const DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION: &str =
+    "Codex can edit files in this workspace, use network and local tool caches, and asks before running outside commands.";
 const ROUTER_MODEL_BASE_INSTRUCTIONS: &str = include_str!("../../../codex-rs/models-manager/prompt.md");
 const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n\
 OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
@@ -845,6 +848,157 @@ pub fn ensure_default_multi_agent_v2_config(codex_home_override: Option<&Path>) 
     };
 
     write_text_atomic(&config_path, "config", &updated).is_ok()
+}
+
+fn is_valid_permission_path_text(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('\0')
+        && !raw.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
+}
+
+fn collect_desktop_writable_cache_dirs(codex_home_override: Option<&Path>) -> Vec<PathBuf> {
+    let case_insensitive = cfg!(target_os = "windows");
+    let mut dirs = Vec::new();
+    let mut push_checked = |path: PathBuf| {
+        if !path.is_absolute() {
+            return;
+        }
+        let Some(text) = path.to_str() else {
+            return;
+        };
+        if !is_valid_permission_path_text(text) {
+            return;
+        }
+        push_unique(&mut dirs, path, case_insensitive);
+    };
+
+    let effective_codex_home = codex_home_override
+        .filter(|dir| dir.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let (candidates, explicit_override) = candidate_codex_homes();
+            active_writable_codex_home_dir_in(&candidates, explicit_override)
+                .filter(|dir| dir.is_absolute())
+        });
+    if let Some(codex_home) = effective_codex_home {
+        let codex_tmp = codex_home.join("tmp");
+        let _ = std::fs::create_dir_all(&codex_tmp);
+        if codex_tmp.is_dir() {
+            push_checked(codex_tmp);
+        }
+    }
+
+    let env_home = std::env::var("HOME")
+        .ok()
+        .and_then(trim_non_empty)
+        .or_else(|| std::env::var("USERPROFILE").ok().and_then(trim_non_empty));
+    if let Some(home_str) = env_home {
+        let home = PathBuf::from(home_str);
+        if home.is_absolute() {
+            if !cfg!(target_os = "windows") {
+                let dot_cache = home.join(".cache");
+                let _ = std::fs::create_dir_all(&dot_cache);
+                if dot_cache.is_dir() {
+                    push_checked(dot_cache);
+                }
+                let library_caches = home.join("Library").join("Caches");
+                if cfg!(target_os = "macos") || library_caches.is_dir() {
+                    push_checked(library_caches);
+                }
+                for optional in [".npm", ".matplotlib", ".fontconfig"] {
+                    let candidate = home.join(optional);
+                    if candidate.is_dir() {
+                        push_checked(candidate);
+                    }
+                }
+            } else if let Some(local_app_data) = std::env::var("LOCALAPPDATA")
+                .ok()
+                .and_then(trim_non_empty)
+            {
+                let local = PathBuf::from(local_app_data);
+                if local.is_absolute() {
+                    let local_temp = local.join("Temp");
+                    if local_temp.is_dir() {
+                        push_checked(local_temp);
+                    }
+                    let pip_cache = local.join("pip").join("Cache");
+                    let _ = std::fs::create_dir_all(&pip_cache);
+                    if pip_cache.is_dir() {
+                        push_checked(pip_cache);
+                    }
+                    let uv_cache = local.join("uv").join("cache");
+                    if uv_cache.is_dir() {
+                        push_checked(uv_cache);
+                    }
+                    let npm_cache = local.join("npm-cache");
+                    if npm_cache.is_dir() {
+                        push_checked(npm_cache);
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+pub fn desktop_permission_profile_overrides_with_dirs(writable_cache_dirs: &[PathBuf]) -> Vec<String> {
+    let mut overrides = vec![
+        format!(
+            "default_permissions={}",
+            toml_string(DESKTOP_WORKSPACE_PERMISSION_PROFILE)
+        ),
+        format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.description={}",
+            toml_string(DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION)
+        ),
+        format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.extends=\":workspace\""
+        ),
+        format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.network.enabled=true"
+        ),
+    ];
+
+    let mut seen = Vec::<String>::new();
+    let mut entries = Vec::<String>::new();
+    for dir in writable_cache_dirs {
+        let Some(raw) = dir.to_str() else {
+            continue;
+        };
+        if !is_valid_permission_path_text(raw) {
+            continue;
+        }
+        if seen.iter().any(|existing| existing == raw) {
+            continue;
+        }
+        seen.push(raw.to_string());
+        entries.push(format!("{} = \"write\"", toml_string(raw)));
+    }
+
+    if !entries.is_empty() {
+        overrides.push(format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.filesystem={{ {} }}",
+            entries.join(", ")
+        ));
+    }
+
+    overrides
+}
+
+/// Returns `-c` overrides defining the desktop's enhanced workspace profile
+/// (`desktop-workspace`) with network access and safe local tool caches.
+pub fn desktop_permission_profile_overrides(codex_home_override: Option<&Path>) -> Vec<String> {
+    let cache_dirs = collect_desktop_writable_cache_dirs(codex_home_override);
+    desktop_permission_profile_overrides_with_dirs(&cache_dirs)
+}
+
+/// Applies the `desktop-workspace` permission profile overrides to the child
+/// `codex` command before the subcommand.
+pub fn apply_desktop_permission_profile(command: &mut Command, codex_home_override: Option<&Path>) {
+    for pair in desktop_permission_profile_overrides(codex_home_override) {
+        command.arg("-c").arg(pair);
+    }
 }
 
 fn build_router_model_instructions(slug: &str) -> String {
@@ -3231,5 +3385,49 @@ mod tests {
             ext_envs.get("CODEX_PROVIDER_BASE_URL").map(String::as_str),
             Some("https://router.example/v1")
         );
+    }
+
+    #[test]
+    fn desktop_permission_profile_overrides_emit_valid_toml_inline_table() {
+        let overrides = desktop_permission_profile_overrides_with_dirs(&[
+            PathBuf::from("/home/alice/.codex/tmp"),
+            PathBuf::from("/home/alice/.cache"),
+            PathBuf::from("/Users/alice/Library/Caches"),
+            PathBuf::from("/home/alice/.cache"),
+            PathBuf::from("/tmp/with space"),
+            PathBuf::from("/bad/glob*path"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp"),
+        ]);
+
+        assert!(overrides.contains(&format!(
+            "default_permissions={}",
+            toml_string(DESKTOP_WORKSPACE_PERMISSION_PROFILE)
+        )));
+        assert!(overrides.contains(&format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.description={}",
+            toml_string(DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION)
+        )));
+        assert!(overrides.contains(&format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.extends=\":workspace\""
+        )));
+        assert!(overrides.contains(&format!(
+            "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.network.enabled=true"
+        )));
+
+        let fs_override = overrides
+            .iter()
+            .find(|item| {
+                item.starts_with(&format!(
+                    "permissions.{DESKTOP_WORKSPACE_PERMISSION_PROFILE}.filesystem="
+                ))
+            })
+            .expect("filesystem override must be emitted");
+        assert!(fs_override.contains("\"/home/alice/.codex/tmp\" = \"write\""));
+        assert!(fs_override.contains("\"/home/alice/.cache\" = \"write\""));
+        assert!(fs_override.contains("\"/Users/alice/Library/Caches\" = \"write\""));
+        assert!(fs_override.contains("\"/tmp/with space\" = \"write\""));
+        assert!(fs_override.contains("\"C:\\\\Users\\\\Alice\\\\AppData\\\\Local\\\\Temp\" = \"write\""));
+        assert!(!fs_override.contains("glob*path"));
+        assert_eq!(fs_override.matches("\"/home/alice/.cache\"").count(), 1);
     }
 }

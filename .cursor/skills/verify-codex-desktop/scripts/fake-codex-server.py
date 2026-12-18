@@ -24,6 +24,7 @@ import subprocess
 import termios
 import threading
 import time
+import tomllib
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -226,13 +227,63 @@ class InvalidParams(Exception):
     """Raised when JSON-RPC request parameters fail validation (-32602)."""
 
 
+def _parse_cli_permission_profiles(cli_overrides: list[str]) -> dict[str, dict[str, Any]]:
+    profiles: dict[str, dict[str, Any]] = {}
+    for raw in cli_overrides:
+        if "=" not in raw:
+            continue
+        key, raw_val = raw.split("=", 1)
+        key = key.strip()
+        raw_val = raw_val.strip()
+        if not key.startswith("permissions."):
+            continue
+        try:
+            val = tomllib.loads(f"_x_ = {raw_val}")["_x_"]
+        except Exception:
+            val = raw_val.strip("\"'")
+        parts = key.split(".")
+        if len(parts) < 3:
+            continue
+        profile_id = parts[1].strip()
+        if not profile_id or profile_id.startswith(":"):
+            continue
+        entry = profiles.setdefault(
+            profile_id,
+            {
+                "id": profile_id,
+                "description": None,
+                "extends": None,
+                "network_enabled": False,
+                "writable_paths": [],
+            },
+        )
+        rest = ".".join(parts[2:])
+        if rest == "description" and isinstance(val, str):
+            entry["description"] = val
+        elif rest == "extends" and isinstance(val, str):
+            entry["extends"] = val
+        elif rest == "network.enabled" and isinstance(val, bool):
+            entry["network_enabled"] = val
+        elif rest == "filesystem" and isinstance(val, dict):
+            entry["writable_paths"] = [
+                p for p, mode in val.items() if isinstance(p, str) and mode == "write"
+            ]
+    return profiles
+
+
 class FakeCodexServer:
-    def __init__(self, codex_home: Path, launch_cwd: str) -> None:
+    def __init__(
+        self,
+        codex_home: Path,
+        launch_cwd: str,
+        cli_overrides: list[str] | None = None,
+    ) -> None:
         self.codex_home = codex_home
         self.codex_home.mkdir(parents=True, exist_ok=True)
         self.state_path = self.codex_home / "state.json"
         self.trace_path = self.codex_home / "rpc-trace.jsonl"
         self.launch_cwd = launch_cwd
+        self.custom_permission_profiles = _parse_cli_permission_profiles(cli_overrides or [])
 
         self.io_lock = threading.Lock()
         self.state_lock = threading.RLock()
@@ -241,7 +292,7 @@ class FakeCodexServer:
         self.pending_cond = threading.Condition(self.pending_lock)
         self.pending_server_requests: dict[str, dict[str, Any]] = {}
         self.active_turns: dict[str, dict[str, Any]] = {}
-        self.active_turn_steers: dict[str, list[list[dict[str, Any]]]] = {}
+        self.active_turn_steers: dict[str, list[dict[str, Any]]] = {}
         self.steer_cond = threading.Condition(self.state_lock)
         self.active_exec_procs: set[subprocess.Popen[Any]] = set()
         self.exec_sessions: dict[str, dict[str, Any]] = {}
@@ -1417,6 +1468,8 @@ class FakeCodexServer:
                     record["effort"] = params["effort"]
                 if "permissions" in params and isinstance(params["permissions"], str):
                     record["permissionProfile"] = params["permissions"]
+                if "approvalPolicy" in params and params["approvalPolicy"] is not None:
+                    record["approvalPolicy"] = params["approvalPolicy"]
                 settings_obj = self._thread_settings_obj(record)
                 self._write_state_unlocked(self.state)
             self._notify(
@@ -1476,13 +1529,20 @@ class FakeCodexServer:
             }
 
         if method == "permissionProfile/list":
-            return {
-                "data": [
-                    {"id": ":read-only", "description": None, "allowed": True},
-                    {"id": ":workspace", "description": None, "allowed": True},
-                    {"id": ":danger-full-access", "description": None, "allowed": True},
-                ]
-            }
+            profiles = [
+                {"id": ":read-only", "description": None, "allowed": True},
+                {"id": ":workspace", "description": None, "allowed": True},
+                {"id": ":danger-full-access", "description": None, "allowed": True},
+            ]
+            for profile_id, entry in self.custom_permission_profiles.items():
+                profiles.append(
+                    {
+                        "id": profile_id,
+                        "description": entry.get("description"),
+                        "allowed": True,
+                    }
+                )
+            return {"data": profiles}
 
         if method == "config/read":
             with self.state_lock:
@@ -1767,6 +1827,12 @@ class FakeCodexServer:
                 }
                 self.state["last_collaboration_mode"] = copy.deepcopy(collaboration_mode)
                 inputs = copy.deepcopy(params.get("input")) if isinstance(params.get("input"), list) else []
+                client_user_message_id = (
+                    str(params["clientUserMessageId"])
+                    if isinstance(params.get("clientUserMessageId"), str)
+                    and params.get("clientUserMessageId")
+                    else None
+                )
                 worker = threading.Thread(
                     target=self._run_turn,
                     args=(
@@ -1777,6 +1843,7 @@ class FakeCodexServer:
                         inputs,
                         interrupt_ev,
                         copy.deepcopy(collaboration_mode),
+                        client_user_message_id,
                     ),
                     daemon=True,
                 )
@@ -1789,6 +1856,12 @@ class FakeCodexServer:
             expected_turn_id = str(params.get("expectedTurnId") or "")
             inputs = params.get("input")
             copied_inputs = copy.deepcopy(inputs) if isinstance(inputs, list) else []
+            client_user_message_id = (
+                str(params["clientUserMessageId"])
+                if isinstance(params.get("clientUserMessageId"), str)
+                and params.get("clientUserMessageId")
+                else None
+            )
             with self.steer_cond:
                 if thread_id not in self.state["threads"]:
                     raise KeyError(thread_id)
@@ -1797,10 +1870,16 @@ class FakeCodexServer:
                     raise RpcInvalidRequestError("turn is not active")
                 if turn_entry["thread_id"] != thread_id:
                     raise RpcInvalidRequestError("expectedTurnId does not belong to threadId")
-                self.active_turn_steers.setdefault(expected_turn_id, []).append(copied_inputs)
+                self.active_turn_steers.setdefault(expected_turn_id, []).append(
+                    {
+                        "input": copied_inputs,
+                        "clientUserMessageId": client_user_message_id,
+                    }
+                )
                 self.state["last_steer"] = {
                     "threadId": thread_id,
                     "expectedTurnId": expected_turn_id,
+                    "clientUserMessageId": client_user_message_id,
                     "input": copy.deepcopy(copied_inputs),
                 }
                 self._write_state_unlocked(self.state)
@@ -2768,21 +2847,48 @@ class FakeCodexServer:
             with self.state_lock:
                 self.worker_threads.discard(threading.current_thread())
 
-    def _thread_settings_obj(self, record: dict[str, Any]) -> dict[str, Any]:
-        cwd = record["thread"]["cwd"]
-        perm_id = record.get("permissionProfile") or ":workspace"
-        return {
-            "cwd": cwd,
-            "approvalPolicy": "on-request",
-            "approvalsReviewer": "user",
-            "sandboxPolicy": {
+    def _sandbox_and_approval_for_profile(
+        self, perm_id: str, record: dict[str, Any]
+    ) -> tuple[dict[str, Any], Any, str | None]:
+        custom = self.custom_permission_profiles.get(perm_id)
+        approval = record.get("approvalPolicy") or (
+            "never" if perm_id == ":danger-full-access" else "on-request"
+        )
+        if perm_id == ":danger-full-access":
+            return ({"type": "dangerFullAccess"}, approval, None)
+        if perm_id == ":read-only":
+            return (
+                {"type": "readOnly", "access": {"type": "fullAccess"}, "networkAccess": False},
+                approval,
+                None,
+            )
+        writable_roots = list(custom.get("writable_paths") or []) if custom else []
+        network_access = bool(custom.get("network_enabled")) if custom else False
+        extends = custom.get("extends") if custom else None
+        return (
+            {
                 "type": "workspaceWrite",
-                "writableRoots": [],
-                "networkAccess": False,
+                "writableRoots": writable_roots,
+                "networkAccess": network_access,
                 "excludeTmpdirEnvVar": False,
                 "excludeSlashTmp": False,
             },
-            "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
+            approval,
+            extends,
+        )
+
+    def _thread_settings_obj(self, record: dict[str, Any]) -> dict[str, Any]:
+        cwd = record["thread"]["cwd"]
+        perm_id = record.get("permissionProfile") or ":workspace"
+        sandbox_policy, approval_policy, extends = self._sandbox_and_approval_for_profile(
+            perm_id, record
+        )
+        return {
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": "user",
+            "sandboxPolicy": sandbox_policy,
+            "activePermissionProfile": {"id": perm_id, "extends": extends} if perm_id else None,
             "model": record.get("model") or DEFAULT_MODEL,
             "modelProvider": "openai",
             "serviceTier": None,
@@ -2795,6 +2901,9 @@ class FakeCodexServer:
 
     def _thread_session_payload(self, record: dict[str, Any]) -> dict[str, Any]:
         perm_id = record.get("permissionProfile") or ":read-only"
+        sandbox_policy, approval_policy, extends = self._sandbox_and_approval_for_profile(
+            perm_id, record
+        )
         thread_copy = copy.deepcopy(record["thread"])
         thread_copy["turns"] = []
         return {
@@ -2805,16 +2914,10 @@ class FakeCodexServer:
             "cwd": record["thread"]["cwd"],
             "runtimeWorkspaceRoots": [record["thread"]["cwd"]],
             "instructionSources": [],
-            "approvalPolicy": "on-request",
+            "approvalPolicy": approval_policy,
             "approvalsReviewer": "user",
-            "sandbox": {
-                "type": "workspaceWrite",
-                "writableRoots": [],
-                "networkAccess": False,
-                "excludeTmpdirEnvVar": False,
-                "excludeSlashTmp": False,
-            },
-            "activePermissionProfile": {"id": perm_id, "extends": None} if perm_id else None,
+            "sandbox": sandbox_policy,
+            "activePermissionProfile": {"id": perm_id, "extends": extends} if perm_id else None,
             "reasoningEffort": record.get("effort"),
             "multiAgentMode": "explicitRequestOnly",
         }
@@ -5016,6 +5119,7 @@ class FakeCodexServer:
         inputs: list[Any],
         interrupt_ev: threading.Event,
         collaboration_mode: Any = None,
+        client_user_message_id: str | None = None,
     ) -> None:
         try:
             self._run_turn_impl(
@@ -5026,6 +5130,7 @@ class FakeCodexServer:
                 inputs,
                 interrupt_ev,
                 collaboration_mode=collaboration_mode,
+                client_user_message_id=client_user_message_id,
             )
         finally:
             with self.state_lock:
@@ -5042,6 +5147,7 @@ class FakeCodexServer:
         inputs: list[Any],
         interrupt_ev: threading.Event,
         collaboration_mode: Any = None,
+        client_user_message_id: str | None = None,
     ) -> None:
         start_perf = time.monotonic()
         prompt_parts: list[str] = []
@@ -5103,7 +5209,7 @@ class FakeCodexServer:
         user_item = {
             "type": "userMessage",
             "id": f"item-{turn_id}-u{self._next_num('item')}",
-            "clientId": None,
+            "clientId": client_user_message_id,
             "content": content_items or [{"type": "text", "text": prompt, "text_elements": []}],
         }
         self._item_started(thread_id, turn_id, user_item)
@@ -6127,7 +6233,7 @@ class FakeCodexServer:
             self._item_completed(thread_id, turn_id, reason_item)
             turn_items.append(reason_item)
 
-            steered_batches: list[list[dict[str, Any]]] = []
+            steered_batches: list[dict[str, Any]] = []
             deadline = time.monotonic() + 5.0
             while not interrupt_ev.is_set() and not self.eof_ev.is_set():
                 with self.steer_cond:
@@ -6140,11 +6246,24 @@ class FakeCodexServer:
                         break
                     self.steer_cond.wait(timeout=min(0.1, remaining))
 
+            if steered_batches and not interrupt_ev.is_set() and not self.eof_ev.is_set():
+                interrupt_ev.wait(timeout=0.8)
+
             if interrupt_ev.is_set() or self.eof_ev.is_set():
                 final_status = "interrupted"
             else:
                 steer_texts: list[str] = []
-                for steer_inputs in steered_batches:
+                for steer_entry in steered_batches:
+                    steer_inputs = (
+                        steer_entry.get("input", [])
+                        if isinstance(steer_entry, dict)
+                        else steer_entry
+                    )
+                    steer_client_id = (
+                        steer_entry.get("clientUserMessageId")
+                        if isinstance(steer_entry, dict)
+                        else None
+                    )
                     steer_content: list[dict[str, Any]] = []
                     for part in steer_inputs:
                         if isinstance(part, dict):
@@ -6166,7 +6285,7 @@ class FakeCodexServer:
                     steer_user_item = {
                         "type": "userMessage",
                         "id": f"item-{turn_id}-u{self._next_num('item')}",
-                        "clientId": None,
+                        "clientId": steer_client_id,
                         "content": steer_content
                         or [{"type": "text", "text": "", "text_elements": []}],
                     }
@@ -6182,6 +6301,69 @@ class FakeCodexServer:
                 turn_items.append(agent_item)
                 if interrupt_ev.is_set():
                     final_status = "interrupted"
+
+        elif "stream benchmark" in low_prompt:
+            agent_id = f"item-{turn_id}-a{self._next_num('item')}"
+            agent_item = {
+                "type": "agentMessage",
+                "id": agent_id,
+                "text": "",
+                "phase": "final_answer",
+                "memoryCitation": None,
+            }
+            self._item_started(thread_id, turn_id, agent_item)
+            accumulated = ""
+            for step in range(400):
+                if interrupt_ev.wait(0.01):
+                    final_status = "interrupted"
+                    break
+                chunk = f"tok{step + 1} "
+                accumulated += chunk
+                self._notify(
+                    "item/agentMessage/delta",
+                    {"threadId": thread_id, "turnId": turn_id, "itemId": agent_id, "delta": chunk},
+                )
+            agent_item["text"] = accumulated
+            self._item_completed(thread_id, turn_id, agent_item)
+            turn_items.append(agent_item)
+
+        elif "stream burst" in low_prompt:
+            # Long transcript (1,500 finished items) followed by 3,000 deltas
+            # delivered in bursts of 50 per ~16 ms — many deltas per frame.
+            for n in range(1500):
+                filler = {
+                    "type": "agentMessage",
+                    "id": f"item-{turn_id}-f{n}",
+                    "text": f"filler {n + 1}",
+                    "phase": "commentary",
+                    "memoryCitation": None,
+                }
+                self._item_started(thread_id, turn_id, filler)
+                self._item_completed(thread_id, turn_id, filler)
+                turn_items.append(filler)
+            agent_id = f"item-{turn_id}-a{self._next_num('item')}"
+            agent_item = {
+                "type": "agentMessage",
+                "id": agent_id,
+                "text": "",
+                "phase": "final_answer",
+                "memoryCitation": None,
+            }
+            self._item_started(thread_id, turn_id, agent_item)
+            accumulated = ""
+            for step in range(3000):
+                if step % 50 == 0 and interrupt_ev.wait(0.016):
+                    final_status = "interrupted"
+                    break
+                chunk = f"b{step + 1} "
+                accumulated += chunk
+                self._notify(
+                    "item/agentMessage/delta",
+                    {"threadId": thread_id, "turnId": turn_id, "itemId": agent_id, "delta": chunk},
+                )
+            agent_item["text"] = accumulated
+            self._item_completed(thread_id, turn_id, agent_item)
+            turn_items.append(agent_item)
 
         elif "slow" in low_prompt:
             reason_id = f"item-{turn_id}-r{self._next_num('item')}"
@@ -7353,9 +7535,11 @@ def _build_search_snippet(text: str, needle_low: str, max_len: int = 120) -> str
 def main() -> int:
     # Accept optional `-c key=value` pairs before `app-server` (matching provider.rs + rpc.rs)
     args = sys.argv[1:]
+    cli_overrides: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "-c" and i + 1 < len(args):
+            cli_overrides.append(args[i + 1])
             i += 2
         else:
             break
@@ -7365,7 +7549,11 @@ def main() -> int:
 
     codex_home = Path(os.environ.get("CODEX_HOME") or os.getcwd()).resolve()
     launch_cwd = os.getcwd()
-    server = FakeCodexServer(codex_home=codex_home, launch_cwd=launch_cwd)
+    server = FakeCodexServer(
+        codex_home=codex_home,
+        launch_cwd=launch_cwd,
+        cli_overrides=cli_overrides,
+    )
     server.run()
     return 0
 
