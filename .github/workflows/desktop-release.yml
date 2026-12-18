@@ -768,15 +768,51 @@ jobs:
               echo "Verified AppImage AppDir contents: ${appdir_pkg}"
             done
           elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            shopt -s nullglob
+            mount_dir=""
+            cleanup_macos_mount() {
+              if [[ -n "${mount_dir:-}" ]]; then
+                hdiutil detach "$mount_dir" -force >/dev/null 2>&1 || true
+                rm -rf "$mount_dir"
+              fi
+            }
+            trap cleanup_macos_mount EXIT
+
             app_bundle="${bundle_root}/macos/Codex Desktop.app"
             if [[ ! -d "$app_bundle" ]]; then
-              echo "Error: expected macOS bundle at ${app_bundle}" >&2
-              exit 1
+              dmg_candidates=()
+              for f in "${bundle_root}/dmg/"*.dmg; do
+                base="$(basename "$f")"
+                if [[ "$base" != rw.* ]]; then
+                  dmg_candidates+=("$f")
+                fi
+              done
+              if (( ${#dmg_candidates[@]} == 0 )); then
+                echo "Error: expected macOS bundle at ${app_bundle} or a .dmg in ${bundle_root}/dmg" >&2
+                find "$bundle_root" -maxdepth 3 >&2 || true
+                exit 1
+              fi
+              dmg_path="${dmg_candidates[0]}"
+              mount_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/codex-dmg-verify.XXXXXX")"
+              echo "Mounting ${dmg_path} at ${mount_dir} for verification..."
+              hdiutil attach "$dmg_path" -readonly -nobrowse -noverify -noautoopen -mountpoint "$mount_dir" >/dev/null
+              app_candidates=("${mount_dir}/"*.app)
+              if [[ -d "${mount_dir}/Codex Desktop.app" ]]; then
+                app_bundle="${mount_dir}/Codex Desktop.app"
+              elif (( ${#app_candidates[@]} > 0 )); then
+                app_bundle="${app_candidates[0]}"
+              else
+                echo "Error: no .app bundle found inside ${dmg_path}" >&2
+                ls -la "$mount_dir" >&2 || true
+                exit 1
+              fi
             fi
+
             uv_bin="${app_bundle}/Contents/MacOS/codex-uv"
             py_res="${app_bundle}/Contents/Resources/python-runtime.tar.gz"
             if [[ ! -x "$uv_bin" ]]; then
               echo "Error: missing executable ${uv_bin}" >&2
+              ls -la "${app_bundle}/Contents/MacOS" >&2 || true
               exit 1
             fi
             uv_file_info="$(file "$uv_bin")"
@@ -790,9 +826,12 @@ jobs:
             fi
             if [[ ! -s "$py_res" ]]; then
               echo "Error: missing or empty macOS resource ${py_res}" >&2
+              ls -la "${app_bundle}/Contents/Resources" >&2 || true
               exit 1
             fi
             echo "Verified macOS bundle (${expected_arch}): ${app_bundle}"
+            cleanup_macos_mount
+            trap - EXIT
           elif [[ "${RUNNER_OS:-}" == "Windows" ]]; then
             uv_bin="desktop-tauri/src-tauri/binaries/codex-uv-x86_64-pc-windows-msvc.exe"
             py_res="desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
