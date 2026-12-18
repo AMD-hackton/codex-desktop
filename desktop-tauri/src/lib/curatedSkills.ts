@@ -1847,32 +1847,15 @@ async function runEnsureBuiltInSkillsInstalled(
     const existing = await checkUserSkillExists(spec.id, trimmedHome);
     let configSynced = true;
     if (!existing.exists) {
-      await installCuratedSkillToFolder({
-        skillId: spec.id,
-        targetFolderName: spec.id,
-        codexHome: trimmedHome,
-        enabled: spec.enabledByDefault,
-        skipSkillConfigWrite: !spec.enabledByDefault,
-      });
-      installedAny = true;
-      if (!spec.enabledByDefault) {
-        try {
-          await writeSkillConfig({
-            path: existing.skillMdPath,
-            enabled: false,
-          });
-        } catch (err) {
-          configSynced = false;
-          console.warn(
-            `Failed to persist disabled config for built-in skill '${spec.id}':`,
-            err,
-          );
-          const pendingStamp = `${spec.version}:pending-disable`;
-          if (stamp[spec.id] !== "3.24.6" && stamp[spec.id] !== pendingStamp) {
-            stamp[spec.id] = pendingStamp;
-            stampChanged = true;
-          }
-        }
+      if (spec.enabledByDefault) {
+        await installCuratedSkillToFolder({
+          skillId: spec.id,
+          targetFolderName: spec.id,
+          codexHome: trimmedHome,
+          enabled: true,
+          skipSkillConfigWrite: false,
+        });
+        installedAny = true;
       }
     } else if (
       !spec.enabledByDefault &&

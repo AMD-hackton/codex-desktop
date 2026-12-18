@@ -54,7 +54,7 @@ function kindOf(kind: unknown): string | undefined {
  * agent in the secondary colour. No card, no tag, no expandable state.
  */
 export function SubAgentRow({ item }: { item: SubAgentItem }): ReactElement {
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useSyncExternalStore(store.subscribeSubAgents, store.getSubAgentsSnapshot);
 
   return (
     <ToolRow

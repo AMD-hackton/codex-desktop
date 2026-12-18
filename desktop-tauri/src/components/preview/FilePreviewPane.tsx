@@ -1,4 +1,13 @@
-import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { ReactElement } from "react";
 
 import {
@@ -8,6 +17,7 @@ import {
   watchPath,
   writeTextFile,
 } from "../../lib/api/files";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { baseName } from "../../lib/format/paths";
 import {
   classifyPreviewFile,
@@ -51,6 +61,7 @@ export type FilePreviewPaneProps = {
 type LoadState =
   | { status: "loading" }
   | { status: "error"; message: string }
+  | { status: "too_large"; fileSizeBytes: number; reason: string }
   | { status: "ready"; bytes: Uint8Array };
 
 type PendingDirtyAction = "exit-edit" | "reload";
@@ -175,6 +186,13 @@ export function FilePreviewPane({
   const [justSaved, setJustSaved] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingDirtyAction | null>(null);
 
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+
   const seqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const watchSeqRef = useRef(0);
@@ -183,10 +201,12 @@ export function FilePreviewPane({
   const pathRef = useRef(path);
   const dirtyRef = useRef(false);
   const editingRef = useRef(false);
+  const isWorkModeRef = useRef(isWorkMode);
+  const savedTextRef = useRef(savedText);
   const prevPathRef = useRef<string | null>(null);
   const prevInitialEditRef = useRef(Boolean(initialEditMode));
   const prevEditRequestNonceRef = useRef(editRequestNonce);
-  const pendingInitialEditRef = useRef(Boolean(initialEditMode));
+  const pendingInitialEditRef = useRef(Boolean(initialEditMode) && !isWorkMode);
   const savedTimerRef = useRef<number | null>(null);
   const onDirtyChangeRef = useRef(onDirtyChange);
   const onSavedRef = useRef(onSaved);
@@ -194,6 +214,8 @@ export function FilePreviewPane({
 
   pathRef.current = path;
   editingRef.current = editing;
+  isWorkModeRef.current = isWorkMode;
+  savedTextRef.current = savedText;
   onDirtyChangeRef.current = onDirtyChange;
   onSavedRef.current = onSaved;
 
@@ -215,6 +237,16 @@ export function FilePreviewPane({
   }, []);
 
   useEffect(() => {
+    if (!isWorkMode) return;
+    pendingInitialEditRef.current = false;
+    setEditing(false);
+    setLiveSplit(false);
+    setPendingAction(null);
+    setDraftText(savedTextRef.current);
+    setSaveError(null);
+  }, [isWorkMode]);
+
+  useEffect(() => {
     const pathChanged = prevPathRef.current !== path;
     prevPathRef.current = path;
 
@@ -225,7 +257,7 @@ export function FilePreviewPane({
         savedTimerRef.current = null;
       }
       eolRef.current = "\n";
-      pendingInitialEditRef.current = Boolean(initialEditMode);
+      pendingInitialEditRef.current = Boolean(initialEditMode) && !isWorkModeRef.current;
       prevInitialEditRef.current = Boolean(initialEditMode);
       prevEditRequestNonceRef.current = editRequestNonce;
       setLoadedPath(null);
@@ -255,9 +287,9 @@ export function FilePreviewPane({
           nextClassification.kind === "markdown" ||
           nextClassification.kind === "code" ||
           nextClassification.isDelimitedTable;
-        const nextTooLarge =
-          nextBytes.byteLength > MAX_BINARY_PREVIEW_BYTES ||
-          (nextIsText && nextBytes.byteLength > MAX_TEXT_PREVIEW_BYTES);
+        const tooLargeBinary = nextBytes.byteLength > MAX_BINARY_PREVIEW_BYTES;
+        const tooLargeText = nextIsText && nextBytes.byteLength > MAX_TEXT_PREVIEW_BYTES;
+        const nextTooLarge = tooLargeBinary || tooLargeText;
 
         if (silentReload && dirtyRef.current) {
           setLoadedPath(nextTooLarge ? null : path);
@@ -265,7 +297,25 @@ export function FilePreviewPane({
           return;
         }
 
-        if (nextIsText && !nextTooLarge) {
+        if (nextTooLarge) {
+          const reason = `exceeds the ${tooLargeText ? "2 MB text" : "32 MB binary"} preview limit.`;
+          eolRef.current = "\n";
+          setSavedText("");
+          setDraftText("");
+          setExternalChangeNotice(false);
+          pendingInitialEditRef.current = false;
+          setEditing(false);
+          setLiveSplit(false);
+          setLoadedPath(null);
+          setLoadState({
+            status: "too_large",
+            fileSizeBytes: nextBytes.byteLength,
+            reason,
+          });
+          return;
+        }
+
+        if (nextIsText) {
           const raw = new TextDecoder("utf-8", { fatal: false }).decode(nextBytes);
           const detectedEol: "\n" | "\r\n" = raw.includes("\r\n") ? "\r\n" : "\n";
           const normalized = raw.replace(/\r\n/g, "\n");
@@ -274,9 +324,11 @@ export function FilePreviewPane({
           setDraftText(normalized);
           setSaveError(null);
           setExternalChangeNotice(false);
-          if (pendingInitialEditRef.current) {
+          if (pendingInitialEditRef.current && !isWorkModeRef.current) {
             pendingInitialEditRef.current = false;
             setEditing(true);
+          } else {
+            pendingInitialEditRef.current = false;
           }
         } else {
           eolRef.current = "\n";
@@ -288,7 +340,7 @@ export function FilePreviewPane({
           setLiveSplit(false);
         }
 
-        setLoadedPath(nextTooLarge ? null : path);
+        setLoadedPath(path);
         setLoadState({ status: "ready", bytes: nextBytes });
       })
       .catch((err: unknown) => {
@@ -329,12 +381,9 @@ export function FilePreviewPane({
     classification.kind === "markdown" ||
     classification.kind === "code" ||
     classification.isDelimitedTable;
-  const tooLargeBinary = bytes !== null && bytes.byteLength > MAX_BINARY_PREVIEW_BYTES;
-  const tooLargeText = bytes !== null && isTextPreview && bytes.byteLength > MAX_TEXT_PREVIEW_BYTES;
   const canEdit =
+    !isWorkMode &&
     loadState.status === "ready" &&
-    !tooLargeBinary &&
-    !tooLargeText &&
     isTextPreview;
 
   useEffect(() => {
@@ -344,7 +393,7 @@ export function FilePreviewPane({
     prevInitialEditRef.current = nextInitial;
     prevEditRequestNonceRef.current = editRequestNonce;
 
-    if (!nextInitial) {
+    if (!nextInitial || isWorkMode) {
       pendingInitialEditRef.current = false;
       return;
     }
@@ -363,9 +412,9 @@ export function FilePreviewPane({
     } else if (loadState.status === "loading") {
       pendingInitialEditRef.current = true;
     }
-  }, [initialEditMode, editRequestNonce, loadState.status, canEdit]);
+  }, [initialEditMode, editRequestNonce, loadState.status, canEdit, isWorkMode]);
 
-  const dirty = editing && canEdit && draftText !== savedText;
+  const dirty = !isWorkMode && editing && canEdit && draftText !== savedText;
   dirtyRef.current = dirty;
 
   useEffect(() => {
@@ -442,7 +491,13 @@ export function FilePreviewPane({
     };
   }, []);
 
-  const sizeLabel = bytes !== null ? formatByteSize(bytes.byteLength) : null;
+  const sizeBytes =
+    loadState.status === "ready"
+      ? loadState.bytes.byteLength
+      : loadState.status === "too_large"
+        ? loadState.fileSizeBytes
+        : null;
+  const sizeLabel = sizeBytes !== null ? formatByteSize(sizeBytes) : null;
 
   const handleDraftChange = (next: string) => {
     setDraftText(next);
@@ -593,7 +648,7 @@ export function FilePreviewPane({
         </div>
 
         <div className="file-preview__actions">
-          {classification.isHtml && !tooLargeText && onOpenInBrowser ? (
+          {classification.isHtml && loadState.status === "ready" && onOpenInBrowser ? (
             <button
               type="button"
               className="file-preview__btn file-preview__btn--primary"
@@ -774,7 +829,7 @@ export function FilePreviewPane({
               <p className="preview-state__meta">{loadState.message}</p>
             </div>
           </div>
-        ) : tooLargeBinary || tooLargeText ? (
+        ) : loadState.status === "too_large" ? (
           <div className="preview-state">
             <div className="preview-state__card">
               <span className="preview-state__icon">
@@ -782,8 +837,7 @@ export function FilePreviewPane({
               </span>
               <h3 className="preview-state__title">File too large for inline preview</h3>
               <p className="preview-state__meta">
-                {fileName} ({formatByteSize(loadState.bytes.byteLength)}) exceeds the{" "}
-                {tooLargeText ? "2 MB text" : "32 MB binary"} preview limit.
+                {fileName} ({formatByteSize(loadState.fileSizeBytes)}) {loadState.reason}
               </p>
               {onOpenExternal ? (
                 <button

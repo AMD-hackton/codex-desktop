@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --input-type=module -e \"import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { createRequire } from 'node:module'; import { spawnSync } from 'node:child_process'; const esbuild = createRequire(fs.realpathSync('node_modules/vite/package.json'))('esbuild'); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-test-')); try { const out = path.join(dir, 'unit.test.mjs'); await esbuild.build({ entryPoints: ['tests/unit.test.ts'], bundle: true, platform: 'node', format: 'esm', external: ['node:*'], outfile: out }); const res = spawnSync(process.execPath, ['--test', out], { stdio: 'inherit' }); process.exitCode = res.status ?? 1; } finally { fs.rmSync(dir, { recursive: true, force: true }); }\"",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -11,12 +11,14 @@
 //! can verify them without GTK/WebKit headers or Tauri crates.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const DEFAULT_KEEP_IN_MENU_BAR: bool = true;
 pub const SHELL_SETTINGS_FILENAME: &str = "desktop-shell.json";
 pub const TRAY_ICON_ID: &str = "main-tray";
+static SHELL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Shared runtime flags governing window-close interception, tray visibility,
 /// and implicit-exit prevention across window/app event handlers.
@@ -172,6 +174,137 @@ pub fn format_shell_settings_json(keep_in_menu_bar: bool) -> String {
     format!("{{\n  \"keepInMenuBar\": {keep_in_menu_bar}\n}}\n")
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b if b < 0x20 => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_json_ws(bytes, start);
+    let first = *bytes.get(i)?;
+    match first {
+        b'"' => skip_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut cur = i;
+            while cur < bytes.len() {
+                match bytes[cur] {
+                    b'"' => {
+                        cur = skip_json_string(bytes, cur)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        cur += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        cur += 1;
+                        if depth == 0 {
+                            return Some(cur);
+                        }
+                    }
+                    _ => cur += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut cur = i;
+            while cur < bytes.len() {
+                let b = bytes[cur];
+                if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+                    break;
+                }
+                cur += 1;
+            }
+            (cur > i).then_some(cur)
+        }
+    }
+}
+
+pub fn upsert_keep_in_menu_bar_json(raw: &str, enabled: bool) -> String {
+    let bytes = raw.as_bytes();
+    let mut cur = skip_json_ws(bytes, 0);
+    if bytes.get(cur) != Some(&b'{') {
+        return format_shell_settings_json(enabled);
+    }
+    cur = skip_json_ws(bytes, cur + 1);
+
+    let mut value_span: Option<(usize, usize)> = None;
+    let mut has_entries = false;
+    let close_brace: usize;
+
+    loop {
+        if bytes.get(cur) == Some(&b'}') {
+            close_brace = cur;
+            cur = skip_json_ws(bytes, cur + 1);
+            if cur != bytes.len() {
+                return format_shell_settings_json(enabled);
+            }
+            break;
+        }
+        let Some((key, after_key)) = decode_json_string_at(bytes, cur) else {
+            return format_shell_settings_json(enabled);
+        };
+        cur = skip_json_ws(bytes, after_key);
+        if bytes.get(cur) != Some(&b':') {
+            return format_shell_settings_json(enabled);
+        }
+        let val_start = skip_json_ws(bytes, cur + 1);
+        let Some(val_end) = skip_json_value(bytes, val_start) else {
+            return format_shell_settings_json(enabled);
+        };
+        has_entries = true;
+        if key == "keepInMenuBar" && value_span.is_none() {
+            value_span = Some((val_start, val_end));
+        }
+        cur = skip_json_ws(bytes, val_end);
+        match bytes.get(cur) {
+            Some(&b',') => {
+                cur = skip_json_ws(bytes, cur + 1);
+                if bytes.get(cur) == Some(&b'}') {
+                    return format_shell_settings_json(enabled);
+                }
+            }
+            Some(&b'}') => {}
+            _ => return format_shell_settings_json(enabled),
+        }
+    }
+
+    if let Some((start, end)) = value_span {
+        return format!("{}{enabled}{}", &raw[..start], &raw[end..]);
+    }
+    if !has_entries {
+        return format_shell_settings_json(enabled);
+    }
+    let prefix = raw[..close_brace].trim_end();
+    format!("{prefix},\n  \"keepInMenuBar\": {enabled}\n}}\n")
+}
+
 pub fn load_keep_in_menu_bar_from_dirs(dirs: &[PathBuf]) -> bool {
     for dir in dirs {
         let path = dir.join(SHELL_SETTINGS_FILENAME);
@@ -185,12 +318,78 @@ pub fn load_keep_in_menu_bar_from_dirs(dirs: &[PathBuf]) -> bool {
 }
 
 fn write_shell_settings_at(path: &Path, enabled: bool) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid shell settings path {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+
+    let body = match fs::read_to_string(path) {
+        Ok(existing) => upsert_keep_in_menu_bar_json(&existing, enabled),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            format_shell_settings_json(enabled)
+        }
+        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+    };
+
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..128 {
+        let seq = SHELL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".desktop-shell.{pid}.{seq}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("failed to create {}: {err}", tmp.display())),
+        }
     }
-    let body = format_shell_settings_json(enabled);
-    fs::write(path, body).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    let Some((tmp, mut file)) = created else {
+        return Err(format!(
+            "failed to allocate temporary shell settings file in {}",
+            parent.display()
+        ));
+    };
+
+    if let Err(err) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {err}", tmp.display()));
+    }
+    drop(file);
+
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn save_keep_in_menu_bar_to_dirs(dirs: &[PathBuf], enabled: bool) -> Result<(), String> {
@@ -380,11 +579,11 @@ pub fn desktop_set_keep_in_menu_bar(
     flags: tauri::State<'_, Arc<TrayRuntimeFlags>>,
     enabled: bool,
 ) -> Result<DesktopTrayStatus, String> {
-    flags.set_keep_in_menu_bar(enabled);
     let dirs = crate::provider::candidate_homes();
     if !dirs.is_empty() {
-        let _ = save_keep_in_menu_bar_to_dirs(&dirs, enabled);
+        save_keep_in_menu_bar_to_dirs(&dirs, enabled)?;
     }
+    flags.set_keep_in_menu_bar(enabled);
     if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
         let _ = tray.set_visible(enabled);
     }
@@ -450,6 +649,49 @@ mod tests {
             let encoded = format_shell_settings_json(val);
             assert_eq!(parse_keep_in_menu_bar_json(&encoded), Some(val));
         }
+    }
+
+    #[test]
+    fn write_shell_settings_preserves_existing_keys_and_writes_atomically() {
+        let root = scratch_dir("preserve");
+        let path = root.join(SHELL_SETTINGS_FILENAME);
+
+        // Existing object without keepInMenuBar retains all existing keys (including nested braces/strings).
+        fs::write(
+            &path,
+            "{\n  \"customFlag\": true,\n  \"note\": \"hello}\",\n  \"nested\": { \"keepInMenuBar\": true }\n}\n",
+        )
+        .unwrap();
+        write_shell_settings_at(&path, false).unwrap();
+        let after_insert = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_keep_in_menu_bar_json(&after_insert), Some(false));
+        assert!(after_insert.contains("\"customFlag\": true"), "{after_insert}");
+        assert!(after_insert.contains("\"note\": \"hello}\""), "{after_insert}");
+        assert!(
+            after_insert.contains("\"nested\": { \"keepInMenuBar\": true }"),
+            "{after_insert}"
+        );
+
+        // Updating existing keepInMenuBar replaces only its top-level value and keeps unrelated keys.
+        write_shell_settings_at(&path, true).unwrap();
+        let after_update = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_keep_in_menu_bar_json(&after_update), Some(true));
+        assert!(after_update.contains("\"customFlag\": true"), "{after_update}");
+        assert!(after_update.contains("\"note\": \"hello}\""), "{after_update}");
+
+        // Malformed or non-object files fall back cleanly to valid settings JSON.
+        fs::write(&path, "not valid json").unwrap();
+        write_shell_settings_at(&path, false).unwrap();
+        let after_corrupt = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_keep_in_menu_bar_json(&after_corrupt), Some(false));
+
+        // Atomic write leaves no stray temporary files.
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "unexpected temp file: {name}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

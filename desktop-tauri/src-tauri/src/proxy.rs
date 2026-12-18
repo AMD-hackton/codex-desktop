@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 256 * 1024;
 const MAX_ERROR_NORMALIZE_BYTES: usize = 256 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
@@ -1314,26 +1315,140 @@ fn flush_sse_event(
                 || joined.contains("\"response.incomplete\""))
         {
             if let Ok(mut val) = serde_json::from_str::<Value>(&joined) {
-                if !map.is_empty() {
-                    unflatten_response_json(&mut val, map);
-                }
-                normalize_response_usage(&mut val);
-                if let Ok(compact) = serde_json::to_string(&val) {
-                    let mut frame = String::with_capacity(compact.len() + 32);
-                    for line in non_data_lines {
-                        frame.push_str(line);
-                        frame.push('\n');
+                let unflattened = !map.is_empty() && unflatten_response_json(&mut val, map);
+                let normalized = normalize_response_usage(&mut val);
+                if unflattened || normalized {
+                    if let Ok(compact) = serde_json::to_string(&val) {
+                        let mut frame = String::with_capacity(compact.len() + 32);
+                        for line in non_data_lines {
+                            frame.push_str(line);
+                            frame.push('\n');
+                        }
+                        frame.push_str("data: ");
+                        frame.push_str(&compact);
+                        frame.push_str("\n\n");
+                        return write_http_chunk(stream, frame.as_bytes());
                     }
-                    frame.push_str("data: ");
-                    frame.push_str(&compact);
-                    frame.push_str("\n\n");
-                    return write_http_chunk(stream, frame.as_bytes());
                 }
             }
         }
     }
 
     write_http_chunk(stream, raw_event_bytes)
+}
+
+fn stream_sse_response_with_limit<R: BufRead>(
+    stream: &mut TcpStream,
+    stdout_reader: &mut R,
+    is_responses_post: bool,
+    map: &NamespaceMap,
+    max_event_bytes: usize,
+) -> std::io::Result<()> {
+    let mut line_buf = Vec::new();
+    let mut raw_event_bytes = Vec::new();
+    let mut non_data_lines = Vec::new();
+    let mut data_lines = Vec::new();
+    let mut event_overflowed = false;
+    let mut in_oversized_line = false;
+    let read_limit = max_event_bytes.saturating_add(1) as u64;
+
+    loop {
+        line_buf.clear();
+        let n = (&mut *stdout_reader)
+            .take(read_limit)
+            .read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            if !raw_event_bytes.is_empty() {
+                if event_overflowed {
+                    write_http_chunk(stream, &raw_event_bytes)?;
+                } else {
+                    flush_sse_event(
+                        stream,
+                        &raw_event_bytes,
+                        &non_data_lines,
+                        &data_lines,
+                        is_responses_post,
+                        map,
+                    )?;
+                }
+            }
+            break;
+        }
+
+        let ended_with_newline = line_buf.ends_with(b"\n");
+
+        if in_oversized_line {
+            write_http_chunk(stream, &line_buf)?;
+            if ended_with_newline {
+                in_oversized_line = false;
+            }
+            continue;
+        }
+
+        if ended_with_newline && (line_buf == b"\n" || line_buf == b"\r\n") {
+            if event_overflowed {
+                if !raw_event_bytes.is_empty() {
+                    write_http_chunk(stream, &raw_event_bytes)?;
+                }
+                write_http_chunk(stream, &line_buf)?;
+                raw_event_bytes.clear();
+                non_data_lines.clear();
+                data_lines.clear();
+                event_overflowed = false;
+            } else {
+                raw_event_bytes.extend_from_slice(&line_buf);
+                flush_sse_event(
+                    stream,
+                    &raw_event_bytes,
+                    &non_data_lines,
+                    &data_lines,
+                    is_responses_post,
+                    map,
+                )?;
+                raw_event_bytes.clear();
+                non_data_lines.clear();
+                data_lines.clear();
+            }
+            continue;
+        }
+
+        if event_overflowed {
+            write_http_chunk(stream, &line_buf)?;
+            if !ended_with_newline {
+                in_oversized_line = true;
+            }
+            continue;
+        }
+
+        if !ended_with_newline
+            || raw_event_bytes.len().saturating_add(line_buf.len()) > max_event_bytes
+        {
+            if !raw_event_bytes.is_empty() {
+                write_http_chunk(stream, &raw_event_bytes)?;
+            }
+            write_http_chunk(stream, &line_buf)?;
+            raw_event_bytes.clear();
+            non_data_lines.clear();
+            data_lines.clear();
+            event_overflowed = true;
+            if !ended_with_newline {
+                in_oversized_line = true;
+            }
+            continue;
+        }
+
+        raw_event_bytes.extend_from_slice(&line_buf);
+        let line_str = String::from_utf8_lossy(&line_buf);
+        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(after_colon) = trimmed.strip_prefix("data:") {
+            let payload = after_colon.strip_prefix(' ').unwrap_or(after_colon);
+            data_lines.push(payload.to_string());
+        } else {
+            non_data_lines.push(trimmed.to_string());
+        }
+    }
+
+    Ok(())
 }
 
 fn stream_sse_response<R: BufRead>(
@@ -1355,52 +1470,13 @@ fn stream_sse_response<R: BufRead>(
     stream.write_all(header_out.as_bytes())?;
     stream.flush()?;
 
-    let mut line_buf = Vec::new();
-    let mut raw_event_bytes = Vec::new();
-    let mut non_data_lines = Vec::new();
-    let mut data_lines = Vec::new();
-
-    loop {
-        line_buf.clear();
-        let n = stdout_reader.read_until(b'\n', &mut line_buf)?;
-        if n == 0 {
-            if !raw_event_bytes.is_empty() {
-                flush_sse_event(
-                    stream,
-                    &raw_event_bytes,
-                    &non_data_lines,
-                    &data_lines,
-                    is_responses_post,
-                    map,
-                )?;
-            }
-            break;
-        }
-
-        raw_event_bytes.extend_from_slice(&line_buf);
-        let line_str = String::from_utf8_lossy(&line_buf);
-        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            flush_sse_event(
-                stream,
-                &raw_event_bytes,
-                &non_data_lines,
-                &data_lines,
-                is_responses_post,
-                map,
-            )?;
-            raw_event_bytes.clear();
-            non_data_lines.clear();
-            data_lines.clear();
-        } else if let Some(after_colon) = trimmed.strip_prefix("data:") {
-            let payload = after_colon.strip_prefix(' ').unwrap_or(after_colon);
-            data_lines.push(payload.to_string());
-        } else {
-            non_data_lines.push(trimmed.to_string());
-        }
-    }
-
-    Ok(())
+    stream_sse_response_with_limit(
+        stream,
+        stdout_reader,
+        is_responses_post,
+        map,
+        MAX_SSE_EVENT_BYTES,
+    )
 }
 
 fn has_bounded_error_content_length(headers: &[(String, String)]) -> bool {
@@ -1637,6 +1713,94 @@ fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
         && has_bounded_error_content_length(&head.headers);
 
     if is_sse && !should_buffer_sse_error {
+        if is_responses_post && matches!(head.status, 400 | 413) {
+            let mut prefix_buf = Vec::new();
+            let prefix_res = (&mut stdout_reader)
+                .take((MAX_ERROR_NORMALIZE_BYTES + 1) as u64)
+                .read_to_end(&mut prefix_buf);
+
+            if let Err(err) = prefix_res {
+                drop(stdout_reader);
+                let _ = child_guard.kill_and_wait();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                let msg = if !stderr.trim().is_empty() {
+                    scrub_curl_error(&stderr, &target_url, config, &secrets)
+                } else {
+                    format!("failed reading upstream response body: {err}")
+                };
+                write_http_error(&mut stream, &HttpErrorResponse::bad_gateway(msg));
+                return;
+            }
+
+            if prefix_buf.len() <= MAX_ERROR_NORMALIZE_BYTES {
+                drop(stdout_reader);
+                let exit_status = child_guard.wait_status();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                if !exit_status.is_some_and(|s| s.success()) && prefix_buf.is_empty() {
+                    let msg = if !stderr.trim().is_empty() {
+                        scrub_curl_error(&stderr, &target_url, config, &secrets)
+                    } else {
+                        "upstream connection terminated unexpectedly".to_string()
+                    };
+                    write_http_error(&mut stream, &HttpErrorResponse::bad_gateway(msg));
+                    return;
+                }
+
+                if let Some(normalized_body) =
+                    normalize_sse_context_overflow_error(head.status, &prefix_buf)
+                {
+                    let head_out = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        normalized_body.len()
+                    );
+                    if stream.write_all(head_out.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&normalized_body);
+                    }
+                    let _ = stream.flush();
+                    return;
+                }
+
+                let mut cursor = BufReader::new(std::io::Cursor::new(&prefix_buf));
+                let stream_res = stream_sse_response(
+                    &mut cursor,
+                    &mut stream,
+                    &head,
+                    &filtered_headers,
+                    is_responses_post,
+                    &ns_map,
+                );
+                if stream_res.is_ok() && exit_status.is_some_and(|s| s.success()) {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                    let _ = stream.flush();
+                }
+                return;
+            }
+
+            let mut chained =
+                BufReader::new(std::io::Cursor::new(prefix_buf).chain(&mut stdout_reader));
+            let stream_res = stream_sse_response(
+                &mut chained,
+                &mut stream,
+                &head,
+                &filtered_headers,
+                is_responses_post,
+                &ns_map,
+            );
+            drop(chained);
+            drop(stdout_reader);
+            let exit_status = if stream_res.is_ok() {
+                child_guard.wait_status()
+            } else {
+                child_guard.kill_and_wait()
+            };
+            let _ = stderr_handle.join();
+            if stream_res.is_ok() && exit_status.is_some_and(|s| s.success()) {
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+            return;
+        }
+
         let stream_res = stream_sse_response(
             &mut stdout_reader,
             &mut stream,
@@ -1698,7 +1862,12 @@ fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
     }
 
     if is_responses_post && matches!(head.status, 400 | 413) {
-        if let Some(normalized_body) = normalize_context_overflow_error(head.status, &body_buf) {
+        let normalized_opt = if is_sse {
+            normalize_sse_context_overflow_error(head.status, &body_buf)
+        } else {
+            normalize_context_overflow_error(head.status, &body_buf)
+        };
+        if let Some(normalized_body) = normalized_opt {
             let head_out = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 normalized_body.len()
@@ -1729,14 +1898,31 @@ fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
         return;
     }
 
+    let looks_json = filtered_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json")
+    }) || body_buf
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'{');
+
     let final_body = if is_responses_post
         && (200..300).contains(&head.status)
-        && !ns_map.is_empty()
         && !body_buf.is_empty()
+        && looks_json
     {
         if let Ok(mut json_val) = serde_json::from_slice::<Value>(&body_buf) {
-            unflatten_response_json(&mut json_val, &ns_map);
-            serde_json::to_vec(&json_val).unwrap_or(body_buf)
+            let mut modified = false;
+            if !ns_map.is_empty() && unflatten_response_json(&mut json_val, &ns_map) {
+                modified = true;
+            }
+            if normalize_non_sse_response_usage(&mut json_val) {
+                modified = true;
+            }
+            if modified {
+                serde_json::to_vec(&json_val).unwrap_or(body_buf)
+            } else {
+                body_buf
+            }
         } else {
             body_buf
         }
@@ -2131,18 +2317,18 @@ fn namespace_missing_or_empty(obj: &Map<String, Value>) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-fn unflatten_call_item(item: &mut Value, map: &NamespaceMap) {
+fn unflatten_call_item(item: &mut Value, map: &NamespaceMap) -> bool {
     let Some(obj) = item.as_object_mut() else {
-        return;
+        return false;
     };
     let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
     let is_call = item_type == "function_call" || item_type == "custom_tool_call";
     if !is_call || !namespace_missing_or_empty(obj) {
-        return;
+        return false;
     }
     let is_function_call = item_type == "function_call";
     let Some(name) = obj.get("name").and_then(Value::as_str) else {
-        return;
+        return false;
     };
     if let Some((ns, orig_name)) = map.lookup(name) {
         let ns = ns.clone();
@@ -2162,32 +2348,35 @@ fn unflatten_call_item(item: &mut Value, map: &NamespaceMap) {
                 Value::Array(Vec::new()),
             );
         }
+        return true;
     }
+    false
 }
 
-fn unflatten_response_json(val: &mut Value, map: &NamespaceMap) {
+fn unflatten_response_json(val: &mut Value, map: &NamespaceMap) -> bool {
     if map.is_empty() {
-        return;
+        return false;
     }
     let Some(obj) = val.as_object_mut() else {
-        return;
+        return false;
     };
+    let mut changed = false;
 
     if let Some(item) = obj.get_mut("item") {
-        unflatten_call_item(item, map);
+        changed |= unflatten_call_item(item, map);
     }
 
     if let Some(Value::Object(response)) = obj.get_mut("response") {
         if let Some(Value::Array(output)) = response.get_mut("output") {
             for item in output {
-                unflatten_call_item(item, map);
+                changed |= unflatten_call_item(item, map);
             }
         }
     }
 
     if let Some(Value::Array(output)) = obj.get_mut("output") {
         for item in output {
-            unflatten_call_item(item, map);
+            changed |= unflatten_call_item(item, map);
         }
     }
 
@@ -2200,9 +2389,11 @@ fn unflatten_response_json(val: &mut Value, map: &NamespaceMap) {
             if let Some((ns, orig_name)) = map.lookup(name) {
                 obj.insert("name".to_string(), Value::String(orig_name.clone()));
                 obj.insert("namespace".to_string(), Value::String(ns.clone()));
+                changed = true;
             }
         }
     }
+    changed
 }
 
 fn non_neg_i64(val: Option<&Value>) -> Option<i64> {
@@ -2216,38 +2407,25 @@ fn non_neg_i64(val: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn normalize_response_usage(val: &mut Value) {
-    if !matches!(
-        val.get("type").and_then(Value::as_str),
-        Some("response.completed" | "response.incomplete")
-    ) {
-        return;
-    }
-
-    let has_response_usage = val
-        .pointer("/response/usage")
-        .is_some_and(Value::is_object);
-    let usage_val = if has_response_usage {
-        val.pointer_mut("/response/usage")
-    } else if val.get("usage").is_some_and(Value::is_object) {
-        val.get_mut("usage")
-    } else {
-        None
-    };
-    let Some(Value::Object(usage)) = usage_val else {
-        return;
-    };
+fn normalize_usage_object(usage: &mut Map<String, Value>) -> bool {
+    let cache_read = non_neg_i64(usage.get("cache_read_input_tokens"));
+    let cache_creation_opt = non_neg_i64(usage.get("cache_creation_input_tokens"));
+    let has_anthropic_cache_fields = cache_read.is_some() || cache_creation_opt.is_some();
+    let cache_creation = cache_creation_opt.unwrap_or(0);
+    let mut changed = false;
 
     let mut input = match non_neg_i64(usage.get("input_tokens")) {
         Some(n) => {
             if usage.get("input_tokens").and_then(Value::as_i64) != Some(n) {
                 usage.insert("input_tokens".to_string(), Value::from(n));
+                changed = true;
             }
             n
         }
         None => {
             let fallback = non_neg_i64(usage.get("prompt_tokens")).unwrap_or(0);
             usage.insert("input_tokens".to_string(), Value::from(fallback));
+            changed = true;
             fallback
         }
     };
@@ -2256,17 +2434,18 @@ fn normalize_response_usage(val: &mut Value) {
         Some(n) => {
             if usage.get("output_tokens").and_then(Value::as_i64) != Some(n) {
                 usage.insert("output_tokens".to_string(), Value::from(n));
+                changed = true;
             }
             n
         }
         None => {
             let fallback = non_neg_i64(usage.get("completion_tokens")).unwrap_or(0);
             usage.insert("output_tokens".to_string(), Value::from(fallback));
+            changed = true;
             fallback
         }
     };
 
-    let cache_read = non_neg_i64(usage.get("cache_read_input_tokens"));
     let has_details_obj = usage
         .get("input_tokens_details")
         .is_some_and(Value::is_object);
@@ -2276,18 +2455,27 @@ fn normalize_response_usage(val: &mut Value) {
                 "input_tokens_details".to_string(),
                 Value::Object(Map::new()),
             );
+            changed = true;
         }
         if let Some(Value::Object(details)) = usage.get_mut("input_tokens_details") {
             match non_neg_i64(details.get("cached_tokens")) {
+                Some(0) if cache_read.is_some_and(|cr| cr > 0) => {
+                    let cr = cache_read.unwrap_or(0);
+                    details.insert("cached_tokens".to_string(), Value::from(cr));
+                    changed = true;
+                    cr
+                }
                 Some(n) => {
                     if details.get("cached_tokens").and_then(Value::as_i64) != Some(n) {
                         details.insert("cached_tokens".to_string(), Value::from(n));
+                        changed = true;
                     }
                     n
                 }
                 None => {
                     let fallback = cache_read.unwrap_or(0);
                     details.insert("cached_tokens".to_string(), Value::from(fallback));
+                    changed = true;
                     fallback
                 }
             }
@@ -2302,24 +2490,86 @@ fn normalize_response_usage(val: &mut Value) {
         let reasoning = non_neg_i64(out_details.get("reasoning_tokens")).unwrap_or(0);
         if out_details.get("reasoning_tokens").and_then(Value::as_i64) != Some(reasoning) {
             out_details.insert("reasoning_tokens".to_string(), Value::from(reasoning));
+            changed = true;
         }
     }
 
-    if cached > input {
+    let mut total = non_neg_i64(usage.get("total_tokens")).unwrap_or(0);
+    if has_anthropic_cache_fields {
+        let folded = input.saturating_add(cached).saturating_add(cache_creation);
+        if folded != input {
+            input = folded;
+            usage.insert("input_tokens".to_string(), Value::from(input));
+            changed = true;
+        }
+        let sum_io = input.saturating_add(output);
+        if (total <= 0 || total < sum_io) && sum_io > 0 {
+            total = sum_io;
+        }
+    } else if cached > input {
         input = input.saturating_add(cached);
         usage.insert("input_tokens".to_string(), Value::from(input));
+        changed = true;
+        let sum_io = input.saturating_add(output);
+        if (total <= 0 || total < sum_io) && sum_io > 0 {
+            total = sum_io;
+        }
+    } else {
+        let sum_io = input.saturating_add(output);
+        if total <= 0 && sum_io > 0 {
+            total = sum_io;
+        } else if cached > 0 && input >= cached && total == sum_io.saturating_add(cached) {
+            total = sum_io;
+        }
     }
 
-    let sum_io = input.saturating_add(output);
-    let mut total = non_neg_i64(usage.get("total_tokens")).unwrap_or(0);
-    if total <= 0 && sum_io > 0 {
-        total = sum_io;
-    } else if cached > 0 && input >= cached && total == sum_io.saturating_add(cached) {
-        total = sum_io;
-    }
     if usage.get("total_tokens").and_then(Value::as_i64) != Some(total) {
         usage.insert("total_tokens".to_string(), Value::from(total));
+        changed = true;
     }
+
+    changed
+}
+
+fn normalize_response_usage(val: &mut Value) -> bool {
+    if !matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
+        return false;
+    }
+
+    let has_response_usage = val
+        .pointer("/response/usage")
+        .is_some_and(Value::is_object);
+    let usage_val = if has_response_usage {
+        val.pointer_mut("/response/usage")
+    } else if val.get("usage").is_some_and(Value::is_object) {
+        val.get_mut("usage")
+    } else {
+        None
+    };
+    let Some(Value::Object(usage)) = usage_val else {
+        return false;
+    };
+
+    normalize_usage_object(usage)
+}
+
+fn normalize_non_sse_response_usage(val: &mut Value) -> bool {
+    if matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
+        return normalize_response_usage(val);
+    }
+    if let Some(Value::Object(usage)) = val.get_mut("usage") {
+        return normalize_usage_object(usage);
+    }
+    if let Some(Value::Object(usage)) = val.pointer_mut("/response/usage") {
+        return normalize_usage_object(usage);
+    }
+    false
 }
 
 fn extract_error_message(parsed: Option<&Value>, raw_text: &str) -> String {
@@ -2395,6 +2645,70 @@ fn normalize_context_overflow_error(status: u16, body: &[u8]) -> Option<Vec<u8>>
         }
     });
     serde_json::to_vec(&payload).ok()
+}
+
+fn normalize_sse_context_overflow_error(status: u16, body: &[u8]) -> Option<Vec<u8>> {
+    if !(status == 400 || status == 413)
+        || body.is_empty()
+        || body.len() > MAX_ERROR_NORMALIZE_BYTES
+    {
+        return None;
+    }
+
+    if serde_json::from_slice::<Value>(body).is_ok() {
+        return normalize_context_overflow_error(status, body);
+    }
+
+    let raw_text = String::from_utf8_lossy(body);
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut events: Vec<String> = Vec::new();
+    for line in raw_text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            if !data_lines.is_empty() {
+                events.push(data_lines.join("\n"));
+                data_lines.clear();
+            }
+        } else if let Some(after_colon) = trimmed.strip_prefix("data:") {
+            let payload = after_colon.strip_prefix(' ').unwrap_or(after_colon);
+            data_lines.push(payload);
+        }
+    }
+    if !data_lines.is_empty() {
+        events.push(data_lines.join("\n"));
+    }
+
+    for payload in &events {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(norm) = normalize_context_overflow_error(status, trimmed.as_bytes()) {
+                return Some(norm);
+            }
+            if status == 400
+                && parsed
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    == Some("context_length_exceeded")
+            {
+                let message = extract_error_message(Some(&parsed), trimmed);
+                let out = serde_json::json!({
+                    "error": {
+                        "message": message,
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                });
+                return serde_json::to_vec(&out).ok();
+            }
+        } else if let Some(norm) = normalize_context_overflow_error(status, trimmed.as_bytes()) {
+            return Some(norm);
+        }
+    }
+
+    normalize_context_overflow_error(status, body)
 }
 
 #[cfg(test)]
@@ -3491,7 +3805,8 @@ mod tests {
         normalize_response_usage(&mut ev2);
         assert_eq!(ev2["response"]["usage"]["total_tokens"], 125);
 
-        // 3. Backfills cache_read_input_tokens into input_tokens_details.cached_tokens and fixes reasoning_tokens.
+        // 3. Anthropic cache_read_input_tokens folds into input_tokens even when uncached >= cache_read,
+        // backfills input_tokens_details.cached_tokens, and fixes reasoning_tokens without subtracting total_tokens.
         let mut ev3 = json!({
             "type": "response.completed",
             "response": {
@@ -3506,6 +3821,7 @@ mod tests {
             }
         });
         normalize_response_usage(&mut ev3);
+        assert_eq!(ev3["response"]["usage"]["input_tokens"], 350);
         assert_eq!(
             ev3["response"]["usage"]["input_tokens_details"],
             json!({ "cached_tokens": 150 })
@@ -3514,8 +3830,7 @@ mod tests {
             ev3["response"]["usage"]["output_tokens_details"],
             json!({ "reasoning_tokens": 0 })
         );
-        // total == 200 + 50 + 150 -> corrected to 250.
-        assert_eq!(ev3["response"]["usage"]["total_tokens"], 250);
+        assert_eq!(ev3["response"]["usage"]["total_tokens"], 400);
 
         // 4. Fallback top-level usage object and negative clamping.
         let mut ev4 = json!({
@@ -3705,13 +4020,13 @@ mod tests {
             .find(|l| l.starts_with("data: {"))
             .expect("expected data json line");
         let ev_json: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
-        assert_eq!(ev_json["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(ev_json["response"]["usage"]["input_tokens"], 160);
         assert_eq!(ev_json["response"]["usage"]["output_tokens"], 20);
         assert_eq!(
             ev_json["response"]["usage"]["input_tokens_details"]["cached_tokens"],
             60
         );
-        assert_eq!(ev_json["response"]["usage"]["total_tokens"], 120);
+        assert_eq!(ev_json["response"]["usage"]["total_tokens"], 180);
 
         // 2. Upstream 413 prompt overflow is rewritten to HTTP 400 context_length_exceeded.
         let ovf_req_body = serde_json::to_vec(&json!({ "mode": "overflow_413" })).unwrap();
@@ -4019,5 +4334,446 @@ mod tests {
         stop_upstream.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", upstream_port));
         let _ = upstream_handle.join();
+    }
+
+    #[test]
+    fn normalizes_anthropic_cache_creation_uncached_ge_cache_read_and_non_sse_json() {
+        // 1. Anthropic cache_creation_input_tokens + cache_read_input_tokens when uncached >= cache_read.
+        let mut ev1 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cc_1",
+                "usage": {
+                    "input_tokens": 5000,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 500,
+                    "output_tokens": 200,
+                    "total_tokens": 0
+                }
+            }
+        });
+        assert!(normalize_response_usage(&mut ev1));
+        assert_eq!(ev1["response"]["usage"]["input_tokens"], 6500);
+        assert_eq!(
+            ev1["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            1000
+        );
+        assert_eq!(ev1["response"]["usage"]["total_tokens"], 6700);
+
+        // 2. cache_creation_input_tokens alone without cache_read_input_tokens.
+        let mut ev2 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cc_2",
+                "usage": {
+                    "input_tokens": 300,
+                    "cache_creation_input_tokens": 1200,
+                    "output_tokens": 50
+                }
+            }
+        });
+        assert!(normalize_response_usage(&mut ev2));
+        assert_eq!(ev2["response"]["usage"]["input_tokens"], 1500);
+        assert_eq!(ev2["response"]["usage"]["total_tokens"], 1550);
+        assert!(ev2["response"]["usage"].get("input_tokens_details").is_none());
+
+        // 3. uncached >= cache_read with explicit total == uncached + cache_read + output does NOT subtract cached.
+        let mut ev3 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cc_3",
+                "usage": {
+                    "input_tokens": 5000,
+                    "cache_read_input_tokens": 1000,
+                    "output_tokens": 200,
+                    "total_tokens": 6200
+                }
+            }
+        });
+        assert!(normalize_response_usage(&mut ev3));
+        assert_eq!(ev3["response"]["usage"]["input_tokens"], 6000);
+        assert_eq!(ev3["response"]["usage"]["total_tokens"], 6200);
+
+        // 4. Non-SSE Response object (`{"id":..., "object":"response", "usage":{...}}`).
+        let mut non_sse = json!({
+            "id": "resp_sync_usage",
+            "object": "response",
+            "usage": {
+                "prompt_tokens": 4000,
+                "completion_tokens": 100,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": 250,
+                "total_tokens": 0
+            }
+        });
+        assert!(normalize_non_sse_response_usage(&mut non_sse));
+        assert_eq!(non_sse["usage"]["input_tokens"], 5250);
+        assert_eq!(non_sse["usage"]["output_tokens"], 100);
+        assert_eq!(non_sse["usage"]["input_tokens_details"]["cached_tokens"], 1000);
+        assert_eq!(non_sse["usage"]["total_tokens"], 5350);
+
+        // 5. SSE-wrapped 400 and 413 context overflow error helper extracts clean message.
+        let sse_err_400 = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt is too long: 220000 > 200000\"}}\n\n";
+        let norm = normalize_sse_context_overflow_error(400, sse_err_400).unwrap();
+        let parsed: Value = serde_json::from_slice(&norm).unwrap();
+        assert_eq!(parsed["error"]["code"], "context_length_exceeded");
+        assert_eq!(parsed["error"]["message"], "Prompt is too long: 220000 > 200000");
+
+        let sse_non_overflow = b"event: error\ndata: {\"error\":{\"code\":\"invalid_api_key\",\"message\":\"bad key\"}}\n\n";
+        assert!(normalize_sse_context_overflow_error(400, sse_non_overflow).is_none());
+    }
+
+    #[test]
+    fn end_to_end_loopback_non_sse_usage_chunked_sse_overflow_and_large_sse_guard() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let stop_upstream = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_upstream);
+
+        let upstream_handle = std::thread::spawn(move || {
+            for conn in upstream_listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut sock) = conn else { continue };
+                std::thread::spawn(move || {
+                    let (_method, _target, body) = read_test_http_request(&mut sock);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    match parsed["mode"].as_str() {
+                        Some("non_sse_usage") => {
+                            let payload = serde_json::to_vec(&json!({
+                                "id": "resp_sync_1",
+                                "object": "response",
+                                "output": [],
+                                "usage": {
+                                    "input_tokens": 3000,
+                                    "cache_read_input_tokens": 1000,
+                                    "cache_creation_input_tokens": 400,
+                                    "output_tokens": 100,
+                                    "total_tokens": 0
+                                }
+                            }))
+                            .unwrap();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.write_all(&payload);
+                            let _ = sock.flush();
+                        }
+                        Some("chunked_sse_overflow_413") => {
+                            let sse_err = b"event: error\ndata: {\"error\":{\"message\":\"maximum context length exceeded (250k > 200k)\"}}\n\n";
+                            let _ = sock.write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = write!(sock, "{:x}\r\n", sse_err.len());
+                            let _ = sock.write_all(sse_err);
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n");
+                            let _ = sock.flush();
+                        }
+                        Some("chunked_sse_passthrough_400") => {
+                            let sse_err = b"event: error\ndata: {\"error\":{\"code\":\"rate_limit\",\"message\":\"slow down\"}}\n\n";
+                            let _ = sock.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nX-Keep: yes\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = write!(sock, "{:x}\r\n", sse_err.len());
+                            let _ = sock.write_all(sse_err);
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n");
+                            let _ = sock.flush();
+                        }
+                        Some("chunked_sse_large_400") => {
+                            let _ = sock.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            );
+                            let big = format!(
+                                "data: {{\"msg\":\"{}\"}}\n\n",
+                                "x".repeat(MAX_ERROR_NORMALIZE_BYTES + 4096)
+                            );
+                            let _ = write!(sock, "{:x}\r\n", big.len());
+                            let _ = sock.write_all(big.as_bytes());
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n");
+                            let _ = sock.flush();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let bridge =
+            RouterNamespaceBridge::start(&format!("http://127.0.0.1:{upstream_port}/v1")).unwrap();
+        let bridge_port: u16 = bridge
+            .local_base_url()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let post_mode = |mode: &str| {
+            let body = serde_json::to_vec(&json!({ "mode": mode, "tools": [], "input": [] })).unwrap();
+            let req = format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut full = req.into_bytes();
+            full.extend_from_slice(&body);
+            send_http_request(bridge_port, &full)
+        };
+
+        // 1. Non-SSE 2xx JSON response usage normalization runs even with empty ns_map.
+        let sync_resp = post_mode("non_sse_usage");
+        let (sync_head, sync_body) = sync_resp.split_once("\r\n\r\n").unwrap();
+        assert!(sync_head.starts_with("HTTP/1.1 200 OK"), "{sync_head}");
+        let sync_json: Value = serde_json::from_str(sync_body).unwrap();
+        assert_eq!(sync_json["usage"]["input_tokens"], 4400);
+        assert_eq!(sync_json["usage"]["output_tokens"], 100);
+        assert_eq!(sync_json["usage"]["input_tokens_details"]["cached_tokens"], 1000);
+        assert_eq!(sync_json["usage"]["total_tokens"], 4500);
+
+        // 2. Chunked SSE 413 overflow error is normalized to HTTP 400 JSON context_length_exceeded.
+        let ovf_resp = post_mode("chunked_sse_overflow_413");
+        let (ovf_head, ovf_body) = ovf_resp.split_once("\r\n\r\n").unwrap();
+        assert!(ovf_head.starts_with("HTTP/1.1 400 Bad Request"), "{ovf_head}");
+        let ovf_json: Value = serde_json::from_str(ovf_body).unwrap();
+        assert_eq!(ovf_json["error"]["code"], "context_length_exceeded");
+        assert_eq!(
+            ovf_json["error"]["message"],
+            "maximum context length exceeded (250k > 200k)"
+        );
+
+        // 3. Unrelated chunked SSE 400 passes through in valid chunked framing.
+        let pass_resp = post_mode("chunked_sse_passthrough_400");
+        let (pass_head, pass_raw) = pass_resp.split_once("\r\n\r\n").unwrap();
+        assert!(pass_head.starts_with("HTTP/1.1 400 Bad Request"), "{pass_head}");
+        assert!(pass_head.contains("X-Keep: yes"), "{pass_head}");
+        assert!(pass_raw.ends_with("0\r\n\r\n"), "{pass_raw:?}");
+        let pass_decoded = decode_chunked_http_body(pass_raw);
+        assert!(pass_decoded.contains("\"code\":\"rate_limit\""), "{pass_decoded}");
+
+        // 4. >MAX_ERROR_NORMALIZE_BYTES chunked SSE 400 streams seamlessly across prefix seam.
+        let large_resp = post_mode("chunked_sse_large_400");
+        let (large_head, large_raw) = large_resp.split_once("\r\n\r\n").unwrap();
+        assert!(large_head.starts_with("HTTP/1.1 400 Bad Request"), "{large_head}");
+        assert!(large_raw.ends_with("0\r\n\r\n"), "{large_raw:?}");
+        let large_decoded = decode_chunked_http_body(large_raw);
+        assert!(large_decoded.len() > MAX_ERROR_NORMALIZE_BYTES);
+        assert!(large_decoded.starts_with("data: {\"msg\":\"xxx"));
+
+        drop(bridge);
+        stop_upstream.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", upstream_port));
+        let _ = upstream_handle.join();
+    }
+
+    #[test]
+    fn stream_sse_response_flushes_oversized_events_without_blank_lines() {
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_port = sink_listener.local_addr().unwrap().port();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(("127.0.0.1", sink_port)).unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let (mut server_stream, _) = sink_listener.accept().unwrap();
+        let line = format!("data: {}\n", "a".repeat(1024));
+        let repeat_count = (MAX_SSE_EVENT_BYTES / line.len()) + 5;
+        let mut raw_stream = Vec::with_capacity(repeat_count * line.len() + 256);
+        for _ in 0..repeat_count {
+            raw_stream.extend_from_slice(line.as_bytes());
+        }
+        raw_stream.extend_from_slice(b"\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":0}}}\n\n");
+
+        let head = UpstreamResponseHead {
+            status: 200,
+            reason: "OK".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+        };
+        let (filtered, _) = filter_response_headers(&head.headers);
+        let mut reader = BufReader::new(std::io::Cursor::new(raw_stream));
+        stream_sse_response(
+            &mut reader,
+            &mut server_stream,
+            &head,
+            &filtered,
+            true,
+            &NamespaceMap::default(),
+        )
+        .unwrap();
+        server_stream.write_all(b"0\r\n\r\n").unwrap();
+        drop(server_stream);
+
+        let received = client_handle.join().unwrap();
+        let text = String::from_utf8_lossy(&received);
+        let (_h, body) = text.split_once("\r\n\r\n").unwrap();
+        let decoded = decode_chunked_http_body(body);
+        assert!(decoded.contains("\"total_tokens\":12"), "subsequent normal event should still normalize");
+    }
+
+    fn run_sse_with_limit(raw_stream: &[u8], max_event_bytes: usize) -> String {
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_port = sink_listener.local_addr().unwrap().port();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(("127.0.0.1", sink_port)).unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let (mut server_stream, _) = sink_listener.accept().unwrap();
+        let mut reader = BufReader::new(std::io::Cursor::new(raw_stream));
+        stream_sse_response_with_limit(
+            &mut server_stream,
+            &mut reader,
+            true,
+            &NamespaceMap::default(),
+            max_event_bytes,
+        )
+        .unwrap();
+        server_stream.write_all(b"0\r\n\r\n").unwrap();
+        drop(server_stream);
+
+        let received = client_handle.join().unwrap();
+        let body = String::from_utf8_lossy(&received);
+        decode_chunked_http_body(&body)
+    }
+
+    #[test]
+    fn stream_sse_response_with_limit_preserves_exact_boundary_event_without_leaking() {
+        let mut raw_stream = Vec::new();
+        // First event payload lines == 64 bytes, plus blank `\n` == 65 bytes total.
+        let first_event = format!("event: ping\ndata: {}\n\n", "x".repeat(45));
+        assert_eq!(first_event.len(), 65);
+        raw_stream.extend_from_slice(first_event.as_bytes());
+        // Second event fits within 64 bytes and must still normalize cleanly.
+        raw_stream.extend_from_slice(
+            b"data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":7}}\n\n",
+        );
+
+        let decoded = run_sse_with_limit(&raw_stream, 64);
+        assert!(decoded.contains(&first_event), "decoded={decoded:?}");
+        let completed_line = decoded
+            .lines()
+            .find(|l| l.starts_with("data: {\"type\":\"response.completed\""))
+            .expect("expected normalized response.completed line");
+        let parsed: Value =
+            serde_json::from_str(completed_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(parsed["usage"]["input_tokens"], 7);
+        assert_eq!(parsed["usage"]["output_tokens"], 0);
+        assert_eq!(parsed["usage"]["total_tokens"], 7);
+    }
+
+    #[test]
+    fn stream_sse_response_with_limit_keeps_oversized_line_continuation_raw_and_normalizes_next_event()
+    {
+        let mut raw_stream = Vec::new();
+        // Event 1: single oversized line (> 65 bytes) whose trailing `\r\n` arrives in chunk 2,
+        // followed by a continuation `data:` line in the SAME event, then blank `\n`.
+        let oversized_line = format!("data: {}\r\n", "x".repeat(60));
+        assert!(oversized_line.len() > 65);
+        let continuation_raw =
+            "data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":9}}\n";
+        raw_stream.extend_from_slice(oversized_line.as_bytes());
+        raw_stream.extend_from_slice(continuation_raw.as_bytes());
+        raw_stream.extend_from_slice(b"\n");
+
+        // Event 2: exact 67-byte line (`65 + \r\n`) so chunk 2 is literally `b"\r\n"`, proving
+        // `in_oversized_line` does not prematurely clear `event_overflowed`.
+        let split_crlf_line = format!("data: {}\r\n", "y".repeat(59));
+        assert_eq!(split_crlf_line.len(), 67);
+        let continuation_raw_2 =
+            "data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":11}}\n";
+        raw_stream.extend_from_slice(split_crlf_line.as_bytes());
+        raw_stream.extend_from_slice(continuation_raw_2.as_bytes());
+        raw_stream.extend_from_slice(b"\n");
+
+        // Event 3: normal response.completed event after blank separator must normalize.
+        raw_stream.extend_from_slice(
+            b"data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":7}}\n\n",
+        );
+
+        let decoded = run_sse_with_limit(&raw_stream, 64);
+        assert!(
+            decoded.contains(continuation_raw),
+            "continuation line in oversized event must stay raw/unmodified: {decoded:?}"
+        );
+        assert!(
+            decoded.contains(continuation_raw_2),
+            "continuation line after split CRLF must stay raw/unmodified: {decoded:?}"
+        );
+        assert!(!decoded.contains("\"total_tokens\":9"), "{decoded:?}");
+        assert!(!decoded.contains("\"total_tokens\":11"), "{decoded:?}");
+        assert!(
+            decoded.contains("\"total_tokens\":7"),
+            "subsequent normal event should normalize: {decoded:?}"
+        );
+    }
+
+    #[test]
+    fn normalizes_usage_null_cache_fields_zero_cached_tokens_and_uncached_total() {
+        // 1. OpenAI usage with explicit `"cache_read_input_tokens": null` does NOT fold cached_tokens.
+        let mut ev_null = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_openai_null_cache",
+                "usage": {
+                    "input_tokens": 10000,
+                    "input_tokens_details": { "cached_tokens": 8000 },
+                    "cache_read_input_tokens": null,
+                    "output_tokens": 100,
+                    "total_tokens": 10100
+                }
+            }
+        });
+        assert!(!normalize_response_usage(&mut ev_null));
+        assert_eq!(ev_null["response"]["usage"]["input_tokens"], 10000);
+        assert_eq!(
+            ev_null["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            8000
+        );
+        assert_eq!(ev_null["response"]["usage"]["total_tokens"], 10100);
+
+        // 2. Anthropic usage with `"cached_tokens": 0` and `cache_read_input_tokens: 5000` updates cached_tokens.
+        let mut ev_zero_cached = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_anth_zero_cached",
+                "usage": {
+                    "input_tokens": 100,
+                    "input_tokens_details": { "cached_tokens": 0 },
+                    "cache_read_input_tokens": 5000,
+                    "output_tokens": 50
+                }
+            }
+        });
+        assert!(normalize_response_usage(&mut ev_zero_cached));
+        assert_eq!(
+            ev_zero_cached["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            5000
+        );
+        assert_eq!(ev_zero_cached["response"]["usage"]["input_tokens"], 5100);
+        assert_eq!(ev_zero_cached["response"]["usage"]["total_tokens"], 5150);
+
+        // 3. Anthropic usage with non-zero uncached total_tokens (100 + 25 = 125) updates total_tokens to 575.
+        let mut ev_uncached_total = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_anth_uncached_total",
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 400,
+                    "cache_creation_input_tokens": 50,
+                    "output_tokens": 25,
+                    "total_tokens": 125
+                }
+            }
+        });
+        assert!(normalize_response_usage(&mut ev_uncached_total));
+        assert_eq!(ev_uncached_total["response"]["usage"]["input_tokens"], 550);
+        assert_eq!(ev_uncached_total["response"]["usage"]["total_tokens"], 575);
     }
 }

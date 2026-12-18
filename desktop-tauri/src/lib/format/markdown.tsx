@@ -696,6 +696,28 @@ function trailingBlocksNeedCursor(blocks: Block[]): boolean {
   return false;
 }
 
+export type RenderedMarkdownWithMeta = {
+  nodes: ReactNode;
+  trailingBlock: boolean;
+};
+
+/**
+ * Renders a safe Markdown subset and reports whether the trailing block
+ * requires an explicit inline streaming caret (`trailingBlock`) from a single
+ * `parseBlocks` pass.
+ */
+export function renderMarkdownWithMeta(
+  source: string,
+  options?: RenderMarkdownOptions,
+): RenderedMarkdownWithMeta {
+  const normalized = typeof source === "string" ? source : "";
+  const blocks = parseBlocks(normalized);
+  return {
+    nodes: renderBlocks(blocks, options, "md"),
+    trailingBlock: trailingBlocksNeedCursor(blocks),
+  };
+}
+
 /**
  * Returns `true` when the trailing parsed block cannot display a CSS `::after`
  * streaming caret on its own (empty document, void `<hr>` rule, or an empty

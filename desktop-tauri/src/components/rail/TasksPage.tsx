@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
@@ -15,6 +16,7 @@ import {
   clearThreadGoal,
   terminateThreadBackgroundTerminal,
 } from "../../lib/api/tasks";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { formatDuration } from "../../lib/format/duration";
 import { stripControlChars } from "../../lib/format/safeText";
 import { relativeTime } from "../../lib/format/relativeTime";
@@ -193,8 +195,26 @@ export function TasksPage({
   onOpenThread,
   onExit,
 }: TasksPageProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
   const [tab, setTab] = useState<TasksTab>("automations");
   const [query, setQuery] = useState("");
+
+  const visibleTabs = useMemo(
+    () => (isWorkMode ? TASKS_TABS.filter((entry) => entry.id !== "processes") : TASKS_TABS),
+    [isWorkMode],
+  );
+  const activeTab: TasksTab = isWorkMode && tab === "processes" ? "automations" : tab;
+
+  useEffect(() => {
+    if (isWorkMode && tab === "processes") {
+      setTab("automations");
+    }
+  }, [isWorkMode, tab]);
 
   // New automation dialog state
   const [createOpen, setCreateOpen] = useState(false);
@@ -485,12 +505,12 @@ export function TasksPage({
   }, [connected, candidateThreadIdsKey]);
 
   useEffect(() => {
-    if (tab === "goals") {
+    if (activeTab === "goals") {
       void loadGoals();
-    } else if (tab === "processes") {
+    } else if (activeTab === "processes" && !isWorkMode) {
       void loadProcesses();
     }
-  }, [tab, loadGoals, loadProcesses]);
+  }, [activeTab, isWorkMode, loadGoals, loadProcesses]);
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -716,25 +736,26 @@ export function TasksPage({
   };
 
   const onTabKeyDown = (index: number, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (visibleTabs.length === 0) return;
     let next: number;
     switch (event.key) {
       case "ArrowRight":
-        next = (index + 1) % TASKS_TABS.length;
+        next = (index + 1) % visibleTabs.length;
         break;
       case "ArrowLeft":
-        next = (index - 1 + TASKS_TABS.length) % TASKS_TABS.length;
+        next = (index - 1 + visibleTabs.length) % visibleTabs.length;
         break;
       case "Home":
         next = 0;
         break;
       case "End":
-        next = TASKS_TABS.length - 1;
+        next = visibleTabs.length - 1;
         break;
       default:
         return;
     }
     event.preventDefault();
-    const target = TASKS_TABS[next];
+    const target = visibleTabs[next];
     if (!target) return;
     setTab(target.id);
     tabRefs.current[next]?.focus();
@@ -747,7 +768,9 @@ export function TasksPage({
           <div className="rail-header__heading">
             <h1 className="rail-title">Tasks</h1>
             <p className="rail-subtitle">
-              Automations, active thread goals, and background terminal processes.
+              {isWorkMode
+                ? "Automations and active thread goals."
+                : "Automations, active thread goals, and background terminal processes."}
             </p>
           </div>
           <div className="rail-header__controls">
@@ -776,8 +799,8 @@ export function TasksPage({
 
         <div className="rail-toolbar">
           <div className="rail-tabs" role="tablist" aria-label="Tasks sections">
-            {TASKS_TABS.map((tabItem, index) => {
-              const selected = tab === tabItem.id;
+            {visibleTabs.map((tabItem, index) => {
+              const selected = activeTab === tabItem.id;
               const count =
                 tabItem.id === "automations"
                   ? automations.length
@@ -811,10 +834,10 @@ export function TasksPage({
         <div
           id="tasks-tabpanel"
           role="tabpanel"
-          aria-labelledby={`tasks-tab-${tab}`}
+          aria-labelledby={`tasks-tab-${activeTab}`}
           className="rail-panel"
         >
-          {tab === "automations" && (
+          {activeTab === "automations" && (
             <>
               {!connected && (
                 <p className="rail-notice" role="status">
@@ -946,7 +969,7 @@ export function TasksPage({
             </>
           )}
 
-          {tab === "goals" && (
+          {activeTab === "goals" && (
             <>
               {!connected && (
                 <p className="rail-notice" role="status">
@@ -1144,7 +1167,7 @@ export function TasksPage({
             </>
           )}
 
-          {tab === "processes" && (
+          {!isWorkMode && activeTab === "processes" && (
             <>
               <div className="rail-section__header">
                 <div>
@@ -1348,7 +1371,9 @@ export function TasksPage({
               type="text"
               className="rail-input"
               aria-label="Automation name"
-              placeholder="Daily repository health check"
+              placeholder={
+                isWorkMode ? "Weekly progress briefing" : "Daily repository health check"
+              }
               value={draftName}
               onChange={(event) => setDraftName(event.target.value)}
             />
@@ -1359,7 +1384,11 @@ export function TasksPage({
             <textarea
               className="rail-textarea"
               aria-label="Prompt"
-              placeholder="Run the test suite and summarize any regressions…"
+              placeholder={
+                isWorkMode
+                  ? "Summarize key updates and create a clean report…"
+                  : "Run the test suite and summarize any regressions…"
+              }
               value={draftPrompt}
               onChange={(event) => setDraftPrompt(event.target.value)}
             />

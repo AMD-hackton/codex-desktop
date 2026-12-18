@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import type { ReactElement } from "react";
+import type { KeyboardEvent, ReactElement } from "react";
 
-import { GlobalWorkerOptions, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist/legacy/build/pdf.mjs";
-import pdfWorkerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
+import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { Icon } from "../icons";
 import "./preview.css";
 
@@ -17,18 +17,36 @@ export type PdfPreviewProps = {
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
 const SCALE_STEP = 0.25;
+const MAX_CANVAS_PIXELS = 16_000_000;
 
 export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [page, setPage] = useState(1);
+  const [pageInput, setPageInput] = useState("1");
   const [scale, setScale] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [textLines, setTextLines] = useState<string[]>([]);
+  const [copiedPageText, setCopiedPageText] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setPageInput(String(page));
+    setCopiedPageText(false);
+  }, [page]);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,7 +57,9 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
     setPdfDoc(null);
     setNumPages(0);
     setPage(1);
+    setPageInput("1");
     setTextLines([]);
+    setCopiedPageText(false);
 
     const loadingTask = getDocument({
       data: bytes.slice(),
@@ -79,6 +99,8 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
     if (!canvas) return;
 
     let cancelled = false;
+    let activePdfPage: PDFPageProxy | null = null;
+    let myRenderTask: RenderTask | null = null;
     const activePage = Math.max(1, Math.min(numPages, page));
 
     const cancelCurrentRender = () => {
@@ -97,14 +119,27 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
     void (async () => {
       try {
         const pdfPage = await pdfDoc.getPage(activePage);
+        activePdfPage = pdfPage;
         if (cancelled) return;
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        const baseDpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
         const viewport = pdfPage.getViewport({ scale });
-        const renderViewport = pdfPage.getViewport({ scale: scale * dpr });
+        const viewportPixels = viewport.width * viewport.height;
+        const maxDpr =
+          viewportPixels > 0 ? Math.sqrt(MAX_CANVAS_PIXELS / viewportPixels) : baseDpr;
+        let dpr = Math.max(0.05, Math.min(baseDpr, maxDpr));
+        let renderViewport = pdfPage.getViewport({ scale: scale * dpr });
+        let width = Math.max(1, Math.floor(renderViewport.width));
+        let height = Math.max(1, Math.floor(renderViewport.height));
+        if (width * height > MAX_CANVAS_PIXELS) {
+          dpr *= Math.sqrt(MAX_CANVAS_PIXELS / (width * height));
+          renderViewport = pdfPage.getViewport({ scale: scale * dpr });
+          width = Math.max(1, Math.floor(renderViewport.width));
+          height = Math.max(1, Math.floor(renderViewport.height));
+        }
 
-        canvas.width = Math.max(1, Math.floor(renderViewport.width));
-        canvas.height = Math.max(1, Math.floor(renderViewport.height));
+        canvas.width = width;
+        canvas.height = height;
         canvas.style.width = `${Math.floor(viewport.width)}px`;
         canvas.style.height = `${Math.floor(viewport.height)}px`;
 
@@ -112,6 +147,7 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
           canvas,
           viewport: renderViewport,
         });
+        myRenderTask = renderTask;
         renderTaskRef.current = renderTask;
 
         await renderTask.promise;
@@ -145,6 +181,18 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
         const name = err instanceof Error ? err.name : "";
         if (name === "RenderingCancelledException") return;
         setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (myRenderTask && renderTaskRef.current === myRenderTask) {
+          renderTaskRef.current = null;
+        }
+        if (activePdfPage) {
+          try {
+            activePdfPage.cleanup();
+          } catch {
+            // Ignore cleanup errors if document was already destroyed.
+          }
+          activePdfPage = null;
+        }
       }
     })();
 
@@ -155,11 +203,66 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
   }, [pdfDoc, numPages, page, scale]);
 
   const zoomPercent = Math.round(scale * 100);
+  const pageText = textLines.join("\n").trim();
+
+  const commitPageJump = () => {
+    if (numPages <= 0) return;
+    const parsed = Number.parseInt(pageInput.trim(), 10);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(1, Math.min(numPages, parsed));
+      setPage(clamped);
+      setPageInput(String(clamped));
+    } else {
+      setPageInput(String(page));
+    }
+  };
+
+  const handleCopyPageText = async () => {
+    if (!pageText) return;
+    try {
+      await navigator.clipboard?.writeText(pageText);
+    } catch {
+      // Clipboard may be unavailable in restricted webviews.
+    }
+    setCopiedPageText(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedPageText(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (loading || numPages <= 1) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setPage((p) => Math.max(1, p - 1));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setPage((p) => Math.min(numPages, p + 1));
+    }
+  };
 
   return (
     <section
-      className="preview-surface"
+      className="preview-surface pdf-preview"
       aria-label="PDF preview"
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
       data-file-name={fileName || undefined}
     >
       <div className="preview-toolbar">
@@ -177,6 +280,39 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
           <span className="preview-toolbar__meta">
             {numPages > 0 ? `Page ${page} of ${numPages}` : "Loading…"}
           </span>
+          {numPages > 0 ? (
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label="Go to page"
+              title="Go to page"
+              value={pageInput}
+              disabled={loading}
+              onChange={(event) => setPageInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  commitPageJump();
+                } else if (event.key === "Escape") {
+                  setPageInput(String(page));
+                  event.currentTarget.blur();
+                }
+              }}
+              onBlur={commitPageJump}
+              style={{
+                width: "44px",
+                height: "26px",
+                padding: "0 6px",
+                border: "1px solid var(--border-input)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg)",
+                color: "var(--text)",
+                fontFamily: "var(--font-ui)",
+                fontSize: "12px",
+                textAlign: "center",
+              }}
+            />
+          ) : null}
           <button
             type="button"
             className="preview-toolbar__btn preview-toolbar__btn--icon"
@@ -190,6 +326,17 @@ export function PdfPreview({ bytes, fileName }: PdfPreviewProps): ReactElement {
         </div>
 
         <div className="preview-toolbar__group">
+          <button
+            type="button"
+            className="preview-toolbar__btn"
+            aria-label="Copy page text"
+            title="Copy page text"
+            disabled={loading || !pageText}
+            onClick={() => void handleCopyPageText()}
+          >
+            <Icon name={copiedPageText ? "check" : "copy"} size={12} />
+            <span>{copiedPageText ? "Copied" : "Copy page text"}</span>
+          </button>
           <button
             type="button"
             className="preview-toolbar__btn"

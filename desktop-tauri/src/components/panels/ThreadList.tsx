@@ -59,6 +59,12 @@ export interface ThreadListProps {
   onNewChatIn?(path: string): void;
   /** Opens the "Create project" dialog from the header's `+`. */
   onNewProject?(): void;
+  /** Whether more chats are available to paginate in the sidebar. */
+  hasMoreThreads?: boolean;
+  /** Whether a pagination request for older chats is currently in flight. */
+  loadingMoreThreads?: boolean;
+  /** Loads the next page of threads into the sidebar. */
+  onLoadMoreThreads?(): void;
 }
 
 const MINUTE = 60_000;
@@ -196,6 +202,9 @@ export function ThreadList({
   onActivateWorkspace,
   onNewChatIn,
   onNewProject,
+  hasMoreThreads = false,
+  loadingMoreThreads = false,
+  onLoadMoreThreads,
 }: ThreadListProps) {
   const appearance = useSyncExternalStore(
     subscribeAppearance,
@@ -1407,6 +1416,35 @@ export function ThreadList({
               );
             })}
           </ul>
+        )}
+        {hasMoreThreads && (
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "center",
+              padding: "6px 8px 12px",
+            }}
+          >
+            <button
+              type="button"
+              onClick={onLoadMoreThreads}
+              disabled={loadingMoreThreads || !onLoadMoreThreads}
+              style={{
+                width: "100%",
+                padding: "6px 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--border-subtle, var(--border))",
+                background: "transparent",
+                color: "var(--text-secondary)",
+                fontSize: "var(--text-xs, 12px)",
+                fontWeight: 500,
+                cursor: loadingMoreThreads ? "wait" : "pointer",
+                opacity: loadingMoreThreads ? 0.65 : 1,
+              }}
+            >
+              {loadingMoreThreads ? "Loading more chats…" : "Load more chats"}
+            </button>
+          </div>
         )}
       </div>
 

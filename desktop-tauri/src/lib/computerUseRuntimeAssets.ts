@@ -155,6 +155,15 @@ export function buildBrowserExtensionAssets(
     "    case 'open_url': {",
     "      const url = typeof params.url === 'string' ? params.url.trim() : '';",
     "      if (!url) throw new Error('open_url requires params.url');",
+    "      let parsedUrl;",
+    "      try {",
+    "        parsedUrl = new URL(url);",
+    "      } catch (_urlErr) {",
+    "        throw new Error('open_url received an invalid URL');",
+    "      }",
+    "      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {",
+    "        throw new Error('open_url only allows http:// and https:// URLs (blocked ' + parsedUrl.protocol + ')');",
+    "      }",
     "      if (typeof params.tabId === 'number') {",
     "        const updated = await chrome.tabs.update(params.tabId, { url: url, active: true });",
     "        return { tab: mapTab(updated) };",
@@ -495,11 +504,13 @@ import argparse
 import errno
 import hmac
 import http.server
+import ipaddress
 import json
 import math
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -781,20 +792,72 @@ def _cmd_serve_once(args):
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+        def _has_valid_token(self):
+            provided = self.headers.get("X-Codex-Bridge-Token") or ""
+            return bool(provided) and hmac.compare_digest(
+                provided.encode("utf-8"), expected_token.encode("utf-8")
+            )
+
+        def _is_loopback_origin(self, origin):
+            try:
+                parsed = urllib.parse.urlsplit(origin)
+            except Exception:
+                return False
+            if parsed.scheme not in ("http", "https"):
+                return False
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or "@" in (parsed.netloc or "")
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+            ):
+                return False
+            host = (parsed.hostname or "").strip("[]").lower()
+            if not host:
+                return False
+            if host == "localhost":
+                return True
+            try:
+                return ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                return False
+
         def _validate_origin(self):
-            origin = self.headers.get("Origin")
-            if origin is None:
-                return ""
-            if origin.startswith("chrome-extension://") or origin.startswith("extension://"):
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is None or not raw_origin.strip():
+                if self._has_valid_token():
+                    return ""
+                self._send_json(403, {"ok": False, "error": "Forbidden Origin"})
+                return None
+            origin = raw_origin.strip()
+            if origin.lower().startswith(("chrome-extension://", "extension://")):
+                try:
+                    parsed = urllib.parse.urlsplit(origin)
+                except Exception:
+                    parsed = None
+                if (
+                    parsed is not None
+                    and parsed.scheme in ("chrome-extension", "extension")
+                    and parsed.netloc
+                    and parsed.username is None
+                    and parsed.password is None
+                    and "@" not in parsed.netloc
+                    and not parsed.path
+                    and not parsed.query
+                    and not parsed.fragment
+                ):
+                    return origin
+                self._send_json(403, {"ok": False, "error": "Forbidden Origin"})
+                return None
+            if self._is_loopback_origin(origin):
                 return origin
             self._send_json(403, {"ok": False, "error": "Forbidden Origin"})
             return None
 
         def _validate_token(self, origin):
-            provided = self.headers.get("X-Codex-Bridge-Token") or ""
-            if not provided or not hmac.compare_digest(
-                provided.encode("utf-8"), expected_token.encode("utf-8")
-            ):
+            if not self._has_valid_token():
                 self._send_json(
                     401,
                     {"ok": False, "error": "Invalid or missing X-Codex-Bridge-Token"},
@@ -2116,10 +2179,10 @@ def _focus_app_native(app):
         )
         return
     if shutil.which("wmctrl"):
-        _run_tool(["wmctrl", "-a", app])
+        _run_tool(["wmctrl", "-a", "--", app])
         return
     if shutil.which("xdotool"):
-        wids = _run_tool(["xdotool", "search", "--name", app]).splitlines()
+        wids = _run_tool(["xdotool", "search", "--name", "--", app]).splitlines()
         if not wids:
             _fail(f"No matching window found for '{app}'", code=1)
         _run_tool(["xdotool", "windowactivate", "--sync", wids[0].strip()])
@@ -2128,8 +2191,9 @@ def _focus_app_native(app):
 
 
 def _screenshot_native(out_png):
-    out_path = Path(out_png)
+    out_path = Path(out_png).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out = str(out_path)
     if sys.platform == "win32":
         script = (
             "Add-Type -AssemblyName System.Windows.Forms\n"
@@ -2142,22 +2206,22 @@ def _screenshot_native(out_png):
             "$gfx.Dispose()\n"
             "$bmp.Dispose()\n"
         )
-        _run_ps(script, {"CODEX_CU_OUT": str(out_path)})
+        _run_ps(script, {"CODEX_CU_OUT": resolved_out})
         return
     if sys.platform == "darwin":
-        _run_tool(["screencapture", "-x", str(out_path)])
+        _run_tool(["screencapture", "-x", resolved_out])
         return
     if shutil.which("scrot"):
-        _run_tool(["scrot", str(out_path)])
+        _run_tool(["scrot", "--", resolved_out])
         return
     if shutil.which("import"):
-        _run_tool(["import", "-window", "root", str(out_path)])
+        _run_tool(["import", "-window", "root", resolved_out])
         return
     if shutil.which("gnome-screenshot"):
-        _run_tool(["gnome-screenshot", "-f", str(out_path)])
+        _run_tool(["gnome-screenshot", "-f", resolved_out])
         return
     if shutil.which("grim"):
-        _run_tool(["grim", str(out_path)])
+        _run_tool(["grim", resolved_out])
         return
     _fail(
         "No Linux screenshot tool found (install scrot, imagemagick import, gnome-screenshot, or grim).",

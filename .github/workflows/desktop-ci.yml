@@ -1,0 +1,208 @@
+name: Desktop CI
+
+on:
+  push:
+    branches:
+      - main
+      - desktop-tauri
+    paths:
+      - "desktop-tauri/**"
+      - ".github/workflows/desktop-*.yml"
+      - ".cursor/skills/verify-codex-desktop/scripts/*.py"
+  pull_request:
+    branches:
+      - main
+      - desktop-tauri
+    paths:
+      - "desktop-tauri/**"
+      - ".github/workflows/desktop-*.yml"
+      - ".cursor/skills/verify-codex-desktop/scripts/*.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build & Test (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: desktop-tauri/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop-tauri/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop-tauri/src-tauri -> target"
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri install --frozen-lockfile
+
+      - name: Build frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri build
+
+      - name: Run frontend unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri test
+
+      - name: Run Rust crate tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked
+
+      - name: Run standalone Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop-tauri/src-tauri/target
+          for target in router browser tray updater; do
+            bin="desktop-tauri/src-tauri/target/${target}_standalone_test"
+            rustc --edition 2021 --test --cfg "${target}_standalone" \
+              "desktop-tauri/src-tauri/src/${target}.rs" \
+              -o "$bin"
+            "$bin"
+            rm -f "$bin"
+          done
+
+      - name: Syntax check verification Python scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            .cursor/skills/verify-codex-desktop/scripts/fake-codex-server.py \
+            .cursor/skills/verify-codex-desktop/scripts/router_bridge.py \
+            .cursor/skills/verify-codex-desktop/scripts/plugins_fixture.py \
+            .cursor/skills/verify-codex-desktop/scripts/test_router_bridge.py
+
+      - name: Run verification Python unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s .cursor/skills/verify-codex-desktop/scripts -p "test_router_bridge.py" -v
+
+      - name: Verify desktop version consistency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          pkg_version = json.loads(
+              Path("desktop-tauri/package.json").read_text(encoding="utf-8")
+          )["version"]
+
+          cargo_text = Path("desktop-tauri/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          pkg_section = re.search(r"^\[package\]\s*(.*?)(?=^\[|\Z)", cargo_text, re.M | re.S)
+          if not pkg_section:
+              raise SystemExit("Missing [package] section in Cargo.toml")
+          cargo_match = re.search(r'^version\s*=\s*"([^"]+)"', pkg_section.group(1), re.M)
+          if not cargo_match:
+              raise SystemExit("Missing package.version in Cargo.toml")
+          cargo_version = cargo_match.group(1)
+
+          tauri_version = json.loads(
+              Path("desktop-tauri/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
+          )["version"]
+
+          updater_text = Path("desktop-tauri/src/lib/api/updater.ts").read_text(encoding="utf-8")
+          updater_match = re.search(
+              r'export\s+const\s+FALLBACK_DESKTOP_VERSION\s*=\s*"([^"]+)"',
+              updater_text,
+          )
+          if not updater_match:
+              raise SystemExit("Missing FALLBACK_DESKTOP_VERSION in updater.ts")
+          updater_version = updater_match.group(1)
+
+          dist_text = Path("desktop-tauri/src/lib/api/distribution.ts").read_text(encoding="utf-8")
+          dist_param_matches = re.findall(r'appVersion\s*=\s*"([^"]+)"', dist_text)
+          dist_fallback_matches = re.findall(r'appVersion\s*\?\?\s*"([^"]+)"', dist_text)
+          if not dist_param_matches or not dist_fallback_matches:
+              raise SystemExit("Missing default appVersion strings in distribution.ts")
+
+          release_text = Path(".github/workflows/desktop-release.yml").read_text(encoding="utf-8")
+          tag_default_match = re.search(
+              r'^\s*tag:\s*\n(?:\s+\S.*\n)*?\s*default:\s*"v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"',
+              release_text,
+              re.M,
+          )
+          if not tag_default_match:
+              raise SystemExit("Missing inputs.tag.default in desktop-release.yml")
+          release_input_fallbacks = re.findall(
+              r"inputs\.tag\s*\|\|\s*'v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)'",
+              release_text,
+          )
+          if not release_input_fallbacks:
+              raise SystemExit("Missing inputs.tag fallback defaults in desktop-release.yml")
+
+          checks = [
+              ("desktop-tauri/package.json", [pkg_version]),
+              ("desktop-tauri/src-tauri/Cargo.toml", [cargo_version]),
+              ("desktop-tauri/src-tauri/tauri.conf.json", [tauri_version]),
+              ("desktop-tauri/src/lib/api/updater.ts", [updater_version]),
+              ("desktop-tauri/src/lib/api/distribution.ts (param)", dist_param_matches),
+              ("desktop-tauri/src/lib/api/distribution.ts (fallback)", dist_fallback_matches),
+              (".github/workflows/desktop-release.yml (tag.default)", [tag_default_match.group(1)]),
+              (".github/workflows/desktop-release.yml (inputs.tag fallbacks)", release_input_fallbacks),
+          ]
+
+          mismatches = []
+          for label, values in checks:
+              for val in values:
+                  if val != pkg_version:
+                      mismatches.append(f"{label}={val!r}")
+
+          if mismatches:
+              raise SystemExit(
+                  f"Version mismatch against package.json={pkg_version!r}: {', '.join(mismatches)}"
+              )
+
+          print(f"All desktop version references match {pkg_version}")
+          PY

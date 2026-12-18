@@ -53,6 +53,10 @@ function formatOptionalField(value: string | null | undefined): string {
   return trimmed || "—";
 }
 
+function maskPairingCode(code: string): string {
+  return code.replace(/[^\s-]/g, "•");
+}
+
 export function RemoteControlDialog({
   open,
   onClose,
@@ -88,6 +92,7 @@ export function RemoteControlDialog({
     statusOverride ?? null,
   );
   const [loadingStatus, setLoadingStatus] = useState(false);
+  const [confirmEnable, setConfirmEnable] = useState(false);
   const [togglingStatus, setTogglingStatus] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
 
@@ -97,6 +102,7 @@ export function RemoteControlDialog({
   const [pairingClaimed, setPairingClaimed] = useState<boolean | null>(null);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"pairing" | "manual" | null>(null);
+  const [showCodes, setShowCodes] = useState(false);
 
   const [clients, setClients] = useState<RemoteControlClient[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -259,6 +265,7 @@ export function RemoteControlDialog({
     const initial = prevStatusOverrideRef.current ?? null;
     setStatus(initial);
     setLoadingStatus(false);
+    setConfirmEnable(false);
     setTogglingStatus(false);
     setStatusError(null);
     setPairing(null);
@@ -267,6 +274,7 @@ export function RemoteControlDialog({
     setPairingClaimed(null);
     setPairingError(null);
     setCopiedKey(null);
+    setShowCodes(false);
     setClients([]);
     setNextCursor(null);
     setLoadingClients(false);
@@ -305,10 +313,14 @@ export function RemoteControlDialog({
     if (!open || !statusOverride || prev === statusOverride) return;
 
     setStatus(statusOverride);
+    if (statusOverride.status !== "disabled" && statusOverride.status !== "errored") {
+      setConfirmEnable(false);
+    }
     if (statusOverride.status === "disabled") {
       setPairing(null);
       setPairingClaimed(null);
       setPairingError(null);
+      setShowCodes(false);
       setConfirmingClientId(null);
     }
     const nextEnvId = statusOverride.environmentId?.trim() ?? "";
@@ -370,11 +382,13 @@ export function RemoteControlDialog({
         return;
       }
       setStatus(nextStatus);
+      setConfirmEnable(false);
       onStatusChangeRef.current?.(nextStatus);
       if (nextStatus.status === "disabled") {
         setPairing(null);
         setPairingClaimed(null);
         setPairingError(null);
+        setShowCodes(false);
         setConfirmingClientId(null);
       }
       const nextEnv = nextStatus.environmentId?.trim() ?? "";
@@ -389,6 +403,7 @@ export function RemoteControlDialog({
       if (!mountedRef.current || session !== sessionRef.current || seq !== actionSeqRef.current) {
         return;
       }
+      setConfirmEnable(false);
       setStatusError(
         errorMessage(err) ||
           (enable ? "Failed to enable remote control." : "Failed to disable remote control."),
@@ -408,6 +423,7 @@ export function RemoteControlDialog({
     setPairingError(null);
     setPairingClaimed(null);
     setCopiedKey(null);
+    setShowCodes(false);
 
     try {
       const res = await startRemoteControlPairing({ manualCode: true });
@@ -598,22 +614,27 @@ export function RemoteControlDialog({
               </div>
               <div className="advanced-dialog__section-actions">
                 {isDisabledState ? (
-                  <button
-                    type="button"
-                    className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
-                    disabled={togglingStatus || policyBlocked}
-                    title={
-                      policyBlocked
-                        ? "Remote control is disabled by managed organization policy."
-                        : undefined
-                    }
-                    onClick={() => void handleToggleRemoteControl(true)}
-                  >
-                    {togglingStatus ? "Enabling…" : "Enable remote control"}
-                  </button>
+                  !confirmEnable && (
+                    <button
+                      type="button"
+                      className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
+                      disabled={togglingStatus || policyBlocked}
+                      title={
+                        policyBlocked
+                          ? "Remote control is disabled by managed organization policy."
+                          : undefined
+                      }
+                      onClick={() => {
+                        setConfirmEnable(true);
+                        setStatusError(null);
+                      }}
+                    >
+                      {togglingStatus ? "Enabling…" : "Enable remote control"}
+                    </button>
+                  )
                 ) : (
                   <>
-                    {isErroredState && (
+                    {isErroredState && !confirmEnable && (
                       <button
                         type="button"
                         className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
@@ -623,7 +644,10 @@ export function RemoteControlDialog({
                             ? "Remote control is disabled by managed organization policy."
                             : undefined
                         }
-                        onClick={() => void handleToggleRemoteControl(true)}
+                        onClick={() => {
+                          setConfirmEnable(true);
+                          setStatusError(null);
+                        }}
                       >
                         {togglingStatus ? "Connecting…" : "Retry enable"}
                       </button>
@@ -640,6 +664,40 @@ export function RemoteControlDialog({
                 )}
               </div>
             </div>
+
+            {confirmEnable && !policyBlocked && (isDisabledState || isErroredState) && (
+              <div
+                className="advanced-dialog__alert advanced-dialog__alert--warning"
+                role="region"
+                aria-label="Confirm enabling remote control"
+              >
+                <Icon name="shield" size={14} />
+                <div className="advanced-dialog__alert-content">
+                  <p className="advanced-dialog__confirm-text">
+                    Paired remote devices can send prompts and act in your workspace on this
+                    computer.
+                  </p>
+                  <div className="advanced-dialog__confirm-actions">
+                    <button
+                      type="button"
+                      className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
+                      disabled={togglingStatus}
+                      onClick={() => setConfirmEnable(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
+                      disabled={togglingStatus || policyBlocked}
+                      onClick={() => void handleToggleRemoteControl(true)}
+                    >
+                      {togglingStatus ? "Enabling…" : "Confirm enable"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {statusError && (
               <div className="advanced-dialog__alert advanced-dialog__alert--error" role="alert">
@@ -730,6 +788,15 @@ export function RemoteControlDialog({
                     <button
                       type="button"
                       className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
+                      aria-label={showCodes ? "Hide code" : "Show code"}
+                      aria-pressed={showCodes}
+                      onClick={() => setShowCodes((prev) => !prev)}
+                    >
+                      {showCodes ? "Hide code" : "Show code"}
+                    </button>
+                    <button
+                      type="button"
+                      className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
                       disabled={checkingPairing}
                       onClick={() => void handleRefreshPairingStatus()}
                     >
@@ -744,7 +811,9 @@ export function RemoteControlDialog({
                 <dl className="advanced-dialog__kv">
                   <dt>Pairing code</dt>
                   <dd>
-                    <code className="advanced-dialog__pairing-code">{pairing.pairingCode}</code>
+                    <code className="advanced-dialog__pairing-code">
+                      {showCodes ? pairing.pairingCode : maskPairingCode(pairing.pairingCode)}
+                    </code>
                     <button
                       type="button"
                       className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
@@ -762,7 +831,9 @@ export function RemoteControlDialog({
                       <dt>Manual code</dt>
                       <dd>
                         <code className="advanced-dialog__pairing-code">
-                          {pairing.manualPairingCode}
+                          {showCodes
+                            ? pairing.manualPairingCode
+                            : maskPairingCode(pairing.manualPairingCode)}
                         </code>
                         <button
                           type="button"

@@ -1980,10 +1980,11 @@ masked by default:
     `origin_url`], `cliVersion`, `modelProvider`, `source`, `timestamp`, `updatedAt`).
   - Controls:
     - `<div role="tablist" aria-label="Export format">` with `<button role="tab">` tabs:
-      **`Markdown`**, **`JSON`**, and **`HTML`** (escaped static HTML source, zero inline
-      `<script>` tags), updating `<div role="region">` labeled **`"Preview (Markdown)"`**,
-      **`"Preview (JSON)"`**, or **`"Preview (escaped HTML source)"`** alongside `"{lineCount}
-      lines · {charCount} chars"`.
+      **`Markdown`**, **`Plain text`**, **`JSON`**, and **`HTML`** (escaped static HTML source, zero
+      inline `<script>` tags; in `"work"` mode **`JSON`** and **`HTML`** are hidden, keeping
+      **`Markdown`** and **`Plain text`**), updating `<div role="region">` labeled **`"Preview
+      (Markdown)"`**, **`"Preview (Plain text)"`**, **`"Preview (JSON)"`**, or **`"Preview (escaped
+      HTML source)"`** alongside `"{lineCount} lines · {charCount} chars"`.
     - **`"Redact secrets before export"`** checkbox (checked by default): live status
       (`aria-live="polite"`) renders **`"Redacted 1 secret"`** / **`"Redacted <N> secrets"`** +
       category chips (e.g. `API_KEY`, `AUTH_HEADER`) or **`"No secrets detected"`**; unchecking
@@ -2091,12 +2092,16 @@ Plugins > MCPs`, `Apps`, and the main/side chat composers:
   - Header **`Refresh`** reads `remoteControl/status/read` and subscribes to
     `remoteControl/status/changed`, showing status badge **`disabled`** / **`connected`** and
     `environmentId` (e.g. `env-remote-77`).
-  - **`Enable remote control`** (`remoteControl/enable`) toggles to **`Disable remote control`**
-    (`remoteControl/disable`).
+  - **`Enable remote control`** (or **`Retry enable`** when `errored`) opens two-step confirmation
+    `role="region" aria-label="Confirm enabling remote control"` with **`Cancel`** and
+    **`Confirm enable`** before calling `remoteControl/enable`, toggling to **`Disable remote
+    control`** (`remoteControl/disable`).
   - **`Start pairing`** (`remoteControl/pairing/start`) renders **`"Active Pairing Session"`**
-    displaying `pairingCode` (`842-915`), `manualPairingCode` (`RC-842-915-VERIFY`), **`Copy pairing
-    code`**, **`Copy manual pairing code`**, and **`Refresh pairing status`**
-    (`remoteControl/pairing/status` → **`Pending claim`** / **`Claimed`**).
+    with `pairingCode` (`842-915`) and `manualPairingCode` (`RC-842-915-VERIFY`) masked by default
+    (`•••-•••` / `••-•••-•••-••••••`) behind **`Show code`** / **`Hide code`** (`aria-pressed`),
+    alongside **`Copy pairing code`**, **`Copy manual pairing code`** (copying the unmasked
+    codes), and **`Refresh pairing status`** (`remoteControl/pairing/status` → **`Pending claim`**
+    / **`Claimed`**).
   - **`"Paired Clients"`** (**`Refresh clients`** → `remoteControl/client/list`) renders paired
     clients (e.g. **`Verify iPhone`**) and enforces two-step client revocation: **`Revoke`**
     (`aria-label="Revoke <displayName>"`) opens `role="region" aria-label="Confirm revoking
@@ -2454,8 +2459,9 @@ View previews across Light and Dark themes:
 Interface Mode lets users toggle Codex Desktop between full developer tooling (`"code"`, labeled
 `Codex` in the sidebar header) and a streamlined non-developer workspace (`"work"`, labeled `Work`),
 synchronizing the sidebar dropdown, `Settings > General`, and `CommandPalette` while hiding
-developer-only surfaces, pruning developer views/tabs on entry to `Work`, keeping transcript
-activity collapsed during active turns, and persisting across restarts under Light and Dark themes:
+developer-only surfaces, pruning developer views/tabs/dialogs on entry to `Work` with a
+non-blocking `Undo` notice, keeping transcript activity collapsed during active turns, and
+persisting across restarts under Light and Dark themes:
 
 - **State Model & Persistence (`lib/appearance.ts`, `App.tsx`)**:
   - Defines `InterfaceMode = "code" | "work"` inside `AppearanceSettings` (`DEFAULT_APPEARANCE`
@@ -2490,17 +2496,22 @@ activity collapsed during active turns, and persisting across restarts under Lig
     `#interface-mode-menu`, and returns focus to `button[aria-label="Interface mode"]`; `Escape` /
     `Tab` dismiss returning focus, while outside pointerdown, window resize, and external scroll
     dismiss without stealing focus (internal menu scroll stays open).
-- **Work-Mode Cleanup & Split-Tab Pruning (`App.tsx`)**:
+- **Work-Mode Cleanup, Split-Tab Pruning & Non-Blocking Undo Notice (`App.tsx`)**:
   - Whenever `interfaceMode` transitions to `"work"` (from `#interface-mode-menu`,
     `Settings > General`, `CommandPalette`, or `config/read` hydration), `App.tsx` automatically:
     - Switches `view` from `"worktrees"` back to `"chat"`.
-    - Closes `ReviewDialog` (`reviewOpen` → `false`) and `HooksDialog` (`hooksOpen` → `false`).
+    - Closes `ReviewDialog` (`reviewOpen` → `false`), `HooksDialog` (`hooksOpen` → `false`),
+      `RemoteControlDialog`, and `McpInspectorDialog`, and redirects away from hidden `Settings`
+      (`config`, `experimental`) or `Tasks` (`processes`) sub-tabs.
     - Prunes all `"gitDiff"` and `"terminal"` entries from `splitTabs` while preserving `"file"`,
       `"sideChat"`, `"browser"`, and `"launcher"` tabs (updating `activeSplitTabId` to a remaining
-      tab or closing Split View cleanly when no tabs remain).
-  - Guards `codex:command` and menu/shortcut handlers so `"review"`, `"hooks"`, and `"diff"` are
-    ignored in `"work"` mode.
-- **Work-Mode Surface Hiding Across Shell & Navigation**:
+      tab or closing Split View cleanly when no tabs remain), and displays a non-blocking
+      `role="status"` notice with an **`Undo`** action when dev tabs were closed so the user can
+      restore `"code"` mode and the closed tabs in one click.
+  - Guards `codex:command` and menu/shortcut handlers so `"review"`, `"hooks"`, `"diff"`, `"mcp"`,
+    `"remote"`, `"security"`, `"config"`, `"experimental"`, and `"fork"` commands are ignored in
+    `"work"` mode.
+- **Work-Mode Surface Hiding Across Shell, Settings, Previews & Rail Pages**:
   - **`IconRail` (`components/chrome/IconRail.tsx`)**: omits the `Worktrees` rail button
     (`aria-label="Worktrees"`) when `interfaceMode === "work"` while preserving `Chats`,
     `Workspace files`, `Plugins`, `Tasks`, `History`, `More`, `Apps`, `Auto update`, and avatar `Settings`.
@@ -2509,6 +2520,17 @@ activity collapsed during active turns, and persisting across restarts under Lig
     `interfaceMode === "work"` while preserving `New chat`, `New project…`, `Open folder…`,
     `Open side chat`, `Open browser preview`, `Outputs and sources`, `Web tools`, `Computer use`,
     `Settings…`, and `Restart engine`.
+  - **`SettingsDialog` / `SettingsTabs` (`components/panels/SettingsTabs.tsx`, `SettingsDialog.tsx`)**:
+    hides **`Config`** and **`Experimental`** tabs when `interfaceMode === "work"`.
+  - **`TasksPage` (`components/rail/TasksPage.tsx`)**: hides the **`Background processes`** tab
+    when `interfaceMode === "work"`, keeping `Automations` and `Thread goals`.
+  - **`HistoryPage` (`components/rail/HistoryPage.tsx`)**: hides the `git-branch` icon /
+    **`Fork`** (`Fork <title>`) thread action when `interfaceMode === "work"`.
+  - **`FilePreviewPane` (`components/preview/FilePreviewPane.tsx`)**: renders file previews strictly
+    read-only in `"work"` mode without the **`Edit file`** button (`edit: false`).
+  - **`ShareConversationDialog` (`components/panels/ShareConversationDialog.tsx`)**: hides raw
+    **`JSON`** and **`HTML`** format tabs in `"work"` mode, keeping the clean **`Markdown`**
+    and **`Plain text`** export/share views.
   - **`FileBrowser` (`components/panels/FileBrowser.tsx`)**: hides the `Terminal` and `Git diff`
     tiles under `Open` when `interfaceMode === "work"` while keeping `Side chat`, `Page`, search,
     and workspace file operations intact.
@@ -2517,22 +2539,31 @@ activity collapsed during active turns, and persisting across restarts under Lig
     counts cleanly in `"work"` mode while keeping `Side Chat`, `Remote Control`, `Browser Preview`,
     `Document & Code Viewer`, `Desktop & Browser`, `Web & Router`, and `MCP Servers`.
   - **`CommandPalette` (`App.tsx`, `components/panels/CommandPalette.tsx`)**: hides developer-only
-    items (`Open Git diff`, `Open Terminal`, `Start code review`, `Workspace hooks`) when
-    `interfaceMode === "work"`, and always exposes **`Interface mode: Code`** and
-    **`Interface mode: Work`** (with `active` badge on the selected mode) across both modes.
-- **Composer & `SideChatPane` Guards (`components/Composer.tsx`, `components/preview/SideChatPane.tsx`)**:
-  - When `interfaceMode === "work"`, `/diff`, `/review`, and `/hooks` are filtered out of
-    `SLASH_COMMANDS` / `SIDE_SLASH_COMMANDS` in `SlashCommandPalette` and excluded from
+    items (`Open Git diff`, `Open Terminal`, `Start code review`, `Workspace hooks`, etc.) when
+    `interfaceMode === "work"`, and exposes **`Interface mode: Code`** (also searchable via the
+    `"codex"` keyword) and **`Interface mode: Work`** (with `active` badge on the selected mode)
+    across both modes.
+- **Composer, Empty Hero Chips, Work Instructions & `SideChatPane` Guards (`components/Composer.tsx`, `components/Transcript.tsx`, `components/preview/SideChatPane.tsx`, `App.tsx`)**:
+  - When `interfaceMode === "work"`, `WORK_MODE_HIDDEN_SLASH_COMMANDS` filters `/diff`, `/review`,
+    `/hooks`, `/config`, `/experimental`, `/mcp`, `/remote`, `/security`, and `/fork` out of
+    `SLASH_COMMANDS` / `SIDE_SLASH_COMMANDS` in `SlashCommandPalette` and excludes them from
     `findExactSlashCommand` dispatch.
   - Direct host shell mode (`!<cmd>`) is disabled in `"work"` mode: messages beginning with `!`
     (including bare `!` and `!<cmd>`) are treated as ordinary chat text and sent via normal
     `turn/start` without rendering `"Enter a shell command after !..."`, opening `role="region"
     aria-label="Direct shell command confirmation"`, or calling `thread/shellCommand`.
+  - Empty `"work"` transcripts display Work-focused starter prompt chips (document/research/summary
+    prompts), and `turn/start` / `thread/start` attach concise Work-mode developer instructions
+    tailored to document/knowledge workflows when `interfaceMode === "work"`.
 - **Transcript Simplification (`components/transcript/ActivityGroup.tsx`, `components/items/FileChangeCard.tsx`)**:
-  - **`ActivityGroup`**: in `"code"` mode, defaults `open` to `running` and folds when the turn
-    completes; in `"work"` mode, starts and remains collapsed by default (`open === false`,
-    `aria-expanded="false"`) even while `running === true`, while remaining manually clickable via
-    `.activity-group-header` to expand and collapse at any time.
+  - **`ActivityGroup`**: renders **`Working for <duration>`** (or `Working`) live while a turn is
+    running—alongside a live summary step label (`Thinking`, `Running command`, `Updating files`,
+    `Searching web`, `Inspecting image`, `Using tool`, `Coordinating agents`, or `Working`) when
+    collapsed—and **`Worked for <duration>`** (or `Worked`) once completed. In `"code"` mode,
+    defaults `open` to `running` and folds when the turn completes; in `"work"` mode, starts and
+    remains collapsed by default (`open === false`, `aria-expanded="false"`) even while
+    `running === true`, while remaining manually clickable via `.activity-group-header` to expand
+    and collapse at any time (with peeking while running auto-collapsing on completion).
   - **`FileChangeCard`**: in `"work"` mode, hides `<DiffDetail>` (`diff · <path>` `<details>` block)
     and renders per-file action button **`Preview`** (`aria-label="Preview <path>"`, dispatching
     `codex:open-file` with `{ path, edit: false }`) instead of **`Open in editor`**
@@ -2619,16 +2650,20 @@ activity collapsed during active turns, and persisting across restarts under Lig
 
 ---
 
-### 54. Workspace CWD Scoping, Skill/AGENTS De-Bloating & Context Hardening
+### 54. Workspace CWD Scoping, Skill/AGENTS De-Bloating & Runtime/Security Hardening
 
-- **Workspace `cwd` retargeting & `startTurn` scoping (`App.tsx`, `ThreadList.tsx`, `Composer.tsx`, `SideChatPane.tsx`, `fake-codex-server.py`)**:
+- **Workspace `cwd` retargeting, cold-boot safe `Codex Workspace` & `startTurn` scoping (`App.tsx`, `ThreadList.tsx`, `Composer.tsx`, `SideChatPane.tsx`, `src-tauri/src/lib.rs`, `fake-codex-server.py`)**:
+  - Cold-boot default cwd resolution avoids running inside system root `/` or sensitive host folders by targeting a safe **`Codex Workspace`** directory (`resolve_default_cwd` / workspace initialization) when no explicit workspace or `CODEX_CWD` is selected.
   - `chooseWorkspace`, `createProject`, `clearWorkspace`, and clicking an inactive single-folder project row in `ThreadList` immediately retarget an empty, non-running `"New chat"` (`store.items.length === 0` or pending start) to the chosen folder — or back to `engineDefaultCwd` when clearing via `"Don’t work in a project"` / `clearWorkspace` — while leaving non-empty open transcripts untouched.
   - `Composer`, `SideChatPane`, and `handleRetryTurn` (in `App.tsx` and `SideChatPane.tsx`) forward the active `cwd` in `turn/start`, and `.cursor/skills/verify-codex-desktop/scripts/fake-codex-server.py` honors `turn/start.cwd` on the active thread record.
-- **Opt-in built-in skill & `AGENTS.md` de-bloating (`src/lib/curatedSkills.ts`, `src-tauri/src/provider.rs`)**:
-  - On router-authenticated `--gate` boot, `ensureBuiltInSkillsInstalled` unpacks `academic-research-suite` offline (`public/curated-skills/academic-research-suite.zip`) into `$CODEX_HOME/skills/academic-research-suite/` with `.builtin-skills.json` stamp `"3.24.6-optin"` and `enabled: false` (one-time migration from legacy `"3.24.6"` without overriding manual user toggles; manual OpenAI Curated catalog and GitHub installs remain `enabled: true`).
+- **On-demand built-in skill install & `AGENTS.md` de-bloating (`src/lib/curatedSkills.ts`, `src-tauri/src/provider.rs`)**:
+  - `academic-research-suite` is **no longer unpacked (858 files) onto disk during first `--gate` boot**; instead it remains available offline via 1-click installation from **Built-in & Curated Skills** (`public/curated-skills/academic-research-suite.zip`, `enabled: true` when installed by the user), while any legacy `"3.24.6"` ARS install is still migrated to disabled (`"3.24.6-optin"` / `enabled: false`) without overriding manual user toggles.
   - `syncRouterSkillsAgentsIndex` strips any legacy `<!-- codex-desktop:skills-index:start/end -->` block from `$CODEX_HOME/AGENTS.md` (preserving user instructions outside the markers) instead of duplicating native `<skills_instructions>`, and router-backed launches cap `skills.max_context_tokens` at `2_500` (with router catalog `truncation_policy` `{ mode: "tokens", limit: 6_000 }`).
-- **Catalog bootstrap, usage caching & overflow normalization (`src-tauri/src/{lib,provider,proxy}.rs`, `router_bridge.py`, `App.tsx`, `appStore.ts`, `tokens.ts`, `Composer.tsx`, `SideChatPane.tsx`)**:
-  - `app_start` checks `router_catalog_needs_bootstrap()` and `router_catalog_contains_model`, refreshes router models if needed, and guarantees `ensure_model_in_router_catalog` populates `desktop-router-catalog.json` before spawning `codex`.
+- **Catalog bootstrap, IPC hardening, proxy normalization & overflow handling (`src-tauri/src/{lib,provider,proxy,updater}.rs`, `router_bridge.py`, `App.tsx`, `appStore.ts`, `tokens.ts`, `redaction.ts`, `Composer.tsx`, `SideChatPane.tsx`)**:
+  - `app_start` enforces a bounded 3s timeout on router model bootstrap (`router_catalog_needs_bootstrap` / `router_catalog_contains_model`), populates `desktop-router-catalog.json` via `ensure_model_in_router_catalog` before spawning `codex`, and prevents slow upstream routers from stalling app launch.
+  - `provider_list_models` and `provider_list_web_models` enforce an origin guard against non-configured remote `baseUrl` overrides (restricting arbitrary URL/key exfiltration via IPC).
+  - `updater.rs` enforces host pinning on release manifest and download URLs (requiring trusted GitHub/release hosts or explicit `CODEX_DESKTOP_UPDATE_MANIFEST_URL` / loopback verification overrides) alongside strict ARM64 vs x64 asset filtering.
   - `reloadEngineRouterCatalogConfig` reloads `desktop-router-catalog.json` via `config/batchWrite` (`skills.max_context_tokens = 2500`, `model_context_window = null`, `model_auto_compact_token_limit = null`, `reloadUserConfig: true`) on boot, model selection/refresh, and `autoCompactPercent` updates.
-  - Router catalog metadata (`provider.rs` and `router_bridge.py`) appends workspace & single-read skill discipline (`ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS`) into `base_instructions` and `model_messages.instructions_template`, while `RouterNamespaceBridge` (`proxy.rs` and `router_bridge.py`) normalizes `response.completed` / `response.incomplete` token usage (`prompt_tokens`/`completion_tokens` backfill, Anthropic split-cache fold when `cached_tokens > input_tokens`, and cache double-count deduplication in `total_tokens`) and rewrites HTTP `400`/`413` context-overflow errors (including `413` + `context_length_exceeded`) to HTTP `400` `invalid_request_error` / `context_length_exceeded`.
+  - Router catalog metadata (`provider.rs` and `router_bridge.py`) appends workspace & single-read skill discipline (`ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS`) into `base_instructions` and `model_messages.instructions_template`, while `RouterNamespaceBridge` (`proxy.rs` and `router_bridge.py`) handles chunked SSE stream framing, normalizes `response.completed` / `response.incomplete` token usage (including Anthropic `cache_creation_input_tokens` and split-cache folding when `cached_tokens > input_tokens`, `prompt_tokens`/`completion_tokens` backfill, and cache double-count deduplication in `total_tokens`), and rewrites HTTP `400`/`413` context-overflow errors (including `413` + `context_length_exceeded`) to HTTP `400` `invalid_request_error` / `context_length_exceeded`.
   - `AppStore` (`store/appStore.ts`) caches per-thread usage in `threadUsageById` across thread switches, `activeContextTokens` (`lib/format/tokens.ts`) handles zero `last.totalTokens` via `last.inputTokens + last.outputTokens` without falling through to cumulative `total`, and `Composer` / `SideChatPane` trigger auto-compaction on context-overflow turn failures (`isContextOverflowErrorText`) when the thread queue is empty.
+  - `lib/security/redaction.ts` expands `TOKEN_PATTERNS` and text/JSON secret detection to cover JWTs, Stripe, GitLab (`glpat-`), npm (`npm_`), PyPI (`pypi-`), HuggingFace (`hf_`), SendGrid (`SG.`), Azure SAS (`?sig=...`), and `Cookie:` / `Set-Cookie:` headers while preserving safe placeholders (`<YOUR_KEY>`, `***`).

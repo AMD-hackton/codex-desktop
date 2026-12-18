@@ -40,6 +40,7 @@ import {
   resolveRouterModelContextWindow,
   validContextWindow,
 } from "./lib/format/tokens";
+import { extractDocumentPathsFromMarkdown } from "./lib/format/documentFiles";
 import {
   archiveThread,
   deleteThread,
@@ -243,6 +244,7 @@ type PendingTurnCompletion = {
 let bootStarted = false;
 let bootGeneration = 0;
 let threadsSeq = 0;
+let threadsListGen = 0;
 let modelsSeq = 0;
 let contextWindowSyncSeq = 0;
 let engineLimitsSyncSeq = 0;
@@ -250,6 +252,12 @@ let modelSelectSeq = 0;
 let activeContextSyncPromise: Promise<void> | null = null;
 let activeEngineLimitsSyncPromise: Promise<void> | null = null;
 let threadsRefreshInFlight = false;
+let threadsNextCursorValue: string | null = null;
+let onThreadsCursorChange: ((cursor: string | null) => void) | null = null;
+function setThreadsNextCursorValue(next: string | null): void {
+  threadsNextCursorValue = next;
+  onThreadsCursorChange?.(next);
+}
 const automationTurnWaiters = new Map<string, PendingTurnCompletion>();
 
 function rejectAutomationTurnWaiters(reason: string): void {
@@ -410,12 +418,16 @@ function rebaseFilePath(candidate: string, oldPath: string, newPath: string): st
   return `${trimmedNew}${sep}${normalizedRel}`;
 }
 
+const WORK_MODE_DEVELOPER_INSTRUCTIONS =
+  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked.";
+
 function buildRetryCollaborationMode(
   mode: ModeKind,
   modes: readonly CollaborationModeMask[],
   activeModelId: string | null,
   effort: string | null,
   fallbackModel: string | null = null,
+  isWorkMode = false,
 ): CollaborationMode {
   const mask = modes.find((entry) => entry.mode === mode) ?? null;
   return {
@@ -423,7 +435,8 @@ function buildRetryCollaborationMode(
     settings: {
       model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
       reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
-      developer_instructions: null,
+      developer_instructions:
+        mode === "default" && isWorkMode ? WORK_MODE_DEVELOPER_INSTRUCTIONS : null,
     },
   };
 }
@@ -432,19 +445,46 @@ function buildRetryCollaborationMode(
 function outputsOf(items: UiItem[]): PanelEntry[] {
   const seen = new Map<string, PanelEntry>();
   for (const item of items) {
-    if (item.type !== "fileChange") continue;
-    const changes = item.raw?.changes;
-    if (!Array.isArray(changes)) continue;
-    for (const change of changes) {
-      const path = typeof change?.path === "string" ? change.path : "";
-      if (!path || seen.has(path)) continue;
-      seen.set(path, {
-        id: `out:${path}`,
-        title: basename(path),
-        detail: dirname(path),
-        path,
-        kind: "file",
-      });
+    if (item.type === "fileChange") {
+      const changes = item.raw?.changes;
+      if (!Array.isArray(changes)) continue;
+      for (const change of changes) {
+        if (change?.kind?.type === "delete") continue;
+        const movePath =
+          change?.kind?.type === "update" && typeof change.kind.move_path === "string"
+            ? change.kind.move_path.trim()
+            : "";
+        const rawPath = typeof change?.path === "string" ? change.path.trim() : "";
+        const path = movePath || rawPath;
+        if (!path || seen.has(path)) continue;
+        seen.set(path, {
+          id: `out:${path}`,
+          title: basename(path),
+          detail: dirname(path),
+          path,
+          kind: "file",
+        });
+      }
+      continue;
+    }
+    if (item.type === "agentMessage") {
+      const text =
+        typeof item.agentText === "string" && item.agentText
+          ? item.agentText
+          : typeof item.raw?.text === "string"
+            ? item.raw.text
+            : "";
+      if (!text) continue;
+      for (const doc of extractDocumentPathsFromMarkdown(text)) {
+        if (!doc.path || seen.has(doc.path)) continue;
+        seen.set(doc.path, {
+          id: `out:${doc.path}`,
+          title: doc.fileName || basename(doc.path),
+          detail: doc.directory || dirname(doc.path),
+          path: doc.path,
+          kind: "file",
+        });
+      }
     }
   }
   return [...seen.values()];
@@ -493,6 +533,7 @@ function sourcesOf(items: UiItem[]): PanelEntry[] {
 async function refreshThreads(generation: number = bootGeneration): Promise<void> {
   if (generation !== bootGeneration) return;
   const seq = ++threadsSeq;
+  threadsListGen += 1;
   threadsRefreshInFlight = true;
   store.clearThreadsStale();
   try {
@@ -504,10 +545,13 @@ async function refreshThreads(generation: number = bootGeneration): Promise<void
       // The default source filter is interactive-only, which drops threads
       // created by this app-server client. Sub-agent threads stay out.
       sourceKinds: ["cli", "vscode", "appServer"],
+      limit: 100,
     });
     if (generation !== bootGeneration || seq !== threadsSeq) return;
     const staleDuringFlight = store.threadsStale;
+    threadsListGen += 1;
     store.setThreads(page?.data ?? []);
+    setThreadsNextCursorValue(page?.nextCursor ?? null);
     if (staleDuringFlight) store.markThreadsStale();
   } catch (err) {
     if (generation !== bootGeneration || seq !== threadsSeq) return;
@@ -931,6 +975,7 @@ export default function App() {
   const [forkBusy, setForkBusy] = useState(false);
   const [transcriptActionBusy, setTranscriptActionBusy] = useState(false);
   const transcriptActionBusyRef = useRef(false);
+  const workModeRetryThreadsRef = useRef<Set<string>>(new Set());
   const isStoreDead = () => store.connection === "dead";
   const draftSeqRef = useRef(0);
   const [composerDraftSignal, setComposerDraftSignal] = useState<ComposerDraftSignal | null>(null);
@@ -1098,7 +1143,7 @@ export default function App() {
     const path = typeof rawPath === "string" ? rawPath.trim() : "";
     if (!path) return;
     setView("chat");
-    const wantEdit = Boolean(opts?.edit);
+    const wantEdit = Boolean(opts?.edit) && getAppearanceSnapshot().interfaceMode !== "work";
     const currentTabs = splitTabsRef.current;
     const activeIndex = currentTabs.findIndex((tab) => tab.id === activeSplitTabIdRef.current);
     const activeTab = activeIndex >= 0 ? currentTabs[activeIndex] : null;
@@ -1778,46 +1823,6 @@ export default function App() {
     hooksOpenRef.current = hooksOpen;
   }, [hooksOpen]);
 
-  useEffect(() => {
-    if (!isWorkMode) return;
-    if (view === "worktrees") {
-      setView("chat");
-    }
-    if (reviewOpenRef.current || reviewOpen) {
-      reviewOpenRef.current = false;
-      setReviewOpen(false);
-    }
-    if (hooksOpenRef.current || hooksOpen) {
-      hooksOpenRef.current = false;
-      setHooksOpen(false);
-    }
-    const currentTabs = splitTabsRef.current;
-    if (currentTabs.length > 0) {
-      const remaining = currentTabs.filter(
-        (tab) => tab.kind !== "gitDiff" && tab.kind !== "terminal",
-      );
-      if (remaining.length !== currentTabs.length) {
-        if (remaining.length > 0) {
-          let nextActiveId = activeSplitTabIdRef.current;
-          if (!remaining.some((tab) => tab.id === nextActiveId)) {
-            const activeIndex = currentTabs.findIndex((tab) => tab.id === nextActiveId);
-            const fallbackIndex = activeIndex >= 0 ? activeIndex : 0;
-            const neighbor =
-              remaining[Math.min(fallbackIndex, remaining.length - 1)] ?? remaining[0];
-            nextActiveId = neighbor.id;
-          }
-          commitSplitState(remaining, nextActiveId);
-        } else {
-          const shouldRestoreFocus = isFocusInsideBrowser();
-          commitSplitState([], "");
-          splitOpenRef.current = false;
-          setSplitOpen(false);
-          if (shouldRestoreFocus) restoreFocusAfterSplitClose();
-        }
-      }
-    }
-  }, [isWorkMode, view, reviewOpen, hooksOpen, splitTabs]);
-
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const memoriesOpenRef = useRef(memoriesOpen);
   useLayoutEffect(() => {
@@ -1848,6 +1853,133 @@ export default function App() {
   const [mcpInspectorServer, setMcpInspectorServer] = useState<string | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const mcpLoadSeqRef = useRef(0);
+
+  const [workModeUndoSnapshot, setWorkModeUndoSnapshot] = useState<{
+    tabs: SplitTab[];
+    activeTabId: string;
+    splitOpen: boolean;
+  } | null>(null);
+  const [skipToComposerFocused, setSkipToComposerFocused] = useState(false);
+  const [isOffline, setIsOffline] = useState(() =>
+    typeof navigator !== "undefined" ? !navigator.onLine : false,
+  );
+  useEffect(() => {
+    const handleOnline = () => setIsOffline(false);
+    const handleOffline = () => setIsOffline(true);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  const [threadsNextCursor, setThreadsNextCursor] = useState<string | null>(
+    () => threadsNextCursorValue,
+  );
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
+  const loadingMoreThreadsRef = useRef(false);
+  const loadMoreSeqRef = useRef(0);
+  useEffect(() => {
+    onThreadsCursorChange = setThreadsNextCursor;
+    setThreadsNextCursor(threadsNextCursorValue);
+    return () => {
+      if (onThreadsCursorChange === setThreadsNextCursor) {
+        onThreadsCursorChange = null;
+      }
+    };
+  }, []);
+
+  const loadMoreThreads = async () => {
+    const cursor = threadsNextCursor;
+    if (!cursor || loadingMoreThreadsRef.current || store.connection !== "ready") return;
+    const gen = bootGeneration;
+    const listGenAtStart = threadsListGen;
+    const loadSeq = ++loadMoreSeqRef.current;
+    loadingMoreThreadsRef.current = true;
+    setLoadingMoreThreads(true);
+    try {
+      const page = await listThreads({
+        modelProviders: [],
+        sourceKinds: ["cli", "vscode", "appServer"],
+        limit: 100,
+        cursor,
+      });
+      if (gen !== bootGeneration || listGenAtStart !== threadsListGen) return;
+      const existingIds = new Set(store.threads.map((t) => t.id));
+      const deduped = (page?.data ?? []).filter((t) => !existingIds.has(t.id));
+      if (deduped.length > 0) {
+        store.setThreads([...store.threads, ...deduped]);
+      }
+      setThreadsNextCursorValue(page?.nextCursor ?? null);
+    } catch (err) {
+      if (gen !== bootGeneration || listGenAtStart !== threadsListGen) return;
+      console.warn("thread/list loadMore failed:", err);
+    } finally {
+      if (loadMoreSeqRef.current === loadSeq) {
+        loadingMoreThreadsRef.current = false;
+        if (mountedRef.current) {
+          setLoadingMoreThreads(false);
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!isWorkMode) {
+      setWorkModeUndoSnapshot(null);
+      return;
+    }
+    if (view === "worktrees") {
+      setView("chat");
+    }
+    if (reviewOpenRef.current || reviewOpen) {
+      reviewOpenRef.current = false;
+      setReviewOpen(false);
+    }
+    if (hooksOpenRef.current || hooksOpen) {
+      hooksOpenRef.current = false;
+      setHooksOpen(false);
+    }
+    if (remoteControlOpenRef.current || remoteControlOpen) {
+      remoteControlOpenRef.current = false;
+      setRemoteControlOpen(false);
+    }
+    if (mcpInspectorOpenRef.current || mcpInspectorOpen) {
+      mcpInspectorOpenRef.current = false;
+      setMcpInspectorOpen(false);
+    }
+    const currentTabs = splitTabsRef.current;
+    if (currentTabs.length > 0) {
+      const remaining = currentTabs.filter(
+        (tab) => tab.kind !== "gitDiff" && tab.kind !== "terminal",
+      );
+      if (remaining.length !== currentTabs.length) {
+        setWorkModeUndoSnapshot({
+          tabs: [...currentTabs],
+          activeTabId: activeSplitTabIdRef.current,
+          splitOpen: splitOpenRef.current,
+        });
+        if (remaining.length > 0) {
+          let nextActiveId = activeSplitTabIdRef.current;
+          if (!remaining.some((tab) => tab.id === nextActiveId)) {
+            const activeIndex = currentTabs.findIndex((tab) => tab.id === nextActiveId);
+            const fallbackIndex = activeIndex >= 0 ? activeIndex : 0;
+            const neighbor =
+              remaining[Math.min(fallbackIndex, remaining.length - 1)] ?? remaining[0];
+            nextActiveId = neighbor.id;
+          }
+          commitSplitState(remaining, nextActiveId);
+        } else {
+          const shouldRestoreFocus = isFocusInsideBrowser();
+          commitSplitState([], "");
+          splitOpenRef.current = false;
+          setSplitOpen(false);
+          if (shouldRestoreFocus) restoreFocusAfterSplitClose();
+        }
+      }
+    }
+  }, [isWorkMode, view, reviewOpen, hooksOpen, remoteControlOpen, mcpInspectorOpen, splitTabs]);
 
   const [autoUpdateMounted, setAutoUpdateMounted] = useState(false);
   const [autoUpdateOpen, setAutoUpdateOpen] = useState(false);
@@ -2036,6 +2168,7 @@ export default function App() {
     bootStarted = true;
     const generation = ++bootGeneration;
     threadsSeq += 1;
+    threadsListGen += 1;
     modelsSeq += 1;
     contextWindowSyncSeq += 1;
     engineLimitsSyncSeq += 1;
@@ -2123,10 +2256,23 @@ export default function App() {
   }, [revision]);
 
   const restart = () => {
+    if (
+      Object.keys(dirtyTabFilesRef.current).length > 0 &&
+      !window.confirm("You have unsaved file edits in Split View. Restart the engine anyway?")
+    ) {
+      return;
+    }
     rejectAutomationTurnWaiters("Engine restarted before automation finished.");
     commitSplitState([], "");
     dirtyTabFilesRef.current = {};
     setDirtyTabFiles({});
+    setWorkModeUndoSnapshot(null);
+    threadsListGen += 1;
+    loadMoreSeqRef.current += 1;
+    workModeRetryThreadsRef.current.clear();
+    setThreadsNextCursorValue(null);
+    loadingMoreThreadsRef.current = false;
+    setLoadingMoreThreads(false);
     setComposerDraftSignal(null);
     switchSeqRef.current += 1;
     startChatSeqRef.current = 0;
@@ -3328,6 +3474,7 @@ export default function App() {
   };
 
   const openRemoteControlDialog = () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     commandPaletteOpenRef.current = false;
     setCommandPaletteOpen(false);
     remoteControlOpenRef.current = true;
@@ -3336,6 +3483,7 @@ export default function App() {
   };
 
   const openMcpInspectorDialog = (serverName?: string | null) => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     commandPaletteOpenRef.current = false;
     setCommandPaletteOpen(false);
     setMcpInspectorServer(serverName ?? null);
@@ -3361,6 +3509,7 @@ export default function App() {
   };
 
   const forkCurrentThread = () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return undefined;
     if (forkInFlightRef.current || transcriptActionBusyRef.current) return undefined;
     if (store.connection !== "ready" || switching || !store.threadId) return undefined;
     if (store.isRollbackInFlight(store.threadId)) {
@@ -3406,6 +3555,10 @@ export default function App() {
     setTranscriptActionBusy(true);
     try {
       const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
+      if (updated.id !== targetThreadId && workModeRetryThreadsRef.current.has(targetThreadId)) {
+        workModeRetryThreadsRef.current.delete(targetThreadId);
+        workModeRetryThreadsRef.current.add(updated.id);
+      }
       if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
       sideChatRegistry.syncReplacedThread(targetThreadId, updated);
       void refreshThreads(gen);
@@ -3448,6 +3601,10 @@ export default function App() {
     setTranscriptActionBusy(true);
     try {
       const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
+      if (updated.id !== targetThreadId && workModeRetryThreadsRef.current.has(targetThreadId)) {
+        workModeRetryThreadsRef.current.delete(targetThreadId);
+        workModeRetryThreadsRef.current.add(updated.id);
+      }
       if (gen !== bootGeneration || switchSeq !== switchSeqRef.current) return;
       sideChatRegistry.syncReplacedThread(targetThreadId, updated);
       if (store.threadId !== updated.id) return;
@@ -3500,6 +3657,13 @@ export default function App() {
     try {
       const updated = await store.applyThreadRollback(targetThreadId, turnsFromEnd, turnId);
       effectiveThreadId = updated.id;
+      if (
+        effectiveThreadId !== targetThreadId &&
+        workModeRetryThreadsRef.current.has(targetThreadId)
+      ) {
+        workModeRetryThreadsRef.current.delete(targetThreadId);
+        workModeRetryThreadsRef.current.add(effectiveThreadId);
+      }
       rollbackSucceeded = true;
       sideChatRegistry.syncReplacedThread(targetThreadId, updated);
       if (
@@ -3512,8 +3676,12 @@ export default function App() {
       }
 
       const sendingMode: ModeKind = store.collaborationMode;
+      const retryIsWorkMode = getAppearanceSnapshot().interfaceMode === "work";
       const needExplicitMode =
-        sendingMode === "plan" || store.needsDefaultCollaborationModeReset(effectiveThreadId);
+        retryIsWorkMode ||
+        sendingMode === "plan" ||
+        store.needsDefaultCollaborationModeReset(effectiveThreadId) ||
+        workModeRetryThreadsRef.current.has(effectiveThreadId);
       const effectiveModelId = store.model ?? store.provider?.model ?? null;
       const fallbackModelId = store.provider
         ? (store.routerModels[0]?.id ?? null)
@@ -3525,6 +3693,7 @@ export default function App() {
             effectiveModelId,
             store.effort,
             fallbackModelId,
+            retryIsWorkMode,
           )
         : undefined;
 
@@ -3558,12 +3727,18 @@ export default function App() {
         throw startErr;
       }
       if (
-        needExplicitMode &&
         gen === bootGeneration &&
         (store.threadId === effectiveThreadId ||
           store.threads.some((entry) => entry.id === effectiveThreadId))
       ) {
-        store.markCollaborationModeSent(effectiveThreadId, sendingMode);
+        if (retryIsWorkMode) {
+          workModeRetryThreadsRef.current.add(effectiveThreadId);
+        } else {
+          workModeRetryThreadsRef.current.delete(effectiveThreadId);
+        }
+        if (needExplicitMode) {
+          store.markCollaborationModeSent(effectiveThreadId, sendingMode, retryIsWorkMode);
+        }
       }
 
       const alreadyCompleted =
@@ -3637,7 +3812,9 @@ export default function App() {
         }
         resolvedPath = resolveRepoFilePath(root, trimmed);
       }
-      openFilePreviewTab(resolvedPath, { edit: options?.edit === true });
+      openFilePreviewTab(resolvedPath, {
+        edit: options?.edit === true && getAppearanceSnapshot().interfaceMode !== "work",
+      });
     } catch (err) {
       store.pushError(errorMessage(err));
     }
@@ -3668,6 +3845,7 @@ export default function App() {
   };
 
   const handleThreadRemoved = (id: string, wasActive: boolean) => {
+    workModeRetryThreadsRef.current.delete(id);
     closeSideChatTabsForThread(id);
     const cancelledPendingSwitch = pendingThreadIdRef.current === id;
     pruneHistoryThread(id);
@@ -3769,6 +3947,7 @@ export default function App() {
           void actions.current.newThread();
           break;
         case "fork":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.forkCurrentThread();
           break;
         case "review":
@@ -3790,9 +3969,11 @@ export default function App() {
           actions.current.openShare();
           break;
         case "remote":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openRemoteControl();
           break;
         case "mcp":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openMcpInspector();
           break;
         case "skills-settings":
@@ -3803,7 +3984,10 @@ export default function App() {
           actions.current.openSettings("model");
           break;
         case "approvals":
+          actions.current.openSettings("permissions");
+          break;
         case "security":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openSettings("permissions");
           break;
         case "status":
@@ -3811,9 +3995,11 @@ export default function App() {
           actions.current.openSettings("general");
           break;
         case "config":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openSettings("config");
           break;
         case "experimental":
+          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openSettings("experimental");
           break;
         case "theme":
@@ -4020,42 +4206,53 @@ export default function App() {
   // The locked option must be the same id the trigger receives, otherwise the
   // picker shows "Select model" with nothing checked under a pinned provider.
   const pinnedModelId = store.model ?? provider?.model ?? "default";
-  const routerOptions = store.routerModels.map((entry) => {
-    const ctx = resolveRouterModelContextWindow(entry.id, entry.contextLength);
-    return {
-      id: entry.id,
-      label: entry.id,
-      provider: provider?.name || provider?.id,
-      description:
-        [
-          entry.ownedBy ? `by ${entry.ownedBy}` : null,
-          ctx ? `${formatTokens(ctx)} context` : null,
-        ]
-          .filter(Boolean)
-          .join(" · ") || undefined,
-    };
-  });
-  const modelOptions = provider
-    ? routerOptions.length > 0
-      ? routerOptions
-      : [
-          {
-            id: pinnedModelId,
-            label: store.model ?? provider.model ?? "provider default",
-            provider: provider.name || provider.id,
-            description: "Pinned by the desktop provider config",
-          },
-        ]
-    : store.models.map((entry) => ({
-        id: entry.id,
-        label: entry.displayName || entry.model || entry.id,
-        description: entry.description || undefined,
-      }));
+  const routerOptions = useMemo(
+    () =>
+      store.routerModels.map((entry) => {
+        const ctx = resolveRouterModelContextWindow(entry.id, entry.contextLength);
+        return {
+          id: entry.id,
+          label: entry.id,
+          provider: provider?.name || provider?.id,
+          description:
+            [
+              entry.ownedBy ? `by ${entry.ownedBy}` : null,
+              ctx ? `${formatTokens(ctx)} context` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ") || undefined,
+        };
+      }),
+    [store.routerModels, provider?.name, provider?.id],
+  );
+  const modelOptions = useMemo(
+    () =>
+      provider
+        ? routerOptions.length > 0
+          ? routerOptions
+          : [
+              {
+                id: pinnedModelId,
+                label: store.model ?? provider.model ?? "provider default",
+                provider: provider.name || provider.id,
+                description: "Pinned by the desktop provider config",
+              },
+            ]
+        : store.models.map((entry) => ({
+            id: entry.id,
+            label: entry.displayName || entry.model || entry.id,
+            description: entry.description || undefined,
+          })),
+    [provider, routerOptions, pinnedModelId, store.model, store.models],
+  );
 
-  const profileOptions = toPermissionPickerOptions(store.permissionProfiles);
+  const profileOptions = useMemo(
+    () => toPermissionPickerOptions(store.permissionProfiles),
+    [store.permissionProfiles],
+  );
 
-  const outputs = useMemo(() => outputsOf(store.items), [revision]);
-  const sources = useMemo(() => sourcesOf(store.items), [revision]);
+  const outputs = useMemo(() => outputsOf(store.items), [store.items]);
+  const sources = useMemo(() => sourcesOf(store.items), [store.items]);
   // Workspaces that earn a row in the sidebar: the active one, the folders the
   // user picked (a folder with no chats yet would otherwise vanish), the
   // engine's folder, and every folder that already has chats. The joined form
@@ -4249,207 +4446,248 @@ export default function App() {
   ]);
 
   const shortcutMod = isMacPlatform() ? "Cmd" : "Ctrl";
-  const commandPaletteItems: CommandPaletteItem[] = [
-    {
-      id: "new-chat",
-      label: "New chat",
-      category: "Workspace",
-      description: "Start a new conversation in the active workspace",
-      shortcut: `${shortcutMod}+N`,
-      keywords: ["thread", "conversation", "create"],
-      disabled: !connected,
-      onSelect: () => {
-        void openNewChat();
+  const paletteActionsRef = useRef({
+    openNewChat,
+    toggleSplit,
+    openGitDiffTab,
+    openSideChatTab,
+    openTerminalTab,
+    openBrowserPreviewTab,
+    openSettings,
+    openAutoUpdateDialog,
+    handleToggleDarkMode,
+    openReviewDialog,
+    openHooksDialog,
+    openMemoriesDialog,
+    openShareDialog,
+    openRemoteControlDialog,
+    openMcpInspectorDialog,
+    restart,
+  });
+  paletteActionsRef.current = {
+    openNewChat,
+    toggleSplit,
+    openGitDiffTab,
+    openSideChatTab,
+    openTerminalTab,
+    openBrowserPreviewTab,
+    openSettings,
+    openAutoUpdateDialog,
+    handleToggleDarkMode,
+    openReviewDialog,
+    openHooksDialog,
+    openMemoriesDialog,
+    openShareDialog,
+    openRemoteControlDialog,
+    openMcpInspectorDialog,
+    restart,
+  };
+  const commandPaletteItems: CommandPaletteItem[] = useMemo(
+    () => [
+      {
+        id: "new-chat",
+        label: "New chat",
+        category: "Workspace",
+        description: "Start a new conversation in the active workspace",
+        shortcut: `${shortcutMod}+N`,
+        keywords: ["thread", "conversation", "create"],
+        disabled: !connected,
+        onSelect: () => {
+          void paletteActionsRef.current.openNewChat();
+        },
       },
-    },
-    {
-      id: "toggle-sidebar",
-      label: "Toggle sidebar",
-      category: "Workspace",
-      description: sidebarOpen ? "Hide the thread sidebar" : "Show the thread sidebar",
-      shortcut: `${shortcutMod}+B`,
-      keywords: ["threads", "panel", "nav"],
-      active: sidebarOpen,
-      onSelect: () => setSidebarOpen((open) => !open),
-    },
-    {
-      id: "toggle-right-panel",
-      label: "Toggle Outputs & sources",
-      category: "Workspace",
-      description: rightPanelOpen
-        ? "Hide Outputs & sources inspector"
-        : "Show Outputs & sources inspector",
-      shortcut: `${shortcutMod}+Shift+B`,
-      keywords: ["inspector", "right panel", "outputs", "sources"],
-      active: rightPanelOpen,
-      onSelect: () => {
-        setView("chat");
-        setRightPanelOpen((open) => !open);
+      {
+        id: "toggle-sidebar",
+        label: "Toggle sidebar",
+        category: "Workspace",
+        description: sidebarOpen ? "Hide the thread sidebar" : "Show the thread sidebar",
+        shortcut: `${shortcutMod}+B`,
+        keywords: ["threads", "panel", "nav"],
+        active: sidebarOpen,
+        onSelect: () => setSidebarOpen((open) => !open),
       },
-    },
-    {
-      id: "toggle-split",
-      label: "Toggle split view",
-      category: "Workspace",
-      description: splitOpen ? "Close the split workspace pane" : "Open the split workspace pane",
-      keywords: ["pane", "split", "tabs"],
-      active: splitOpen,
-      onSelect: () => {
-        setView("chat");
-        toggleSplit();
+      {
+        id: "toggle-right-panel",
+        label: "Toggle Outputs & sources",
+        category: "Workspace",
+        description: rightPanelOpen
+          ? "Hide Outputs & sources inspector"
+          : "Show Outputs & sources inspector",
+        shortcut: `${shortcutMod}+Shift+B`,
+        keywords: ["inspector", "right panel", "outputs", "sources"],
+        active: rightPanelOpen,
+        onSelect: () => {
+          setView("chat");
+          setRightPanelOpen((open) => !open);
+        },
       },
-    },
-    ...(!isWorkMode
-      ? [
-          {
-            id: "open-git-diff",
-            label: "Open Git diff",
-            category: "Workspace",
-            description: "Inspect repository changes in split view",
-            keywords: ["diff", "git", "changes", "review"],
-            onSelect: () => openGitDiffTab({ scope: "head" }),
-          },
-        ]
-      : []),
-    {
-      id: "open-side-chat",
-      label: "Open Side chat",
-      category: "Workspace",
-      description: "Open a parallel side conversation in split view",
-      keywords: ["sidechat", "split", "chat"],
-      onSelect: () => openSideChatTab(),
-    },
-    ...(!isWorkMode
-      ? [
-          {
-            id: "open-terminal",
-            label: "Open Terminal",
-            category: "Workspace",
-            description: "Open an interactive terminal tab in split view",
-            keywords: ["shell", "bash", "pty", "console"],
-            onSelect: () => {
-              setView("chat");
-              openTerminalTab();
+      {
+        id: "toggle-split",
+        label: "Toggle split view",
+        category: "Workspace",
+        description: splitOpen ? "Close the split workspace pane" : "Open the split workspace pane",
+        keywords: ["pane", "split", "tabs"],
+        active: splitOpen,
+        onSelect: () => {
+          setView("chat");
+          paletteActionsRef.current.toggleSplit();
+        },
+      },
+      ...(!isWorkMode
+        ? [
+            {
+              id: "open-git-diff",
+              label: "Open Git diff",
+              category: "Workspace",
+              description: "Inspect repository changes in split view",
+              keywords: ["diff", "git", "changes", "review"],
+              onSelect: () => paletteActionsRef.current.openGitDiffTab({ scope: "head" }),
             },
-          },
-        ]
-      : []),
-    {
-      id: "open-browser",
-      label: "Open Browser preview",
-      category: "Workspace",
-      description: "Open the built-in browser preview pane",
-      keywords: ["web", "preview", "url"],
-      onSelect: () => {
-        setView("chat");
-        openBrowserPreviewTab();
+          ]
+        : []),
+      {
+        id: "open-side-chat",
+        label: "Open Side chat",
+        category: "Workspace",
+        description: "Open a parallel side conversation in split view",
+        keywords: ["sidechat", "split", "chat"],
+        onSelect: () => paletteActionsRef.current.openSideChatTab(),
       },
-    },
-    {
-      id: "settings-general",
-      label: "Open Settings",
-      category: "Settings",
-      description: "Open application settings",
-      shortcut: `${shortcutMod}+,`,
-      keywords: ["preferences", "general", "appearance"],
-      onSelect: () => openSettings("general"),
-    },
-    {
-      id: "settings-model",
-      label: "Settings: Model",
-      category: "Settings",
-      description: "Select model and reasoning effort",
-      keywords: ["llm", "reasoning", "effort"],
-      onSelect: () => openSettings("model"),
-    },
-    {
-      id: "settings-permissions",
-      label: "Settings: Permissions",
-      category: "Settings",
-      description: "Manage approval and sandbox permission profiles",
-      keywords: ["approvals", "sandbox", "security"],
-      onSelect: () => openSettings("permissions"),
-    },
-    {
-      id: "settings-config",
-      label: "Settings: Config",
-      category: "Settings",
-      description: "Inspect effective config layers and config.toml",
-      keywords: ["toml", "configuration", "layers"],
-      onSelect: () => openSettings("config"),
-    },
-    {
-      id: "settings-experimental",
-      label: "Settings: Experimental",
-      category: "Settings",
-      description: "Toggle experimental engine feature flags",
-      keywords: ["flags", "beta", "features"],
-      onSelect: () => openSettings("experimental"),
-    },
-    {
-      id: "settings-plugins",
-      label: "Settings: Plugins",
-      category: "Settings",
-      description: "Manage plugins, MCP servers, skills, and marketplaces",
-      keywords: ["mcp", "skills", "extensions"],
-      onSelect: () => openSettings("plugins"),
-    },
-    {
-      id: "settings-web-tools",
-      label: "Settings: Web tools",
-      category: "Settings",
-      description: "Configure web search and web fetch tools",
-      keywords: ["search", "fetch", "browser"],
-      onSelect: () => openSettings("web-tools"),
-    },
-    {
-      id: "settings-computer-use",
-      label: "Settings: Computer use",
-      category: "Settings",
-      description: "Configure allowed apps and browser extension",
-      keywords: ["desktop", "automation", "chrome", "edge"],
-      onSelect: () => openSettings("computer-use"),
-    },
-    {
-      id: "settings-about",
-      label: "Settings: About",
-      category: "Settings",
-      description: "Build info, engine version, and session diagnostics",
-      keywords: ["version", "diagnostics", "info"],
-      onSelect: () => openSettings("about"),
-    },
-    {
-      id: "check-for-updates",
-      label: "Check for Updates",
-      category: "Settings",
-      description: "Check GitHub releases and install SHA-256 verified updates",
-      keywords: ["auto update", "upgrade", "version", "release", "download"],
-      onSelect: openAutoUpdateDialog,
-    },
-    {
-      id: "toggle-theme",
-      label:
-        appearance.resolvedTheme === "dark"
-          ? "Switch to Light mode"
-          : "Switch to Dark mode",
-      category: "Appearance",
-      description: `Current theme: ${appearance.theme} (${appearance.resolvedTheme})`,
-      shortcut: `${shortcutMod}+Shift+D`,
-      keywords: ["theme", "dark", "light", "color"],
-      onSelect: handleToggleDarkMode,
-    },
-    {
-      id: "interface-mode-code",
-      label: "Interface mode: Code",
-      category: "Appearance",
-      description:
-        "Show all developer tools including worktrees, Git diff, terminal, review, and hooks",
-      keywords: ["interface", "mode", "code", "developer", "work", "layout"],
-      active: !isWorkMode,
-      onSelect: () => {
-        updateAppearance({ interfaceMode: "code" });
+      ...(!isWorkMode
+        ? [
+            {
+              id: "open-terminal",
+              label: "Open Terminal",
+              category: "Workspace",
+              description: "Open an interactive terminal tab in split view",
+              keywords: ["shell", "bash", "pty", "console"],
+              onSelect: () => {
+                setView("chat");
+                paletteActionsRef.current.openTerminalTab();
+              },
+            },
+          ]
+        : []),
+      {
+        id: "open-browser",
+        label: "Open Browser preview",
+        category: "Workspace",
+        description: "Open the built-in browser preview pane",
+        keywords: ["web", "preview", "url"],
+        onSelect: () => {
+          setView("chat");
+          paletteActionsRef.current.openBrowserPreviewTab();
+        },
       },
-    },
+      {
+        id: "settings-general",
+        label: "Open Settings",
+        category: "Settings",
+        description: "Open application settings",
+        shortcut: `${shortcutMod}+,`,
+        keywords: ["preferences", "general", "appearance"],
+        onSelect: () => paletteActionsRef.current.openSettings("general"),
+      },
+      {
+        id: "settings-model",
+        label: "Settings: Model",
+        category: "Settings",
+        description: "Select model and reasoning effort",
+        keywords: ["llm", "reasoning", "effort"],
+        onSelect: () => paletteActionsRef.current.openSettings("model"),
+      },
+      {
+        id: "settings-permissions",
+        label: "Settings: Permissions",
+        category: "Settings",
+        description: "Manage approval and sandbox permission profiles",
+        keywords: ["approvals", "sandbox", "security"],
+        onSelect: () => paletteActionsRef.current.openSettings("permissions"),
+      },
+      ...(!isWorkMode
+        ? [
+            {
+              id: "settings-config",
+              label: "Settings: Config",
+              category: "Settings",
+              description: "Inspect effective config layers and config.toml",
+              keywords: ["toml", "configuration", "layers"],
+              onSelect: () => paletteActionsRef.current.openSettings("config"),
+            },
+            {
+              id: "settings-experimental",
+              label: "Settings: Experimental",
+              category: "Settings",
+              description: "Toggle experimental engine feature flags",
+              keywords: ["flags", "beta", "features"],
+              onSelect: () => paletteActionsRef.current.openSettings("experimental"),
+            },
+          ]
+        : []),
+      {
+        id: "settings-plugins",
+        label: "Settings: Plugins",
+        category: "Settings",
+        description: "Manage plugins, MCP servers, skills, and marketplaces",
+        keywords: ["mcp", "skills", "extensions"],
+        onSelect: () => paletteActionsRef.current.openSettings("plugins"),
+      },
+      {
+        id: "settings-web-tools",
+        label: "Settings: Web tools",
+        category: "Settings",
+        description: "Configure web search and web fetch tools",
+        keywords: ["search", "fetch", "browser"],
+        onSelect: () => paletteActionsRef.current.openSettings("web-tools"),
+      },
+      {
+        id: "settings-computer-use",
+        label: "Settings: Computer use",
+        category: "Settings",
+        description: "Configure allowed apps and browser extension",
+        keywords: ["desktop", "automation", "chrome", "edge"],
+        onSelect: () => paletteActionsRef.current.openSettings("computer-use"),
+      },
+      {
+        id: "settings-about",
+        label: "Settings: About",
+        category: "Settings",
+        description: "Build info, engine version, and session diagnostics",
+        keywords: ["version", "diagnostics", "info"],
+        onSelect: () => paletteActionsRef.current.openSettings("about"),
+      },
+      {
+        id: "check-for-updates",
+        label: "Check for Updates",
+        category: "Settings",
+        description: "Check GitHub releases and install SHA-256 verified updates",
+        keywords: ["auto update", "upgrade", "version", "release", "download"],
+        onSelect: () => paletteActionsRef.current.openAutoUpdateDialog(),
+      },
+      {
+        id: "toggle-theme",
+        label:
+          appearance.resolvedTheme === "dark"
+            ? "Switch to Light mode"
+            : "Switch to Dark mode",
+        category: "Appearance",
+        description: `Current theme: ${appearance.theme} (${appearance.resolvedTheme})`,
+        shortcut: `${shortcutMod}+Shift+D`,
+        keywords: ["theme", "dark", "light", "color"],
+        onSelect: () => paletteActionsRef.current.handleToggleDarkMode(),
+      },
+      {
+        id: "interface-mode-code",
+        label: "Interface mode: Code",
+        category: "Appearance",
+        description:
+          "Show all developer tools including worktrees, Git diff, terminal, review, and hooks",
+        keywords: ["interface", "mode", "code", "codex", "developer", "work", "layout"],
+        active: !isWorkMode,
+        onSelect: () => {
+          updateAppearance({ interfaceMode: "code" });
+        },
+      },
     {
       id: "interface-mode-work",
       label: "Interface mode: Work",
@@ -4496,83 +4734,155 @@ export default function App() {
         stepFontScale(0);
       },
     },
-    ...(!isWorkMode
-      ? [
-          {
-            id: "start-review",
-            label: "Start code review",
-            category: "Tools",
-            description: "Run a structured code review on workspace or commit changes",
-            keywords: ["review", "git", "pr"],
-            disabled: !connected || !store.threadId,
-            onSelect: openReviewDialog,
-          },
-          {
-            id: "workspace-hooks",
-            label: "Workspace hooks",
-            category: "Tools",
-            description: "Inspect configured lifecycle hooks",
-            keywords: ["hooks", "events", "lifecycle"],
-            disabled: !connected,
-            onSelect: openHooksDialog,
-          },
-        ]
-      : []),
-    {
-      id: "thread-memories",
-      label: "Thread memories",
-      category: "Tools",
-      description: "Manage thread memory mode or reset memories",
-      keywords: ["memory", "memories", "context"],
-      disabled: !connected || !store.threadId,
-      onSelect: openMemoriesDialog,
-    },
-    {
-      id: "share-conversation",
-      label: "Share / Export Conversation",
-      category: "Workspace",
-      description: "Export or share the current conversation as Markdown, JSON, or HTML",
-      shortcut: `${shortcutMod}+Shift+E`,
-      keywords: ["share", "export", "markdown", "json", "html", "download"],
-      disabled: !store.threadId,
-      onSelect: () => openShareDialog(),
-    },
-    {
-      id: "remote-control",
-      label: "Remote Control",
-      category: "Tools",
-      description: "Configure and pair remote Codex environments",
-      keywords: ["remote", "control", "pair", "environment"],
-      onSelect: openRemoteControlDialog,
-    },
-    {
-      id: "mcp-inspector",
-      label: "MCP Inspector",
-      category: "Tools",
-      description: "Inspect MCP server tools, resources, and templates",
-      keywords: ["mcp", "inspector", "tools", "resources", "servers"],
-      onSelect: () => openMcpInspectorDialog(),
-    },
-    {
-      id: "security-sandbox-settings",
-      label: "Security & Sandbox Settings",
-      category: "Settings",
-      description: "Review Guardian approvals, Windows Sandbox readiness, and managed requirements",
-      keywords: ["security", "guardian", "sandbox", "permissions", "requirements"],
-      onSelect: () => openSettings("permissions"),
-    },
-    {
-      id: "restart-engine",
-      label: "Restart engine",
-      category: "Tools",
-      description: "Restart the Codex engine sidecar process",
-      keywords: ["restart", "reconnect", "sidecar", "engine"],
-      onSelect: restart,
-    },
-  ];
+      ...(!isWorkMode
+        ? [
+            {
+              id: "start-review",
+              label: "Start code review",
+              category: "Tools",
+              description: "Run a structured code review on workspace or commit changes",
+              keywords: ["review", "git", "pr"],
+              disabled: !connected || !store.threadId,
+              onSelect: () => paletteActionsRef.current.openReviewDialog(),
+            },
+            {
+              id: "workspace-hooks",
+              label: "Workspace hooks",
+              category: "Tools",
+              description: "Inspect configured lifecycle hooks",
+              keywords: ["hooks", "events", "lifecycle"],
+              disabled: !connected,
+              onSelect: () => paletteActionsRef.current.openHooksDialog(),
+            },
+          ]
+        : []),
+      {
+        id: "thread-memories",
+        label: "Thread memories",
+        category: "Tools",
+        description: "Manage thread memory mode or reset memories",
+        keywords: ["memory", "memories", "context"],
+        disabled: !connected || !store.threadId,
+        onSelect: () => paletteActionsRef.current.openMemoriesDialog(),
+      },
+      {
+        id: "share-conversation",
+        label: "Share / Export Conversation",
+        category: "Workspace",
+        description: isWorkMode
+          ? "Export or share the current conversation as Markdown or Plain text"
+          : "Export or share the current conversation as Markdown, JSON, HTML, or Plain text",
+        shortcut: `${shortcutMod}+Shift+E`,
+        keywords: isWorkMode
+          ? ["share", "export", "markdown", "text", "plain text", "download"]
+          : ["share", "export", "markdown", "json", "html", "text", "plain text", "download"],
+        disabled: !store.threadId,
+        onSelect: () => paletteActionsRef.current.openShareDialog(),
+      },
+      ...(!isWorkMode
+        ? [
+            {
+              id: "remote-control",
+              label: "Remote Control",
+              category: "Tools",
+              description: "Configure and pair remote Codex environments",
+              keywords: ["remote", "control", "pair", "environment"],
+              onSelect: () => paletteActionsRef.current.openRemoteControlDialog(),
+            },
+            {
+              id: "mcp-inspector",
+              label: "MCP Inspector",
+              category: "Tools",
+              description: "Inspect MCP server tools, resources, and templates",
+              keywords: ["mcp", "inspector", "tools", "resources", "servers"],
+              onSelect: () => paletteActionsRef.current.openMcpInspectorDialog(),
+            },
+          ]
+        : []),
+      {
+        id: "security-sandbox-settings",
+        label: "Security & Sandbox Settings",
+        category: "Settings",
+        description: "Review Guardian approvals, Windows Sandbox readiness, and managed requirements",
+        keywords: ["security", "guardian", "sandbox", "permissions", "requirements"],
+        onSelect: () => paletteActionsRef.current.openSettings("permissions"),
+      },
+      ...(!isWorkMode
+        ? [
+            {
+              id: "restart-engine",
+              label: "Restart engine",
+              category: "Tools",
+              description: "Restart the Codex engine sidecar process",
+              keywords: ["restart", "reconnect", "sidecar", "engine"],
+              onSelect: () => paletteActionsRef.current.restart(),
+            },
+          ]
+        : []),
+    ],
+    [
+      shortcutMod,
+      connected,
+      sidebarOpen,
+      rightPanelOpen,
+      splitOpen,
+      isWorkMode,
+      appearance.resolvedTheme,
+      appearance.theme,
+      appearance.fontScale,
+      store.threadId,
+    ],
+  );
 
   return (
     <div className="app-shell">
+      <button
+        type="button"
+        className="skip-to-composer"
+        onFocus={() => setSkipToComposerFocused(true)}
+        onBlur={() => setSkipToComposerFocused(false)}
+        onClick={() => {
+          setView("chat");
+          setSplitExpanded(false);
+          requestAnimationFrame(() => {
+            const input = document.getElementById("composer-input");
+            if (input instanceof HTMLElement) {
+              input.focus();
+            } else {
+              focusComposerOrChat();
+            }
+          });
+        }}
+        style={
+          skipToComposerFocused
+            ? {
+                position: "fixed",
+                left: "12px",
+                top: "10px",
+                zIndex: 1000,
+                padding: "6px 12px",
+                borderRadius: "8px",
+                border: "1px solid var(--accent, var(--border))",
+                background: "var(--surface-elevated, var(--bg))",
+                color: "var(--text-primary)",
+                fontSize: "var(--text-sm, 13px)",
+                fontWeight: 500,
+                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.22)",
+                cursor: "pointer",
+              }
+            : {
+                position: "fixed",
+                left: "-9999px",
+                top: "8px",
+                width: "1px",
+                height: "1px",
+                overflow: "hidden",
+                opacity: 0,
+              }
+        }
+      >
+        Skip to message input
+      </button>
       <WindowBar
         sidebarOpen={sidebarOpen}
         canGoBack={canGoBack}
@@ -4681,6 +4991,9 @@ export default function App() {
               onActivateWorkspace={chooseWorkspace}
               onNewChatIn={newChatIn}
               onNewProject={openNewProject}
+              hasMoreThreads={Boolean(threadsNextCursor)}
+              loadingMoreThreads={loadingMoreThreads}
+              onLoadMoreThreads={() => void loadMoreThreads()}
             />
           </aside>
         )}
@@ -4831,7 +5144,7 @@ export default function App() {
                   onLaunchGitDiff={
                     isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" })
                   }
-                  onOpenRemoteControl={openRemoteControlDialog}
+                  onOpenRemoteControl={isWorkMode ? undefined : openRemoteControlDialog}
                   onLaunchTerminal={() => {
                     if (getAppearanceSnapshot().interfaceMode === "work") return;
                     setView("chat");
@@ -4853,6 +5166,106 @@ export default function App() {
         )}
 
         <main className="app-main" hidden={effectiveView !== "chat"}>
+          {isOffline && effectiveView === "chat" && (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "12px",
+                padding: "8px 14px",
+                margin: "8px 16px 0",
+                borderRadius: "8px",
+                border: "1px solid var(--border)",
+                background: "var(--surface-elevated, var(--surface))",
+                color: "var(--text-primary)",
+                fontSize: "var(--text-sm, 13px)",
+              }}
+            >
+              <span>Network offline — router requests may fail until connection returns.</span>
+            </div>
+          )}
+          {workModeUndoSnapshot && isWorkMode && effectiveView === "chat" && (() => {
+            const closedCount = workModeUndoSnapshot.tabs.filter(
+              (t) => t.kind === "gitDiff" || t.kind === "terminal",
+            ).length;
+            return (
+              <div
+                role="status"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: "10px",
+                  padding: "8px 14px",
+                  margin: "8px 16px 0",
+                  borderRadius: "8px",
+                  border: "1px solid var(--border)",
+                  background: "var(--surface-elevated, var(--surface))",
+                  color: "var(--text-primary)",
+                  fontSize: "var(--text-sm, 13px)",
+                }}
+              >
+                <span>
+                  {`Closed ${closedCount} developer tab${closedCount === 1 ? "" : "s"} (Terminal / Git diff) in Work mode.`}
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snap = workModeUndoSnapshot;
+                      setWorkModeUndoSnapshot(null);
+                      updateAppearance({ interfaceMode: "code" });
+                      const snapIds = new Set(snap.tabs.map((t) => t.id));
+                      const restoredTabs = [
+                        ...snap.tabs,
+                        ...splitTabsRef.current.filter((t) => !snapIds.has(t.id)),
+                      ];
+                      const targetActiveId = restoredTabs.some((t) => t.id === snap.activeTabId)
+                        ? snap.activeTabId
+                        : restoredTabs.some((t) => t.id === activeSplitTabIdRef.current)
+                          ? activeSplitTabIdRef.current
+                          : (restoredTabs[0]?.id ?? "");
+                      commitSplitState(restoredTabs, targetActiveId);
+                      if (snap.splitOpen || restoredTabs.length > 0) {
+                        splitOpenRef.current = true;
+                        setSplitOpen(true);
+                      }
+                    }}
+                    style={{
+                      padding: "4px 10px",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border)",
+                      background: "var(--bg)",
+                      color: "var(--text-primary)",
+                      fontSize: "var(--text-xs, 12px)",
+                      fontWeight: 500,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkModeUndoSnapshot(null)}
+                    style={{
+                      padding: "4px 8px",
+                      borderRadius: "6px",
+                      border: "1px solid transparent",
+                      background: "transparent",
+                      color: "var(--text-secondary)",
+                      fontSize: "var(--text-xs, 12px)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
           {error && effectiveView === "chat" && (
             <div ref={errorBannerRef}>
               <ErrorBanner
@@ -4944,7 +5357,8 @@ export default function App() {
                       }
                       populateComposerDraft(promptText, true);
                     }}
-                    onForkThread={() => forkCurrentThread()}
+                    onPickStarterPrompt={(text) => populateComposerDraft(text, true)}
+                    onForkThread={isWorkMode ? undefined : () => forkCurrentThread()}
                   />
                   {store.quotaExhausted && (
                     <div className="app-usage" ref={usageCardRef}>
@@ -5051,8 +5465,10 @@ export default function App() {
                         isWorkMode ? undefined : () => openGitDiffTab({ scope: "head" })
                       }
                       onOpenShare={() => openShareDialog()}
-                      onOpenRemoteControl={openRemoteControlDialog}
-                      onOpenMcpInspector={() => openMcpInspectorDialog()}
+                      onOpenRemoteControl={isWorkMode ? undefined : openRemoteControlDialog}
+                      onOpenMcpInspector={
+                        isWorkMode ? undefined : () => openMcpInspectorDialog()
+                      }
                       onOpenSecuritySettings={() => openSettings("permissions")}
                       draftSignal={composerDraftSignal}
                       onDraftApplied={(id) => {
@@ -5223,14 +5639,22 @@ export default function App() {
                                         scope: "head",
                                       })
                               }
-                              onForkToThread={(sourceThreadId) => {
-                                setView("chat");
-                                setSplitExpanded(false);
-                                return fork(sourceThreadId, true);
-                              }}
+                              onForkToThread={
+                                isWorkMode
+                                  ? undefined
+                                  : (sourceThreadId) => {
+                                      setView("chat");
+                                      setSplitExpanded(false);
+                                      return fork(sourceThreadId, true);
+                                    }
+                              }
                               onOpenShare={(sideThreadId) => openShareDialog(sideThreadId)}
-                              onOpenRemoteControl={openRemoteControlDialog}
-                              onOpenMcpInspector={() => openMcpInspectorDialog()}
+                              onOpenRemoteControl={
+                                isWorkMode ? undefined : openRemoteControlDialog
+                              }
+                              onOpenMcpInspector={
+                                isWorkMode ? undefined : () => openMcpInspectorDialog()
+                              }
                             />
                           </Suspense>
                         ) : isWorkMode ? null : (
@@ -5320,7 +5744,9 @@ export default function App() {
               settingsOpenRef.current = false;
               setSettingsOpen(false);
               setView("chat");
-              openFilePreviewTab(filePath, { edit: true });
+              openFilePreviewTab(filePath, {
+                edit: getAppearanceSnapshot().interfaceMode !== "work",
+              });
             }}
             guardianReviews={store.guardianAuditLog}
             worldWritableWarning={store.worldWritableWarning}
@@ -5329,11 +5755,15 @@ export default function App() {
             onSandboxSetupFailed={(err) => store.clearSandboxSetupInProgress(err)}
             configRequirements={store.configRequirements}
             transportStatus={store.connection}
-            onInspectMcpServer={(serverName) => {
-              settingsOpenRef.current = false;
-              setSettingsOpen(false);
-              openMcpInspectorDialog(serverName);
-            }}
+            onInspectMcpServer={
+              isWorkMode
+                ? undefined
+                : (serverName) => {
+                    settingsOpenRef.current = false;
+                    setSettingsOpen(false);
+                    openMcpInspectorDialog(serverName);
+                  }
+            }
             onOpenAutoUpdate={() => {
               settingsOpenRef.current = false;
               setSettingsOpen(false);
@@ -5422,7 +5852,7 @@ export default function App() {
       {remoteControlMounted ? (
         <Suspense fallback={null}>
           <RemoteControlDialog
-            open={remoteControlOpen && store.serverRequests.length === 0}
+            open={remoteControlOpen && !isWorkMode && store.serverRequests.length === 0}
             onClose={() => {
               remoteControlOpenRef.current = false;
               setRemoteControlOpen(false);
@@ -5436,7 +5866,7 @@ export default function App() {
       {mcpInspectorMounted ? (
         <Suspense fallback={null}>
           <McpInspectorDialog
-            open={mcpInspectorOpen && store.serverRequests.length === 0}
+            open={mcpInspectorOpen && !isWorkMode && store.serverRequests.length === 0}
             onClose={() => {
               mcpInspectorOpenRef.current = false;
               setMcpInspectorOpen(false);

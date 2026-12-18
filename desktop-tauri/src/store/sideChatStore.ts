@@ -33,7 +33,7 @@ import type { ThreadTokenUsage } from "../lib/protocol/v2/ThreadTokenUsage";
 import type { UserInput } from "../lib/protocol/v2/UserInput";
 import type { JsonRpcMessage } from "../lib/rpc";
 import { MAX_QUEUED_MESSAGES, type QueuedTurnMessage } from "../lib/turnQueue";
-import { store, type UiItem } from "./appStore";
+import { pruneMapToMax, QUOTA_RE, store, type UiItem } from "./appStore";
 
 export interface SideChatSession {
   sessionId: string;
@@ -56,6 +56,7 @@ export interface SideChatSession {
   collaborationMode: ModeKind;
   loading: boolean;
   errorText: string;
+  quotaExhausted: boolean;
   turnPlan: TurnPlanState | null;
   goal: ThreadGoal | null;
   hookRuns: HookRunRecord[];
@@ -76,6 +77,55 @@ type StreamTextField = "agentText" | "reasoningText" | "outputText" | "planText"
 export const MAX_STREAM_CHARS = 4 * 1024 * 1024;
 const DEFAULT_SIDE_CHAT_TITLE = "Side chat";
 const MAX_TAB_TITLE_CHARS = 40;
+
+class SessionRecord implements SideChatSession {
+  sessionId: string;
+  threadId: string | null = null;
+  title: string = DEFAULT_SIDE_CHAT_TITLE;
+  cwd: string;
+  _items: UiItem[] = [];
+  itemsShared = false;
+  turnStatus: "idle" | "inProgress" = "idle";
+  activeTurnId: string | null = null;
+  turnStartedAt: number | null = null;
+  turnDurations: Record<string, number> = {};
+  lastCompletedTurn: { seq: number; turnId: string | null; status: string } | null = null;
+  lastTurnDiff: { turnId: string; diff: string } | null = null;
+  queuedMessages: QueuedTurnMessage[] = [];
+  hasStickyPlanMode = false;
+  usage: ThreadTokenUsage | null = null;
+  model: string | null = null;
+  effort: string | null = null;
+  permissionProfile: string | null = null;
+  collaborationMode: ModeKind = "default";
+  loading = false;
+  errorText = "";
+  quotaExhausted = false;
+  turnPlan: TurnPlanState | null = null;
+  goal: ThreadGoal | null = null;
+  hookRuns: HookRunRecord[] = [];
+  realtimeSignals: RealtimeSignal[] = [];
+  mcpStartupByName: Record<string, McpStartupStatusRecord> = {};
+
+  constructor(sessionId: string, cwd: string) {
+    this.sessionId = sessionId;
+    this.cwd = cwd;
+  }
+
+  /**
+   * Any external read exposes the current array to React; subsequent delta
+   * updates clone once before mutating so same-frame coalescing stays O(1).
+   */
+  get items(): UiItem[] {
+    this.itemsShared = true;
+    return this._items;
+  }
+
+  set items(next: UiItem[]) {
+    this._items = next;
+    this.itemsShared = false;
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -328,7 +378,7 @@ function extractUserMessageTitle(raw: Record<string, unknown>): string {
 export class SideChatRegistry {
   lastTurnDiffByThread: Record<string, { turnId: string; diff: string }> = {};
 
-  private sessions = new Map<string, SideChatSession>();
+  private sessions = new Map<string, SessionRecord>();
   private byId = new Map<string, Map<string, UiItem>>();
   private indexById = new Map<string, Map<string, number>>();
   private clientIdToItemId = new Map<string, Map<string, string>>();
@@ -338,6 +388,7 @@ export class SideChatRegistry {
   private rollbackTokenByThread = new Map<string, number>();
   private rollbackSeq = 0;
   private goalSeqBySession = new Map<string, number>();
+  private goalSeqCounter = 0;
   private goalMutationInFlight = new Set<string>();
   private dismissedWarningKeys = new Set<string>();
   private opSeq = new Map<string, number>();
@@ -357,9 +408,19 @@ export class SideChatRegistry {
   }
 
   private bumpGoalSeq(sessionId: string): number {
-    const next = (this.goalSeqBySession.get(sessionId) ?? 0) + 1;
-    this.goalSeqBySession.set(sessionId, next);
-    return next;
+    this.goalSeqCounter += 1;
+    this.goalSeqBySession.set(sessionId, this.goalSeqCounter);
+    return this.goalSeqCounter;
+  }
+
+  private mutateSessionItems(
+    session: SessionRecord,
+    mutate: (items: UiItem[]) => void,
+  ): void {
+    const next = session.itemsShared ? [...session._items] : session._items;
+    mutate(next);
+    session._items = next;
+    session.itemsShared = false;
   }
 
   private clearLastTurnDiff(threadId: string | null | undefined): boolean {
@@ -489,7 +550,7 @@ export class SideChatRegistry {
     return set;
   }
 
-  private resetTranscript(sessionId: string, session: SideChatSession): void {
+  private resetTranscript(sessionId: string, session: SessionRecord): void {
     session.items = [];
     session.turnDurations = {};
     this.byId.get(sessionId)?.clear();
@@ -507,24 +568,24 @@ export class SideChatRegistry {
     return map;
   }
 
-  private rebuildIndexById(sessionId: string, session: SideChatSession): void {
+  private rebuildIndexById(sessionId: string, session: SessionRecord): void {
     const indexMap = this.getIndexByIdMap(sessionId);
     indexMap.clear();
-    for (let i = 0; i < session.items.length; i++) {
-      indexMap.set(session.items[i].id, i);
+    for (let i = 0; i < session._items.length; i++) {
+      indexMap.set(session._items[i].id, i);
     }
   }
 
   private pruneOptimisticItemsForTurn(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     resolvedTurnId?: string,
   ): boolean {
     const byId = this.getByIdMap(sessionId);
     const clientIdMap = this.getClientIdMap(sessionId);
     let changed = false;
     const kept: UiItem[] = [];
-    for (const entry of session.items) {
+    for (const entry of session._items) {
       const belongsToTurn =
         entry.optimistic === true &&
         (entry.turnId === null ||
@@ -592,9 +653,11 @@ export class SideChatRegistry {
       clientId: opts.clientId,
     };
     byId.set(id, item);
-    indexMap.set(id, session.items.length);
+    indexMap.set(id, session._items.length);
     clientIdMap.set(opts.clientId, id);
-    session.items = [...session.items, item];
+    this.mutateSessionItems(session, (items) => {
+      items.push(item);
+    });
     this.maybeUpdateTitleFromUserMessage(session, raw);
     this.bumpImmediate();
     return id;
@@ -624,7 +687,7 @@ export class SideChatRegistry {
       return false;
     }
     byId.delete(existing.id);
-    session.items = session.items.filter((entry) => entry.id !== existing.id);
+    session.items = session._items.filter((entry) => entry.id !== existing.id);
     this.rebuildIndexById(opts.sessionId, session);
     this.bumpImmediate();
     return true;
@@ -632,31 +695,31 @@ export class SideChatRegistry {
 
   private commitUpdatedItem(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     existing: UiItem,
     updated: UiItem,
   ): UiItem {
     this.getByIdMap(sessionId).set(existing.id, updated);
     const indexById = this.getIndexByIdMap(sessionId);
     let idx = indexById.get(existing.id);
-    if (idx === undefined || session.items[idx] !== existing) {
-      idx = session.items.lastIndexOf(existing);
+    if (idx === undefined || session._items[idx] !== existing) {
+      idx = session._items.lastIndexOf(existing);
       if (idx === -1) {
-        idx = session.items.findIndex((entry) => entry.id === existing.id);
+        idx = session._items.findIndex((entry) => entry.id === existing.id);
       }
       if (idx !== -1) indexById.set(existing.id, idx);
     }
     if (idx !== -1) {
-      const nextItems = [...session.items];
-      nextItems[idx] = updated;
-      session.items = nextItems;
+      this.mutateSessionItems(session, (items) => {
+        items[idx] = updated;
+      });
     }
     return updated;
   }
 
   private updateItemRef(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     existing: UiItem,
     patch: Partial<UiItem>,
   ): UiItem {
@@ -668,7 +731,7 @@ export class SideChatRegistry {
 
   private upsertItem(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     id: string | undefined,
     type?: string,
     raw?: unknown,
@@ -708,7 +771,7 @@ export class SideChatRegistry {
         } else {
           const incomingSig = userInputContentSignature(initialRaw.content);
           if (incomingSig) {
-            for (const entry of session.items) {
+            for (const entry of session._items) {
               if (
                 entry.optimistic === true &&
                 entry.type === "userMessage" &&
@@ -724,7 +787,7 @@ export class SideChatRegistry {
         if (matchedCandidate) {
           const indexMap = this.getIndexByIdMap(sessionId);
           const candidateIdx =
-            indexMap.get(matchedCandidate.id) ?? session.items.indexOf(matchedCandidate);
+            indexMap.get(matchedCandidate.id) ?? session._items.indexOf(matchedCandidate);
           if (candidateIdx >= 0) {
             byId.delete(matchedCandidate.id);
             indexMap.delete(matchedCandidate.id);
@@ -745,9 +808,9 @@ export class SideChatRegistry {
             };
             byId.set(id, upgraded);
             indexMap.set(id, candidateIdx);
-            const next = session.items.slice();
-            next[candidateIdx] = upgraded;
-            session.items = next;
+            this.mutateSessionItems(session, (items) => {
+              items[candidateIdx] = upgraded;
+            });
             return upgraded;
           }
         }
@@ -760,8 +823,10 @@ export class SideChatRegistry {
         completed: completed ?? false,
       };
       byId.set(id, item);
-      this.getIndexByIdMap(sessionId).set(id, session.items.length);
-      session.items = [...session.items, item];
+      this.getIndexByIdMap(sessionId).set(id, session._items.length);
+      this.mutateSessionItems(session, (items) => {
+        items.push(item);
+      });
       return item;
     }
 
@@ -902,33 +967,7 @@ export class SideChatRegistry {
     const existing = this.sessions.get(sessionId);
     if (existing) return existing;
 
-    const session: SideChatSession = {
-      sessionId,
-      threadId: null,
-      title: DEFAULT_SIDE_CHAT_TITLE,
-      cwd: initialCwd,
-      items: [],
-      turnStatus: "idle",
-      activeTurnId: null,
-      turnStartedAt: null,
-      turnDurations: {},
-      lastCompletedTurn: null,
-      lastTurnDiff: null,
-      queuedMessages: [],
-      hasStickyPlanMode: false,
-      usage: null,
-      model: null,
-      effort: null,
-      permissionProfile: null,
-      collaborationMode: "default",
-      loading: false,
-      errorText: "",
-      turnPlan: null,
-      goal: null,
-      hookRuns: [],
-      realtimeSignals: [],
-      mcpStartupByName: {},
-    };
+    const session = new SessionRecord(sessionId, initialCwd);
     this.sessions.set(sessionId, session);
     this.byId.set(sessionId, new Map<string, UiItem>());
     this.indexById.set(sessionId, new Map<string, number>());
@@ -954,6 +993,8 @@ export class SideChatRegistry {
     this.clientIdToItemId.delete(sessionId);
     this.truncatedItems.delete(sessionId);
     this.opSeq.delete(sessionId);
+    this.goalSeqBySession.delete(sessionId);
+    this.goalMutationInFlight.delete(sessionId);
     this.bumpImmediate();
   }
 
@@ -981,6 +1022,7 @@ export class SideChatRegistry {
     session.queuedMessages = [];
     session.hasStickyPlanMode = false;
     session.collaborationMode = "default";
+    session.quotaExhausted = false;
     session.turnPlan = null;
     session.goal = null;
     session.hookRuns = [];
@@ -1143,7 +1185,16 @@ export class SideChatRegistry {
 
   clearError(sessionId: string): void {
     const session = this.sessions.get(sessionId);
-    if (!session || session.errorText === "") return;
+    if (!session || (session.errorText === "" && !session.quotaExhausted)) return;
+    session.errorText = "";
+    session.quotaExhausted = false;
+    this.bump();
+  }
+
+  dismissQuota(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || (session.errorText === "" && !session.quotaExhausted)) return;
+    session.quotaExhausted = false;
     session.errorText = "";
     this.bump();
   }
@@ -1152,6 +1203,7 @@ export class SideChatRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     session.errorText = message;
+    session.quotaExhausted = QUOTA_RE.test(message);
     this.bump();
   }
 
@@ -1237,7 +1289,7 @@ export class SideChatRegistry {
 
   private hydrateItemsInternal(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     turns: unknown[],
   ): void {
     this.resetTranscript(sessionId, session);
@@ -1294,6 +1346,7 @@ export class SideChatRegistry {
 
     session.loading = true;
     session.errorText = "";
+    session.quotaExhausted = false;
     this.bump();
 
     try {
@@ -1323,6 +1376,7 @@ export class SideChatRegistry {
       if (!newThreadId) {
         currentSession.loading = false;
         currentSession.errorText = "Engine did not return a thread id.";
+        currentSession.quotaExhausted = false;
         this.bump();
         return null;
       }
@@ -1343,6 +1397,7 @@ export class SideChatRegistry {
       currentSession.queuedMessages = [];
       currentSession.hasStickyPlanMode = false;
       currentSession.collaborationMode = "default";
+      currentSession.quotaExhausted = false;
       currentSession.turnPlan = null;
       currentSession.goal = null;
       currentSession.hookRuns = [];
@@ -1386,8 +1441,12 @@ export class SideChatRegistry {
       if (this.isCurrentOp(sessionId, gen, seq)) {
         const currentSession = this.sessions.get(sessionId);
         if (currentSession) {
+          const errMsg = errorMessage(err);
           currentSession.loading = false;
-          currentSession.errorText = errorMessage(err);
+          currentSession.errorText = errMsg;
+          if (QUOTA_RE.test(errMsg)) {
+            currentSession.quotaExhausted = true;
+          }
           this.bump();
         }
       }
@@ -1407,6 +1466,7 @@ export class SideChatRegistry {
 
     session.loading = true;
     session.errorText = "";
+    session.quotaExhausted = false;
     this.bump();
 
     const checkOwnership = (): boolean => {
@@ -1475,6 +1535,7 @@ export class SideChatRegistry {
       if (prevThreadId !== targetThreadId) {
         this.bumpGoalSeq(sessionId);
         currentSession.queuedMessages = [];
+        currentSession.quotaExhausted = false;
         currentSession.turnPlan = Object.hasOwn(store.turnPlanByThread, targetThreadId)
           ? store.turnPlanByThread[targetThreadId]
           : null;
@@ -1507,7 +1568,7 @@ export class SideChatRegistry {
       currentSession.title =
         explicitName ||
         formatTabTitle(preview) ||
-        this.extractTitleFromItems(currentSession.items) ||
+        this.extractTitleFromItems(currentSession._items) ||
         DEFAULT_SIDE_CHAT_TITLE;
 
       currentSession.cwd =
@@ -1544,8 +1605,12 @@ export class SideChatRegistry {
       if (this.isCurrentOp(sessionId, gen, seq)) {
         const currentSession = this.sessions.get(sessionId);
         if (currentSession) {
+          const errMsg = errorMessage(err);
           currentSession.loading = false;
-          currentSession.errorText = errorMessage(err);
+          currentSession.errorText = errMsg;
+          if (QUOTA_RE.test(errMsg)) {
+            currentSession.quotaExhausted = true;
+          }
           this.bump();
         }
       }
@@ -1662,7 +1727,7 @@ export class SideChatRegistry {
 
   private applyRolledBackSessionState(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     updatedThread: Thread,
   ): void {
     session.threadId = updatedThread.id;
@@ -1672,6 +1737,7 @@ export class SideChatRegistry {
     this.hydrateItemsInternal(sessionId, session, updatedThread.turns ?? []);
     session.lastTurnDiff = null;
     session.errorText = "";
+    session.quotaExhausted = false;
     session.lastCompletedTurn = null;
     session.turnPlan = null;
     session.hookRuns = [];
@@ -1682,7 +1748,7 @@ export class SideChatRegistry {
     session.title =
       explicitName ||
       formatTabTitle(preview) ||
-      this.extractTitleFromItems(session.items) ||
+      this.extractTitleFromItems(session._items) ||
       DEFAULT_SIDE_CHAT_TITLE;
   }
 
@@ -1705,7 +1771,7 @@ export class SideChatRegistry {
 
   private applyTextDelta(
     sessionId: string,
-    session: SideChatSession,
+    session: SessionRecord,
     params: Record<string, unknown>,
     itemType: string,
     field: StreamTextField,
@@ -1777,6 +1843,7 @@ export class SideChatRegistry {
         session.turnStartedAt = null;
         session.lastTurnDiff = null;
         session.loading = false;
+        session.quotaExhausted = false;
         this.clearSessionSafetyBuffering(session);
         if (session.hookRuns.some((run) => run.status === "running")) {
           session.hookRuns = session.hookRuns.map((run) =>
@@ -1989,32 +2056,31 @@ export class SideChatRegistry {
         if (diff === null) return;
         const entry = { turnId, diff };
         session.lastTurnDiff = entry;
-        this.lastTurnDiffByThread = {
-          ...this.lastTurnDiffByThread,
-          [threadId]: entry,
-        };
+        const nextDiffs = new Map(Object.entries(this.lastTurnDiffByThread));
+        nextDiffs.delete(threadId);
+        nextDiffs.set(threadId, entry);
+        pruneMapToMax(nextDiffs, 15);
+        this.lastTurnDiffByThread = Object.fromEntries(nextDiffs);
         break;
       }
       case "turn/started": {
         session.turnStatus = "inProgress";
         session.errorText = "";
+        session.quotaExhausted = false;
         const turn = isRecord(params.turn) ? params.turn : null;
         const turnId = turn && typeof turn.id === "string" ? turn.id : null;
         if (turnId) {
           session.activeTurnId = turnId;
           const byId = this.getByIdMap(sessionId);
-          let changed = false;
-          const next = session.items.map((item) => {
+          for (let i = 0; i < session._items.length; i++) {
+            const item = session._items[i];
             if (item.optimistic && item.turnId === null) {
-              changed = true;
               const updated: UiItem = { ...item, turnId };
               byId.set(updated.id, updated);
-              return updated;
+              this.mutateSessionItems(session, (items) => {
+                items[i] = updated;
+              });
             }
-            return item;
-          });
-          if (changed) {
-            session.items = next;
           }
         }
         session.turnStartedAt = Date.now();
@@ -2072,7 +2138,9 @@ export class SideChatRegistry {
             turnError.additionalDetails
               ? ` ${turnError.additionalDetails}`
               : "";
-          session.errorText = `${message}${details}`;
+          const combined = `${message}${details}`;
+          session.errorText = combined;
+          session.quotaExhausted = QUOTA_RE.test(combined);
         }
 
         const turnItems = Array.isArray(completedTurn?.items) ? completedTurn.items : [];
@@ -2104,6 +2172,7 @@ export class SideChatRegistry {
         const message = errObj && typeof errObj.message === "string" ? errObj.message : "";
         if (!message) return;
         session.errorText = message;
+        session.quotaExhausted = QUOTA_RE.test(message);
         break;
       }
       case "item/started": {
@@ -2331,7 +2400,7 @@ export class SideChatRegistry {
       case "thread/name/updated": {
         const trimmed = typeof params.threadName === "string" ? params.threadName.trim() : "";
         session.title =
-          trimmed || this.extractTitleFromItems(session.items) || DEFAULT_SIDE_CHAT_TITLE;
+          trimmed || this.extractTitleFromItems(session._items) || DEFAULT_SIDE_CHAT_TITLE;
         break;
       }
       case "thread/settings/updated": {

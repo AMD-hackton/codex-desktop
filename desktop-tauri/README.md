@@ -1,8 +1,8 @@
 # Codex Desktop — Tauri 2 shell
 
-Status: **M1–M3 core chat** (MVP). Native window for the existing Codex engine. It is a JSON-RPC
-client of `codex app-server` over stdio; the engine is not reimplemented here. See `SPEC.md` for
-the full design and `REVIEW.md` for the build/review log.
+Native desktop window for the existing Codex engine (`v0.2.7`). It is a JSON-RPC client of
+`codex app-server` over stdio; the engine is not reimplemented here. See `UI-SPEC.md` for the
+component design contract.
 
 ## What works today
 
@@ -10,64 +10,76 @@ the full design and `REVIEW.md` for the build/review log.
   start guard, per-request timeouts, and teardown on handshake failure or child exit.
 - Handshake: `initialize` → `initialized`.
 - UI starts a persistent thread (`thread/start`, `ephemeral: false`) and sends a turn
-  (`turn/start`), with Enter-to-send / Shift+Enter newline and an IME guard.
+  (`turn/start`), with Enter-to-send / Shift+Enter newline, an IME guard, optimistic send/steer
+  bubbles, and a follow-up queue.
 - Streaming `item/agentMessage/delta`, reasoning deltas, plan deltas, and command output deltas are
-  rendered live; delta-first items get a structurally valid synthetic payload so the transcript
-  can never crash on an unknown shape.
-- Thread switching resumes the selected thread and hydrates its transcript from `thread/read`
-  (the paginated `initialTurnsPage` is empty on the current engine build).
+  rendered live with two-revision store isolation (`subscribe` vs `subscribeShell`) and per-frame
+  COW batching; delta-first items get a structurally valid synthetic payload so the transcript can
+  never crash on an unknown shape.
+- Thread switching resumes the selected thread and hydrates its transcript from `thread/read`.
 - Stop button calls `turn/interrupt`.
-- Approval card for command / file-change requests (deny / allow for session / allow once), with
-  a single-answer guard, focus on Deny, and Escape = deny. Unsupported server requests are
-  declined with a JSON-RPC error so the agent never hangs. A card with no visible patch cannot be
-  approved, and the modal steps out of the way while the Settings dialog is open.
-- Desktop shell: 52px icon rail, 266px sidebar (new / select / rename / archive / delete),
-  top bar with model + permission pickers, tab bar over the chat/file-browser split view, and a
-  right inspector for Outputs / Sources / usage. A native File / Edit / View / Help menu drives
-  the same actions through `desktop://` events.
+- Approval cards for command, file-change, granular permission, user-input, and MCP elicitation
+  requests, with a single-answer guard, focus on Deny, and Escape = deny/cancel. Unsupported server
+  requests are declined with a JSON-RPC error so the agent never hangs.
+- Desktop shell: 36px frameless `WindowBar`, 52px `IconRail`, 266px sidebar (new / select /
+  rename / archive / delete), top bar with model + permission pickers, Split View tab bar
+  (workspace files, office/PDF/code/markdown/image previews, embedded browser preview, side chat,
+  Git diff, and integrated PTY terminal), and a right inspector for Outputs / Sources / usage.
+  A native File / Edit / View / Help menu drives the same actions through `desktop://` events.
+- **Interface modes (`Code` ↔ `Work`)**: switch via the sidebar header trigger (`Codex` / `Work`),
+  `Settings > General`, or the Command Palette (`Ctrl/Cmd+K`). `Work` mode focuses the shell on
+  chat, files, document previews, and browser/side-chat workflows by hiding developer-only chrome
+  (`Worktrees`, `Terminal`, `Git diff`, `Settings > Config`/`Experimental`, `Tasks > Background
+  processes`, `History` fork, raw JSON/HTML exports, `/diff` / `/review` / `/hooks` / `/mcp` /
+  `/remote` / `/security` / `/fork`, and `!cmd`), auto-closing open dev dialogs/tabs (with a
+  non-blocking Undo notice), keeping `ActivityGroup` collapsed by default, and opening changed
+  files in read-only `Preview` mode.
 - Workspace switcher: chats are listed **project → workspace → chat**. A project is a
   user-created project when one claims the folder, otherwise the nearest repository root above
   it (`workspace_projects`, Rust), so `repo/app` and `repo/server` share one project row while
   each keeps its own workspace row; a folder outside any repository is its own project. A
   project with only one folder skips the workspace row, so its chats sit directly under the
-  project (hover the project row for a `+` that starts a chat there). The header is the group
-  title `Projects` with the folder switcher behind it, a sort menu (`Newest first` /
-  `Oldest first` / `Search chats…`, persisted) and a `+` that opens the same Create project
-  dialog as the composer.
+  project (hover the project row for a `+` that starts a chat there). The header `Projects` group
+  provides a sort menu (`Newest first` / `Oldest first` / `Search chats…`, persisted) and a `+`
+  that opens the same Create project dialog as the composer.
   Projects fold/unfold (remembered in localStorage), the active one stays first, and inside it
-  the active workspace stays first. The header plus the `Projects` row open a menu of the
-  folders you picked and every folder that already has chats, with `Open folder…` backed by the
-  OS dialog (`pick_folder`, `tauri-plugin-dialog`). The active workspace is where `New chat` /
-  `thread/start` run; picking one only changes that destination, so the open transcript is left
-  alone. Each workspace row has its own `+` that starts a chat there. The engine has no project
-  entity — a workspace is the thread `cwd`. The choice survives restarts (localStorage) and a
-  folder that no longer exists falls back to the engine's own directory at boot.
+  the active workspace stays first. The `Projects` row and composer chip open a menu of folders
+  you picked and every folder that already has chats, with `Open folder…` backed by the OS dialog
+  (`pick_folder`, `tauri-plugin-dialog`). The active workspace is where `New chat` / `thread/start`
+  run; picking one updates that destination (retargeting empty `"New chat"` drafts immediately
+  while leaving active transcripts alone).
 - Composer context strip: `This computer` plus a chip naming the active workspace. The chip
   opens an upward picker (search + one row per folder + `New project` / `Open folder…` /
   `Don’t work in a project`), and its `×` clears the project. `New project` opens a native
   dialog that **groups existing folders** under one project name (`codex.desktop.projects`);
   it does not create a directory. User projects win over the git-root grouping, in the sidebar
   and in the chip alike.
-- Composer with slash commands (`/new`, `/model`, `/approvals`, `/status`), a streaming stop
-  button, and a usage-limit card when the account runs out of allowance.
-- Settings dialog with General / Model / Permissions / Config / Experimental / About tabs.
+- Composer with slash commands, `@mention` / `$skill` autocomplete, voice dictation, attachments,
+  context-window meter with configurable auto-compact threshold, a streaming stop button, and a
+  usage-limit card when the account runs out of allowance.
+- Settings dialog with Account / General / Model / Permissions / Config / Experimental / About /
+  Plugins / Web tools / Computer use tabs (`Config` and `Experimental` hidden in `Work` mode),
+  plus SHA-256 verified cross-platform Auto Update (`updater.rs`) and System Tray / Keep in menu
+  bar background mode (`tray.rs`).
 - Transcript renders the full item catalogue: messages, reasoning, plans, commands, file changes,
-  MCP / dynamic tool calls, collab agents, web searches, images, hooks, review banners, and
-  compaction dividers. A run of tool/reasoning rows folds into one "Worked for …" group carrying
-  the turn's real duration.
+  MCP / dynamic tool calls, collab agents, web searches, images (with lightbox), hooks, review
+  banners, document deliverable cards, and compaction dividers. A run of tool/reasoning rows folds
+  into one `"Working for …"` / `"Worked for …"` group carrying live/completed turn duration.
 
 ## Prerequisites
 
-- Node.js 20+ and pnpm — the repo pins `pnpm@10.34.5` in `package.json` (corepack will
+- Node.js 22+ and pnpm — the repo pins `pnpm@10.34.5` in `package.json` (corepack will
   honor it: `corepack enable`)
 - Rust stable (`rustc`, `cargo`)
-- A `codex` binary. Tested with `codex-cli 0.142.5`.
+- A `codex` binary. Tested with `codex-cli 0.142.5` (and bundled `rust-v0.178.0` sidecar in CI releases).
 
-## Run
+## Run & Test
 
-```powershell
+```bash
 cd desktop-tauri
-pnpm install
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
 pnpm tauri dev
 ```
 
@@ -161,31 +173,61 @@ Settings > Account say so. A key from the environment is never written to disk a
 cleared by *Log out*. Once signed in, the model picker lists what the router reports and the
 thread uses the first model by default.
 
-Rust is **not compiled in the verification VM** (no WebKitGTK). `src-tauri/src/router.rs` has a
-dependency-free half that is unit-tested with
-`rustc --edition 2021 --test --cfg router_standalone src-tauri/src/router.rs`.
+## Verification & tests
+
+- **Frontend unit tests**: `pnpm --dir desktop-tauri test` runs `tests/unit.test.ts` using Vite's
+  bundled `esbuild` + Node 22 `node --test` (no extra test framework dependencies).
+- **Rust crate & standalone tests**:
+  - `cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked` (requires Linux
+    WebKitGTK / desktop system dependencies).
+  - Dependency-free standalone unit test targets can also be compiled directly with `rustc` even
+    without GTK/WebKit headers:
+    ```bash
+    for target in router browser tray updater; do
+      rustc --edition 2021 --test --cfg "${target}_standalone" "desktop-tauri/src-tauri/src/${target}.rs" -o "/tmp/${target}_test"
+      "/tmp/${target}_test"
+    done
+    ```
+- **End-to-end UI & sidecar verification**: `.cursor/skills/verify-codex-desktop/` provides the
+  `control-desktop` harness, `fake-codex-server.py`, and `router_bridge.py` to drive real UI
+  interactions, Playwright browser assertions, and JSON-RPC sidecar/router state checks (see
+  `.cursor/skills/verify-codex-desktop/SKILL.md` and `features/*.md`).
+- **CI**: `.github/workflows/desktop-ci.yml` runs frontend build + `pnpm test`, Cargo &
+  standalone Rust tests, Python `py_compile` checks, and cross-file version consistency checks.
 
 ## Layout
 
 ```
 desktop-tauri/
+├── tests/
+│   └── unit.test.ts         Node unit tests for tokens, redaction, appearance & updater helpers
 ├── src/                     React 19 + Vite
-│   ├── lib/protocol/        generated bindings (codex app-server generate-ts)
-│   ├── lib/rpc.ts           invoke + Channel wrapper
-│   ├── store/appStore.ts    external store + useSyncExternalStore
-│   ├── lib/workspaces.ts    workspace paths: keys, names, localStorage
-│   ├── lib/projects.ts      user-created projects (grouping folders), localStorage
-│   ├── styles/tokens.css    dark palette + global reset (the only stylesheet
-│   │                        allowed to style bare elements)
-│   └── components/          shell chrome, transcript items, composer, panels
+│   ├── lib/
+│   │   ├── api/             Tauri & JSON-RPC wrappers (`updater.ts`, `distribution.ts`, …)
+│   │   ├── format/          tokens, duration, markdown, document classification
+│   │   ├── protocol/        generated bindings (`codex app-server generate-ts`)
+│   │   ├── security/        secret redaction (`redaction.ts`)
+│   │   ├── appearance.ts    theme, font scale, motion, and `code`/`work` interface mode store
+│   │   ├── curatedSkills.ts offline curated skill installer & built-in sync
+│   │   ├── rpc.ts           invoke + Channel wrapper
+│   │   ├── workspaces.ts    workspace paths: keys, names, localStorage
+│   │   └── projects.ts      user-created projects (grouping folders), localStorage
+│   ├── store/               `appStore.ts` (two-revision COW store), `sideChatStore.ts`
+│   ├── styles/tokens.css    light/dark tokens + global reset (the only stylesheet allowed to style bare elements)
+│   └── components/          shell chrome, transcript items, composer, previews, rail pages, settings
 └── src-tauri/               Rust hub
     ├── tauri.release.conf.json  release config override adding `binaries/codex`
-    ├── src/rpc.rs           NDJSON transport, request table, reader task
-    ├── src/menu.rs          native File / Edit / View / Help menu
-    ├── src/lib.rs           `app_start`, `rpc_*`, `open_path`, `pick_folder`, `pick_files`
-    ├── src/projects.rs      workspace git-root grouping (`workspace_projects`)
-    ├── src/provider.rs      custom-provider `-c` overrides + stored login
-    └── src/router.rs        router `/models` discovery over curl
+    ├── src/
+    │   ├── lib.rs           `app_start`, `rpc_*`, `open_path`, `pick_folder`, `pick_files`
+    │   ├── rpc.rs           NDJSON transport, request table, reader task
+    │   ├── menu.rs          native File / Edit / View / Help menu
+    │   ├── projects.rs      workspace git-root grouping (`workspace_projects`)
+    │   ├── provider.rs      custom-provider `-c` overrides, catalog sync & stored login
+    │   ├── proxy.rs         local `RouterNamespaceBridge` (Responses API namespace/schema/SSE normalization)
+    │   ├── router.rs        router `/models` & `/models/web` discovery over curl
+    │   ├── browser.rs       embedded Split View child WebView & URL policy enforcement
+    │   ├── tray.rs          system tray icon, menu & keep-in-menu-bar background lifecycle
+    │   └── updater.rs       release-manifest check, curl download, pure-Rust SHA-256 verify & install
 ```
 
 `UI-SPEC.md` is the per-component design contract; every component owns one CSS file scoped under

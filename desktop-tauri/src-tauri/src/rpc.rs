@@ -8,7 +8,7 @@
 
 use crate::provider::ProviderConfig;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,75 @@ use tokio::sync::oneshot;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const STDERR_TAIL_MAX_LINES: usize = 40;
+const STDERR_TAIL_MAX_CHARS: usize = 256;
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+const MAX_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut read_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if read_any {
+                LineRead::Line
+            } else {
+                LineRead::Eof
+            });
+        }
+        read_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                let keep = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&available[..keep]);
+                reader.consume(take);
+                return Ok(LineRead::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(LineRead::Line);
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            let keep = max_bytes.saturating_sub(buf.len());
+            buf.extend_from_slice(&available[..keep]);
+            reader.consume(len);
+            return Ok(LineRead::TooLong);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn push_stderr_tail_line(tail: &Mutex<VecDeque<String>>, line: &str) {
+    let truncated: String = line.chars().take(STDERR_TAIL_MAX_CHARS).collect();
+    let mut guard = tail.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.len() >= STDERR_TAIL_MAX_LINES {
+        guard.pop_front();
+    }
+    guard.push_back(truncated);
+}
+
+fn snapshot_stderr_tail(tail: &Mutex<VecDeque<String>>) -> Vec<String> {
+    tail.lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
 
 type PendingMap = HashMap<i64, oneshot::Sender<Result<Value, String>>>;
 
@@ -74,16 +143,26 @@ impl Hub {
         provider: Option<ProviderConfig>,
         channel: Channel<String>,
     ) -> Result<Value, String> {
-        // Serialize the whole start sequence: two concurrent `app_start` calls
-        // must never spawn two children.
-        let _start_guard = self.start_lock.lock().await;
-
         let (sink, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 let _ = channel.send(line);
             }
         });
+        self.start_with_sink(bin, cwd, provider, sink).await
+    }
+
+    async fn start_with_sink(
+        &self,
+        bin: &str,
+        cwd: &str,
+        provider: Option<ProviderConfig>,
+        sink: UnboundedSender<String>,
+    ) -> Result<Value, String> {
+        // Serialize the whole start sequence: two concurrent `app_start` calls
+        // must never spawn two children.
+        let _start_guard = self.start_lock.lock().await;
+
         match self
             .start_inner(bin, cwd, provider.as_ref(), true, sink.clone())
             .await
@@ -93,8 +172,18 @@ impl Hub {
                 eprintln!(
                     "[engine] extended engine spawn failed ({err}); retrying with baseline overrides"
                 );
-                self.start_inner(bin, cwd, provider.as_ref(), false, sink)
-                    .await
+                let init = self
+                    .start_inner(bin, cwd, provider.as_ref(), false, sink.clone())
+                    .await?;
+                let _ = sink.send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "__engine/degraded",
+                        "params": { "reason": err }
+                    })
+                    .to_string(),
+                );
+                Ok(init)
             }
         }
     }
@@ -158,6 +247,11 @@ impl Hub {
         {
             command.creation_flags(0x0800_0000);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().process_group(0);
+        }
 
         let mut child = command
             .spawn()
@@ -166,14 +260,13 @@ impl Hub {
         let stdin = child.stdin.take().ok_or("engine stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("engine stdout unavailable")?;
 
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    eprintln!("[engine] {line}");
-                }
-            });
-        }
+        // Isolate the stderr tail ring buffer per spawn generation so an older
+        // engine cannot pollute a successor's exit diagnostics.
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_MAX_LINES)));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stderr| spawn_stderr_reader(stderr, stderr_tail.clone()));
 
         let generation = {
             let mut s = self.shared.state();
@@ -197,6 +290,8 @@ impl Hub {
             self.child.clone(),
             self.bridge.clone(),
             stdout,
+            stderr_tail,
+            stderr_task,
             generation,
         ));
 
@@ -391,26 +486,91 @@ fn validate_response_id(id: &Value) -> Result<(), String> {
     }
 }
 
+fn spawn_stderr_reader(
+    stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut discarding = false;
+        loop {
+            let available = match reader.fill_buf().await {
+                Ok(buf) => buf,
+                Err(_) => break,
+            };
+            if available.is_empty() {
+                if !line_buf.is_empty() {
+                    while matches!(line_buf.last(), Some(b'\r')) {
+                        line_buf.pop();
+                    }
+                    let text = String::from_utf8_lossy(&line_buf);
+                    eprintln!("[engine] {text}");
+                    push_stderr_tail_line(&tail, &text);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                if !discarding && line_buf.len() < MAX_STDERR_LINE_BYTES {
+                    let copy = pos.min(MAX_STDERR_LINE_BYTES - line_buf.len());
+                    line_buf.extend_from_slice(&available[..copy]);
+                }
+                reader.consume(pos + 1);
+                while matches!(line_buf.last(), Some(b'\r')) {
+                    line_buf.pop();
+                }
+                let text = String::from_utf8_lossy(&line_buf);
+                eprintln!("[engine] {text}");
+                push_stderr_tail_line(&tail, &text);
+                line_buf.clear();
+                discarding = false;
+            } else {
+                if !discarding && line_buf.len() < MAX_STDERR_LINE_BYTES {
+                    let copy = available.len().min(MAX_STDERR_LINE_BYTES - line_buf.len());
+                    line_buf.extend_from_slice(&available[..copy]);
+                    if available.len() > copy {
+                        discarding = true;
+                    }
+                } else {
+                    discarding = true;
+                }
+                let len = available.len();
+                reader.consume(len);
+            }
+        }
+    })
+}
+
 async fn reader_task(
     shared: Arc<Shared>,
     stdin_slot: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,
     child_slot: Arc<tokio::sync::Mutex<Option<(u64, Child)>>>,
     bridge_slot: Arc<tokio::sync::Mutex<Option<(u64, crate::proxy::RouterNamespaceBridge)>>>,
     stdout: ChildStdout,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     generation: u64,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut aborted_early = false;
 
     loop {
         buf.clear();
         if buf.capacity() > 1024 * 1024 {
             buf.shrink_to(8 * 1024);
         }
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break, // EOF
-            Ok(_) => {
-                // `read_until` keeps whole lines, so a non-UTF-8 byte sequence
+        match read_line_capped(&mut reader, &mut buf, MAX_STDOUT_LINE_BYTES).await {
+            Ok(LineRead::Eof) => break, // EOF
+            Ok(LineRead::TooLong) => {
+                eprintln!(
+                    "[engine] stdout line exceeded {MAX_STDOUT_LINE_BYTES} bytes; aborting transport"
+                );
+                aborted_early = true;
+                break;
+            }
+            Ok(LineRead::Line) => {
+                // `read_line_capped` keeps whole lines, so a non-UTF-8 byte sequence
                 // (e.g. a grandchild writing to the inherited stdout) degrades
                 // to replacement characters instead of killing the transport.
                 let line = String::from_utf8_lossy(&buf);
@@ -469,10 +629,12 @@ async fn reader_task(
             }
             Err(err) => {
                 eprintln!("[engine] stdout read error: {err}");
+                aborted_early = true;
                 break;
             }
         }
     }
+    drop(reader);
 
     // EOF (or superseded generation): bail immediately if teardown already
     // bumped the generation so a stale reader never takes a live child away
@@ -496,9 +658,19 @@ async fn reader_task(
             None
         }
     };
-    if let Some((_, mut child)) = taken {
-        let _ = child.wait().await;
+    let exit_code = if let Some((_, mut child)) = taken {
+        if aborted_early {
+            let _ = child.kill().await;
+        }
+        child.wait().await.ok().and_then(|status| status.code())
+    } else {
+        None
+    };
+
+    if let Some(handle) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
     }
+    let tail = snapshot_stderr_tail(&stderr_tail);
 
     let taken_bridge = {
         let mut g = bridge_slot.lock().await;
@@ -518,7 +690,17 @@ async fn reader_task(
             let _ = tx.send(Err("engine exited".to_string()));
         }
         if let Some(sink) = s.channel.as_ref() {
-            let _ = sink.send(r#"{"jsonrpc":"2.0","method":"__engine/exited"}"#.to_string());
+            let _ = sink.send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "__engine/exited",
+                    "params": {
+                        "code": exit_code,
+                        "stderrTail": tail,
+                    }
+                })
+                .to_string(),
+            );
         }
         s.channel = None;
     }
@@ -661,5 +843,229 @@ mod tests {
         println!("streamed text: {deltas:?}");
 
         hub.shutdown().await;
+    }
+
+    #[test]
+    fn stderr_tail_bounds_lines_and_char_length() {
+        let tail = Mutex::new(VecDeque::with_capacity(STDERR_TAIL_MAX_LINES));
+        for i in 0..55 {
+            push_stderr_tail_line(&tail, &format!("line-{i:02}"));
+        }
+        let long_utf8 = "é".repeat(300);
+        push_stderr_tail_line(&tail, &long_utf8);
+
+        let snap = snapshot_stderr_tail(&tail);
+        assert_eq!(snap.len(), STDERR_TAIL_MAX_LINES);
+        assert_eq!(snap[0], "line-16");
+        assert_eq!(snap[STDERR_TAIL_MAX_LINES - 2], "line-54");
+        assert_eq!(
+            snap[STDERR_TAIL_MAX_LINES - 1].chars().count(),
+            STDERR_TAIL_MAX_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_enforces_byte_limit() {
+        let payload = format!("ok\n{}\nnext\n", "a".repeat(128));
+        let mut reader = BufReader::new(payload.as_bytes());
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_line_capped(&mut reader, &mut buf, 32)
+                .await
+                .expect("first line"),
+            LineRead::Line
+        );
+        assert_eq!(buf, b"ok\n");
+
+        assert_eq!(
+            read_line_capped(&mut reader, &mut buf, 32)
+                .await
+                .expect("oversized line"),
+            LineRead::TooLong
+        );
+        assert!(buf.len() <= 32);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_engine_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write mock script");
+        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_engine_exited_carries_code_and_stderr_tail() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-rpc-test-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let script = write_mock_engine_script(
+            &tmp,
+            "mock_exit.sh",
+            r#"
+IFS= read -r init_line
+req_id=$(printf '%s' "$init_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"mock"}}\n' "$req_id"
+IFS= read -r _initialized
+printf 'first stderr line\nsecond stderr line\n' >&2
+exit 7
+"#,
+        );
+
+        let hub = Hub::new();
+        let (sink, mut rx) = mpsc::unbounded_channel();
+        let cwd = tmp.to_string_lossy().into_owned();
+        hub.start_inner(&script, &cwd, None, false, sink)
+            .await
+            .expect("mock initialize");
+
+        let mut exited: Option<Value> = None;
+        for _ in 0..8 {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                let parsed: Value = serde_json::from_str(&msg).expect("valid json");
+                if parsed.get("method").and_then(Value::as_str) == Some("__engine/exited") {
+                    exited = Some(parsed);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let exited = exited.expect("expected __engine/exited event");
+        assert_eq!(exited["params"]["code"], json!(7));
+        assert_eq!(
+            exited["params"]["stderrTail"],
+            json!(["first stderr line", "second stderr line"])
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_engine_degraded_fallback_notifies_sink() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-rpc-test-degraded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let script = write_mock_engine_script(
+            &tmp,
+            "mock_degraded.sh",
+            r#"
+IFS= read -r init_line
+req_id=$(printf '%s' "$init_line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case " $* " in
+  *" -c "*)
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unsupported extended flag"}}\n' "$req_id"
+    exit 1
+    ;;
+esac
+printf '{"jsonrpc":"2.0","id":%s,"result":{"userAgent":"mock"}}\n' "$req_id"
+IFS= read -r _initialized
+sleep 2
+"#,
+        );
+
+        let hub = Hub::new();
+        let (sink, mut rx) = mpsc::unbounded_channel();
+        let cwd = tmp.to_string_lossy().into_owned();
+        let init = hub
+            .start_with_sink(&script, &cwd, None, sink)
+            .await
+            .expect("fallback initialize should succeed");
+        assert_eq!(init["userAgent"], json!("mock"));
+
+        let mut degraded: Option<Value> = None;
+        for _ in 0..8 {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                let parsed: Value = serde_json::from_str(&msg).expect("valid json");
+                if parsed.get("method").and_then(Value::as_str) == Some("__engine/degraded") {
+                    degraded = Some(parsed);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let degraded = degraded.expect("expected __engine/degraded notification");
+        let reason = degraded["params"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("unsupported extended flag"),
+            "unexpected degraded reason: {reason}"
+        );
+
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reader_task_aborts_on_oversized_stdout_line() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("head -c 33554433 /dev/zero | tr '\\0' 'a'; sleep 5")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn flooder");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_MAX_LINES)));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stderr| spawn_stderr_reader(stderr, stderr_tail.clone()));
+
+        let shared = Arc::new(Shared::default());
+        let (sink, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut s = shared.state();
+            s.generation = 1;
+            s.channel = Some(sink);
+        }
+        let stdin_slot = Arc::new(tokio::sync::Mutex::new(Some((1, stdin))));
+        let child_slot = Arc::new(tokio::sync::Mutex::new(Some((1, child))));
+        let bridge_slot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let handle = tokio::spawn(reader_task(
+            shared,
+            stdin_slot,
+            child_slot,
+            bridge_slot,
+            stdout,
+            stderr_tail,
+            stderr_task,
+            1,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("reader_task should abort quickly on >32 MiB line")
+            .expect("reader_task join");
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("exited message")
+            .expect("channel open");
+        let parsed: Value = serde_json::from_str(&msg).expect("valid json");
+        assert_eq!(parsed["method"], json!("__engine/exited"));
     }
 }

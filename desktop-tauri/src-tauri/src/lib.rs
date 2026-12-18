@@ -39,6 +39,35 @@ fn resolve_codex_bin() -> String {
     resolve_codex_bin_with(env_bin.as_deref(), current_exe.as_deref())
 }
 
+fn is_system_launch_dir(dir: &std::path::Path) -> bool {
+    let raw = dir.to_string_lossy();
+    let mut normalized = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        normalized = stripped.to_string();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if normalized == "/" {
+        return true;
+    }
+    const SYSTEM_DIRS: &[&str] = &[
+        "c:/windows/system32",
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "/usr",
+        "/bin",
+        "/sbin",
+    ];
+    SYSTEM_DIRS.iter().any(|sys| {
+        normalized == *sys
+            || normalized
+                .strip_prefix(sys)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 fn resolve_default_cwd_with(
     env_cwd: Option<&str>,
     current_dir: Option<&std::path::Path>,
@@ -48,11 +77,15 @@ fn resolve_default_cwd_with(
         return explicit.to_string();
     }
     if let Some(dir) = current_dir {
-        if dir == std::path::Path::new("/") {
+        if is_system_launch_dir(dir) {
             if let Some(home) = home_dir
                 .map(str::trim)
                 .filter(|value| !value.is_empty() && std::path::Path::new(value).is_dir())
             {
+                let workspace = std::path::Path::new(home).join("Codex Workspace");
+                if std::fs::create_dir_all(&workspace).is_ok() && workspace.is_dir() {
+                    return workspace.to_string_lossy().into_owned();
+                }
                 return home.to_string();
             }
         }
@@ -97,7 +130,12 @@ async fn app_start(
                 .is_some_and(|m| !provider::router_catalog_contains_model(m));
         if needs_fetch {
             if let Some(key) = config.resolved_api_key() {
-                if let Ok(models) = router::fetch_models(&config.base_url, &key).await {
+                if let Ok(Ok(models)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    router::fetch_models(&config.base_url, &key),
+                )
+                .await
+                {
                     let _ = provider::sync_router_catalog(&models);
                 }
             }
@@ -127,21 +165,82 @@ fn provider_status() -> ProviderStatus {
     provider::status()
 }
 
+fn normalize_base_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_sep) = trimmed.find("://") else {
+        return trimmed.trim_end_matches('/').to_string();
+    };
+    let after_scheme = scheme_sep + 3;
+    let authority_end = trimmed[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(trimmed.len(), |idx| after_scheme + idx);
+    let scheme_and_authority = trimmed[..authority_end].to_ascii_lowercase();
+    let path_and_tail = trimmed[authority_end..].trim_end_matches('/');
+    format!("{scheme_and_authority}{path_and_tail}")
+}
+
+fn resolve_provider_query_target_with<FDefault, FStored>(
+    base_url: Option<String>,
+    api_key: Option<String>,
+    default_base_fn: FDefault,
+    stored_key_fn: FStored,
+) -> Result<(String, String), RouterError>
+where
+    FDefault: FnOnce() -> String,
+    FStored: FnOnce() -> Option<String>,
+{
+    let default_base = default_base_fn();
+    let supplied_base = base_url
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let base = supplied_base.clone().unwrap_or_else(|| default_base.clone());
+
+    let explicit_key = api_key
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let key = match explicit_key {
+        Some(key) => key,
+        None => {
+            if let Some(ref custom_base) = supplied_base {
+                if normalize_base_url_for_compare(custom_base)
+                    != normalize_base_url_for_compare(&default_base)
+                {
+                    return Err(RouterError::new(
+                        "invalid_input",
+                        "stored API key cannot be sent to a different base URL",
+                    ));
+                }
+            }
+            stored_key_fn()
+                .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?
+        }
+    };
+
+    Ok((base, key))
+}
+
 /// `GET {base}/models` against the router, through the system `curl` (the
 /// webview cannot: the router's CORS preflight answers 401). Without
 /// arguments it uses the configured base URL and the stored key.
 #[tauri::command]
 async fn provider_list_models(
+    caller: tauri::Webview,
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<Vec<RouterModel>, RouterError> {
-    let base = base_url
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(provider::default_base_url);
-    let key = api_key
-        .filter(|value| !value.trim().is_empty())
-        .or_else(provider::stored_api_key)
-        .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
+    if caller.label() != "main" {
+        return Err(RouterError::new(
+            "forbidden",
+            "provider command may only be invoked from main",
+        ));
+    }
+    let (base, key) = resolve_provider_query_target_with(
+        base_url,
+        api_key,
+        provider::default_base_url,
+        provider::stored_api_key,
+    )?;
     let models = router::fetch_models(&base, &key).await?;
     let _ = provider::sync_router_catalog(&models);
     Ok(models)
@@ -150,16 +249,22 @@ async fn provider_list_models(
 /// `GET {base}/models/web` against the router to discover enabled webSearch and webFetch models.
 #[tauri::command]
 async fn provider_list_web_models(
+    caller: tauri::Webview,
     base_url: Option<String>,
     api_key: Option<String>,
 ) -> Result<Vec<RouterWebModel>, RouterError> {
-    let base = base_url
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(provider::default_base_url);
-    let key = api_key
-        .filter(|value| !value.trim().is_empty())
-        .or_else(provider::stored_api_key)
-        .ok_or_else(|| RouterError::new("invalid_input", "no API key is stored"))?;
+    if caller.label() != "main" {
+        return Err(RouterError::new(
+            "forbidden",
+            "provider command may only be invoked from main",
+        ));
+    }
+    let (base, key) = resolve_provider_query_target_with(
+        base_url,
+        api_key,
+        provider::default_base_url,
+        provider::stored_api_key,
+    )?;
     router::fetch_web_models(&base, &key).await
 }
 
@@ -301,6 +406,7 @@ async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 }
 
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "action",
     "app",
     "appimage",
     "applescript",
@@ -309,18 +415,26 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "appxbundle",
     "bash",
     "bat",
+    "bin",
+    "cab",
     "chm",
     "cmd",
     "com",
     "command",
     "cpl",
     "csh",
+    "deb",
     "desktop",
     "diagcab",
     "dmg",
+    "docm",
+    "elf",
     "exe",
+    "fish",
     "gadget",
     "hta",
+    "htm",
+    "html",
     "img",
     "inetloc",
     "inf",
@@ -337,14 +451,21 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "msix",
     "msixbundle",
     "msp",
+    "php",
     "pif",
     "pkg",
+    "pl",
+    "pptm",
     "ps1",
+    "ps1xml",
     "psd1",
     "psm1",
     "py",
     "pyw",
+    "rb",
     "reg",
+    "rpm",
+    "run",
     "scf",
     "scpt",
     "scptd",
@@ -352,6 +473,7 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "searchconnector-ms",
     "settingcontent-ms",
     "sh",
+    "svg",
     "terminal",
     "tool",
     "url",
@@ -364,6 +486,7 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "workflow",
     "wsf",
     "wsh",
+    "xlsm",
     "zsh",
 ];
 
@@ -424,6 +547,16 @@ fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathB
         let lower = ext.to_ascii_lowercase();
         if BLOCKED_OPEN_EXTENSIONS.contains(&lower.as_str()) {
             return Err(format!("refusing to open executable file type .{lower}"));
+        }
+    }
+
+    #[cfg(unix)]
+    if resolved.extension().is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|err| format!("cannot inspect {path}: {err}"))?;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return Err("refusing to open executable file without extension".to_string());
         }
     }
 
@@ -620,7 +753,10 @@ fn open_external_url(caller: tauri::Webview, url: String) -> Result<(), String> 
 /// Hands a workspace file to the OS default handler. The split-view browser
 /// lists real files but has no editor of its own, so a click must not be inert.
 #[tauri::command]
-fn open_path(path: String, root: Option<String>) -> Result<(), String> {
+fn open_path(caller: tauri::Webview, path: String, root: Option<String>) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err("open_path may only be invoked from main".to_string());
+    }
     let resolved = validate_open_path(&path, root.as_deref())?;
 
     #[cfg(target_os = "windows")]
@@ -865,20 +1001,38 @@ mod tests {
 
         let root = scratch_dir("blocked");
         for name in [
+            "workflow.action",
             "run.bat",
+            "payload.bin",
+            "archive.cab",
+            "pkg.deb",
+            "macro.docm",
+            "prog.elf",
             "run.exe",
             "run.EXE",
             "foo.png.exe",
+            "init.fish",
+            "page.htm",
+            "page.HTML",
+            "index.php",
+            "script.pl",
+            "deck.pptm",
             "run.ps1",
+            "types.ps1xml",
+            "script.rb",
+            "pkg.rpm",
+            "installer.run",
             "run.sh",
             "app.appimage",
             "shortcut.desktop",
             "disk.dmg",
             "pkg.msix",
             "tool.py",
+            "icon.Svg",
             "link.url",
             "drive.vhd",
             "clip.webloc",
+            "sheet.XLSM",
         ] {
             let file = root.join(name);
             fs::write(&file, "echo hi").unwrap();
@@ -906,6 +1060,37 @@ mod tests {
             missing_err.contains("not found"),
             "unexpected missing error: {missing_err}"
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unix_extensionless_executables_but_allows_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir("extensionless-exec");
+        let exec_file = root.join("my_tool");
+        fs::write(&exec_file, "#!/bin/sh\necho hi\n").unwrap();
+        let mut perms = fs::metadata(&exec_file).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exec_file, perms).unwrap();
+
+        let err = validate_open_path("my_tool", Some(root.to_str().unwrap())).unwrap_err();
+        assert!(
+            err.contains("executable file without extension"),
+            "unexpected error: {err}"
+        );
+
+        let plain_file = root.join("Makefile");
+        fs::write(&plain_file, "all:\n\techo ok\n").unwrap();
+        let mut ro_perms = fs::metadata(&plain_file).unwrap().permissions();
+        ro_perms.set_mode(0o644);
+        fs::set_permissions(&plain_file, ro_perms).unwrap();
+
+        let resolved =
+            validate_open_path("Makefile", Some(root.to_str().unwrap())).expect("non-exec allowed");
+        assert_eq!(resolved, plain_file.canonicalize().unwrap());
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1011,6 +1196,102 @@ mod tests {
     }
 
     #[test]
+    fn provider_query_target_blocks_stored_key_on_different_base_url() {
+        let default_url = || "https://router.mesosfer.cloud/v1".to_string();
+        let stored_key = || Some("sk-stored-secret".to_string());
+
+        // None/empty or matching base_url (with whitespace/trailing slash) allows stored key.
+        assert_eq!(
+            resolve_provider_query_target_with(None, None, default_url, stored_key).unwrap(),
+            (
+                "https://router.mesosfer.cloud/v1".to_string(),
+                "sk-stored-secret".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_provider_query_target_with(
+                Some("  https://router.mesosfer.cloud/v1/// ".to_string()),
+                None,
+                default_url,
+                stored_key,
+            )
+            .unwrap(),
+            (
+                "https://router.mesosfer.cloud/v1///".to_string(),
+                "sk-stored-secret".to_string()
+            )
+        );
+
+        // Different base_url without explicit key is rejected before sending stored key.
+        let err = resolve_provider_query_target_with(
+            Some("https://attacker.example/v1".to_string()),
+            Some("   ".to_string()),
+            default_url,
+            stored_key,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("different base URL"), "{err}");
+
+        // Different base_url WITH explicit api_key succeeds using explicit key.
+        assert_eq!(
+            resolve_provider_query_target_with(
+                Some("https://custom.example/v1".to_string()),
+                Some("  sk-explicit  ".to_string()),
+                default_url,
+                stored_key,
+            )
+            .unwrap(),
+            (
+                "https://custom.example/v1".to_string(),
+                "sk-explicit".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn normalize_base_url_for_compare_lowercases_scheme_and_authority_only() {
+        assert_eq!(
+            normalize_base_url_for_compare("HTTPS://ROUTER.MESOSFER.CLOUD/v1/"),
+            normalize_base_url_for_compare("https://router.mesosfer.cloud/v1")
+        );
+        assert_eq!(
+            normalize_base_url_for_compare("  Http://Example.COM:8443/Api/V1/// "),
+            "http://example.com:8443/Api/V1"
+        );
+        assert_ne!(
+            normalize_base_url_for_compare("https://example.com/V1"),
+            normalize_base_url_for_compare("https://example.com/v1")
+        );
+
+        let default_url = || "https://router.mesosfer.cloud/v1".to_string();
+        let stored_key = || Some("sk-stored-secret".to_string());
+
+        assert_eq!(
+            resolve_provider_query_target_with(
+                Some("HTTPS://ROUTER.MESOSFER.CLOUD/v1/".to_string()),
+                None,
+                default_url,
+                stored_key,
+            )
+            .unwrap(),
+            (
+                "HTTPS://ROUTER.MESOSFER.CLOUD/v1/".to_string(),
+                "sk-stored-secret".to_string()
+            )
+        );
+
+        let err = resolve_provider_query_target_with(
+            Some("https://router.mesosfer.cloud/V1".to_string()),
+            None,
+            default_url,
+            stored_key,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
     fn resolve_codex_bin_prefers_non_empty_env_override() {
         let root = scratch_dir("codex-bin-override");
         let exe = root.join("codex-desktop");
@@ -1061,10 +1342,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_default_cwd_prefers_override_preserves_dir_and_falls_back_from_root() {
+    fn resolve_default_cwd_prefers_override_preserves_dir_and_falls_back_from_system_dirs() {
         let home = scratch_dir("default-cwd-home");
         let work = scratch_dir("default-cwd-work");
         let home_str = home.to_str().unwrap();
+        let expected_ws = home.join("Codex Workspace");
+        let expected_ws_str = expected_ws.to_string_lossy().into_owned();
         let missing_home = home.join("missing");
 
         assert_eq!(
@@ -1083,10 +1366,39 @@ mod tests {
             );
         }
 
+        for sys_dir in [
+            "/",
+            "/usr",
+            "/usr/bin",
+            "/bin/",
+            "/sbin",
+            r"C:\Windows\System32",
+            r"c:\windows",
+            r"C:\Program Files",
+            r"C:\Program Files\Codex Desktop",
+            r"C:\Program Files (x86)\Codex",
+        ] {
+            assert_eq!(
+                resolve_default_cwd_with(None, Some(std::path::Path::new(sys_dir)), Some(home_str)),
+                expected_ws_str,
+                "for system launch dir {sys_dir:?}"
+            );
+            assert!(expected_ws.is_dir());
+        }
+
+        // If <home>/Codex Workspace cannot be created (e.g., blocked by a regular file), falls back to <home>.
+        let blocked_home = scratch_dir("default-cwd-blocked-ws");
+        fs::write(blocked_home.join("Codex Workspace"), "not a dir").unwrap();
         assert_eq!(
-            resolve_default_cwd_with(None, Some(std::path::Path::new("/")), Some(home_str)),
-            home_str
+            resolve_default_cwd_with(
+                None,
+                Some(std::path::Path::new("/")),
+                Some(blocked_home.to_str().unwrap()),
+            ),
+            blocked_home.to_string_lossy().into_owned()
         );
+        fs::remove_dir_all(&blocked_home).unwrap();
+
         assert_eq!(
             resolve_default_cwd_with(
                 None,

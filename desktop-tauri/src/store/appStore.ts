@@ -30,6 +30,7 @@ import {
 import { emitTerminalDisconnected, emitTerminalOutputDelta } from "../lib/api/terminal";
 import { cleanupReplacedRollbackThread, rollbackThread } from "../lib/api/threads";
 import { userInputContentSignature } from "../lib/api/turns";
+import { getAppearanceSnapshot } from "../lib/appearance";
 import { stripControlChars } from "../lib/format/safeText";
 import type { UserInput } from "../lib/protocol/v2/UserInput";
 import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
@@ -153,7 +154,44 @@ const GLOBAL_REQUEST_METHODS = new Set([
 ]);
 
 /** Message shapes the engine uses when an account runs out of allowance. */
-const QUOTA_RE = /usage limit|out of .*usage|insufficient_quota|quota exceeded/i;
+export const QUOTA_RE = /usage limit|out of .*usage|insufficient_quota|quota exceeded/i;
+
+export function pruneMapToMax<K, V>(map: Map<K, V>, maxSize: number): void {
+  if (maxSize <= 0) {
+    map.clear();
+    return;
+  }
+  while (map.size > maxSize) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+function pruneSetToMax<T>(set: Set<T>, maxSize: number): void {
+  if (maxSize <= 0) {
+    set.clear();
+    return;
+  }
+  while (set.size > maxSize) {
+    const oldest = set.values().next();
+    if (oldest.done) break;
+    set.delete(oldest.value);
+  }
+}
+
+function upsertRecordBounded<V>(
+  record: Record<string, V>,
+  key: string,
+  value: V,
+  maxSize: number,
+): Record<string, V> {
+  const map = new Map<string, V>(Object.entries(record));
+  map.delete(key);
+  map.set(key, value);
+  pruneMapToMax(map, maxSize);
+  return Object.fromEntries(map);
+}
 
 const reasoningTextOf = (raw: any): string => {
   const parts: string[] = [];
@@ -481,6 +519,9 @@ class AppStore {
   private shellListeners = new Set<Listener>();
   private shellRevision = 0;
   private notifiedShellRevision = -1;
+  private subAgentsListeners = new Set<Listener>();
+  private subAgentsRevision = 0;
+  private notifiedSubAgentsRevision = -1;
   private notifyScheduled = false;
   private completedTurnSeq = 0;
   private engineEpoch = 0;
@@ -533,6 +574,16 @@ class AppStore {
 
   getShellSnapshot = (): number => this.shellRevision;
 
+  /** Like `subscribe`, but only notified when sub-agent metadata or engine liveness resets. */
+  subscribeSubAgents = (listener: Listener): (() => void) => {
+    this.subAgentsListeners.add(listener);
+    return () => {
+      this.subAgentsListeners.delete(listener);
+    };
+  };
+
+  getSubAgentsSnapshot = (): number => this.subAgentsRevision;
+
   /**
    * `"items"` = only the content of an already-rendered item changed (streamed
    * text, output, progress). Everything else must use the default `"all"`.
@@ -547,6 +598,10 @@ class AppStore {
       if (this.notifiedShellRevision !== this.shellRevision) {
         this.notifiedShellRevision = this.shellRevision;
         for (const listener of this.shellListeners) listener();
+      }
+      if (this.notifiedSubAgentsRevision !== this.subAgentsRevision) {
+        this.notifiedSubAgentsRevision = this.subAgentsRevision;
+        for (const listener of this.subAgentsListeners) listener();
       }
       if (this.notifiedRevision === this.revision) return;
       this.notifiedRevision = this.revision;
@@ -1242,6 +1297,9 @@ class AppStore {
       const { [id]: _removedWarnings, ...restWarnings } = this.guardianWarningsByThread;
       this.guardianWarningsByThread = restWarnings;
     }
+    if (this.guardianAuditLog.some((entry) => entry.threadId === id)) {
+      this.guardianAuditLog = this.guardianAuditLog.filter((entry) => entry.threadId !== id);
+    }
     this.pruneThreadLiveProgress(id);
     this.bump();
     for (const listener of [...this.threadRemovedListeners]) {
@@ -1444,6 +1502,7 @@ class AppStore {
     for (const key of warningDismissalKeys(target)) {
       this.dismissedWarningKeys.add(key);
     }
+    pruneSetToMax(this.dismissedWarningKeys, 200);
     this.realtimeSignals = this.realtimeSignals.filter((sig) => sig.id !== signalId);
     this.bump();
   }
@@ -1522,10 +1581,12 @@ class AppStore {
       (entry) =>
         entry.threadId === record.threadId && entry.reviewId === record.reviewId,
     );
-    this.guardianAuditLog =
+    const nextAuditLog =
       auditIndex >= 0
         ? this.guardianAuditLog.map((entry, idx) => (idx === auditIndex ? record : entry))
         : [...this.guardianAuditLog, record];
+    this.guardianAuditLog =
+      nextAuditLog.length > 200 ? nextAuditLog.slice(-200) : nextAuditLog;
     this.bump();
   }
 
@@ -1840,9 +1901,13 @@ class AppStore {
     this.bump();
   }
 
-  markCollaborationModeSent(threadId: string | null, mode: ModeKind): void {
+  markCollaborationModeSent(
+    threadId: string | null,
+    mode: ModeKind,
+    inWorkMode: boolean = getAppearanceSnapshot().interfaceMode === "work",
+  ): void {
     if (!threadId) return;
-    if (mode === "plan") {
+    if (mode === "plan" || inWorkMode) {
       this.stickyCollaborationModeThreads.add(threadId);
     } else {
       this.stickyCollaborationModeThreads.delete(threadId);
@@ -1973,8 +2038,13 @@ class AppStore {
 
   setUsage(usage: ThreadTokenUsage | null): void {
     if (this.threadId) {
-      if (usage) this.threadUsageById.set(this.threadId, usage);
-      else this.threadUsageById.delete(this.threadId);
+      if (usage) {
+        this.threadUsageById.delete(this.threadId);
+        this.threadUsageById.set(this.threadId, usage);
+        pruneMapToMax(this.threadUsageById, 100);
+      } else {
+        this.threadUsageById.delete(this.threadId);
+      }
     }
     this.setUsageInternal(usage);
     this.bump();
@@ -2013,10 +2083,11 @@ class AppStore {
         ...this.sandboxSetupState,
         inProgress: false,
         success: false,
-        error: this.sandboxSetupState.error ?? "Engine disconnected",
+        error: this.sandboxSetupState.error ?? (message || "Engine disconnected"),
         completedSeq: (this.sandboxSetupState.completedSeq ?? 0) + 1,
       };
     }
+    this.subAgentsRevision += 1;
     this.bump();
   }
 
@@ -2066,6 +2137,7 @@ class AppStore {
     this.mcpStartupByName = {};
     this.realtimeSignals = [];
     this.subAgentsById = {};
+    this.subAgentsRevision += 1;
     this.skillsRevision = 0;
     this.dismissedWarningKeys.clear();
     this.setUsageInternal(null);
@@ -2087,11 +2159,15 @@ class AppStore {
 
   pushError(message: string): void {
     this.errorText = message;
+    if (QUOTA_RE.test(message)) {
+      this.quotaExhausted = true;
+    }
     this.bump();
   }
 
   clearError(): void {
     this.errorText = "";
+    this.quotaExhausted = false;
     this.bump();
   }
 
@@ -2110,42 +2186,42 @@ class AppStore {
 
   handleMessage = (msg: JsonRpcMessage): void => {
     if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
-      this.engineEpoch += 1;
-      this.connection = "dead";
-      this.errorText = "Engine process exited.";
-      this.turnStatus = "idle";
-      this.activeTurnId = null;
-      this.turnStartedAt = null;
-      this.quotaExhausted = false;
-      this.rateLimitResetAt = null;
-      this.threadsLoading = false;
-      this.serverRequests = [];
-      this.fileChangesByItem.clear();
-      this.lastTurnDiffByThread = {};
-      this.turnDispatchPendingByThread = {};
-      this.rollbackInFlightByThread = {};
-      this.lastCompletedSeqByThread = {};
-      this.runningThreadIds.clear();
-      this.rollbackTokenByThread.clear();
-      this.goalSeqByThread.clear();
-      this.goalMutationInFlight.clear();
-      this.configWarnings = [];
-      this.externalImportStatus = {};
-      this.remoteControlStatus = null;
-      this.clearSafetyBufferingSignals(null);
-      this.abortLiveProgressOnEngineDisconnect();
-      this.abortInProgressGuardianReviews();
-      if (this.sandboxSetupState?.inProgress) {
-        this.sandboxSetupState = {
-          ...this.sandboxSetupState,
-          inProgress: false,
-          success: false,
-          error: this.sandboxSetupState.error ?? "Engine process exited.",
-          completedSeq: (this.sandboxSetupState.completedSeq ?? 0) + 1,
-        };
-      }
-      this.bump();
+      const exitParams =
+        msg.params && typeof msg.params === "object"
+          ? (msg.params as { code?: unknown; stderrTail?: unknown })
+          : {};
+      const exitCode = typeof exitParams.code === "number" ? exitParams.code : null;
+      const stderrTail = Array.isArray(exitParams.stderrTail)
+        ? exitParams.stderrTail.filter(
+            (line): line is string => typeof line === "string" && line.trim().length > 0,
+          )
+        : [];
+      const lastStderrLine = stderrTail.length > 0 ? stderrTail[stderrTail.length - 1].trim() : "";
+      const diagnostic =
+        exitCode !== null && lastStderrLine
+          ? `Engine process exited (code ${exitCode}): ${lastStderrLine}`
+          : exitCode !== null
+            ? `Engine process exited (code ${exitCode}).`
+            : lastStderrLine
+              ? `Engine process exited: ${lastStderrLine}`
+              : "Engine process exited.";
+      this.markDead(diagnostic);
       emitTerminalDisconnected();
+      return;
+    }
+
+    if (msg.method === "__engine/degraded") {
+      const degradedParams =
+        msg.params && typeof msg.params === "object"
+          ? (msg.params as { message?: unknown; reason?: unknown })
+          : {};
+      const detail =
+        typeof degradedParams.message === "string" && degradedParams.message.trim()
+          ? degradedParams.message.trim()
+          : typeof degradedParams.reason === "string" && degradedParams.reason.trim()
+            ? degradedParams.reason.trim()
+            : "Engine connection degraded; continuing with reduced reliability.";
+      this.pushError(detail);
       return;
     }
 
@@ -2804,10 +2880,12 @@ class AppStore {
       const turnId = typeof notif.turnId === "string" ? notif.turnId : "";
       const diff = typeof notif.diff === "string" ? notif.diff : null;
       if (targetThreadId && diff !== null) {
-        this.lastTurnDiffByThread = {
-          ...this.lastTurnDiffByThread,
-          [targetThreadId]: { turnId, diff },
-        };
+        this.lastTurnDiffByThread = upsertRecordBounded(
+          this.lastTurnDiffByThread,
+          targetThreadId,
+          { turnId, diff },
+          20,
+        );
         this.bump();
       }
       return;
@@ -2816,7 +2894,9 @@ class AppStore {
     if (method === "thread/tokenUsage/updated") {
       const msgThreadId = eventThreadId ?? this.threadId;
       if (msgThreadId && params.tokenUsage && typeof params.tokenUsage === "object") {
+        this.threadUsageById.delete(msgThreadId);
         this.threadUsageById.set(msgThreadId, params.tokenUsage);
+        pruneMapToMax(this.threadUsageById, 100);
       }
       if (foreignThread) return;
     }
@@ -2886,10 +2966,13 @@ class AppStore {
           } else {
             const meta = extractSubAgentMeta(thread);
             if (meta) {
-              this.subAgentsById = {
-                ...this.subAgentsById,
-                [meta.threadId]: meta,
-              };
+              this.subAgentsById = upsertRecordBounded(
+                this.subAgentsById,
+                meta.threadId,
+                meta,
+                100,
+              );
+              this.subAgentsRevision += 1;
             }
           }
         }
@@ -3199,7 +3282,7 @@ class AppStore {
           const name = typeof params.threadName === "string" ? params.threadName : null;
           this.setThreadName(threadId, name);
         }
-        break;
+        return;
       }
       case "thread/archived":
       case "thread/deleted": {
@@ -3213,7 +3296,7 @@ class AppStore {
         // The sidebar filters archived threads out, so an unarchived thread
         // can only reappear through a fresh listing.
         this.markThreadsStale();
-        break;
+        return;
       }
       case "thread/settings/updated": {
         const settings = params.threadSettings;

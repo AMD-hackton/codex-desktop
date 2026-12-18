@@ -278,7 +278,7 @@ export function GeneralSettingsPanel({
           <div>
             <h3 className="settings-section-title">Appearance</h3>
             <p className="muted">
-              Customize theme, typography scale, layout width, and motion.
+              Customize interface mode, theme, typography scale, layout width, and motion.
             </p>
           </div>
           <button

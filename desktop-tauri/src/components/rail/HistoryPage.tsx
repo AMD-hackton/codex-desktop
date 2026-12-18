@@ -4,11 +4,13 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
 import { isUnsupportedMethodError } from "../../lib/api/tasks";
 import { listThreads, searchThreads } from "../../lib/api/threads";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { absoluteTime, relativeTime } from "../../lib/format/relativeTime";
 import { stripControlChars } from "../../lib/format/safeText";
 import type { Thread } from "../../lib/protocol/v2/Thread";
@@ -153,6 +155,12 @@ export function HistoryPage({
   onDeleteThread,
   onExit,
 }: HistoryPageProps): ReactElement {
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
   const [activeThreads, setActiveThreads] = useState<Thread[]>([]);
   const [archivedThreads, setArchivedThreads] = useState<Thread[]>([]);
   const [loading, setLoading] = useState(false);
@@ -724,7 +732,7 @@ export function HistoryPage({
                   <span>{folderLabel}</span>
                 </span>
               )}
-              {branchLabel && (
+              {!isWorkMode && branchLabel && (
                 <span className="rail-badge rail-badge--neutral">
                   <Icon name="git-branch" size={11} />
                   <span>{branchLabel}</span>
@@ -756,16 +764,18 @@ export function HistoryPage({
                 <span>Side chat</span>
               </button>
             )}
-            <button
-              type="button"
-              className="rail-button rail-button--sm"
-              aria-label={`Fork ${title}`}
-              disabled={!connected || busy}
-              onClick={() => void handleFork(entry)}
-            >
-              <Icon name="git-branch" size={13} />
-              <span>Fork</span>
-            </button>
+            {!isWorkMode && (
+              <button
+                type="button"
+                className="rail-button rail-button--sm"
+                aria-label={`Fork ${title}`}
+                disabled={!connected || busy}
+                onClick={() => void handleFork(entry)}
+              >
+                <Icon name="git-branch" size={13} />
+                <span>Fork</span>
+              </button>
+            )}
             {archived ? (
               <button
                 type="button"
@@ -816,7 +826,9 @@ export function HistoryPage({
           <div className="rail-header__heading">
             <h1 className="rail-title">History</h1>
             <p className="rail-subtitle">
-              Browse, search, restore, fork, or archive conversations across workspaces.
+              {isWorkMode
+                ? "Browse, search, restore, or archive conversations across workspaces."
+                : "Browse, search, restore, fork, or archive conversations across workspaces."}
             </p>
           </div>
           <div className="rail-header__controls">

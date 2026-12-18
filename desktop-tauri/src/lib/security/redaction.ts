@@ -62,7 +62,7 @@ const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
 
 const URL_CREDENTIALS_RE =
-  /([a-z][a-z0-9+.-]*:\/\/)([^\s/@?#"'`<>]+)@([^\s/?#"'`<>]+)/gi;
+  /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/@?#"'`<>]+)@([^\s/?#"'`<>]+)/gi;
 
 const TOKEN_PATTERNS: ReadonlyArray<{ category: string; regex: RegExp }> = [
   {
@@ -85,6 +85,38 @@ const TOKEN_PATTERNS: ReadonlyArray<{ category: string; regex: RegExp }> = [
     category: "API_KEY",
     regex: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{6,}/g,
   },
+  {
+    category: "JWT",
+    regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  },
+  {
+    category: "STRIPE_KEY",
+    regex: /(?<![A-Za-z0-9_-])(?:(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})/g,
+  },
+  {
+    category: "GITLAB_TOKEN",
+    regex: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}/g,
+  },
+  {
+    category: "NPM_TOKEN",
+    regex: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{20,}/g,
+  },
+  {
+    category: "PYPI_TOKEN",
+    regex: /(?<![A-Za-z0-9_-])pypi-[A-Za-z0-9_-]{20,}/g,
+  },
+  {
+    category: "HUGGINGFACE_TOKEN",
+    regex: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}/g,
+  },
+  {
+    category: "SENDGRID_KEY",
+    regex: /(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g,
+  },
+  {
+    category: "AZURE_SAS",
+    regex: /(?<=[?&]sig=)[A-Za-z0-9%+/=]{20,}/g,
+  },
 ];
 
 const AUTH_SCHEME_RE =
@@ -92,6 +124,15 @@ const AUTH_SCHEME_RE =
 
 const AUTHORIZATION_ASSIGNMENT_RE =
   /(?<![A-Za-z0-9_-])((["']?)Authorization\2\s*[:=]\s*)(?:(["'])([^"'\r\n]+)\3|((?:(?:Bearer|Basic|Token|ApiKey|Digest|AWS4-HMAC-SHA256)\s+[^\s"'`\r\n;,)}\]>]+)|[^\s"'`\r\n;,)}\]>]+))/gi;
+
+const COOKIE_QUOTED_HEADER_RE =
+  /(?:"((?:Set-Cookie|Cookie)\s*:\s*)([^"\r\n]+)"|'((?:Set-Cookie|Cookie)\s*:\s*)([^'\r\n]+)')/gi;
+
+const COOKIE_HEADER_LINE_RE =
+  /^([ \t]*)((?:Set-Cookie|Cookie)[ \t]*:[ \t]*)([^"'\r\n{\[][^\r\n]*)/gim;
+
+const COOKIE_KV_RE =
+  /(?<![A-Za-z0-9_-])((["']?)(?:Set-Cookie|Cookie)\2\s*[:=]\s*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`\r\n;,)}\]>]+)(?=[ \t]*(?:[,}\]\r\n]|$)))/gi;
 
 const KEY_VALUE_SECRET_RE =
   /(?<![A-Za-z0-9_-])((["']?)(?!(?:[A-Za-z0-9_-]*cancellation[-_]?token|next[-_]?token|page[-_]?token|prev[-_]?token|previous[-_]?token|next[-_]?page[-_]?token|prev[-_]?page[-_]?token|total[-_]?tokens|input[-_]?tokens|output[-_]?tokens|cached[-_]?input[-_]?tokens|reasoning[-_]?output[-_]?tokens|token[-_]?usage|token[-_]?count|max[-_]?tokens|tokens)["']?\s*[:=])((?:[A-Za-z0-9_-]*[-_])?(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|client[-_]?secret|app[-_]?secret|signing[-_]?secret|webhook[-_]?secret|auth[-_]?token|bearer[-_]?token|id[-_]?token|session[-_]?token|bot[-_]?token|github[-_]?token|slack[-_]?token|oauth[-_]?token|csrf[-_]?token|api[-_]?token|service[-_]?token|secret[-_]?token|private[-_]?key|secret[-_]?key|token|secret|password|passwd|passphrase))\2\s*[:=]\s*)(?:(["'])([^"'\r\n]+)\4|((?:Bearer|Basic|Token)\s+(?:\[REDACTED(?::[A-Z0-9_-]+)?\]?|[^\s"'`&?#;,)}\]>]+)|[^\s"'`&?#;,)}\]>]+))/gi;
@@ -209,6 +250,77 @@ export function redactText(input: string): TextRedactionResult {
         return `${prefix}${valQuote}[REDACTED:AUTH_HEADER]${valQuote}`;
       }
       return `${prefix}[REDACTED:AUTH_HEADER]`;
+    },
+  );
+
+  text = text.replace(
+    COOKIE_QUOTED_HEADER_RE,
+    (
+      match,
+      dqPrefix: string | undefined,
+      dqVal: string | undefined,
+      sqPrefix: string | undefined,
+      sqVal: string | undefined,
+    ) => {
+      const quote = dqPrefix !== undefined ? '"' : "'";
+      const headerPrefix = dqPrefix ?? sqPrefix ?? "";
+      const rawVal = dqVal ?? sqVal ?? "";
+      if (!rawVal || isAlreadyRedactedValue(rawVal) || isPlaceholderOrLiteral(rawVal)) {
+        return match;
+      }
+      count += 1;
+      recordCategory(categories, "COOKIE");
+      return `${quote}${headerPrefix}[REDACTED:COOKIE]${quote}`;
+    },
+  );
+
+  text = text.replace(
+    COOKIE_HEADER_LINE_RE,
+    (
+      match,
+      leading: string,
+      headerPrefix: string,
+      rawVal: string,
+    ) => {
+      const trimmedVal = rawVal.trim();
+      if (
+        !trimmedVal ||
+        isAlreadyRedactedValue(trimmedVal) ||
+        isPlaceholderOrLiteral(trimmedVal)
+      ) {
+        return match;
+      }
+      count += 1;
+      recordCategory(categories, "COOKIE");
+      return `${leading}${headerPrefix}[REDACTED:COOKIE]`;
+    },
+  );
+
+  text = text.replace(
+    COOKIE_KV_RE,
+    (
+      match,
+      prefix: string,
+      _keyQuote: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      unquotedVal: string | undefined,
+    ) => {
+      const valQuote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : undefined;
+      const rawVal = dqVal ?? sqVal ?? unquotedVal ?? "";
+      if (
+        !rawVal ||
+        isAlreadyRedactedValue(rawVal, valQuote === undefined) ||
+        isPlaceholderOrLiteral(rawVal)
+      ) {
+        return match;
+      }
+      count += 1;
+      recordCategory(categories, "COOKIE");
+      if (valQuote) {
+        return `${prefix}${valQuote}[REDACTED:COOKIE]${valQuote}`;
+      }
+      return `${prefix}[REDACTED:COOKIE]`;
     },
   );
 

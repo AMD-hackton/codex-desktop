@@ -41,8 +41,10 @@ function areActivityGroupPropsEqual(
     if (
       a !== b ||
       a.id !== b.id ||
+      a.type !== b.type ||
       a.raw !== b.raw ||
       a.completed !== b.completed ||
+      a.agentText !== b.agentText ||
       a.outputText !== b.outputText ||
       a.reasoningText !== b.reasoningText ||
       a.planText !== b.planText
@@ -51,6 +53,29 @@ function areActivityGroupPropsEqual(
     }
   }
   return true;
+}
+
+function summaryLabelFor(item: UiItem | undefined): string {
+  if (!item) return "";
+  const type = item.raw && typeof item.raw.type === "string" ? item.raw.type : item.type;
+  switch (type) {
+    case "reasoning":
+      return "Thinking";
+    case "commandExecution":
+      return "Running command";
+    case "fileChange":
+      return "Updating files";
+    case "webSearch":
+      return "Searching web";
+    case "imageView":
+      return "Inspecting image";
+    case "mcpToolCall":
+      return "Using tool";
+    case "collabAgentToolCall":
+      return "Coordinating agents";
+    default:
+      return "";
+  }
 }
 
 /**
@@ -72,31 +97,40 @@ export const ActivityGroup = memo(function ActivityGroup({
   );
   const isWorkMode = appearance.interfaceMode === "work";
   // Default open = running in code mode, collapsed by default in work mode.
-  // A manual toggle in work mode survives re-renders and turn completion until
-  // the interface mode changes.
+  // In work mode, peeking while running auto-collapses when the turn finishes,
+  // while opening a completed group stays open across re-renders.
   const prevWorkModeRef = useRef(isWorkMode);
-  const manualWorkToggleRef = useRef(false);
+  const prevRunningRef = useRef(running);
+  const manualWorkOpenAfterDoneRef = useRef(false);
   const [open, setOpen] = useState(() => (isWorkMode ? false : running));
   const [, setTick] = useState(0);
   const bodyId = useId();
 
   useEffect(() => {
     const switchedToWorkMode = !prevWorkModeRef.current && isWorkMode;
+    const prevRunning = prevRunningRef.current;
     prevWorkModeRef.current = isWorkMode;
+    prevRunningRef.current = running;
 
     if (!isWorkMode) {
-      manualWorkToggleRef.current = false;
+      manualWorkOpenAfterDoneRef.current = false;
       setOpen(running);
       return;
     }
 
     if (switchedToWorkMode) {
-      manualWorkToggleRef.current = false;
+      manualWorkOpenAfterDoneRef.current = false;
       setOpen(false);
       return;
     }
 
-    if (!manualWorkToggleRef.current) {
+    if (prevRunning !== running) {
+      manualWorkOpenAfterDoneRef.current = false;
+      setOpen(false);
+      return;
+    }
+
+    if (!manualWorkOpenAfterDoneRef.current) {
       setOpen(false);
     }
   }, [running, isWorkMode]);
@@ -115,8 +149,17 @@ export const ActivityGroup = memo(function ActivityGroup({
   // Sub-second turns still get an honest number ("Worked for 420ms") instead
   // of degrading to the no-duration "Worked" label.
   const formatted = liveDurationMs !== null ? formatDurationAlways(liveDurationMs) : "";
-  const label = formatted ? `Worked for ${formatted}` : running ? "Working" : "Worked";
+  const label = formatted
+    ? `${running ? "Working for" : "Worked for"} ${formatted}`
+    : running
+      ? "Working"
+      : "Worked";
   const rows = Array.isArray(items) ? items : [];
+  const activeSummary = running ? summaryLabelFor(rows[rows.length - 1]) : "";
+  const showSummary = running && !open && (Boolean(activeSummary) || rows.length > 0);
+  const summaryStep = activeSummary || "Working";
+  const summaryText =
+    rows.length > 1 ? ` · ${summaryStep} (${rows.length})` : ` · ${summaryStep}`;
 
   return (
     <div className="activity-group">
@@ -126,13 +169,17 @@ export const ActivityGroup = memo(function ActivityGroup({
         aria-expanded={open}
         aria-controls={bodyId}
         onClick={() => {
-          if (isWorkMode) {
-            manualWorkToggleRef.current = true;
+          const next = !open;
+          if (isWorkMode && !running) {
+            manualWorkOpenAfterDoneRef.current = next;
           }
-          setOpen((value) => !value);
+          setOpen(next);
         }}
       >
         <span className="activity-group-label">{label}</span>
+        {showSummary ? (
+          <span className="activity-group-summary">{summaryText}</span>
+        ) : null}
         {running ? <span className="activity-group-dot" aria-hidden="true" /> : null}
         <Icon name="chevron-right" size={12} className="activity-group-chevron" />
       </button>

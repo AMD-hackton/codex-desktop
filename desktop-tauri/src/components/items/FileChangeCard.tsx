@@ -37,6 +37,19 @@ function moveSuffix(kind: PatchChangeKind | null | undefined): string {
   return kind?.type === "update" && kind.move_path ? ` → ${kind.move_path}` : "";
 }
 
+function workStatusLabel(kind: PatchChangeKind | null | undefined): string {
+  switch (kind?.type) {
+    case "add":
+      return "Added";
+    case "delete":
+      return "Deleted";
+    case "update":
+      return kind.move_path?.trim() ? "Moved" : "Updated";
+    default:
+      return "Updated";
+  }
+}
+
 type Entry = {
   kind: PatchChangeKind;
   diffs: string[];
@@ -113,9 +126,12 @@ function diffSign(kind: DiffLineKind): string {
   }
 }
 
-function openChangedFile(path: string, edit: boolean): void {
+function openChangedFile(path: string, edit: boolean, cwd?: string | null): void {
+  const trimmedCwd = typeof cwd === "string" ? cwd.trim() : "";
   window.dispatchEvent(
-    new CustomEvent("codex:open-file", { detail: { path, edit } }),
+    new CustomEvent("codex:open-file", {
+      detail: { path, edit, cwd: trimmedCwd || undefined },
+    }),
   );
 }
 
@@ -240,7 +256,13 @@ function FragmentBlock({
   );
 }
 
-export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement {
+export function FileChangeCard({
+  item,
+  cwd,
+}: {
+  item: FileChangeItem;
+  cwd?: string | null;
+}): ReactElement {
   const appearance = useSyncExternalStore(
     subscribeAppearance,
     getAppearanceSnapshot,
@@ -272,15 +294,39 @@ export function FileChangeCard({ item }: { item: FileChangeItem }): ReactElement
             return (
               <div key={path} className="file-change__entry">
                 <span className="file-change__path" data-kind={kindFor(entry?.kind)}>
-                  {symbolFor(entry?.kind)} {path}
-                  {moveSuffix(entry?.kind)}
+                  {isWorkMode ? (
+                    <>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          marginRight: "6px",
+                          padding: "1px 6px",
+                          border: "1px solid var(--border)",
+                          borderRadius: "var(--radius-xs)",
+                          background: "var(--bg-inset)",
+                          fontSize: "11px",
+                          fontWeight: 500,
+                          lineHeight: 1.35,
+                        }}
+                      >
+                        {workStatusLabel(entry?.kind)}
+                      </span>
+                      {movedTo ? `${path} (moved to ${movedTo})` : path}
+                    </>
+                  ) : (
+                    <>
+                      {symbolFor(entry?.kind)} {path}
+                      {moveSuffix(entry?.kind)}
+                    </>
+                  )}
                 </span>
                 {!isDeleted ? (
                   <button
                     type="button"
                     className="file-change__open-btn"
                     aria-label={actionAriaLabel}
-                    onClick={() => openChangedFile(openTargetPath, !isWorkMode)}
+                    onClick={() => openChangedFile(openTargetPath, !isWorkMode, cwd)}
                   >
                     {actionLabel}
                   </button>

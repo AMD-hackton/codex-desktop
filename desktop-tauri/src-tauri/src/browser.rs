@@ -218,7 +218,8 @@ impl BrowserWebviewManager {
     pub async fn close_all(&self, app: &tauri::AppHandle) {
         let _op = self.op_lock.lock().await;
         let labels: Vec<String> = {
-            let mut guard = self.sessions.lock().expect("browser sessions mutex poisoned");
+            let mut guard = self.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
             guard.drain().map(|(_, session)| session.label).collect()
         };
         for label in labels {
@@ -357,7 +358,8 @@ pub async fn browser_webview_sync(
     };
 
     let existing = {
-        let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         if let Some(entry) = guard.get(&session_id) {
             if app.get_webview(&entry.label).is_some() {
                 Some((
@@ -411,7 +413,8 @@ pub async fn browser_webview_sync(
             next_visible = false;
         }
 
-        let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         if let Some(entry) = guard.get_mut(&session_id) {
             entry.last_url = next_url;
             entry.visible = next_visible;
@@ -511,7 +514,8 @@ pub async fn browser_webview_sync(
     });
 
     {
-        let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         guard.insert(
             session_id.clone(),
             BrowserSession {
@@ -536,7 +540,8 @@ pub async fn browser_webview_sync(
     match create_res {
         Ok(_webview) => Ok(()),
         Err(err) => {
-            let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+            let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
             guard.remove(&session_id);
             Err(err.to_string())
         }
@@ -556,14 +561,16 @@ pub async fn browser_webview_reload(
     let _op = state.op_lock.lock().await;
 
     let label = {
-        let guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         guard.get(&session_id).map(|entry| entry.label.clone())
     };
     let Some(label) = label else {
         return Ok(());
     };
     let Some(webview) = app.get_webview(&label) else {
-        let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         guard.remove(&session_id);
         return Ok(());
     };
@@ -583,7 +590,8 @@ pub async fn browser_webview_close(
     let _op = state.op_lock.lock().await;
 
     let label = {
-        let mut guard = state.sessions.lock().expect("browser sessions mutex poisoned");
+        let mut guard = state.sessions.lock()
+            .unwrap_or_else(|err| err.into_inner());
         guard.remove(&session_id).map(|entry| entry.label)
     };
     let Some(label) = label else {

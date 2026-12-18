@@ -123,6 +123,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify version consistency with tag
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.validate.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          "$PY" - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          expected = os.environ["APP_VERSION"].strip()
+          pkg = json.loads(Path("desktop-tauri/package.json").read_text(encoding="utf-8"))["version"]
+          tauri = json.loads(Path("desktop-tauri/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+
+          cargo_text = Path("desktop-tauri/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          pkg_section = re.search(r"^\[package\]\s*(.*?)(?=^\[|\Z)", cargo_text, re.M | re.S)
+          if not pkg_section:
+              raise SystemExit("Error: missing [package] section in Cargo.toml")
+          cargo_match = re.search(r'^version\s*=\s*"([^"]+)"', pkg_section.group(1), re.M)
+          if not cargo_match:
+              raise SystemExit("Error: missing package.version in Cargo.toml")
+          cargo = cargo_match.group(1)
+
+          found = {
+              "desktop-tauri/package.json": pkg,
+              "desktop-tauri/src-tauri/Cargo.toml": cargo,
+              "desktop-tauri/src-tauri/tauri.conf.json": tauri,
+          }
+          mismatches = [f"{path}={ver!r}" for path, ver in found.items() if ver != expected]
+          if mismatches:
+              raise SystemExit(
+                  f"Version mismatch against app_version={expected!r}: {', '.join(mismatches)}"
+              )
+          print(f"Verified version consistency: {expected}")
+          PY
+
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         shell: bash
@@ -182,6 +229,12 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --dir desktop-tauri build
+
+      - name: Run frontend unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri test
 
       - name: Run Rust tests
         if: matrix.run_cargo_test
@@ -312,14 +365,16 @@ jobs:
         shell: bash
         env:
           CI: "true"
-          NO_STRIP: "true"
-          APPIMAGE_EXTRACT_AND_RUN: "1"
           INPUT_TAG: ${{ inputs.tag || 'v0.2.7' }}
           INPUT_BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
           set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
+            export NO_STRIP="true"
+            export APPIMAGE_EXTRACT_AND_RUN="1"
+          fi
           if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
             PY=python3
           elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
@@ -653,7 +708,7 @@ jobs:
                   "### Linux (x64)",
                   "- **Debian / Ubuntu:** `sudo apt install ./Codex-Desktop_*.deb`",
                   "- **Fedora / RHEL:** `sudo dnf install ./Codex-Desktop-*.rpm`",
-                  "- **AppImage:** `chmod +x Codex-Desktop_*.AppImage && ./Codex-Desktop_*.AppImage` (install `libfuse2` on Ubuntu 22.04+, or pass `--appimage-extract-and-run`).",
+                  "- **AppImage:** `chmod +x Codex-Desktop_*.AppImage && ./Codex-Desktop_*.AppImage` (install `libfuse2` on Ubuntu 22.04 or `libfuse2t64` on Ubuntu 24.04+, or pass `--appimage-extract-and-run`).",
                   "",
                   "## SHA-256 Checksums",
                   "",

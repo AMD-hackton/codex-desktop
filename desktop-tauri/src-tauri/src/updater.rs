@@ -254,6 +254,7 @@ impl Sha256Hasher {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256Hasher::new();
     hasher.update(data);
@@ -405,11 +406,96 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 // URL, Asset Filename, & Platform Helpers
 // ---------------------------------------------------------------------------
 
+const TRUSTED_UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
 fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    let trimmed = host.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "[::1]"
 }
 
-pub fn validate_update_url(raw: &str) -> Result<String, UpdaterError> {
+fn extract_url_host(raw: &str) -> Option<(bool, &str)> {
+    let url = raw.trim();
+    if url.is_empty() || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    let (secure, rest) = if lower.starts_with("https://") {
+        (true, &url[8..])
+    } else if lower.starts_with("http://") {
+        (false, &url[7..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let after = &authority[end + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        &authority[..=end]
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((secure, host))
+}
+
+fn is_trusted_update_host_with(host: &str, manifest_override_url: Option<&str>) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_loopback_host(&normalized)
+        || TRUSTED_UPDATE_HOSTS
+            .iter()
+            .any(|trusted| *trusted == normalized)
+    {
+        return true;
+    }
+    if let Some(override_url) = manifest_override_url {
+        if let Some((_, override_host)) = extract_url_host(override_url) {
+            let override_norm = override_host
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !override_norm.is_empty() && override_norm == normalized {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_trusted_update_host(host: &str) -> bool {
+    let env_override = std::env::var("CODEX_DESKTOP_UPDATE_MANIFEST_URL").ok();
+    is_trusted_update_host_with(host, env_override.as_deref())
+}
+
+fn validate_update_url_with(
+    raw: &str,
+    manifest_override_url: Option<&str>,
+) -> Result<String, UpdaterError> {
     let url = raw.trim();
     if url.is_empty() {
         return Err(UpdaterError::new("invalid_input", "update URL is empty"));
@@ -438,24 +524,27 @@ pub fn validate_update_url(raw: &str) -> Result<String, UpdaterError> {
             "update URL needs a host and must not embed credentials",
         ));
     }
-    let host = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => &authority[..=end],
-            None => authority,
-        }
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let Some((_, host)) = extract_url_host(url) else {
+        return Err(UpdaterError::new("invalid_input", "update URL has invalid host or port"));
     };
-    if host.is_empty() {
-        return Err(UpdaterError::new("invalid_input", "update URL needs a host"));
-    }
     if !secure && !is_loopback_host(host) {
         return Err(UpdaterError::new(
             "invalid_input",
             "update URL must use https:// (http:// is only allowed for loopback hosts)",
         ));
     }
+    if !is_trusted_update_host_with(host, manifest_override_url) {
+        return Err(UpdaterError::new(
+            "invalid_input",
+            format!("update URL host {host} is not in the trusted release host list"),
+        ));
+    }
     Ok(url.to_string())
+}
+
+pub fn validate_update_url(raw: &str) -> Result<String, UpdaterError> {
+    let env_override = std::env::var("CODEX_DESKTOP_UPDATE_MANIFEST_URL").ok();
+    validate_update_url_with(raw, env_override.as_deref())
 }
 
 pub fn sanitize_asset_filename(raw: &str) -> Result<String, UpdaterError> {
@@ -531,25 +620,39 @@ pub fn curl_quote_arg(value: &str) -> Result<String, UpdaterError> {
     Ok(quoted)
 }
 
+fn classify_windows_linux_arch(lower: &str, os_label: &str) -> (&'static str, &'static str) {
+    if lower.contains("aarch64") || lower.contains("arm64") {
+        let label = match os_label {
+            "Windows" => "Windows arm64",
+            _ => "Linux arm64",
+        };
+        ("aarch64", label)
+    } else if lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64") {
+        let label = match os_label {
+            "Windows" => "Windows x64",
+            _ => "Linux x64",
+        };
+        ("x86_64", label)
+    } else {
+        let label = match os_label {
+            "Windows" => "Windows x64",
+            _ => "Linux x64",
+        };
+        ("x86_64", label)
+    }
+}
+
 pub fn classify_asset(
     name: &str,
 ) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
     let lower = name.trim().to_ascii_lowercase();
     if lower.ends_with("-setup.exe") || lower.ends_with(".exe") {
-        return Some((
-            "windows",
-            "x86_64",
-            "Windows x64",
-            "NSIS installer (.exe)",
-        ));
+        let (arch, label) = classify_windows_linux_arch(&lower, "Windows");
+        return Some(("windows", arch, label, "NSIS installer (.exe)"));
     }
     if lower.ends_with(".msi") {
-        return Some((
-            "windows",
-            "x86_64",
-            "Windows x64",
-            "MSI installer (.msi)",
-        ));
+        let (arch, label) = classify_windows_linux_arch(&lower, "Windows");
+        return Some(("windows", arch, label, "MSI installer (.msi)"));
     }
     if lower.ends_with(".dmg") {
         if lower.contains("aarch64") || lower.contains("arm64") {
@@ -561,18 +664,16 @@ pub fn classify_asset(
         return Some(("macos", "any", "macOS", "Disk image (.dmg)"));
     }
     if lower.ends_with(".appimage") {
-        return Some((
-            "linux",
-            "x86_64",
-            "Linux x64",
-            "AppImage (.AppImage)",
-        ));
+        let (arch, label) = classify_windows_linux_arch(&lower, "Linux");
+        return Some(("linux", arch, label, "AppImage (.AppImage)"));
     }
     if lower.ends_with(".deb") {
-        return Some(("linux", "x86_64", "Linux x64", "Debian/Ubuntu (.deb)"));
+        let (arch, label) = classify_windows_linux_arch(&lower, "Linux");
+        return Some(("linux", arch, label, "Debian/Ubuntu (.deb)"));
     }
     if lower.ends_with(".rpm") {
-        return Some(("linux", "x86_64", "Linux x64", "Fedora/RHEL (.rpm)"));
+        let (arch, label) = classify_windows_linux_arch(&lower, "Linux");
+        return Some(("linux", arch, label, "Fedora/RHEL (.rpm)"));
     }
     None
 }
@@ -650,10 +751,7 @@ pub fn select_assets_for_platform(
             if a_os != os {
                 return false;
             }
-            if os == "macos" {
-                return a_arch == arch || a_arch == "any";
-            }
-            true
+            a_arch == arch || a_arch == "any"
         })
         .cloned()
         .collect();
@@ -666,6 +764,20 @@ pub fn select_assets_for_platform(
 
     let recommended = matching.first().cloned();
     (recommended, matching)
+}
+
+#[cfg_attr(updater_standalone, allow(dead_code))]
+pub fn validate_running_appimage_path(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = raw.filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(value);
+    let file_name = path.file_name()?.to_str()?;
+    if !file_name.to_ascii_lowercase().ends_with(".appimage") {
+        return None;
+    }
+    if !path.is_file() {
+        return None;
+    }
+    Some(path)
 }
 
 #[cfg_attr(updater_standalone, allow(dead_code))]
@@ -707,12 +819,16 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), UpdaterError> {
 
 #[cfg_attr(updater_standalone, allow(dead_code))]
 pub fn manifest_base_dir_url(manifest_url: &str) -> Option<String> {
-    let clean = manifest_url.split(['?', '#']).next()?;
-    let slash_idx = clean.rfind('/')?;
-    if slash_idx <= "https://".len() {
+    let trimmed = manifest_url.trim().split(['?', '#']).next()?;
+    let Some(scheme_sep) = trimmed.find("://") else {
+        return None;
+    };
+    let after_scheme = scheme_sep + 3;
+    let slash_idx = trimmed.rfind('/')?;
+    if slash_idx <= after_scheme {
         return None;
     }
-    Some(clean[..=slash_idx].to_string())
+    Some(trimmed[..=slash_idx].to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -732,9 +848,8 @@ use tokio::process::Command;
 
 #[cfg(not(updater_standalone))]
 fn detect_linux_package_prefs() -> (bool, bool, bool) {
-    let running_appimage = std::env::var_os("APPIMAGE")
-        .filter(|v| !v.is_empty())
-        .is_some();
+    let running_appimage =
+        validate_running_appimage_path(std::env::var_os("APPIMAGE").as_deref()).is_some();
     if running_appimage {
         return (true, false, false);
     }
@@ -763,9 +878,8 @@ fn local_info_snapshot() -> UpdaterLocalInfo {
         current_version: normalize_version_tag(env!("CARGO_PKG_VERSION")),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        running_app_image: std::env::var_os("APPIMAGE")
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_string_lossy().into_owned()),
+        running_app_image: validate_running_appimage_path(std::env::var_os("APPIMAGE").as_deref())
+            .map(|p| p.to_string_lossy().into_owned()),
         release_repo: DEFAULT_RELEASE_REPO.to_string(),
         releases_url: DEFAULT_RELEASES_PAGE_URL.to_string(),
     }
@@ -906,7 +1020,7 @@ async fn curl_download_file(url: &str, dest: &Path) -> Result<(), UpdaterError> 
 #[cfg(not(updater_standalone))]
 fn parse_release_manifest_json(
     body: &str,
-    source_manifest_url: &str,
+    explicit_manifest_url: Option<&str>,
 ) -> Result<UpdateCheckResult, UpdaterError> {
     let val: Value = serde_json::from_str(body)
         .map_err(|err| UpdaterError::new("bad_response", format!("invalid manifest JSON: {err}")))?;
@@ -951,10 +1065,11 @@ fn parse_release_manifest_json(
         .and_then(Value::as_str)
         .map(|s| s.to_string());
 
-    let loopback_base = validate_update_url(source_manifest_url)
-        .ok()
-        .filter(|u| u.to_ascii_lowercase().starts_with("http://"))
-        .and_then(|u| manifest_base_dir_url(&u));
+    let explicit_base = explicit_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && validate_update_url(u).is_ok())
+        .and_then(manifest_base_dir_url);
 
     let raw_artifacts = obj
         .get("artifacts")
@@ -982,7 +1097,7 @@ fn parse_release_manifest_json(
             continue;
         };
         let size = rec.get("size").and_then(Value::as_u64).unwrap_or(0);
-        let default_url = if let Some(ref base_dir) = loopback_base {
+        let default_url = if let Some(ref base_dir) = explicit_base {
             format!("{base_dir}{name}")
         } else {
             format!("{DEFAULT_RELEASES_PAGE_URL}/download/{tag}/{name}")
@@ -1151,10 +1266,23 @@ pub fn desktop_updater_info() -> UpdaterLocalInfo {
 }
 
 #[cfg(not(updater_standalone))]
+fn ensure_main_caller(caller: &tauri::Webview) -> Result<(), UpdaterError> {
+    if caller.label() != "main" {
+        return Err(UpdaterError::new(
+            "forbidden",
+            "updater command may only be invoked from main",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(updater_standalone))]
 #[tauri::command]
 pub async fn desktop_updater_check(
+    caller: tauri::Webview,
     manifest_url: Option<String>,
 ) -> Result<UpdateCheckResult, UpdaterError> {
+    ensure_main_caller(&caller)?;
     let explicit = manifest_url
         .as_deref()
         .map(str::trim)
@@ -1165,12 +1293,13 @@ pub async fn desktop_updater_check(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let using_default = explicit.is_none() && env_override.is_none();
-    let target_url = explicit
-        .or(env_override)
-        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string());
+    let override_url = explicit.or(env_override);
+    let using_default = override_url.is_none();
+    let target_url = override_url
+        .as_deref()
+        .unwrap_or(DEFAULT_MANIFEST_URL);
 
-    let (status, body) = curl_get_text(&target_url, 25).await?;
+    let (status, body) = curl_get_text(target_url, 25).await?;
     if status == 404 && using_default {
         let (api_status, api_body) = curl_get_text(DEFAULT_GITHUB_API_LATEST_URL, 25).await?;
         if !(200..300).contains(&api_status) {
@@ -1187,17 +1316,19 @@ pub async fn desktop_updater_check(
             format!("update manifest check returned HTTP {status}"),
         ));
     }
-    parse_release_manifest_json(&body, &target_url)
+    parse_release_manifest_json(&body, override_url.as_deref())
 }
 
 #[cfg(not(updater_standalone))]
 #[tauri::command]
 pub async fn desktop_updater_download(
+    caller: tauri::Webview,
     asset_name: String,
     download_url: String,
     expected_sha256: String,
     tag: String,
 ) -> Result<DownloadedUpdateInfo, UpdaterError> {
+    ensure_main_caller(&caller)?;
     let clean_name = sanitize_asset_filename(&asset_name)?;
     let clean_url = validate_update_url(&download_url)?;
     let expected_hex = validate_sha256_hex(&expected_sha256)?;
@@ -1279,10 +1410,12 @@ pub async fn desktop_updater_download(
 #[cfg(not(updater_standalone))]
 #[tauri::command]
 pub async fn desktop_updater_install(
+    caller: tauri::Webview,
     app: tauri::AppHandle,
     file_path: String,
     expected_sha256: String,
 ) -> Result<InstallUpdateResult, UpdaterError> {
+    ensure_main_caller(&caller)?;
     let expected_hex = validate_sha256_hex(&expected_sha256)?;
     let updates_root = resolve_updates_root();
     ensure_private_dir(&updates_root)?;
@@ -1376,35 +1509,44 @@ pub async fn desktop_updater_install(
     {
         let lower = clean_name.to_ascii_lowercase();
         if lower.ends_with(".appimage") {
-            if let Some(current_appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-                let target = PathBuf::from(&current_appimage);
-                if target.is_file() {
-                    let staged = target.with_extension("AppImage.new");
-                    if fs::copy(&resolved, &staged).is_ok() {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
-                        if fs::rename(&staged, &target).is_ok() {
-                            let _ = std::process::Command::new(&target)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
-                            let app_handle = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(350)).await;
-                                crate::tray::request_app_exit(&app_handle);
-                            });
-                            return Ok(InstallUpdateResult {
-                                action: "replaced_appimage".to_string(),
-                                launched: true,
-                                file_path: target.to_string_lossy().into_owned(),
-                                message: "AppImage updated and relaunched.".to_string(),
-                                command_hint: None,
-                            });
-                        }
-                        let _ = fs::remove_file(&staged);
+            if let Some(target) =
+                validate_running_appimage_path(std::env::var_os("APPIMAGE").as_deref())
+            {
+                let staged = target.with_extension("AppImage.new");
+                if fs::copy(&resolved, &staged).is_ok() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+                    if fs::rename(&staged, &target).is_ok() {
+                        let child = std::process::Command::new(&target)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .map_err(|err| {
+                                UpdaterError::new(
+                                    "install_failed",
+                                    format!("updated AppImage but failed to relaunch: {err}"),
+                                )
+                            })?;
+                        std::thread::spawn(move || {
+                            let mut c = child;
+                            let _ = c.wait();
+                        });
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            crate::tray::request_app_exit(&app_handle);
+                        });
+                        return Ok(InstallUpdateResult {
+                            action: "replaced_appimage".to_string(),
+                            launched: true,
+                            file_path: target.to_string_lossy().into_owned(),
+                            message: "AppImage updated and relaunched.".to_string(),
+                            command_hint: None,
+                        });
                     }
                 }
+                let _ = fs::remove_file(&staged);
             }
 
             let launched = std::process::Command::new(&resolved)
@@ -1529,23 +1671,47 @@ mod tests {
 
     #[test]
     fn update_url_and_filename_validation_enforces_safety() {
-        assert!(validate_update_url(DEFAULT_MANIFEST_URL).is_ok());
-        assert!(validate_update_url(DEFAULT_GITHUB_API_LATEST_URL).is_ok());
-        assert!(validate_update_url(DEFAULT_RELEASES_PAGE_URL).is_ok());
-        assert!(validate_update_url("http://127.0.0.1:8123/manifest.json").is_ok());
-        assert!(validate_update_url("http://localhost:8123/manifest.json").is_ok());
+        assert!(validate_update_url_with(DEFAULT_MANIFEST_URL, None).is_ok());
+        assert!(validate_update_url_with(DEFAULT_GITHUB_API_LATEST_URL, None).is_ok());
+        assert!(validate_update_url_with(DEFAULT_RELEASES_PAGE_URL, None).is_ok());
+        assert!(validate_update_url_with("https://objects.githubusercontent.com/pkg.dmg", None).is_ok());
+        assert!(validate_update_url_with("https://release-assets.githubusercontent.com/pkg.exe", None).is_ok());
+        assert!(validate_update_url_with("https://github-releases.githubusercontent.com/pkg.deb", None).is_ok());
+        assert!(validate_update_url_with("http://127.0.0.1:8123/manifest.json", None).is_ok());
+        assert!(validate_update_url_with("http://localhost:8123/manifest.json", None).is_ok());
+        assert!(validate_update_url_with("http://[::1]:8123/manifest.json", None).is_ok());
 
-        assert!(validate_update_url("http://example.com/manifest.json").is_err());
-        assert!(validate_update_url("https://user:pass@github.com/a").is_err());
-        assert!(validate_update_url("file:///tmp/manifest.json").is_err());
-        assert!(validate_update_url("https://github.com/bad\nline").is_err());
+        // Untrusted third-party domains are rejected even over HTTPS.
+        assert!(!is_trusted_update_host("example.com"));
+        assert!(!is_trusted_update_host("evil.github.com"));
+        assert!(is_trusted_update_host("GitHub.com"));
+        assert!(validate_update_url_with("https://example.com/manifest.json", None).is_err());
+        assert!(validate_update_url_with("https://evil.github.com/manifest.json", None).is_err());
+        assert!(validate_update_url_with("http://example.com/manifest.json", None).is_err());
+        assert!(validate_update_url_with("https://user:pass@github.com/a", None).is_err());
+        assert!(validate_update_url_with("file:///tmp/manifest.json", None).is_err());
+        assert!(validate_update_url_with("https://github.com/bad\nline", None).is_err());
+
+        // Explicit manifest host override permits only that configured host.
+        assert!(validate_update_url_with(
+            "https://updates.internal.example/v1/manifest.json",
+            Some("https://updates.internal.example/v1/manifest.json"),
+        )
+        .is_ok());
+        assert!(validate_update_url_with(
+            "https://other.internal.example/v1/manifest.json",
+            Some("https://updates.internal.example/v1/manifest.json"),
+        )
+        .is_err());
 
         for valid in [
             "Codex-Desktop_0.2.3_x64-setup.exe",
+            "Codex-Desktop_0.2.3_arm64-setup.exe",
             "Codex-Desktop_0.2.3_x64_en-US.msi",
             "Codex-Desktop_0.2.3_aarch64.dmg",
             "Codex-Desktop_0.2.3_x64.dmg",
             "Codex-Desktop_0.2.3_amd64.AppImage",
+            "Codex-Desktop_0.2.3_aarch64.AppImage",
             "Codex-Desktop_0.2.3_amd64.deb",
             "Codex-Desktop-0.2.3-1.x86_64.rpm",
         ] {
@@ -1567,7 +1733,7 @@ mod tests {
             );
         }
 
-        assert!(curl_quote_arg("https://example.com/a\"b").is_ok());
+        assert!(curl_quote_arg("https://github.com/a\"b").is_ok());
         assert!(curl_quote_arg("bad\r\nurl").is_err());
     }
 
@@ -1588,16 +1754,26 @@ mod tests {
         let all = vec![
             mk("Codex-Desktop_0.2.3_x64_en-US.msi"),
             mk("Codex-Desktop_0.2.3_x64-setup.exe"),
+            mk("Codex-Desktop_0.2.3_arm64-setup.exe"),
+            mk("Codex-Desktop_0.2.3_arm64.msi"),
             mk("Codex-Desktop_0.2.3_aarch64.dmg"),
             mk("Codex-Desktop_0.2.3_x64.dmg"),
             mk("Codex-Desktop_0.2.3_amd64.deb"),
             mk("Codex-Desktop-0.2.3-1.x86_64.rpm"),
             mk("Codex-Desktop_0.2.3_amd64.AppImage"),
+            mk("Codex-Desktop_0.2.3_aarch64.AppImage"),
+            mk("Codex-Desktop_0.2.3_arm64.deb"),
+            mk("Codex-Desktop-0.2.3-1.aarch64.rpm"),
         ];
 
         let (win_rec, win_list) = select_assets_for_platform("windows", "x86_64", false, false, false, &all);
         assert_eq!(win_rec.unwrap().name, "Codex-Desktop_0.2.3_x64-setup.exe");
         assert_eq!(win_list.len(), 2);
+
+        let (win_arm_rec, win_arm_list) =
+            select_assets_for_platform("windows", "aarch64", false, false, false, &all);
+        assert_eq!(win_arm_rec.unwrap().name, "Codex-Desktop_0.2.3_arm64-setup.exe");
+        assert_eq!(win_arm_list.len(), 2);
 
         let (mac_arm_rec, mac_arm_list) =
             select_assets_for_platform("macos", "aarch64", false, false, false, &all);
@@ -1614,6 +1790,11 @@ mod tests {
         assert_eq!(lin_app_rec.unwrap().name, "Codex-Desktop_0.2.3_amd64.AppImage");
         assert_eq!(lin_list.len(), 3);
 
+        let (lin_arm_rec, lin_arm_list) =
+            select_assets_for_platform("linux", "aarch64", false, true, false, &all);
+        assert_eq!(lin_arm_rec.unwrap().name, "Codex-Desktop_0.2.3_arm64.deb");
+        assert_eq!(lin_arm_list.len(), 3);
+
         let (lin_deb_rec, _) =
             select_assets_for_platform("linux", "x86_64", false, true, false, &all);
         assert_eq!(lin_deb_rec.unwrap().name, "Codex-Desktop_0.2.3_amd64.deb");
@@ -1621,6 +1802,20 @@ mod tests {
         let (lin_rpm_rec, _) =
             select_assets_for_platform("linux", "x86_64", false, false, true, &all);
         assert_eq!(lin_rpm_rec.unwrap().name, "Codex-Desktop-0.2.3-1.x86_64.rpm");
+
+        let dir = scratch_dir("appimage-check");
+        let valid_img = dir.join("Codex.AppImage");
+        let bad_ext = dir.join("not-appimage.sh");
+        fs::write(&valid_img, b"elf").unwrap();
+        fs::write(&bad_ext, b"sh").unwrap();
+        assert_eq!(
+            validate_running_appimage_path(Some(valid_img.as_os_str())),
+            Some(valid_img.clone())
+        );
+        assert_eq!(validate_running_appimage_path(Some(bad_ext.as_os_str())), None);
+        assert_eq!(validate_running_appimage_path(Some(dir.as_os_str())), None);
+        assert_eq!(validate_running_appimage_path(None), None);
+        fs::remove_dir_all(&dir).unwrap();
 
         let info = UpdaterLocalInfo {
             current_version: "0.2.2".to_string(),
@@ -1662,12 +1857,96 @@ mod tests {
         };
         assert!(sanitize_tag_segment("v0.2.3").is_ok());
         assert!(sanitize_tag_segment("../bad").is_err());
+        let _ = validate_update_url(DEFAULT_MANIFEST_URL);
         let _ = DEFAULT_RELEASE_REPO;
         let _ = DEFAULT_RELEASES_PAGE_URL;
         let _ = DEFAULT_MANIFEST_URL;
         let _ = DEFAULT_GITHUB_API_LATEST_URL;
         let _ = UPDATES_DIR_NAME;
         let _ = resolve_updates_root();
-        let _ = manifest_base_dir_url("http://127.0.0.1:8123/manifest.json");
+        assert_eq!(
+            manifest_base_dir_url("http://127.0.0.1:8123/manifest.json").as_deref(),
+            Some("http://127.0.0.1:8123/")
+        );
+        assert_eq!(
+            manifest_base_dir_url("http://x/manifest.json").as_deref(),
+            Some("http://x/")
+        );
+        assert_eq!(manifest_base_dir_url("http://x"), None);
+        assert_eq!(
+            manifest_base_dir_url(
+                "https://github.com/org/repo/releases/download/v0.2.8/release-manifest.json?q=1#frag"
+            )
+            .as_deref(),
+            Some("https://github.com/org/repo/releases/download/v0.2.8/")
+        );
+        assert_eq!(manifest_base_dir_url("https://github.com"), None);
+        assert_eq!(manifest_base_dir_url("/relative/manifest.json"), None);
+    }
+
+    #[cfg(not(updater_standalone))]
+    #[test]
+    fn parse_release_manifest_json_uses_explicit_base_dir_for_valid_http_and_https_urls() {
+        let digest = "a".repeat(64);
+        let manifest = format!(
+            r#"{{
+                "tag": "v0.2.8",
+                "artifacts": [
+                    {{ "name": "Codex-Desktop_0.2.8_amd64.deb", "sha256": "{digest}", "size": 1234 }}
+                ]
+            }}"#
+        );
+
+        let default_res = parse_release_manifest_json(&manifest, None).unwrap();
+        let default_asset = default_res
+            .platform_assets
+            .iter()
+            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
+            .unwrap();
+        assert_eq!(
+            default_asset.download_url,
+            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb")
+        );
+
+        let https_res = parse_release_manifest_json(
+            &manifest,
+            Some("https://github.com/fork/codex-desktop/releases/download/v0.2.8/release-manifest.json"),
+        )
+        .unwrap();
+        let https_asset = https_res
+            .platform_assets
+            .iter()
+            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
+            .unwrap();
+        assert_eq!(
+            https_asset.download_url,
+            "https://github.com/fork/codex-desktop/releases/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb"
+        );
+
+        let http_res =
+            parse_release_manifest_json(&manifest, Some("http://127.0.0.1:8123/manifest.json"))
+                .unwrap();
+        let http_asset = http_res
+            .platform_assets
+            .iter()
+            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
+            .unwrap();
+        assert_eq!(
+            http_asset.download_url,
+            "http://127.0.0.1:8123/Codex-Desktop_0.2.8_amd64.deb"
+        );
+
+        let untrusted_res =
+            parse_release_manifest_json(&manifest, Some("https://evil.example/manifest.json"))
+                .unwrap();
+        let untrusted_asset = untrusted_res
+            .platform_assets
+            .iter()
+            .find(|a| a.name == "Codex-Desktop_0.2.8_amd64.deb")
+            .unwrap();
+        assert_eq!(
+            untrusted_asset.download_url,
+            format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/Codex-Desktop_0.2.8_amd64.deb")
+        );
     }
 }

@@ -117,7 +117,7 @@ function collectAgents(
  * and per-agent status list available behind the chevron.
  */
 export function CollabAgentCard({ item }: { item: CollabAgentItem }): ReactElement {
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useSyncExternalStore(store.subscribeSubAgents, store.getSubAgentsSnapshot);
 
   const receivers: string[] = Array.isArray(item.receiverThreadIds)
     ? item.receiverThreadIds.filter(

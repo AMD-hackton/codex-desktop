@@ -277,7 +277,7 @@ export function ImageView({
   );
 
   const fsPath = target.kind === "fs" ? target.fsPath : null;
-  const cacheKey = fsPath ? `${item.id || ""}\u0000${fsPath}` : null;
+  const cacheKey = fsPath ? `${fsPath}` : null;
 
   const [loadState, setLoadState] = useState<LoadState>(() => {
     if (cacheKey) {
@@ -350,7 +350,14 @@ export function ImageView({
       setBlobUrl(null);
       return;
     }
-    const blob = new Blob([new Uint8Array(loadState.bytes)], { type: loadState.mimeType });
+    const { bytes, mimeType } = loadState;
+    const blobPart: BlobPart =
+      bytes.buffer instanceof ArrayBuffer &&
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : new Uint8Array(bytes);
+    const blob = new Blob([blobPart], { type: mimeType });
     const url = URL.createObjectURL(blob);
     setBlobUrl(url);
     return () => {

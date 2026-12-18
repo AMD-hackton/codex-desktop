@@ -918,6 +918,7 @@ def fetch_web_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
 _MAX_WIRE_TOOL_NAME_LEN = 64
 _MAX_ERROR_NORMALIZE_BYTES = 256 * 1024
 _MAX_BRIDGE_BODY_BYTES = 64 * 1024 * 1024
+_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
 _CONTEXT_OVERFLOW_PATTERNS = (
     "context_length_exceeded",
     "prompt is too long",
@@ -1353,19 +1354,13 @@ def _non_neg_int(raw: Any) -> int | None:
     return None
 
 
-def normalize_response_usage(val: Any) -> bool:
-    if not isinstance(val, dict) or val.get("type") not in (
-        "response.completed",
-        "response.incomplete",
-    ):
-        return False
-    response = val.get("response")
-    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
-        usage = response["usage"]
-    elif isinstance(val.get("usage"), dict):
-        usage = val["usage"]
-    else:
-        return False
+def _normalize_usage_object(usage: dict[str, Any]) -> bool:
+    cache_read = _non_neg_int(usage.get("cache_read_input_tokens"))
+    cache_creation_opt = _non_neg_int(usage.get("cache_creation_input_tokens"))
+    has_anthropic_cache_fields = (
+        cache_read is not None or cache_creation_opt is not None
+    )
+    cache_creation = cache_creation_opt or 0
 
     changed = False
 
@@ -1395,7 +1390,6 @@ def normalize_response_usage(val: Any) -> bool:
         usage["output_tokens"] = output_tokens
         changed = True
 
-    cache_read = _non_neg_int(usage.get("cache_read_input_tokens"))
     in_details = usage.get("input_tokens_details")
     if cache_read is not None or isinstance(in_details, dict):
         if not isinstance(in_details, dict):
@@ -1403,7 +1397,11 @@ def normalize_response_usage(val: Any) -> bool:
             usage["input_tokens_details"] = in_details
             changed = True
         raw_cached = _non_neg_int(in_details.get("cached_tokens"))
-        if raw_cached is not None:
+        if raw_cached == 0 and cache_read is not None and cache_read > 0:
+            cached_tokens = cache_read
+            in_details["cached_tokens"] = cached_tokens
+            changed = True
+        elif raw_cached is not None:
             cached_tokens = raw_cached
             if in_details.get("cached_tokens") != cached_tokens or isinstance(
                 in_details.get("cached_tokens"), bool
@@ -1427,15 +1425,27 @@ def normalize_response_usage(val: Any) -> bool:
             out_details["reasoning_tokens"] = reasoning_tokens
             changed = True
 
-    if cached_tokens > input_tokens:
+    folded_split_cache = False
+    if has_anthropic_cache_fields:
+        folded = min(_MAX_I64, input_tokens + cached_tokens + cache_creation)
+        if folded != input_tokens:
+            input_tokens = folded
+            usage["input_tokens"] = input_tokens
+            changed = True
+        folded_split_cache = True
+    elif cached_tokens > input_tokens:
         input_tokens = min(_MAX_I64, input_tokens + cached_tokens)
         usage["input_tokens"] = input_tokens
         changed = True
+        folded_split_cache = True
 
     sum_io = min(_MAX_I64, input_tokens + output_tokens)
     raw_total = _non_neg_int(usage.get("total_tokens"))
     total_tokens = raw_total if raw_total is not None else 0
-    if total_tokens <= 0 and sum_io > 0:
+    if folded_split_cache:
+        if (total_tokens <= 0 or total_tokens < sum_io) and sum_io > 0:
+            total_tokens = sum_io
+    elif total_tokens <= 0 and sum_io > 0:
         total_tokens = sum_io
     elif (
         cached_tokens > 0
@@ -1449,6 +1459,34 @@ def normalize_response_usage(val: Any) -> bool:
         changed = True
 
     return changed
+
+
+def normalize_response_usage(val: Any) -> bool:
+    if not isinstance(val, dict) or val.get("type") not in (
+        "response.completed",
+        "response.incomplete",
+    ):
+        return False
+    response = val.get("response")
+    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+        usage = response["usage"]
+    elif isinstance(val.get("usage"), dict):
+        usage = val["usage"]
+    else:
+        return False
+    return _normalize_usage_object(usage)
+
+
+def normalize_non_sse_response_usage(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    usage = val.get("usage")
+    if isinstance(usage, dict):
+        return _normalize_usage_object(usage)
+    response = val.get("response")
+    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+        return _normalize_usage_object(response["usage"])
+    return False
 
 
 def _rewrite_sse_event_frame(
@@ -1563,6 +1601,168 @@ def normalize_context_overflow_error(status: int, body: bytes) -> bytes | None:
         }
     }
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def normalize_sse_context_overflow_error(status: int, body: bytes) -> bytes | None:
+    if status not in (400, 413) or not body or len(body) > _MAX_ERROR_NORMALIZE_BYTES:
+        return None
+
+    data_events: list[bytes] = []
+    current_data: list[bytes] = []
+    for raw_line in body.splitlines():
+        stripped = raw_line.rstrip(b"\r\n")
+        if not stripped:
+            if current_data:
+                joined = b"\n".join(current_data)
+                if joined.strip() != b"[DONE]":
+                    data_events.append(joined)
+                current_data.clear()
+            continue
+        if stripped.startswith(b"data:"):
+            val = stripped[5:]
+            if val.startswith(b" "):
+                val = val[1:]
+            current_data.append(val)
+    if current_data:
+        joined = b"\n".join(current_data)
+        if joined.strip() != b"[DONE]":
+            data_events.append(joined)
+
+    for event_bytes in data_events:
+        normalized = normalize_context_overflow_error(status, event_bytes)
+        if normalized is not None:
+            return normalized
+        if status == 400:
+            try:
+                parsed = json.loads(event_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err_obj, dict) and err_obj.get("code") == "context_length_exceeded":
+                message = _extract_error_message(
+                    parsed, event_bytes.decode("utf-8", errors="replace")
+                )
+                payload = {
+                    "error": {
+                        "message": message,
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                }
+                return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    return normalize_context_overflow_error(status, body)
+
+
+def _iter_bounded_sse_chunks(
+    stream: Any, max_line_bytes: int = _MAX_SSE_EVENT_BYTES
+) -> Any:
+    limit = max(1, max_line_bytes + 1)
+    while True:
+        chunk = stream.readline(limit)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _iter_prefixed_lines(
+    prefix: bytes,
+    rest_stream: Any,
+    max_line_bytes: int = _MAX_SSE_EVENT_BYTES,
+) -> Any:
+    limit = max(1, max_line_bytes + 1)
+    if prefix:
+        buf = io.BytesIO(prefix)
+        prev: bytes | None = None
+        while True:
+            chunk = buf.readline(limit)
+            if not chunk:
+                break
+            if prev is not None:
+                yield prev
+            prev = chunk
+        if prev is not None:
+            if not prev.endswith(b"\n") and len(prev) < limit:
+                rest_first = rest_stream.readline(limit - len(prev))
+                yield prev + rest_first
+            else:
+                yield prev
+    yield from _iter_bounded_sse_chunks(rest_stream, max_line_bytes=max_line_bytes)
+
+
+def _stream_sse_chunks(
+    chunk_iter: Any,
+    write_chunk: Any,
+    is_responses_post: bool,
+    ns_map: _NamespaceMap,
+    max_event_bytes: int = _MAX_SSE_EVENT_BYTES,
+) -> None:
+    event_lines: list[bytes] = []
+    event_bytes = 0
+    oversized_event = False
+    in_oversized_line = False
+
+    for chunk in chunk_iter:
+        if not chunk:
+            continue
+        ended_with_newline = chunk.endswith(b"\n")
+
+        if in_oversized_line:
+            write_chunk(chunk)
+            if ended_with_newline:
+                in_oversized_line = False
+            continue
+
+        if ended_with_newline and chunk in (b"\n", b"\r\n"):
+            if oversized_event:
+                if event_lines:
+                    write_chunk(b"".join(event_lines))
+                    event_lines.clear()
+                write_chunk(chunk)
+                event_bytes = 0
+                oversized_event = False
+            elif event_lines:
+                if is_responses_post:
+                    write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, chunk))
+                else:
+                    write_chunk(b"".join(event_lines) + chunk)
+                event_lines.clear()
+                event_bytes = 0
+            else:
+                write_chunk(chunk)
+            continue
+
+        if oversized_event:
+            write_chunk(chunk)
+            if not ended_with_newline:
+                in_oversized_line = True
+            continue
+
+        if not ended_with_newline or event_bytes + len(chunk) > max_event_bytes:
+            if event_lines:
+                write_chunk(b"".join(event_lines))
+                event_lines.clear()
+            write_chunk(chunk)
+            event_bytes = 0
+            oversized_event = True
+            if not ended_with_newline:
+                in_oversized_line = True
+            continue
+
+        event_lines.append(chunk)
+        event_bytes += len(chunk)
+
+    if oversized_event:
+        if event_lines:
+            write_chunk(b"".join(event_lines))
+            event_lines.clear()
+    elif event_lines:
+        sep = b"\n" if event_lines[-1].endswith(b"\n") else b"\n\n"
+        if is_responses_post:
+            write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, sep))
+        else:
+            write_chunk(b"".join(event_lines) + sep)
+        event_lines.clear()
 
 
 class _NamespaceBridgeHTTPServer(ThreadingHTTPServer):
@@ -1878,7 +2078,7 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                 proc.wait()
                 return
 
-            def stream_sse_lines(line_iter: Any) -> None:
+            def stream_sse_lines(chunk_iter: Any) -> None:
                 self.send_response(status_code)
                 for hk, hv in filtered_headers:
                     self.send_header(hk, hv)
@@ -1892,27 +2092,13 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
 
-                event_lines: list[bytes] = []
-                for line in line_iter:
-                    if line in (b"\r\n", b"\n"):
-                        if event_lines:
-                            if is_responses_post:
-                                write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, line))
-                            else:
-                                write_chunk(b"".join(event_lines) + line)
-                            event_lines.clear()
-                        else:
-                            write_chunk(line)
-                        continue
-                    event_lines.append(line)
-
-                if event_lines:
-                    sep = b"\n" if event_lines[-1].endswith(b"\n") else b"\n\n"
-                    if is_responses_post:
-                        write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, sep))
-                    else:
-                        write_chunk(b"".join(event_lines) + sep)
-                    event_lines.clear()
+                _stream_sse_chunks(
+                    chunk_iter,
+                    write_chunk,
+                    is_responses_post,
+                    ns_map,
+                    max_event_bytes=_MAX_SSE_EVENT_BYTES,
+                )
 
             should_buffer_sse_error = (
                 is_sse
@@ -1922,7 +2108,37 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
             )
 
             if is_sse and not should_buffer_sse_error:
-                stream_sse_lines(iter(proc.stdout.readline, b""))
+                if is_responses_post and status_code in (400, 413):
+                    prefix = proc.stdout.read(_MAX_ERROR_NORMALIZE_BYTES + 1)
+                    if len(prefix) <= _MAX_ERROR_NORMALIZE_BYTES:
+                        rc = proc.wait()
+                        normalized_err = normalize_sse_context_overflow_error(status_code, prefix)
+                        if normalized_err is not None:
+                            self.send_response(400, "Bad Request")
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(normalized_err)))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(normalized_err)
+                            self.wfile.flush()
+                            return
+                        if rc != 0 and not prefix:
+                            stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+                            self._send_json_error(502, _scrub(stderr_text))
+                            return
+                        stream_sse_lines(_iter_bounded_sse_chunks(io.BytesIO(prefix)))
+                        if rc == 0:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        return
+                    stream_sse_lines(_iter_prefixed_lines(prefix, proc.stdout))
+                    rc = proc.wait()
+                    if rc == 0:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    return
+
+                stream_sse_lines(_iter_bounded_sse_chunks(proc.stdout))
                 rc = proc.wait()
                 if rc == 0:
                     self.wfile.write(b"0\r\n\r\n")
@@ -1940,7 +2156,11 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             if is_responses_post and status_code in (400, 413):
-                normalized_err = normalize_context_overflow_error(status_code, resp_body)
+                normalized_err = (
+                    normalize_sse_context_overflow_error(status_code, resp_body)
+                    if is_sse
+                    else normalize_context_overflow_error(status_code, resp_body)
+                )
                 if normalized_err is not None:
                     self.send_response(400, "Bad Request")
                     self.send_header("Content-Type", "application/json")
@@ -1952,7 +2172,7 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                     return
 
             if is_sse:
-                stream_sse_lines(iter(io.BytesIO(resp_body).readline, b""))
+                stream_sse_lines(_iter_bounded_sse_chunks(io.BytesIO(resp_body)))
                 if rc == 0:
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
@@ -1960,18 +2180,22 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
 
             if (
                 is_responses_post
-                and not ns_map.is_empty()
                 and resp_body
                 and ("json" in content_type.lower() or resp_body.lstrip().startswith(b"{"))
+                and (not ns_map.is_empty() or 200 <= status_code < 300)
             ):
                 try:
                     parsed_resp = json.loads(resp_body.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError):
                     parsed_resp = None
-                if isinstance(parsed_resp, dict) and _unflatten_response_payload(
-                    parsed_resp, ns_map
-                ):
-                    resp_body = json.dumps(parsed_resp, separators=(",", ":")).encode("utf-8")
+                if isinstance(parsed_resp, dict):
+                    changed = False
+                    if not ns_map.is_empty() and _unflatten_response_payload(parsed_resp, ns_map):
+                        changed = True
+                    if 200 <= status_code < 300 and normalize_non_sse_response_usage(parsed_resp):
+                        changed = True
+                    if changed:
+                        resp_body = json.dumps(parsed_resp, separators=(",", ":")).encode("utf-8")
 
             self.send_response(status_code)
             for hk, hv in filtered_headers:
@@ -2118,6 +2342,44 @@ def _cleanup_provider_bridge_ref(ref: weakref.ReferenceType[ProviderBridge]) -> 
     inst = ref()
     if inst is not None:
         inst.shutdown_bridge()
+
+
+def _normalize_base_url_for_compare(raw: str) -> str:
+    trimmed = raw.strip()
+    scheme_sep = trimmed.find("://")
+    if scheme_sep < 0:
+        return trimmed.rstrip("/")
+    after_scheme = scheme_sep + 3
+    authority_end = len(trimmed)
+    for sep in ("/", "?", "#"):
+        idx = trimmed.find(sep, after_scheme)
+        if idx >= 0:
+            authority_end = min(authority_end, idx)
+    scheme_and_authority = trimmed[:authority_end].lower()
+    path_and_tail = trimmed[authority_end:].rstrip("/")
+    return f"{scheme_and_authority}{path_and_tail}"
+
+
+def resolve_provider_query_credentials(
+    configured_base: str,
+    requested_base: str | None,
+    explicit_key: str | None,
+    stored_key: str | None,
+) -> tuple[str, str]:
+    supplied_base = requested_base.strip() if isinstance(requested_base, str) else ""
+    base = supplied_base or configured_base.strip()
+    key_override = explicit_key.strip() if isinstance(explicit_key, str) else ""
+    if key_override:
+        return base, key_override
+    if supplied_base and (
+        _normalize_base_url_for_compare(supplied_base)
+        != _normalize_base_url_for_compare(configured_base)
+    ):
+        raise BridgeError("invalid_input", "custom base_url requires an explicit api_key")
+    stored = stored_key.strip() if isinstance(stored_key, str) else ""
+    if not stored:
+        raise BridgeError("invalid_input", "no API key is stored")
+    return base, stored
 
 
 class ProviderBridge:
@@ -2472,19 +2734,27 @@ class ProviderBridge:
             if cmd == "provider_status":
                 return self.status()
             if cmd == "provider_list_models":
-                base = str(args.get("baseUrl") or "").strip() or self.status()["baseUrl"]
-                key = str(args.get("apiKey") or "").strip() or self.stored_key()
-                if not key:
-                    raise BridgeError("invalid_input", "no API key is stored")
+                raw_base = args.get("baseUrl")
+                raw_key = args.get("apiKey")
+                base, key = resolve_provider_query_credentials(
+                    self.status()["baseUrl"],
+                    str(raw_base) if raw_base is not None else None,
+                    str(raw_key) if raw_key is not None else None,
+                    self.stored_key(),
+                )
                 models = fetch_models(base, key)
                 if self.gate:
                     self.sync_router_catalog(models)
                 return models
             if cmd == "provider_list_web_models":
-                base = str(args.get("baseUrl") or "").strip() or self.status()["baseUrl"]
-                key = str(args.get("apiKey") or "").strip() or self.stored_key()
-                if not key:
-                    raise BridgeError("invalid_input", "no API key is stored")
+                raw_base = args.get("baseUrl")
+                raw_key = args.get("apiKey")
+                base, key = resolve_provider_query_credentials(
+                    self.status()["baseUrl"],
+                    str(raw_base) if raw_base is not None else None,
+                    str(raw_key) if raw_key is not None else None,
+                    self.stored_key(),
+                )
                 return fetch_web_models(base, key)
             if cmd == "provider_login":
                 base = validate_base_url(self.status()["baseUrl"])

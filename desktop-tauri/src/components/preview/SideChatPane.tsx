@@ -118,7 +118,20 @@ const SIDE_SLASH_COMMANDS: SlashCommand[] = [
   { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
 
-const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set(["diff", "review", "hooks"]);
+const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set([
+  "diff",
+  "review",
+  "hooks",
+  "config",
+  "experimental",
+  "mcp",
+  "remote",
+  "security",
+  "fork",
+]);
+
+const WORK_MODE_DEVELOPER_INSTRUCTIONS =
+  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked.";
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -168,6 +181,7 @@ function buildCollaborationMode(
   activeModelId: string | null,
   effort: string | null,
   fallbackModel: string | null = null,
+  isWorkMode = false,
 ): CollaborationMode {
   const mask = modes.find((entry) => entry.mode === mode) ?? null;
   return {
@@ -175,7 +189,7 @@ function buildCollaborationMode(
     settings: {
       model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
       reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
-      developer_instructions: null,
+      developer_instructions: isWorkMode ? WORK_MODE_DEVELOPER_INSTRUCTIONS : null,
     },
   };
 }
@@ -195,7 +209,7 @@ export function SideChatPane({
   onOpenRemoteControl,
   onOpenMcpInspector,
 }: SideChatPaneProps): ReactElement {
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  useSyncExternalStore(store.subscribeShell, store.getShellSnapshot, store.getShellSnapshot);
   const appearance = useSyncExternalStore(
     subscribeAppearance,
     getAppearanceSnapshot,
@@ -234,6 +248,7 @@ export function SideChatPane({
   const permissionProfile = session?.permissionProfile ?? null;
   const collaborationMode: ModeKind = session?.collaborationMode ?? "default";
   const errorText = session?.errorText ?? "";
+  const sessionQuotaExhausted = Boolean(session?.quotaExhausted);
   const turnPlan = session?.turnPlan ?? null;
   const goal = session?.goal ?? null;
   const hookRuns = session?.hookRuns ?? [];
@@ -278,6 +293,7 @@ export function SideChatPane({
   useEffect(() => {
     if (!isWorkMode) return;
     setPendingShellCommand(null);
+    setShellResult(null);
   }, [isWorkMode]);
 
   const [compacting, setCompacting] = useState(false);
@@ -303,7 +319,68 @@ export function SideChatPane({
   const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
   const autoCompactedThreadsRef = useRef<Set<string>>(new Set());
   const compactionsAtTurnStartRef = useRef<Map<string, number>>(new Map());
+  const workModeSentThreadsRef = useRef<Set<string>>(new Set());
+  const draftByThreadRef = useRef(new Map<string, string>());
+  const pendingDraftRestoreRef = useRef<{ threadId: string; text: string } | null>(null);
+  const prevDraftThreadIdRef = useRef<string | null>(threadId);
+  const prevDraftSessionIdRef = useRef<string>(sessionId);
+  const removedThreadIdsRef = useRef<Set<string>>(new Set());
+  const [routerWindowByThread, setRouterWindowByThread] = useState<Record<string, number | null>>(
+    {},
+  );
   const [pendingAutoCompactThreadId, setPendingAutoCompactThreadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const prevId = prevDraftThreadIdRef.current;
+    const prevSessionId = prevDraftSessionIdRef.current;
+    if (prevId === threadId && prevSessionId === sessionId) return;
+    if (
+      prevSessionId === sessionId &&
+      threadId &&
+      pendingDraftRestoreRef.current?.threadId === threadId
+    ) {
+      const pendingText = pendingDraftRestoreRef.current.text;
+      pendingDraftRestoreRef.current = null;
+      if (prevId !== null && prevId !== threadId) {
+        removedThreadIdsRef.current.delete(prevId);
+        draftByThreadRef.current.delete(prevId);
+      }
+      removedThreadIdsRef.current.delete(threadId);
+      prevDraftThreadIdRef.current = threadId;
+      prevDraftSessionIdRef.current = sessionId;
+      setText(pendingText);
+      setCaret(pendingText.length);
+      return;
+    }
+    pendingDraftRestoreRef.current = null;
+    if (prevId !== null && prevId !== threadId) {
+      if (removedThreadIdsRef.current.has(prevId)) {
+        removedThreadIdsRef.current.delete(prevId);
+        draftByThreadRef.current.delete(prevId);
+      } else {
+        const prevText = textRef.current;
+        draftByThreadRef.current.delete(prevId);
+        if (prevText.trim().length > 0) {
+          draftByThreadRef.current.set(prevId, prevText);
+          while (draftByThreadRef.current.size > 50) {
+            const oldest = draftByThreadRef.current.keys().next().value;
+            if (oldest === undefined) break;
+            draftByThreadRef.current.delete(oldest);
+          }
+        }
+      }
+    }
+    if (threadId !== null) {
+      removedThreadIdsRef.current.delete(threadId);
+    }
+    prevDraftThreadIdRef.current = threadId;
+    prevDraftSessionIdRef.current = sessionId;
+    if (prevId !== threadId || threadId === null) {
+      const restored = threadId ? (draftByThreadRef.current.get(threadId) ?? "") : "";
+      setText(restored);
+      setCaret(restored.length);
+    }
+  }, [sessionId, threadId]);
 
   useLayoutEffect(() => {
     sessionIdRef.current = sessionId;
@@ -429,12 +506,19 @@ export function SideChatPane({
     attachmentsRef.current = [];
     setAttachments([]);
     setAttachMenuOpen(false);
-    setCaret(0);
     setDismissedMentionKey(null);
   }, [sessionId, threadId]);
 
   useEffect(() => {
     return store.subscribeThreadRemoved((removedId) => {
+      removedThreadIdsRef.current.add(removedId);
+      draftByThreadRef.current.delete(removedId);
+      workModeSentThreadsRef.current.delete(removedId);
+      setRouterWindowByThread((prev) => {
+        if (!Object.hasOwn(prev, removedId)) return prev;
+        const { [removedId]: _removed, ...rest } = prev;
+        return rest;
+      });
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
       autoCompactedThreadsRef.current.delete(removedId);
       compactionsAtTurnStartRef.current.delete(removedId);
@@ -614,14 +698,23 @@ export function SideChatPane({
     provider && store.routerModels.length > 0 && activeModelId
       ? store.routerModels.find((m) => m.id === activeModelId)
       : undefined;
-  const providerWindow = provider
+  const cachedRouterWindow =
+    provider && threadId && model && Object.hasOwn(routerWindowByThread, threadId)
+      ? routerWindowByThread[threadId]
+      : undefined;
+  const effectiveContextWindow = provider
     ? provider.contextFromEnv
       ? validContextWindow(provider.contextLength)
       : (resolveRouterModelContextWindow(
           activeModelId,
-          matchedRouterModel ? matchedRouterModel.contextLength : provider.contextLength,
-        ) ?? validContextWindow(provider.contextLength))
+          matchedRouterModel
+            ? matchedRouterModel.contextLength
+            : (cachedRouterWindow ?? provider.contextLength),
+        ) ??
+        cachedRouterWindow ??
+        validContextWindow(provider.contextLength))
     : null;
+  const providerWindow = effectiveContextWindow;
 
   const openThreadIdSet = new Set(sideChatRegistry.openThreadIds());
   const availableThreads = store.threads.filter((t) => {
@@ -1008,6 +1101,7 @@ export function SideChatPane({
   };
 
   const handleForkSideChat = async () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     const originSessionId = sessionIdRef.current;
     const activeThreadId = threadIdRef.current;
     const currentSession = sideChatRegistry.getSession(originSessionId);
@@ -1115,6 +1209,26 @@ export function SideChatPane({
         threadIdRef.current === activeThreadId
       ) {
         sideChatRegistry.setThreadMeta(originSessionId, { model: id });
+        const activeProvider = store.provider;
+        if (activeProvider) {
+          const matchedModel = store.routerModels.find((entry) => entry.id === id);
+          const nextWindow = activeProvider.contextFromEnv
+            ? validContextWindow(activeProvider.contextLength)
+            : (resolveRouterModelContextWindow(
+                id,
+                matchedModel ? matchedModel.contextLength : activeProvider.contextLength,
+              ) ?? validContextWindow(activeProvider.contextLength));
+          setRouterWindowByThread((prev) => ({
+            ...prev,
+            [activeThreadId]: nextWindow,
+          }));
+        } else {
+          setRouterWindowByThread((prev) => {
+            if (!Object.hasOwn(prev, activeThreadId)) return prev;
+            const { [activeThreadId]: _removed, ...rest } = prev;
+            return rest;
+          });
+        }
       }
     } catch (err) {
       if (
@@ -1310,7 +1424,12 @@ export function SideChatPane({
     }
 
     const sendingMode: ModeKind = currentSession.collaborationMode;
-    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sendingInWorkMode = isWorkMode;
+    const needExplicitMode =
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      Boolean(currentSession.hasStickyPlanMode) ||
+      workModeSentThreadsRef.current.has(activeThreadId);
     const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
@@ -1319,6 +1438,7 @@ export function SideChatPane({
           sessionEffectiveModelId,
           currentSession.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -1341,6 +1461,7 @@ export function SideChatPane({
     });
     if (clearComposerDraft) {
       clearSentDraft(sentAttachments);
+      draftByThreadRef.current.delete(activeThreadId);
     }
     const effectiveCwd = (currentSession.cwd || sessionCwd || initialCwd).trim();
     try {
@@ -1356,6 +1477,11 @@ export function SideChatPane({
               ...(currentSession.effort ? { effort: currentSession.effort } : {}),
             }),
       });
+      if (sendingInWorkMode) {
+        workModeSentThreadsRef.current.add(activeThreadId);
+      } else {
+        workModeSentThreadsRef.current.delete(activeThreadId);
+      }
       if (needExplicitMode) {
         sideChatRegistry.setStickyPlanMode(
           originSessionId,
@@ -1618,6 +1744,14 @@ export function SideChatPane({
         turnsFromEnd,
         turnId,
       );
+      if (updated.id !== activeThreadId) {
+        removedThreadIdsRef.current.add(activeThreadId);
+        draftByThreadRef.current.delete(activeThreadId);
+        if (workModeSentThreadsRef.current.has(activeThreadId)) {
+          workModeSentThreadsRef.current.delete(activeThreadId);
+          workModeSentThreadsRef.current.add(updated.id);
+        }
+      }
       if (threadIdRef.current === activeThreadId) {
         threadIdRef.current = updated.id;
       }
@@ -1678,6 +1812,14 @@ export function SideChatPane({
         turnId,
       );
       const effectiveThreadId = updated.id;
+      if (effectiveThreadId !== activeThreadId) {
+        removedThreadIdsRef.current.add(activeThreadId);
+        draftByThreadRef.current.delete(activeThreadId);
+        if (workModeSentThreadsRef.current.has(activeThreadId)) {
+          workModeSentThreadsRef.current.delete(activeThreadId);
+          workModeSentThreadsRef.current.add(effectiveThreadId);
+        }
+      }
       if (threadIdRef.current === activeThreadId) {
         threadIdRef.current = effectiveThreadId;
       }
@@ -1691,6 +1833,12 @@ export function SideChatPane({
       }
       actionInFlightRef.current = false;
       setActionInFlight(false);
+      if (
+        effectiveThreadId !== activeThreadId &&
+        prevDraftThreadIdRef.current !== effectiveThreadId
+      ) {
+        pendingDraftRestoreRef.current = { threadId: effectiveThreadId, text: promptText };
+      }
       populateDraftAndFocus(promptText);
     } catch (err) {
       if (
@@ -1753,6 +1901,14 @@ export function SideChatPane({
         turnId,
       );
       effectiveThreadId = updated.id;
+      if (effectiveThreadId !== activeThreadId) {
+        removedThreadIdsRef.current.add(activeThreadId);
+        draftByThreadRef.current.delete(activeThreadId);
+        if (workModeSentThreadsRef.current.has(activeThreadId)) {
+          workModeSentThreadsRef.current.delete(activeThreadId);
+          workModeSentThreadsRef.current.add(effectiveThreadId);
+        }
+      }
       if (threadIdRef.current === activeThreadId) {
         threadIdRef.current = effectiveThreadId;
       }
@@ -1780,6 +1936,12 @@ export function SideChatPane({
       ) {
         actionInFlightRef.current = false;
         setActionInFlight(false);
+        if (
+          effectiveThreadId !== activeThreadId &&
+          prevDraftThreadIdRef.current !== effectiveThreadId
+        ) {
+          pendingDraftRestoreRef.current = { threadId: effectiveThreadId, text: promptText };
+        }
         populateDraftAndFocus(promptText);
         sideChatRegistry.pushError(
           originSessionId,
@@ -1796,6 +1958,12 @@ export function SideChatPane({
         if (rollbackSucceeded) {
           actionInFlightRef.current = false;
           setActionInFlight(false);
+          if (
+            effectiveThreadId !== activeThreadId &&
+            prevDraftThreadIdRef.current !== effectiveThreadId
+          ) {
+            pendingDraftRestoreRef.current = { threadId: effectiveThreadId, text: promptText };
+          }
           populateDraftAndFocus(promptText);
         }
         sideChatRegistry.pushError(originSessionId, errorMessage(err));
@@ -1811,6 +1979,7 @@ export function SideChatPane({
   };
 
   const handleTranscriptFork = async () => {
+    if (getAppearanceSnapshot().interfaceMode === "work") return;
     const activeThreadId = threadIdRef.current;
     if (
       !connected ||
@@ -2095,7 +2264,12 @@ export function SideChatPane({
     }
 
     const sendingMode: ModeKind = currentSession.collaborationMode;
-    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sendingInWorkMode = isWorkMode;
+    const needExplicitMode =
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      Boolean(currentSession.hasStickyPlanMode) ||
+      workModeSentThreadsRef.current.has(activeThreadId);
     const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
@@ -2104,6 +2278,7 @@ export function SideChatPane({
           sessionEffectiveModelId,
           currentSession.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -2138,6 +2313,11 @@ export function SideChatPane({
               ...(currentSession.effort ? { effort: currentSession.effort } : {}),
             }),
       });
+      if (sendingInWorkMode) {
+        workModeSentThreadsRef.current.add(activeThreadId);
+      } else {
+        workModeSentThreadsRef.current.delete(activeThreadId);
+      }
       if (needExplicitMode) {
         sideChatRegistry.setStickyPlanMode(
           originSessionId,
@@ -2349,7 +2529,7 @@ export function SideChatPane({
 
     const overflowFailed =
       !stopped &&
-      !store.quotaExhausted &&
+      !sessionQuotaExhausted &&
       completed.status === "failed" &&
       isContextOverflowErrorText(errorText);
 
@@ -2357,7 +2537,7 @@ export function SideChatPane({
       stopped ||
       completed.status === "failed" ||
       completed.status === "interrupted" ||
-      store.quotaExhausted;
+      sessionQuotaExhausted;
 
     if (failedOrStopped) {
       if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
@@ -2407,7 +2587,7 @@ export function SideChatPane({
   }, [
     lastCompletedTurn,
     threadId,
-    store.quotaExhausted,
+    sessionQuotaExhausted,
     errorText,
     queuedMessages.length,
     compacting,
@@ -2444,7 +2624,7 @@ export function SideChatPane({
       store.isThreadRunning(threadId) ||
       store.isTurnDispatchPending(threadId) ||
       store.isRollbackInFlight(threadId) ||
-      store.quotaExhausted ||
+      sessionQuotaExhausted ||
       blockedByApproval
     ) {
       return;
@@ -2466,7 +2646,12 @@ export function SideChatPane({
     if (input.length === 0) return;
 
     const sendingMode: ModeKind = currentSession.collaborationMode;
-    const needExplicitMode = sendingMode === "plan" || Boolean(currentSession.hasStickyPlanMode);
+    const sendingInWorkMode = isWorkMode;
+    const needExplicitMode =
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      Boolean(currentSession.hasStickyPlanMode) ||
+      workModeSentThreadsRef.current.has(activeThreadId);
     const sessionEffectiveModelId = currentSession.model ?? store.provider?.model ?? null;
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
@@ -2475,6 +2660,7 @@ export function SideChatPane({
           sessionEffectiveModelId,
           currentSession.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -2509,6 +2695,11 @@ export function SideChatPane({
           }),
     })
       .then(() => {
+        if (sendingInWorkMode) {
+          workModeSentThreadsRef.current.add(activeThreadId);
+        } else {
+          workModeSentThreadsRef.current.delete(activeThreadId);
+        }
         if (needExplicitMode) {
           sideChatRegistry.setStickyPlanMode(
             originSessionId,
@@ -2592,7 +2783,7 @@ export function SideChatPane({
     sending,
     compacting,
     compactionCount,
-    store.quotaExhausted,
+    sessionQuotaExhausted,
     blockedByApproval,
     queuedMessages.length,
     collaborationMode,
@@ -2602,13 +2793,14 @@ export function SideChatPane({
     effort,
     fallbackModelId,
     lastCompletedTurn,
+    isWorkMode,
   ]);
 
   // Execute percentage-triggered auto-compaction once turn-start/running state settles cleanly.
   useEffect(() => {
     const activeThreadId = threadId;
     if (!activeThreadId || pendingAutoCompactThreadId !== activeThreadId) return;
-    if (queuedMessages.length > 0 || store.quotaExhausted) {
+    if (queuedMessages.length > 0 || sessionQuotaExhausted) {
       setPendingAutoCompactThreadId(null);
       return;
     }
@@ -2637,7 +2829,7 @@ export function SideChatPane({
     pendingAutoCompactThreadId,
     threadId,
     queuedMessages.length,
-    store.quotaExhausted,
+    sessionQuotaExhausted,
     composerDisabled,
     sending,
     compacting,
@@ -2894,7 +3086,7 @@ export function SideChatPane({
           onRollbackTurn={(info) => handleRollbackTurn(info)}
           onEditTurn={(info) => handleEditTurn(info)}
           onRetryTurn={(info) => handleRetryTurn(info)}
-          onForkThread={handleTranscriptFork}
+          onForkThread={isWorkMode ? undefined : handleTranscriptFork}
         />
         {loading && items.length === 0 ? (
           <div className="side-chat__status" role="status" aria-live="polite">

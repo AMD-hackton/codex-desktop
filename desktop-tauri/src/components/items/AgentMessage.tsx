@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { extractDocumentPathsFromMarkdown } from "../../lib/format/documentFiles";
-import { needsTrailingBlockCursor, renderMarkdown } from "../../lib/format/markdown";
+import { renderMarkdownWithMeta } from "../../lib/format/markdown";
 import type { MemoryCitation } from "../../lib/protocol/v2/MemoryCitation";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
 import { ChatCodeBlock } from "./ChatCodeBlock";
@@ -40,7 +40,7 @@ function describeCitation(citation: MemoryCitation): string {
   return parts.join(" · ");
 }
 
-export function AgentMessage({
+export const AgentMessage = memo(function AgentMessage({
   item,
   streaming,
   cwd,
@@ -54,12 +54,16 @@ export function AgentMessage({
   const citationText = citation ? describeCitation(citation) : "";
   const hasText = text.trim().length > 0;
   const docCards = useMemo(() => extractDocumentPathsFromMarkdown(text), [text]);
+  const { nodes, trailingBlock } = useMemo(
+    () => renderMarkdownWithMeta(text, { renderCodeBlock: renderChatCodeBlock }),
+    [text],
+  );
 
   return (
     <div className={`agent-message${streaming ? " agent-message--streaming" : ""}`}>
       <div className="md">
-        {renderMarkdown(text, { renderCodeBlock: renderChatCodeBlock })}
-        {streaming && (!hasText || needsTrailingBlockCursor(text)) ? (
+        {nodes}
+        {streaming && (!hasText || trailingBlock) ? (
           <span className="agent-message__cursor" aria-hidden="true" />
         ) : null}
       </div>
@@ -71,4 +75,4 @@ export function AgentMessage({
       ) : null}
     </div>
   );
-}
+});

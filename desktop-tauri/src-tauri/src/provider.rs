@@ -1496,14 +1496,18 @@ pub fn router_catalog_contains_model(slug: &str) -> bool {
     router_catalog_contains_model_at(&target, needle)
 }
 
-/// Returns `true` when `desktop-router-catalog.json` is missing or contains at
-/// most one fallback entry so startup can populate the full router catalog.
+fn router_catalog_needs_bootstrap_at(target: &Path) -> bool {
+    read_existing_catalog_entries(target).is_empty()
+}
+
+/// Returns `true` when `desktop-router-catalog.json` is missing or contains no
+/// valid entries so startup can populate the full router catalog.
 pub fn router_catalog_needs_bootstrap() -> bool {
     let _guard = lock_file();
     let Some(target) = router_catalog_path() else {
         return false;
     };
-    read_existing_catalog_entries(&target).len() <= 1
+    router_catalog_needs_bootstrap_at(&target)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1573,7 +1577,12 @@ fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_text_atomic(path: &std::path::Path, tmp_prefix: &str, text: &str) -> Result<(), String> {
+fn write_text_atomic_with_acl(
+    path: &std::path::Path,
+    tmp_prefix: &str,
+    text: &str,
+    restrict_windows: bool,
+) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("invalid provider file path")?;
     std::fs::create_dir_all(parent)
@@ -1588,6 +1597,12 @@ fn write_text_atomic(path: &std::path::Path, tmp_prefix: &str, text: &str) -> Re
         return Err(format!("cannot write {}: {err}", tmp.display()));
     }
     drop(handle);
+    #[cfg(windows)]
+    if restrict_windows {
+        restrict_private_file_windows(&tmp);
+    }
+    #[cfg(not(windows))]
+    let _ = restrict_windows;
     #[cfg(windows)]
     #[allow(clippy::permissions_set_readonly_false)]
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -1604,11 +1619,86 @@ fn write_text_atomic(path: &std::path::Path, tmp_prefix: &str, text: &str) -> Re
     Ok(())
 }
 
+fn write_text_atomic(path: &std::path::Path, tmp_prefix: &str, text: &str) -> Result<(), String> {
+    write_text_atomic_with_acl(path, tmp_prefix, text, false)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_clean_windows_username(username: &str) -> bool {
+    !username.is_empty()
+        && !username.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' | '(' | ')' | ',' | ';' | '='
+                )
+        })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_icacls_path() -> PathBuf {
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .and_then(|raw| {
+            let trimmed = raw.to_string_lossy().trim().to_string();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    system_root.join("System32").join("icacls.exe")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_windows_icacls_grant(username: &str, domain: Option<&str>) -> Option<String> {
+    let clean_user = username.trim();
+    if !is_clean_windows_username(clean_user) {
+        return None;
+    }
+    match domain {
+        Some(raw_domain) => {
+            let clean_domain = raw_domain.trim();
+            if !is_clean_windows_username(clean_domain) {
+                return None;
+            }
+            Some(format!("{clean_domain}\\{clean_user}:(F)"))
+        }
+        None => Some(format!("{clean_user}:(F)")),
+    }
+}
+
+#[cfg(windows)]
+fn restrict_private_file_windows(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(username) = std::env::var("USERNAME")
+        .ok()
+        .and_then(trim_non_empty)
+    else {
+        return;
+    };
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .and_then(trim_non_empty);
+    let Some(grant) = format_windows_icacls_grant(&username, domain.as_deref()) else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(resolve_windows_icacls_path());
+    cmd.arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(grant)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.status();
+}
+
 /// Atomically writes the file with owner-only permissions (0600 on unix; on
-/// Windows the user profile's ACL applies). The key is **not encrypted**.
+/// Windows best-effort owner-only ACL via `icacls`). The key is **not encrypted**.
 fn write_private(path: &std::path::Path, file: &ProviderFile) -> Result<(), String> {
     let text = serde_json::to_string_pretty(file).map_err(|err| err.to_string())?;
-    write_text_atomic(path, "desktop-provider", &text)
+    write_text_atomic_with_acl(path, "desktop-provider", &text, true)
 }
 
 fn trim_non_empty(value: String) -> Option<String> {
@@ -3560,5 +3650,163 @@ mod tests {
         assert!(fs_override.contains("\"C:\\\\Users\\\\Alice\\\\AppData\\\\Local\\\\Temp\" = \"write\""));
         assert!(!fs_override.contains("glob*path"));
         assert_eq!(fs_override.matches("\"/home/alice/.cache\"").count(), 1);
+    }
+
+    #[test]
+    fn router_catalog_needs_bootstrap_only_when_empty_or_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-bootstrap-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog_path = dir.join(ROUTER_CATALOG_FILENAME);
+
+        // Missing catalog -> true.
+        assert!(router_catalog_needs_bootstrap_at(&catalog_path));
+
+        // Empty or invalid catalog -> true.
+        std::fs::write(&catalog_path, r#"{"models":[]}"#).unwrap();
+        assert!(router_catalog_needs_bootstrap_at(&catalog_path));
+        std::fs::write(&catalog_path, "{broken").unwrap();
+        assert!(router_catalog_needs_bootstrap_at(&catalog_path));
+
+        // 1-model router catalog -> false (no unnecessary re-fetch on every boot).
+        write_catalog_entries(
+            &catalog_path,
+            &[build_catalog_model_entry(
+                "auto",
+                Some("combo"),
+                Some(200_000),
+                0,
+                DEFAULT_AUTO_COMPACT_PERCENT,
+            )],
+        )
+        .unwrap();
+        assert!(!router_catalog_needs_bootstrap_at(&catalog_path));
+
+        // 2-model catalog -> false.
+        write_catalog_entries(
+            &catalog_path,
+            &[
+                build_catalog_model_entry("auto", None, None, 0, DEFAULT_AUTO_COMPACT_PERCENT),
+                build_catalog_model_entry("gpt-5", None, None, 1, DEFAULT_AUTO_COMPACT_PERCENT),
+            ],
+        )
+        .unwrap();
+        assert!(!router_catalog_needs_bootstrap_at(&catalog_path));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clear_login_in_removes_leftover_keys_across_all_writable_candidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-clear-all-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let primary = dir.join("primary");
+        let fb1 = dir.join("fb1");
+        let fb2 = dir.join("fb2");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fb1).unwrap();
+        std::fs::create_dir_all(&fb2).unwrap();
+
+        for (idx, cand) in [&primary, &fb1, &fb2].iter().enumerate() {
+            save_login_at(
+                &cand.join(PROVIDER_FILENAME),
+                "https://router.example/v1",
+                &format!("sk-leftover-{idx}"),
+                "auto",
+                Some(200_000),
+            )
+            .unwrap();
+        }
+
+        clear_login_in(&[primary.clone(), fb1.clone(), fb2.clone()], false).unwrap();
+
+        for cand in [&primary, &fb1, &fb2] {
+            let p = cand.join(PROVIDER_FILENAME);
+            let raw = std::fs::read_to_string(&p).unwrap();
+            assert!(!raw.contains("sk-leftover"), "leftover key in {p:?}: {raw}");
+            let parsed = read_file_at(&p).unwrap();
+            assert_eq!(parsed.api_key, None);
+        }
+
+        assert!(is_clean_windows_username("Alice"));
+        assert!(is_clean_windows_username("Alice Smith"));
+        assert!(!is_clean_windows_username(""));
+        assert!(!is_clean_windows_username("Alice:Admin"));
+        assert!(!is_clean_windows_username("Alice/Admin"));
+        assert!(!is_clean_windows_username("Alice\nAdmin"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_acl_helpers_reject_icacls_metacharacters_and_format_domain_grants() {
+        assert!(is_clean_windows_username("Alice"));
+        assert!(is_clean_windows_username("Alice Smith"));
+        assert!(is_clean_windows_username("alice.doe_1-2"));
+
+        for bad in [
+            "",
+            "Alice:Admin",
+            "Alice/Admin",
+            r"CORP\Alice",
+            "Alice*Admin",
+            "Alice?Admin",
+            "Alice\"Admin",
+            "Alice<Admin",
+            "Alice>Admin",
+            "Alice|Admin",
+            "Alice(F)",
+            "Alice)Admin",
+            "Alice,Admin",
+            "Alice;Admin",
+            "Alice=Admin",
+            "Alice\nAdmin",
+            "Alice\0Admin",
+        ] {
+            assert!(
+                !is_clean_windows_username(bad),
+                "expected rejection for {bad:?}"
+            );
+            assert_eq!(
+                format_windows_icacls_grant(bad, None),
+                None,
+                "expected grant rejection for username {bad:?}"
+            );
+            assert_eq!(
+                format_windows_icacls_grant("Alice", Some(bad)),
+                None,
+                "expected grant rejection for domain {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            format_windows_icacls_grant("Alice", None).as_deref(),
+            Some("Alice:(F)")
+        );
+        assert_eq!(
+            format_windows_icacls_grant("  Alice Smith  ", None).as_deref(),
+            Some("Alice Smith:(F)")
+        );
+        assert_eq!(
+            format_windows_icacls_grant("   ", None),
+            None
+        );
+        assert_eq!(
+            format_windows_icacls_grant("Alice", Some("CORP")).as_deref(),
+            Some(r"CORP\Alice:(F)")
+        );
+        assert_eq!(
+            format_windows_icacls_grant("Alice", Some("   ")),
+            None
+        );
+
+        let icacls_path = resolve_windows_icacls_path();
+        assert!(icacls_path.ends_with(Path::new("System32").join("icacls.exe")));
     }
 }

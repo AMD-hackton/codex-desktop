@@ -84,7 +84,7 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
   const pointerDownOnBackdropRef = useRef(false);
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  const [imgError, setImgError] = useState(false);
+  const [imgError, setImgError] = useState<string | null>(null);
   const [zoomMode, setZoomMode] = useState<"fit" | "manual">("fit");
   const [zoomScale, setZoomScale] = useState<number>(1);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(
@@ -92,7 +92,7 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
   );
 
   useEffect(() => {
-    setImgError(false);
+    setImgError(null);
     setZoomMode("fit");
     setZoomScale(1);
     setDimensions(payload.initialDimensions ?? null);
@@ -364,12 +364,13 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
                   );
                 }
               }}
+              onError={() => setImgError("Could not display image.")}
               onClick={handleToggleFitOrReset}
             />
           ) : (
             <div className="image-lightbox__error" role="status">
               <Icon name="image" size={24} />
-              <span>Image unavailable</span>
+              <span>{imgError || "Image unavailable"}</span>
             </div>
           )}
         </div>

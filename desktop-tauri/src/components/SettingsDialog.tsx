@@ -403,7 +403,16 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab ?? "general");
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => {
+    const base = initialTab ?? "general";
+    return isWorkMode && (base === "config" || base === "experimental") ? "general" : base;
+  });
   const [prevSync, setPrevSync] = useState({ initialTab, tabRequestKey });
   const [copiedChecksumId, setCopiedChecksumId] = useState<string | null>(null);
   const [fetchedVersion, setFetchedVersion] = useState<string | null>(null);
@@ -414,9 +423,24 @@ export function SettingsDialog({
   const [bundleError, setBundleError] = useState<string | null>(null);
   if (prevSync.initialTab !== initialTab || prevSync.tabRequestKey !== tabRequestKey) {
     setPrevSync({ initialTab, tabRequestKey });
-    setActiveTab(initialTab ?? "general");
+    const nextTab = initialTab ?? "general";
+    setActiveTab(
+      isWorkMode && (nextTab === "config" || nextTab === "experimental")
+        ? "general"
+        : nextTab,
+    );
   }
-  const appearance = useSyncExternalStore(subscribeAppearance, getAppearanceSnapshot);
+
+  const effectiveTab: SettingsTabKey =
+    isWorkMode && (activeTab === "config" || activeTab === "experimental")
+      ? "general"
+      : activeTab;
+
+  useEffect(() => {
+    if (isWorkMode && (activeTab === "config" || activeTab === "experimental")) {
+      setActiveTab("general");
+    }
+  }, [isWorkMode, activeTab]);
 
   useEffect(() => {
     if (!open || appVersion || fetchedVersion) return;
@@ -565,7 +589,7 @@ export function SettingsDialog({
 
         <div className="settings-body">
           <SettingsTabs
-            activeTab={activeTab}
+            activeTab={effectiveTab}
             onTabChange={setActiveTab}
             general={
               <GeneralSettingsPanel
@@ -678,7 +702,7 @@ export function SettingsDialog({
             config={
               <ConfigSettingsPanel
                 open={open}
-                active={activeTab === "config"}
+                active={effectiveTab === "config"}
                 connected={connected}
                 cwd={cwd}
                 codexHome={engine?.codexHome ?? null}
@@ -690,7 +714,7 @@ export function SettingsDialog({
             experimental={
               <ExperimentalSettingsPanel
                 open={open}
-                active={activeTab === "experimental"}
+                active={effectiveTab === "experimental"}
                 connected={connected}
                 threadId={threadId}
                 configWarnings={configWarnings}
@@ -768,6 +792,12 @@ export function SettingsDialog({
                       </span>
                       <span className="settings-diagnostic-tile__value">
                         {typeof activeItemCount === "number" ? activeItemCount : "—"}
+                      </span>
+                    </div>
+                    <div className="settings-diagnostic-tile">
+                      <span className="settings-diagnostic-tile__label">Interface mode</span>
+                      <span className="settings-diagnostic-tile__value">
+                        {isWorkMode ? "Work" : "Code"}
                       </span>
                     </div>
                     <div className="settings-diagnostic-tile">
@@ -895,7 +925,7 @@ export function SettingsDialog({
             plugins={
               <SettingsPluginsPanel
                 open={open}
-                active={activeTab === "plugins"}
+                active={effectiveTab === "plugins"}
                 cwd={cwd}
                 connected={connected}
                 onBrowseDirectory={() => onBrowsePlugins?.()}
@@ -906,7 +936,7 @@ export function SettingsDialog({
             webTools={
               <SettingsWebToolsPanel
                 open={open}
-                active={activeTab === "web-tools"}
+                active={effectiveTab === "web-tools"}
                 connected={connected}
                 codexHome={engine?.codexHome ?? null}
                 hasProvider={Boolean(provider)}
@@ -916,7 +946,7 @@ export function SettingsDialog({
             computerUse={
               <SettingsComputerUsePanel
                 open={open}
-                active={activeTab === "computer-use"}
+                active={effectiveTab === "computer-use"}
                 connected={connected}
                 codexHome={engine?.codexHome ?? null}
                 platformOs={engine?.platformOs ?? null}

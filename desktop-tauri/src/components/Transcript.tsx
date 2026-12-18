@@ -9,6 +9,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
+import { stripControlChars } from "../lib/format/safeText";
 import { stopSpeakingForThread } from "../lib/api/tts";
 import { store } from "../store/appStore";
 import type { UiItem } from "../store/appStore";
@@ -16,7 +17,7 @@ import { ThreadItemView } from "./items/registry";
 import { ActivityGroup } from "./transcript/ActivityGroup";
 import { MessageActions } from "./message/MessageActions";
 import { UserPromptActions } from "./message/UserPromptActions";
-import { CodexMark } from "./icons";
+import { CodexMark, Icon } from "./icons";
 
 /**
  * Item kinds that belong to the collapsed "Worked for …" block: the tools,
@@ -40,6 +41,22 @@ const ACTIVITY_TYPES = new Set([
 ]);
 
 const WINDOW_EXPAND_STEP = 50;
+
+const WORK_STARTER_PROMPTS = [
+  "Summarize a document",
+  "Draft a PDF report",
+  "Analyze files in this folder",
+] as const;
+
+function summarizeAssistantReply(text: string): string {
+  const collapsed = stripControlChars(text).replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  const maxChars = 240;
+  if (collapsed.length <= maxChars) {
+    return `Assistant replied: ${collapsed}`;
+  }
+  return `Assistant replied: ${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
+}
 
 type Segment =
   | { kind: "item"; key: string; item: UiItem }
@@ -173,6 +190,7 @@ export interface TranscriptActionProps {
   onRollbackTurn?(info: { turnId: string; turnsFromEnd: number }): void | Promise<void>;
   onReusePrompt?(promptText: string): void;
   onForkThread?(): void | Promise<void>;
+  onPickStarterPrompt?(text: string): void;
 }
 
 type TranscriptItemRowProps = {
@@ -326,9 +344,12 @@ export function TranscriptView({
   onRollbackTurn,
   onReusePrompt,
   onForkThread,
+  onPickStarterPrompt,
 }: TranscriptViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const jumpingToBottomRef = useRef(false);
   const pendingScrollAdjustRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
@@ -339,11 +360,78 @@ export function TranscriptView({
     getAppearanceSnapshot,
   );
   const [extraVisible, setExtraVisible] = useState(0);
+  const [scrolledUp, setScrolledUp] = useState(false);
   const [prevWindowThreadId, setPrevWindowThreadId] = useState(threadId);
   if (prevWindowThreadId !== threadId) {
     setPrevWindowThreadId(threadId);
     if (extraVisible !== 0) setExtraVisible(0);
+    if (scrolledUp) setScrolledUp(false);
   }
+  if (items.length === 0 && scrolledUp) {
+    setScrolledUp(false);
+  }
+
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const liveThreadRef = useRef<string | null | undefined>(undefined);
+  const liveSeededRef = useRef(false);
+  const announcedAgentIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (liveThreadRef.current !== threadId) {
+      liveThreadRef.current = threadId;
+      announcedAgentIdsRef.current.clear();
+      setLiveAnnouncement("");
+      const hasCompletedOnEntry =
+        turnStatus !== "inProgress" &&
+        items.some(
+          (item) =>
+            item.type === "agentMessage" &&
+            item.completed &&
+            item.agentText.trim().length > 0,
+        );
+      if (hasCompletedOnEntry) {
+        for (const item of items) {
+          if (item.type === "agentMessage" && item.completed) {
+            announcedAgentIdsRef.current.add(item.id);
+          }
+        }
+        liveSeededRef.current = true;
+      } else {
+        liveSeededRef.current = items.length > 0 || turnStatus === "inProgress";
+      }
+      return;
+    }
+
+    if (!liveSeededRef.current) {
+      if (turnStatus === "inProgress") {
+        liveSeededRef.current = true;
+      } else if (items.length > 0) {
+        const allCompletedHydration = items.every((item) => item.completed);
+        if (allCompletedHydration) {
+          for (const item of items) {
+            if (item.type === "agentMessage" && item.completed) {
+              announcedAgentIdsRef.current.add(item.id);
+            }
+          }
+          liveSeededRef.current = true;
+          return;
+        }
+        liveSeededRef.current = true;
+      }
+    }
+
+    let latestSummary = "";
+    for (const item of items) {
+      if (item.type !== "agentMessage" || !item.completed) continue;
+      if (announcedAgentIdsRef.current.has(item.id)) continue;
+      announcedAgentIdsRef.current.add(item.id);
+      const summary = summarizeAssistantReply(item.agentText);
+      if (summary) latestSummary = summary;
+    }
+    if (latestSummary) {
+      setLiveAnnouncement(latestSummary);
+    }
+  }, [threadId, items, revision, turnStatus]);
 
   const segments = useMemo(() => segmentItems(items), [items, revision]);
   const activityTails = useMemo(() => lastActivityKeys(segments), [segments]);
@@ -357,6 +445,8 @@ export function TranscriptView({
   if (previousThread.current !== threadId) {
     previousThread.current = threadId;
     stickToBottom.current = true;
+    jumpingToBottomRef.current = false;
+    lastScrollTopRef.current = 0;
     pendingScrollAdjustRef.current = null;
     prevSegmentLenRef.current = segments.length;
   }
@@ -485,8 +575,25 @@ export function TranscriptView({
       el.scrollTop = pending.scrollTop + (el.scrollHeight - pending.scrollHeight);
       return;
     }
-    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+    if (stickToBottom.current) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
   }, [revision, threadId, items.length, segments.length, extraVisible, limit]);
+
+  const handleJumpToBottom = () => {
+    const el = containerRef.current;
+    stickToBottom.current = true;
+    setScrolledUp(false);
+    if (!el) return;
+    jumpingToBottomRef.current = true;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+      jumpingToBottomRef.current = false;
+    }
+  };
 
   const running = turnStatus === "inProgress";
   const isEmpty = items.length === 0 && ready;
@@ -507,118 +614,246 @@ export function TranscriptView({
 
   return (
     <div
-      className={scrollClassName}
-      ref={containerRef}
-      onScroll={(event) => {
-        const el = event.currentTarget;
-        stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      className="transcript-scroll-wrap"
+      style={{
+        position: "relative",
+        display: "flex",
+        flexDirection: "column",
+        flex: "1 1 auto",
+        minWidth: 0,
+        minHeight: 0,
       }}
     >
-      <div className={transcriptClassName}>
-        {isEmpty && (
-          <div className="transcript-empty">
-            <div className="transcript-empty__mark" aria-hidden="true">
-              <CodexMark size={compact ? 38 : 48} />
+      <div
+        className={scrollClassName}
+        ref={containerRef}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const scrolledBackUp = el.scrollTop < lastScrollTopRef.current;
+          lastScrollTopRef.current = el.scrollTop;
+          if (jumpingToBottomRef.current) {
+            if (distanceFromBottom < 40) {
+              jumpingToBottomRef.current = false;
+              stickToBottom.current = true;
+              setScrolledUp(false);
+            } else if (scrolledBackUp) {
+              jumpingToBottomRef.current = false;
+              stickToBottom.current = false;
+              setScrolledUp(distanceFromBottom > 120);
+            }
+            return;
+          }
+          stickToBottom.current = distanceFromBottom < 40;
+          const nextScrolledUp = distanceFromBottom > 120;
+          setScrolledUp((prev) => (prev === nextScrolledUp ? prev : nextScrolledUp));
+        }}
+      >
+        <div
+          className={transcriptClassName}
+          role="log"
+          aria-label={compact ? "Side chat messages" : "Conversation messages"}
+          aria-live="off"
+        >
+          {isEmpty && (
+            <div className="transcript-empty">
+              <div className="transcript-empty__mark" aria-hidden="true">
+                <CodexMark size={compact ? 38 : 48} />
+              </div>
+              <h2 className="transcript-empty__heading">
+                {customEmptyHeading ? (
+                  customEmptyHeading
+                ) : projectLabel ? (
+                  <>
+                    What should we work on in{" "}
+                    <span className="transcript-empty__project">{projectLabel}</span>?
+                  </>
+                ) : (
+                  "What should we work on?"
+                )}
+              </h2>
+              {!compact && appearance.interfaceMode === "work" ? (
+                <div
+                  className="transcript-empty__starters"
+                  role="group"
+                  aria-label="Starter prompts"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "center",
+                    gap: "8px",
+                    marginTop: "6px",
+                    maxWidth: "560px",
+                  }}
+                >
+                  {WORK_STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="transcript-empty__starter"
+                      onClick={() => onPickStarterPrompt?.(prompt)}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        padding: "7px 13px",
+                        border: "1px solid var(--border-strong)",
+                        borderRadius: "var(--radius-pill)",
+                        background: "var(--bg-elevated)",
+                        color: "var(--text-secondary)",
+                        fontFamily: "var(--font-ui)",
+                        fontSize: "13px",
+                        fontWeight: 500,
+                        lineHeight: 1.3,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
-            <h2 className="transcript-empty__heading">
-              {customEmptyHeading ? (
-                customEmptyHeading
-              ) : projectLabel ? (
-                <>
-                  What should we work on in{" "}
-                  <span className="transcript-empty__project">{projectLabel}</span>?
-                </>
-              ) : (
-                "What should we work on?"
-              )}
-            </h2>
-          </div>
-        )}
+          )}
 
-        {hiddenCount > 0 ? (
-          <div
-            className="transcript-window-bar"
-            role="region"
-            aria-label="Transcript history controls"
-          >
-            <span className="transcript-window-bar__label">
-              Showing latest {visibleSegments.length} of {segments.length} blocks
-            </span>
-            <div className="transcript-window-bar__actions">
-              <button
-                type="button"
-                className="transcript-window-bar__btn"
-                aria-label="Show earlier messages"
-                onClick={() => expandWindow((prev) => prev + WINDOW_EXPAND_STEP)}
-              >
-                Show earlier messages ({hiddenCount} hidden)
-              </button>
-              <button
-                type="button"
-                className="transcript-window-bar__btn"
-                aria-label="Show all"
-                onClick={() => expandWindow(segments.length)}
-              >
-                Show all ({segments.length})
-              </button>
+          {hiddenCount > 0 ? (
+            <div
+              className="transcript-window-bar"
+              role="region"
+              aria-label="Transcript history controls"
+            >
+              <span className="transcript-window-bar__label">
+                Showing latest {visibleSegments.length} of {segments.length} blocks
+              </span>
+              <div className="transcript-window-bar__actions">
+                <button
+                  type="button"
+                  className="transcript-window-bar__btn"
+                  aria-label="Show earlier messages"
+                  onClick={() => expandWindow((prev) => prev + WINDOW_EXPAND_STEP)}
+                >
+                  Show earlier messages ({hiddenCount} hidden)
+                </button>
+                <button
+                  type="button"
+                  className="transcript-window-bar__btn"
+                  aria-label="Show all"
+                  onClick={() => expandWindow(segments.length)}
+                >
+                  Show all ({segments.length})
+                </button>
+              </div>
             </div>
-          </div>
-        ) : null}
+          ) : null}
 
-        {visibleSegments.map((segment) => {
-          if (segment.kind === "activity") {
-            const isTail = activityTails.has(segment.key);
-            const duration =
-              isTail && segment.turnId !== null
-                ? turnDurations[segment.turnId]
-                : undefined;
-            const isActiveTurnTail =
-              isTail &&
-              running &&
-              segment.turnId !== null &&
-              segment.turnId === activeTurnId;
+          {visibleSegments.map((segment) => {
+            if (segment.kind === "activity") {
+              const isTail = activityTails.has(segment.key);
+              const duration =
+                isTail && segment.turnId !== null
+                  ? turnDurations[segment.turnId]
+                  : undefined;
+              const isActiveTurnTail =
+                isTail &&
+                running &&
+                segment.turnId !== null &&
+                segment.turnId === activeTurnId;
+              return (
+                <ActivityGroup
+                  key={segment.key}
+                  items={segment.items}
+                  durationMs={duration ?? null}
+                  running={isActiveTurnTail}
+                  turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
+                  cwd={cwd}
+                />
+              );
+            }
+
+            const { item } = segment;
+            // Delta-first items always have a synthetic payload, but never let an
+            // unexpected shape take the whole transcript down.
+            if (!item.raw || typeof item.raw.type !== "string") return null;
+            const isLastAgentMessage = actionTargets.has(item.id);
+            const turnMeta = item.turnId ? turnMetaById.get(item.turnId) : undefined;
+            const showMessageActions = isLastAgentMessage && !running;
+            const showUserPromptActions =
+              !running && !item.optimistic && item.type === "userMessage" && showPromptActions;
+
             return (
-              <ActivityGroup
+              <TranscriptItemRow
                 key={segment.key}
-                items={segment.items}
-                durationMs={duration ?? null}
-                running={isActiveTurnTail}
-                turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
+                item={item}
+                streaming={!item.completed && running}
                 cwd={cwd}
+                showMessageActions={showMessageActions}
+                showUserPromptActions={showUserPromptActions}
+                threadId={threadId}
+                turnsFromEnd={turnMeta?.turnsFromEnd}
+                userPromptText={turnMeta?.userPromptText}
+                actionBusy={actionBusy}
+                onRetryTurn={memoRetryTurn}
+                onEditTurn={memoEditTurn}
+                onRollbackTurn={memoRollbackTurn}
+                onReusePrompt={memoReusePrompt}
+                onForkThread={memoForkThread}
               />
             );
-          }
+          })}
+        </div>
+      </div>
 
-          const { item } = segment;
-          // Delta-first items always have a synthetic payload, but never let an
-          // unexpected shape take the whole transcript down.
-          if (!item.raw || typeof item.raw.type !== "string") return null;
-          const isLastAgentMessage = actionTargets.has(item.id);
-          const turnMeta = item.turnId ? turnMetaById.get(item.turnId) : undefined;
-          const showMessageActions = isLastAgentMessage && !running;
-          const showUserPromptActions =
-            !running && !item.optimistic && item.type === "userMessage" && showPromptActions;
+      {scrolledUp ? (
+        <button
+          type="button"
+          className="transcript-jump-bottom"
+          aria-label="Jump to latest"
+          title="Jump to latest"
+          onClick={handleJumpToBottom}
+          style={{
+            position: "absolute",
+            left: "50%",
+            bottom: compact ? "10px" : "16px",
+            transform: "translateX(-50%)",
+            zIndex: 10,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            height: compact ? "28px" : "32px",
+            padding: compact ? "0 10px" : "0 12px",
+            border: "1px solid var(--border)",
+            borderRadius: "var(--radius-pill)",
+            background: "var(--bg-overlay)",
+            color: "var(--text)",
+            boxShadow: "var(--shadow-menu)",
+            fontFamily: "var(--font-ui)",
+            fontSize: "12px",
+            fontWeight: 500,
+            lineHeight: 1,
+            cursor: "pointer",
+          }}
+        >
+          <Icon name="chevron-down" size={14} />
+          <span>Jump to latest</span>
+        </button>
+      ) : null}
 
-          return (
-            <TranscriptItemRow
-              key={segment.key}
-              item={item}
-              streaming={!item.completed && running}
-              cwd={cwd}
-              showMessageActions={showMessageActions}
-              showUserPromptActions={showUserPromptActions}
-              threadId={threadId}
-              turnsFromEnd={turnMeta?.turnsFromEnd}
-              userPromptText={turnMeta?.userPromptText}
-              actionBusy={actionBusy}
-              onRetryTurn={memoRetryTurn}
-              onEditTurn={memoEditTurn}
-              onRollbackTurn={memoRollbackTurn}
-              onReusePrompt={memoReusePrompt}
-              onForkThread={memoForkThread}
-            />
-          );
-        })}
+      <div
+        className="visually-hidden"
+        aria-live="polite"
+        aria-atomic="true"
+        style={{
+          position: "absolute",
+          width: 1,
+          height: 1,
+          padding: 0,
+          margin: -1,
+          overflow: "hidden",
+          clip: "rect(0, 0, 0, 0)",
+          whiteSpace: "nowrap",
+          border: 0,
+        }}
+      >
+        {liveAnnouncement}
       </div>
     </div>
   );
@@ -640,6 +875,7 @@ export function Transcript({
   onRollbackTurn,
   onReusePrompt,
   onForkThread,
+  onPickStarterPrompt,
 }: TranscriptProps = {}) {
   // The revision changes on every streamed chunk, so the layout effect below
   // follows text appended to an existing item, not just new items.
@@ -665,6 +901,7 @@ export function Transcript({
       onRollbackTurn={onRollbackTurn}
       onReusePrompt={onReusePrompt}
       onForkThread={onForkThread}
+      onPickStarterPrompt={onPickStarterPrompt}
     />
   );
 }

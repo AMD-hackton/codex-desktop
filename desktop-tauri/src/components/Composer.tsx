@@ -84,7 +84,20 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "security", description: "Open Security, Guardian & Sandbox settings", category: "Settings" },
 ];
 
-const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set(["diff", "review", "hooks"]);
+const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set([
+  "diff",
+  "review",
+  "hooks",
+  "config",
+  "experimental",
+  "mcp",
+  "remote",
+  "security",
+  "fork",
+]);
+
+const WORK_MODE_DEVELOPER_INSTRUCTIONS =
+  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked.";
 
 const AWAITING_TURN_START_TIMEOUT_MS = 600;
 
@@ -129,6 +142,7 @@ function buildCollaborationMode(
   activeModelId: string | null,
   effort: string | null,
   fallbackModel: string | null = null,
+  isWorkMode = false,
 ): CollaborationMode {
   const mask = modes.find((entry) => entry.mode === mode) ?? null;
   return {
@@ -136,7 +150,7 @@ function buildCollaborationMode(
     settings: {
       model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
       reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
-      developer_instructions: null,
+      developer_instructions: isWorkMode ? WORK_MODE_DEVELOPER_INSTRUCTIONS : null,
     },
   };
 }
@@ -205,6 +219,7 @@ export function Composer({
         : SLASH_COMMANDS,
     [isWorkMode],
   );
+  const threadId = store.threadId;
   const [text, setText] = useState("");
   const textRef = useRef(text);
   useLayoutEffect(() => {
@@ -223,6 +238,12 @@ export function Composer({
 
   const stackRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (el && el.id !== "composer-input") {
+      el.id = "composer-input";
+    }
+  });
   const [caret, setCaret] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -251,6 +272,7 @@ export function Composer({
   useEffect(() => {
     if (!isWorkMode) return;
     setPendingShellCommand(null);
+    setShellResult(null);
   }, [isWorkMode]);
 
   // State updates are async; refs make double-submit and thread-switch guards airtight.
@@ -262,7 +284,40 @@ export function Composer({
   const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
   const autoCompactedThreadsRef = useRef<Set<string>>(new Set());
   const compactionsAtTurnStartRef = useRef<Map<string, number>>(new Map());
+  const workModeSentThreadsRef = useRef<Set<string>>(new Set());
+  const draftByThreadRef = useRef(new Map<string, string>());
+  const prevDraftThreadIdRef = useRef<string | null>(threadId);
+  const removedThreadIdsRef = useRef<Set<string>>(new Set());
   const [pendingAutoCompactThreadId, setPendingAutoCompactThreadId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const prevId = prevDraftThreadIdRef.current;
+    if (prevId === threadId) return;
+    if (prevId !== null) {
+      if (removedThreadIdsRef.current.has(prevId)) {
+        removedThreadIdsRef.current.delete(prevId);
+        draftByThreadRef.current.delete(prevId);
+      } else {
+        const prevText = textRef.current;
+        draftByThreadRef.current.delete(prevId);
+        if (prevText.trim().length > 0) {
+          draftByThreadRef.current.set(prevId, prevText);
+          while (draftByThreadRef.current.size > 100) {
+            const oldest = draftByThreadRef.current.keys().next().value;
+            if (oldest === undefined) break;
+            draftByThreadRef.current.delete(oldest);
+          }
+        }
+      }
+    }
+    if (threadId !== null) {
+      removedThreadIdsRef.current.delete(threadId);
+    }
+    prevDraftThreadIdRef.current = threadId;
+    const restored = threadId ? (draftByThreadRef.current.get(threadId) ?? "") : "";
+    setText(restored);
+    setCaret(restored.length);
+  }, [threadId]);
 
   const seedNonce = store.composerSeed?.nonce ?? 0;
   const appliedSeed = useRef(seedNonce);
@@ -354,12 +409,14 @@ export function Composer({
     attachmentsRef.current = [];
     setAttachments([]);
     setAttachMenuOpen(false);
-    setCaret(0);
     setDismissedMentionKey(null);
   }, [store.threadId]);
 
   useEffect(() => {
     return store.subscribeThreadRemoved((removedId) => {
+      removedThreadIdsRef.current.add(removedId);
+      draftByThreadRef.current.delete(removedId);
+      workModeSentThreadsRef.current.delete(removedId);
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
       autoCompactedThreadsRef.current.delete(removedId);
       compactionsAtTurnStartRef.current.delete(removedId);
@@ -744,10 +801,10 @@ export function Composer({
     if (!compacting) return;
     if (compactionCount > compactionsAtStart.current) setCompacting(false);
     else if (running) compactTurnSeen.current = true;
-    else if (compactTurnSeen.current || store.threadId !== compactingThread.current) {
+    else if (compactTurnSeen.current || threadId !== compactingThread.current) {
       setCompacting(false);
     }
-  });
+  }, [compacting, compactionCount, running, threadId]);
 
   useEffect(() => {
     if (!compacting) return;
@@ -1003,8 +1060,12 @@ export function Composer({
     }
 
     const sendingMode: ModeKind = store.collaborationMode;
+    const sendingInWorkMode = isWorkMode;
     const needExplicitMode =
-      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      store.needsDefaultCollaborationModeReset(targetThreadId) ||
+      workModeSentThreadsRef.current.has(targetThreadId);
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
           sendingMode,
@@ -1012,6 +1073,7 @@ export function Composer({
           effectiveModelId,
           store.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -1031,6 +1093,7 @@ export function Composer({
       turnId: null,
     });
     clearSentDraft(sentAttachments);
+    draftByThreadRef.current.delete(targetThreadId);
     try {
       await startTurn({
         threadId: targetThreadId,
@@ -1045,11 +1108,17 @@ export function Composer({
             }),
       });
       if (
-        needExplicitMode &&
-        (store.threadId === targetThreadId ||
-          store.threads.some((entry) => entry.id === targetThreadId))
+        store.threadId === targetThreadId ||
+        store.threads.some((entry) => entry.id === targetThreadId)
       ) {
-        store.markCollaborationModeSent(targetThreadId, sendingMode);
+        if (sendingInWorkMode) {
+          workModeSentThreadsRef.current.add(targetThreadId);
+        } else {
+          workModeSentThreadsRef.current.delete(targetThreadId);
+        }
+        if (needExplicitMode) {
+          store.markCollaborationModeSent(targetThreadId, sendingMode);
+        }
       }
       const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
       const activeNow = store.isThreadRunning(targetThreadId);
@@ -1290,8 +1359,12 @@ export function Composer({
     }
 
     const sendingMode: ModeKind = store.collaborationMode;
+    const sendingInWorkMode = isWorkMode;
     const needExplicitMode =
-      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      store.needsDefaultCollaborationModeReset(targetThreadId) ||
+      workModeSentThreadsRef.current.has(targetThreadId);
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
           sendingMode,
@@ -1299,6 +1372,7 @@ export function Composer({
           effectiveModelId,
           store.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -1331,11 +1405,17 @@ export function Composer({
             }),
       });
       if (
-        needExplicitMode &&
-        (store.threadId === targetThreadId ||
-          store.threads.some((entry) => entry.id === targetThreadId))
+        store.threadId === targetThreadId ||
+        store.threads.some((entry) => entry.id === targetThreadId)
       ) {
-        store.markCollaborationModeSent(targetThreadId, sendingMode);
+        if (sendingInWorkMode) {
+          workModeSentThreadsRef.current.add(targetThreadId);
+        } else {
+          workModeSentThreadsRef.current.delete(targetThreadId);
+        }
+        if (needExplicitMode) {
+          store.markCollaborationModeSent(targetThreadId, sendingMode);
+        }
       }
       const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
       const activeNow = store.isThreadRunning(targetThreadId);
@@ -1616,8 +1696,12 @@ export function Composer({
     if (input.length === 0) return;
 
     const sendingMode: ModeKind = store.collaborationMode;
+    const sendingInWorkMode = isWorkMode;
     const needExplicitMode =
-      sendingMode === "plan" || store.needsDefaultCollaborationModeReset(targetThreadId);
+      sendingInWorkMode ||
+      sendingMode === "plan" ||
+      store.needsDefaultCollaborationModeReset(targetThreadId) ||
+      workModeSentThreadsRef.current.has(targetThreadId);
     const collaborationModePayload = needExplicitMode
       ? buildCollaborationMode(
           sendingMode,
@@ -1625,6 +1709,7 @@ export function Composer({
           effectiveModelId,
           store.effort,
           fallbackModelId,
+          sendingInWorkMode,
         )
       : undefined;
 
@@ -1657,11 +1742,17 @@ export function Composer({
     })
       .then(() => {
         if (
-          needExplicitMode &&
-          (store.threadId === targetThreadId ||
-            store.threads.some((entry) => entry.id === targetThreadId))
+          store.threadId === targetThreadId ||
+          store.threads.some((entry) => entry.id === targetThreadId)
         ) {
-          store.markCollaborationModeSent(targetThreadId, sendingMode);
+          if (sendingInWorkMode) {
+            workModeSentThreadsRef.current.add(targetThreadId);
+          } else {
+            workModeSentThreadsRef.current.delete(targetThreadId);
+          }
+          if (needExplicitMode) {
+            store.markCollaborationModeSent(targetThreadId, sendingMode);
+          }
         }
         const alreadyCompleted = store.getThreadCompletionSeq(targetThreadId) > completionSeqAtStart;
         const activeNow = store.isThreadRunning(targetThreadId);
@@ -1730,6 +1821,7 @@ export function Composer({
     store.effort,
     fallbackModelId,
     store.lastCompletedTurn,
+    isWorkMode,
   ]);
 
   // Execute percentage-triggered auto-compaction once turn-start/running state settles cleanly.

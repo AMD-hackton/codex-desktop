@@ -14,7 +14,7 @@ let cachedHighlight: HighlightFn | null = null;
 let highlightPromise: Promise<HighlightFn> | null = null;
 
 const COPY_FEEDBACK_MS = 1_800;
-const INITIAL_CHAT_CODE_LINES = 400;
+const COLLAPSED_LINE_LIMIT = 400;
 
 function formatFenceLabel(language?: string | null): string {
   const trimmed = typeof language === "string" ? language.trim().toLowerCase() : "";
@@ -49,7 +49,7 @@ export function ChatCodeBlock({ code, language }: ChatCodeBlockProps): ReactElem
 
   const [highlighterReady, setHighlighterReady] = useState(() => cachedHighlight !== null);
   const [copied, setCopied] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const mountedRef = useRef(true);
   const copyTimerRef = useRef<number | null>(null);
@@ -83,35 +83,35 @@ export function ChatCodeBlock({ code, language }: ChatCodeBlockProps): ReactElem
     };
   }, []);
 
-  const lines = useMemo(
-    () =>
-      highlighterReady && cachedHighlight
-        ? cachedHighlight(source, rawLang || undefined)
-        : source.split(/\r?\n/),
-    [highlighterReady, source, rawLang],
-  );
-
-  const totalLines = lines.length;
+  const rawLines = useMemo(() => source.split(/\r?\n/), [source]);
+  const totalLines = rawLines.length;
   const prevLangRef = useRef(rawLang);
   const prevLineCountRef = useRef(totalLines);
 
   useEffect(() => {
     const langChanged = prevLangRef.current !== rawLang;
     const shrankSignificantly =
-      totalLines <= INITIAL_CHAT_CODE_LINES ||
+      totalLines <= COLLAPSED_LINE_LIMIT ||
       prevLineCountRef.current - totalLines > 50;
     prevLangRef.current = rawLang;
     prevLineCountRef.current = totalLines;
-    if (showAll && (langChanged || shrankSignificantly)) {
-      setShowAll(false);
+    if (expanded && (langChanged || shrankSignificantly)) {
+      setExpanded(false);
     }
-  }, [rawLang, totalLines, showAll]);
+  }, [rawLang, totalLines, expanded]);
 
-  const truncated = !showAll && totalLines > INITIAL_CHAT_CODE_LINES;
-  const visibleLines = useMemo(
-    () => (truncated ? lines.slice(0, INITIAL_CHAT_CODE_LINES) : lines),
-    [lines, truncated],
+  const truncated = !expanded && totalLines > COLLAPSED_LINE_LIMIT;
+  const visibleSource = useMemo(
+    () => (truncated ? rawLines.slice(0, COLLAPSED_LINE_LIMIT).join("\n") : source),
+    [truncated, rawLines, source],
   );
+  const visibleLines = useMemo(() => {
+    if (highlighterReady && cachedHighlight) {
+      const highlighted = cachedHighlight(visibleSource, rawLang || undefined);
+      return truncated ? highlighted.slice(0, COLLAPSED_LINE_LIMIT) : highlighted;
+    }
+    return truncated ? rawLines.slice(0, COLLAPSED_LINE_LIMIT) : rawLines;
+  }, [highlighterReady, visibleSource, rawLang, truncated, rawLines]);
 
   function handleCopy(): void {
     try {
@@ -171,7 +171,7 @@ export function ChatCodeBlock({ code, language }: ChatCodeBlockProps): ReactElem
         <button
           type="button"
           className="md-codeblock__expand"
-          onClick={() => setShowAll(true)}
+          onClick={() => setExpanded(true)}
         >
           Show all {totalLines} lines
         </button>

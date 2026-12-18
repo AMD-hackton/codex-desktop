@@ -15,6 +15,7 @@ export interface ManageExtensionDialogProps {
   onTestConnection: () => void | Promise<void>;
   policyLocked?: boolean;
   bridgePort?: number;
+  codexHome?: string | null;
   onUninstall(): Promise<void>;
   onClose(): void;
 }
@@ -34,6 +35,7 @@ export function ManageExtensionDialog({
   onTestConnection,
   policyLocked = false,
   bridgePort,
+  codexHome = null,
   onUninstall,
   onClose,
 }: ManageExtensionDialogProps): ReactElement {
@@ -188,7 +190,15 @@ export function ManageExtensionDialog({
     setError("");
     try {
       const guidePath = joinHostPath(dir, "README.md");
-      await openPath(guidePath);
+      const explicitHome = codexHome?.trim() || store.engine?.codexHome?.trim() || "";
+      const normalizedHome = explicitHome.replace(/\\/g, "/").replace(/\/+$/, "");
+      const normalizedDir = dir.replace(/\\/g, "/").replace(/\/+$/, "");
+      const root =
+        normalizedHome &&
+        (normalizedDir === normalizedHome || normalizedDir.startsWith(`${normalizedHome}/`))
+          ? explicitHome
+          : dir;
+      await openPath(guidePath, root);
     } catch (err) {
       const msg = errorMessage(err);
       if (mounted.current && dialogAttempt === attemptRef.current && openRef.current) {

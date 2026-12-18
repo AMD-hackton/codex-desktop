@@ -49,7 +49,7 @@ export const ThreadItemView = memo(
       case "commandExecution":
         return <CommandCard item={item} />;
       case "fileChange":
-        return <FileChangeCard item={item} />;
+        return <FileChangeCard item={item} cwd={cwd} />;
       case "mcpToolCall":
         return <McpToolCard item={item} />;
       case "dynamicToolCall":

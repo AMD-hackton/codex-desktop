@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -21,6 +22,7 @@ import {
 import { validateSingleEntryName } from "../../lib/api/files";
 import { readThread } from "../../lib/api/threads";
 import { desktopUpdaterInfo, normalizeDesktopVersion } from "../../lib/api/updater";
+import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import type { ConversationSummary } from "../../lib/protocol/ConversationSummary";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import { store } from "../../store/appStore";
@@ -35,12 +37,15 @@ export interface ShareConversationDialogProps {
   appVersion?: string | null;
 }
 
+type DialogExportFormat = ExportFormat | "text";
+
 const FORMAT_OPTIONS: ReadonlyArray<{
-  id: ExportFormat;
+  id: DialogExportFormat;
   label: string;
   mimeType: string;
 }> = [
   { id: "markdown", label: "Markdown", mimeType: "text/markdown;charset=utf-8" },
+  { id: "text", label: "Plain text", mimeType: "text/plain;charset=utf-8" },
   { id: "json", label: "JSON", mimeType: "application/json;charset=utf-8" },
   { id: "html", label: "HTML", mimeType: "text/html;charset=utf-8" },
 ];
@@ -57,14 +62,42 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-function replaceExportExtension(currentName: string, nextFormat: ExportFormat): string {
-  const nextExt = exportExtensionForFormat(nextFormat);
+function replaceExportExtension(
+  currentName: string,
+  nextFormat: DialogExportFormat,
+): string {
+  const nextExt =
+    nextFormat === "text" ? "txt" : exportExtensionForFormat(nextFormat);
   const trimmed = currentName.trim();
   if (!trimmed) return "";
-  if (/\.(?:md|markdown|json|html|htm)$/i.test(trimmed)) {
-    return trimmed.replace(/\.(?:md|markdown|json|html|htm)$/i, `.${nextExt}`);
+  if (/\.(?:md|markdown|txt|json|html|htm)$/i.test(trimmed)) {
+    return trimmed.replace(/\.(?:md|markdown|txt|json|html|htm)$/i, `.${nextExt}`);
   }
   return `${trimmed}.${nextExt}`;
+}
+
+function markdownToPlainText(markdown: string): string {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*`{3,}/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const cleaned = line
+      .replace(/^#{1,6}[ \t]+/, "")
+      .replace(/^>[ \t]?/, "")
+      .replace(/\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/g, "$1 ($2)")
+      .replace(/\*\*([^*\r\n]+)\*\*/g, "$1")
+      .replace(/`([^`\r\n]+)`/g, "$1");
+    out.push(cleaned);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }
 
 export function ShareConversationDialog({
@@ -83,9 +116,31 @@ export function ShareConversationDialog({
   openRef.current = open;
   const sessionRef = useRef(0);
 
-  useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const subscribeStore = useCallback(
+    (listener: () => void) => (open ? store.subscribe(listener) : () => {}),
+    [open],
+  );
+  const getStoreSnapshot = useCallback(
+    () => (open ? store.getSnapshot() : 0),
+    [open],
+  );
+  useSyncExternalStore(subscribeStore, getStoreSnapshot);
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    getAppearanceSnapshot,
+  );
+  const isWorkMode = appearance.interfaceMode === "work";
+  const visibleFormatOptions = useMemo(
+    () =>
+      isWorkMode
+        ? FORMAT_OPTIONS.filter(
+            (option) => option.id !== "json" && option.id !== "html",
+          )
+        : FORMAT_OPTIONS,
+    [isWorkMode],
+  );
 
-  const [format, setFormat] = useState<ExportFormat>("markdown");
+  const [format, setFormat] = useState<DialogExportFormat>("markdown");
   const [redact, setRedact] = useState(true);
   const [summary, setSummary] = useState<ConversationSummary | null>(null);
   const [hydratedThread, setHydratedThread] = useState<Thread | null>(null);
@@ -221,13 +276,30 @@ export function ShareConversationDialog({
     }
   }, [open]);
 
+  const activeFormat: DialogExportFormat = visibleFormatOptions.some(
+    (option) => option.id === format,
+  )
+    ? format
+    : "markdown";
+
+  useEffect(() => {
+    if (!visibleFormatOptions.some((option) => option.id === format)) {
+      setFormat("markdown");
+      if (filenameEdited) {
+        setFilename((prev) => replaceExportExtension(prev, "markdown"));
+      }
+    }
+  }, [visibleFormatOptions, format, filenameEdited]);
+
   const effectiveThread = hydratedThread ?? thread;
   const liveItems =
-    effectiveThread && store.threadId === effectiveThread.id ? store.items : undefined;
+    open && effectiveThread && store.threadId === effectiveThread.id
+      ? store.items
+      : undefined;
 
   const exportResult: ConversationExportResult | null = useMemo(() => {
     if (!open || !effectiveThread) return null;
-    switch (format) {
+    switch (activeFormat) {
       case "markdown":
         return buildMarkdownExport({
           thread: effectiveThread,
@@ -235,6 +307,19 @@ export function ShareConversationDialog({
           redact,
           items: liveItems,
         });
+      case "text": {
+        const mdExport = buildMarkdownExport({
+          thread: effectiveThread,
+          summary,
+          redact,
+          items: liveItems,
+        });
+        return {
+          content: markdownToPlainText(mdExport.content),
+          redaction: mdExport.redaction,
+          suggestedFilename: mdExport.suggestedFilename.replace(/\.md$/i, ".txt"),
+        };
+      }
       case "json":
         return buildJsonExport({
           thread: effectiveThread,
@@ -251,7 +336,7 @@ export function ShareConversationDialog({
           items: liveItems,
         });
     }
-  }, [open, effectiveThread, summary, redact, format, liveItems, resolvedAppVersion]);
+  }, [open, effectiveThread, summary, redact, activeFormat, liveItems, resolvedAppVersion]);
 
   useEffect(() => {
     if (!open || !exportResult) return;
@@ -264,7 +349,7 @@ export function ShareConversationDialog({
     return null;
   }
 
-  const handleFormatChange = (nextFormat: ExportFormat) => {
+  const handleFormatChange = (nextFormat: DialogExportFormat) => {
     setFormat(nextFormat);
     setCopied(false);
     setCopyError(null);
@@ -283,8 +368,9 @@ export function ShareConversationDialog({
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
     event.preventDefault();
     const delta = event.key === "ArrowRight" ? 1 : -1;
-    const nextIndex = (index + delta + FORMAT_OPTIONS.length) % FORMAT_OPTIONS.length;
-    const nextOption = FORMAT_OPTIONS[nextIndex];
+    const nextIndex =
+      (index + delta + visibleFormatOptions.length) % visibleFormatOptions.length;
+    const nextOption = visibleFormatOptions[nextIndex];
     if (nextOption) {
       handleFormatChange(nextOption.id);
     }
@@ -319,7 +405,9 @@ export function ShareConversationDialog({
 
   const handleDownload = () => {
     if (!exportResult) return;
-    const option = FORMAT_OPTIONS.find((item) => item.id === format) ?? FORMAT_OPTIONS[0];
+    const option =
+      visibleFormatOptions.find((item) => item.id === activeFormat) ??
+      visibleFormatOptions[0];
     let targetName = exportResult.suggestedFilename;
     try {
       targetName = validateSingleEntryName(filename);
@@ -459,8 +547,8 @@ export function ShareConversationDialog({
                   role="tablist"
                   aria-label="Export format"
                 >
-                  {FORMAT_OPTIONS.map((option, index) => {
-                    const selected = format === option.id;
+                  {visibleFormatOptions.map((option, index) => {
+                    const selected = activeFormat === option.id;
                     return (
                       <button
                         key={option.id}
@@ -543,11 +631,13 @@ export function ShareConversationDialog({
               <div className="share-dialog__preview-section">
                 <div className="share-dialog__preview-header">
                   <span id={previewLabelId} className="share-dialog__preview-label">
-                    {format === "html"
+                    {activeFormat === "html"
                       ? "Preview (escaped HTML source)"
-                      : format === "json"
+                      : activeFormat === "json"
                         ? "Preview (JSON)"
-                        : "Preview (Markdown)"}
+                        : activeFormat === "text"
+                          ? "Preview (Plain text)"
+                          : "Preview (Markdown)"}
                   </span>
                   <span className="share-dialog__preview-meta">
                     {lineCount} lines · {charCount.toLocaleString()} chars
