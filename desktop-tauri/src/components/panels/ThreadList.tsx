@@ -1143,7 +1143,16 @@ export function ThreadList({
                           }}
                           onClick={() => {
                             setMenu(null);
-                            toggleProject(project.key);
+                            if (
+                              soleWorkspace?.path &&
+                              onActivateWorkspace &&
+                              !sameWorkspace(soleWorkspace.path, activeWorkspace)
+                            ) {
+                              onActivateWorkspace(soleWorkspace.path);
+                              if (projectCollapsed) toggleProject(project.key);
+                            } else {
+                              toggleProject(project.key);
+                            }
                           }}
                           aria-expanded={!projectCollapsed}
                           title={projectTitle}

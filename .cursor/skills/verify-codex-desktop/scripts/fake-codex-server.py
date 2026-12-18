@@ -27,6 +27,7 @@ import time
 import tomllib
 import uuid
 import zipfile
+import zlib
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -225,6 +226,36 @@ class MethodNotFoundError(Exception):
 
 class InvalidParams(Exception):
     """Raised when JSON-RPC request parameters fail validation (-32602)."""
+
+
+def _write_sample_png(path: Path, width: int = 360, height: int = 220) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0
+        for x in range(width):
+            # Distinct visual card pattern so screenshot verification confirms rendering
+            if 24 <= x < width - 24 and 24 <= y < height - 24:
+                if 52 <= y < 92 and 44 <= x < width - 44:
+                    raw_rows.extend((33, 100, 220))  # header accent bar
+                elif 110 <= y < 176 and 44 <= x < 170:
+                    raw_rows.extend((224, 118, 64))  # warm coral block
+                elif 110 <= y < 176 and 190 <= x < width - 44:
+                    raw_rows.extend((24, 122, 59))  # green summary block
+                else:
+                    raw_rows.extend((250, 248, 243))  # crisp paper card
+            else:
+                raw_rows.extend((32, 36, 44))  # dark matte border backdrop
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.write_bytes(png)
 
 
 def _parse_cli_permission_profiles(cli_overrides: list[str]) -> dict[str, dict[str, Any]]:
@@ -1802,6 +1833,8 @@ class FakeCodexServer:
                     raise KeyError(thread_id)
                 if isinstance(params.get("model"), str) and params["model"].strip():
                     record["model"] = params["model"].strip()
+                if isinstance(params.get("cwd"), str) and params["cwd"].strip():
+                    record["thread"]["cwd"] = params["cwd"].strip()
                 cwd = str(record["thread"]["cwd"])
                 existing_turn_ids = {
                     t.get("id") for t in record.get("turns", []) if isinstance(t, dict)
@@ -6362,6 +6395,39 @@ class FakeCodexServer:
                     {"threadId": thread_id, "turnId": turn_id, "itemId": agent_id, "delta": chunk},
                 )
             agent_item["text"] = accumulated
+            self._item_completed(thread_id, turn_id, agent_item)
+            turn_items.append(agent_item)
+
+        elif "inspect image" in low_prompt or "view image" in low_prompt:
+            png_path = Path(self.launch_cwd).resolve().parent / "tmp-preview" / "unitest-1.png"
+            _write_sample_png(png_path, width=360, height=220)
+            view_item = {
+                "type": "imageView",
+                "id": f"item-{turn_id}-iv{self._next_num('item')}",
+                "path": str(png_path),
+            }
+            self._item_started(thread_id, turn_id, view_item)
+            self._item_completed(thread_id, turn_id, view_item)
+            turn_items.append(view_item)
+            if "missing" in low_prompt:
+                missing_path = png_path.with_name("missing-not-found.png")
+                missing_item = {
+                    "type": "imageView",
+                    "id": f"item-{turn_id}-iv{self._next_num('item')}",
+                    "path": str(missing_path),
+                }
+                self._item_started(thread_id, turn_id, missing_item)
+                self._item_completed(thread_id, turn_id, missing_item)
+                turn_items.append(missing_item)
+            agent_id = f"item-{turn_id}-a{self._next_num('item')}"
+            agent_item = {
+                "type": "agentMessage",
+                "id": agent_id,
+                "text": "Inspected image unitest-1.png.",
+                "phase": "final_answer",
+                "memoryCitation": None,
+            }
+            self._item_started(thread_id, turn_id, agent_item)
             self._item_completed(thread_id, turn_id, agent_item)
             turn_items.append(agent_item)
 

@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 
 import atexit
 import copy
+import io
 import json
 import os
 import re
@@ -41,7 +42,7 @@ from urllib.parse import urlsplit
 DEFAULT_BASE_URL = "https://router.mesosfer.cloud/v1"
 ROUTER_CATALOG_FILENAME = "desktop-router-catalog.json"
 DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000
-MAX_SKILLS_CONTEXT_TOKENS = 10_000
+MAX_SKILLS_CONTEXT_TOKENS = 2_500
 DESKTOP_WORKSPACE_PERMISSION_PROFILE = "desktop-workspace"
 DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION = (
     "Codex can edit files in this workspace, use network and local tool caches, and asks before running outside commands."
@@ -62,6 +63,12 @@ ROUTER_SUBAGENT_INSTRUCTIONS = (
     "# Sub-Agents (Multi-Agent Collaboration)\n\n"
     "When `spawn_agent` is available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model; when `fork_turns` is supported, pass `fork_turns: \"none\"` for independent subtasks with a self-contained `message` and lowercase `task_name`). Coordinate with spawned sub-agents using the available collaboration tools (such as `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, or `close_agent`) and summarize their findings clearly once finished."
 )
+ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS = (
+    "# Workspace Scoping & Context Discipline\n\n"
+    "- Keep file reads, directory listings, and searches (`rg`, `find`, `ls`) strictly inside the active workspace (`cwd`) unless the user explicitly specifies an external path, a clearly relevant skill under `$CODEX_HOME/skills` requires reading its files, or temporary outputs in `/tmp` are needed.\n"
+    "- Never scan parent directories or `$HOME` hunting for `AGENTS.md` or unrelated project files.\n"
+    "- Open a skill's `SKILL.md` only when the user's request clearly matches that skill's description; read only the needed section/workflow once, and never repeatedly re-read `SKILL.md` or `WORKFLOW.md` in loops or after context compaction."
+)
 FAKE_VALID_KEY = "sk-fake-router-valid-0123456789"
 FAKE_MODELS = [
     {"id": "auto", "object": "model", "owned_by": "combo", "context_length": 200000},
@@ -81,12 +88,14 @@ def _build_router_model_instructions(slug: str) -> str:
         return (
             f"{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n"
             f"{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n"
-            f"{ROUTER_SUBAGENT_INSTRUCTIONS}"
+            f"{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n"
+            f"{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}"
         )
     return (
         f"{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n"
         f"{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n"
         f"{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n"
+        f"{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}\n\n"
         "# Runtime Model Identity\n\n"
         f"You are running as model `{trimmed}` via the configured router provider. "
         f"When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
@@ -150,7 +159,7 @@ def _build_catalog_model_entry(
         "default_verbosity": None,
         "apply_patch_tool_type": "freeform",
         "web_search_tool_type": "text",
-        "truncation_policy": {"mode": "tokens", "limit": 10_000},
+        "truncation_policy": {"mode": "tokens", "limit": 6_000},
         "supports_image_detail_original": False,
         "context_window": resolved_ctx,
         "max_context_window": max_ctx,
@@ -186,6 +195,7 @@ def _refresh_catalog_entry_metadata(
     desired_auto_limit = (desired_ctx * pct) // 100
     desired_auto_limit_opt = desired_auto_limit if desired_auto_limit > 0 else None
     desired_instructions = _build_router_model_instructions(slug)
+    desired_truncation_policy = {"mode": "tokens", "limit": 6_000}
 
     if not isinstance(entry, dict):
         return False
@@ -201,6 +211,9 @@ def _refresh_catalog_entry_metadata(
         changed = True
     if entry.get("base_instructions") != desired_instructions:
         entry["base_instructions"] = desired_instructions
+        changed = True
+    if entry.get("truncation_policy") != desired_truncation_policy:
+        entry["truncation_policy"] = desired_truncation_policy
         changed = True
     if "multi_agent_version" in entry and entry.get("multi_agent_version") is not None:
         entry["multi_agent_version"] = None
@@ -903,7 +916,18 @@ def fetch_web_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
 
 
 _MAX_WIRE_TOOL_NAME_LEN = 64
+_MAX_ERROR_NORMALIZE_BYTES = 256 * 1024
 _MAX_BRIDGE_BODY_BYTES = 64 * 1024 * 1024
+_CONTEXT_OVERFLOW_PATTERNS = (
+    "context_length_exceeded",
+    "prompt is too long",
+    "maximum context length",
+    "context window",
+    "too many tokens",
+    "input is too long",
+    "exceeds context length",
+    "exceeded model's maximum context",
+)
 _STRIPPED_PROXY_REQ_HEADERS = frozenset(
     {
         "host",
@@ -1323,13 +1347,122 @@ def _unflatten_response_payload(obj: dict[str, Any], ns_map: _NamespaceMap) -> b
     return changed
 
 
+def _non_neg_int(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return min(_MAX_I64, max(0, raw))
+    return None
+
+
+def normalize_response_usage(val: Any) -> bool:
+    if not isinstance(val, dict) or val.get("type") not in (
+        "response.completed",
+        "response.incomplete",
+    ):
+        return False
+    response = val.get("response")
+    if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+        usage = response["usage"]
+    elif isinstance(val.get("usage"), dict):
+        usage = val["usage"]
+    else:
+        return False
+
+    changed = False
+
+    raw_input = _non_neg_int(usage.get("input_tokens"))
+    if raw_input is not None:
+        input_tokens = raw_input
+        if usage.get("input_tokens") != input_tokens or isinstance(usage.get("input_tokens"), bool):
+            usage["input_tokens"] = input_tokens
+            changed = True
+    else:
+        fallback_input = _non_neg_int(usage.get("prompt_tokens"))
+        input_tokens = fallback_input if fallback_input is not None else 0
+        usage["input_tokens"] = input_tokens
+        changed = True
+
+    raw_output = _non_neg_int(usage.get("output_tokens"))
+    if raw_output is not None:
+        output_tokens = raw_output
+        if usage.get("output_tokens") != output_tokens or isinstance(
+            usage.get("output_tokens"), bool
+        ):
+            usage["output_tokens"] = output_tokens
+            changed = True
+    else:
+        fallback_output = _non_neg_int(usage.get("completion_tokens"))
+        output_tokens = fallback_output if fallback_output is not None else 0
+        usage["output_tokens"] = output_tokens
+        changed = True
+
+    cache_read = _non_neg_int(usage.get("cache_read_input_tokens"))
+    in_details = usage.get("input_tokens_details")
+    if cache_read is not None or isinstance(in_details, dict):
+        if not isinstance(in_details, dict):
+            in_details = {}
+            usage["input_tokens_details"] = in_details
+            changed = True
+        raw_cached = _non_neg_int(in_details.get("cached_tokens"))
+        if raw_cached is not None:
+            cached_tokens = raw_cached
+            if in_details.get("cached_tokens") != cached_tokens or isinstance(
+                in_details.get("cached_tokens"), bool
+            ):
+                in_details["cached_tokens"] = cached_tokens
+                changed = True
+        else:
+            cached_tokens = cache_read if cache_read is not None else 0
+            in_details["cached_tokens"] = cached_tokens
+            changed = True
+    else:
+        cached_tokens = 0
+
+    out_details = usage.get("output_tokens_details")
+    if isinstance(out_details, dict):
+        raw_reasoning = _non_neg_int(out_details.get("reasoning_tokens"))
+        reasoning_tokens = raw_reasoning if raw_reasoning is not None else 0
+        if out_details.get("reasoning_tokens") != reasoning_tokens or isinstance(
+            out_details.get("reasoning_tokens"), bool
+        ):
+            out_details["reasoning_tokens"] = reasoning_tokens
+            changed = True
+
+    if cached_tokens > input_tokens:
+        input_tokens = min(_MAX_I64, input_tokens + cached_tokens)
+        usage["input_tokens"] = input_tokens
+        changed = True
+
+    sum_io = min(_MAX_I64, input_tokens + output_tokens)
+    raw_total = _non_neg_int(usage.get("total_tokens"))
+    total_tokens = raw_total if raw_total is not None else 0
+    if total_tokens <= 0 and sum_io > 0:
+        total_tokens = sum_io
+    elif (
+        cached_tokens > 0
+        and input_tokens >= cached_tokens
+        and total_tokens == min(_MAX_I64, sum_io + cached_tokens)
+    ):
+        total_tokens = sum_io
+
+    if usage.get("total_tokens") != total_tokens or isinstance(usage.get("total_tokens"), bool):
+        usage["total_tokens"] = total_tokens
+        changed = True
+
+    return changed
+
+
 def _rewrite_sse_event_frame(
     event_lines: list[bytes],
     ns_map: _NamespaceMap,
     separator: bytes,
 ) -> bytes:
-    if ns_map.is_empty():
-        return b"".join(event_lines) + separator
+    raw_joined = b"".join(event_lines)
+    if (
+        ns_map.is_empty()
+        and b'"response.completed"' not in raw_joined
+        and b'"response.incomplete"' not in raw_joined
+    ):
+        return raw_joined + separator
     non_data_lines: list[bytes] = []
     data_parts: list[bytes] = []
     for raw_line in event_lines:
@@ -1342,19 +1475,94 @@ def _rewrite_sse_event_frame(
         else:
             non_data_lines.append(raw_line)
     if not data_parts:
-        return b"".join(event_lines) + separator
+        return raw_joined + separator
     data_text = b"\n".join(data_parts).decode("utf-8", errors="replace")
     if data_text.strip() == "[DONE]":
-        return b"".join(event_lines) + separator
+        return raw_joined + separator
     try:
         parsed = json.loads(data_text)
     except ValueError:
-        return b"".join(event_lines) + separator
-    if isinstance(parsed, dict) and _unflatten_response_payload(parsed, ns_map):
-        eol = b"\r\n" if any(line.endswith(b"\r\n") for line in event_lines) else b"\n"
-        encoded = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
-        return b"".join(non_data_lines) + b"data: " + encoded + eol + separator
-    return b"".join(event_lines) + separator
+        return raw_joined + separator
+    if isinstance(parsed, dict):
+        unflattened = _unflatten_response_payload(parsed, ns_map)
+        usage_normalized = normalize_response_usage(parsed)
+        if unflattened or usage_normalized:
+            eol = b"\r\n" if any(line.endswith(b"\r\n") for line in event_lines) else b"\n"
+            encoded = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+            return b"".join(non_data_lines) + b"data: " + encoded + eol + separator
+    return raw_joined + separator
+
+
+def _has_bounded_error_content_length(headers: list[tuple[str, str]]) -> bool:
+    found: int | None = None
+    for hk, hv in headers:
+        lk = hk.lower()
+        if lk == "content-length":
+            val = hv.strip()
+            if not val.isascii() or not val.isdigit():
+                return False
+            parsed = int(val, 10)
+            if found is not None and found != parsed:
+                return False
+            found = parsed
+        elif lk == "transfer-encoding":
+            return False
+    return found is not None and 0 < found <= _MAX_ERROR_NORMALIZE_BYTES
+
+
+def _extract_error_message(parsed: Any, raw_text: str) -> str:
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        nested_err = err.get("error") if isinstance(err, dict) else None
+        candidates = (
+            err.get("message") if isinstance(err, dict) else None,
+            nested_err.get("message") if isinstance(nested_err, dict) else None,
+            err if isinstance(err, str) else None,
+            parsed.get("message"),
+            parsed.get("detail"),
+        )
+        for candidate in candidates:
+            if isinstance(candidate, str):
+                trimmed = candidate.strip()
+                if trimmed:
+                    return trimmed
+    trimmed = raw_text.strip()
+    return trimmed if trimmed else "context length exceeded"
+
+
+def normalize_context_overflow_error(status: int, body: bytes) -> bytes | None:
+    if status not in (400, 413) or not body or len(body) > _MAX_ERROR_NORMALIZE_BYTES:
+        return None
+
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        parsed = None
+
+    err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+    has_context_length_code = (
+        isinstance(err_obj, dict) and err_obj.get("code") == "context_length_exceeded"
+    )
+    if status == 400 and has_context_length_code:
+        return None
+
+    raw_text = body.decode("utf-8", errors="replace")
+    lower = raw_text.lower()
+    is_overflow = has_context_length_code or any(
+        needle in lower for needle in _CONTEXT_OVERFLOW_PATTERNS
+    )
+    if not is_overflow:
+        return None
+
+    message = _extract_error_message(parsed, raw_text)
+    payload = {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+        }
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
 class _NamespaceBridgeHTTPServer(ThreadingHTTPServer):
@@ -1670,7 +1878,7 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                 proc.wait()
                 return
 
-            if is_sse:
+            def stream_sse_lines(line_iter: Any) -> None:
                 self.send_response(status_code)
                 for hk, hv in filtered_headers:
                     self.send_header(hk, hv)
@@ -1685,20 +1893,10 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
 
                 event_lines: list[bytes] = []
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        if event_lines:
-                            sep = b"\n" if event_lines[-1].endswith(b"\n") else b"\n\n"
-                            if is_responses_post and not ns_map.is_empty():
-                                write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, sep))
-                            else:
-                                write_chunk(b"".join(event_lines) + sep)
-                            event_lines.clear()
-                        break
+                for line in line_iter:
                     if line in (b"\r\n", b"\n"):
                         if event_lines:
-                            if is_responses_post and not ns_map.is_empty():
+                            if is_responses_post:
                                 write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, line))
                             else:
                                 write_chunk(b"".join(event_lines) + line)
@@ -1708,6 +1906,23 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
                         continue
                     event_lines.append(line)
 
+                if event_lines:
+                    sep = b"\n" if event_lines[-1].endswith(b"\n") else b"\n\n"
+                    if is_responses_post:
+                        write_chunk(_rewrite_sse_event_frame(event_lines, ns_map, sep))
+                    else:
+                        write_chunk(b"".join(event_lines) + sep)
+                    event_lines.clear()
+
+            should_buffer_sse_error = (
+                is_sse
+                and is_responses_post
+                and status_code in (400, 413)
+                and _has_bounded_error_content_length(resp_headers)
+            )
+
+            if is_sse and not should_buffer_sse_error:
+                stream_sse_lines(iter(proc.stdout.readline, b""))
                 rc = proc.wait()
                 if rc == 0:
                     self.wfile.write(b"0\r\n\r\n")
@@ -1722,6 +1937,25 @@ class _NamespaceBridgeHandler(BaseHTTPRequestHandler):
             if rc != 0 and not resp_body:
                 stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
                 self._send_json_error(502, _scrub(stderr_text))
+                return
+
+            if is_responses_post and status_code in (400, 413):
+                normalized_err = normalize_context_overflow_error(status_code, resp_body)
+                if normalized_err is not None:
+                    self.send_response(400, "Bad Request")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(normalized_err)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(normalized_err)
+                    self.wfile.flush()
+                    return
+
+            if is_sse:
+                stream_sse_lines(iter(io.BytesIO(resp_body).readline, b""))
+                if rc == 0:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
                 return
 
             if (

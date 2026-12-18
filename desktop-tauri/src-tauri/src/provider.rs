@@ -37,7 +37,7 @@ const FALLBACK_HOME_DIRNAME: &str = "codex-home";
 const PROVIDER_FILENAME: &str = "desktop-provider.json";
 const ROUTER_CATALOG_FILENAME: &str = "desktop-router-catalog.json";
 const DEFAULT_ROUTER_CONTEXT_WINDOW: u64 = 200_000;
-const MAX_SKILLS_CONTEXT_TOKENS: usize = 10_000;
+const MAX_SKILLS_CONTEXT_TOKENS: usize = 2_500;
 pub const DESKTOP_WORKSPACE_PERMISSION_PROFILE: &str = "desktop-workspace";
 pub const DESKTOP_WORKSPACE_PERMISSION_DESCRIPTION: &str =
     "Codex can edit files in this workspace, use network and local tool caches, and asks before running outside commands.";
@@ -46,6 +46,10 @@ const ROUTER_WEB_TOOLS_INSTRUCTIONS: &str = "# Router Web Search & Web Fetch\n\n
 OpenAI's hosted `web_search` tool is disabled on this router provider. When a task requires live web search, current news or documentation lookup, or reading an `http://` / `https://` URL, check `## Skills` for `codex-web-search` (router `/v1/search`) and `codex-web-fetch` (router `/v1/web/fetch`), read the matching `SKILL.md`, and run its command via the shell tool.";
 const ROUTER_SUBAGENT_INSTRUCTIONS: &str = "# Sub-Agents (Multi-Agent Collaboration)\n\n\
 When `spawn_agent` is available in your tools and the user asks to use sub-agents or a task benefits from parallel investigation/execution, spawn focused sub-agents via `spawn_agent` (omit `model` unless the user explicitly asks for a different model so sub-agents inherit the active router model; when `fork_turns` is supported, pass `fork_turns: \"none\"` for independent subtasks with a self-contained `message` and lowercase `task_name`). Coordinate with spawned sub-agents using the available collaboration tools (such as `wait_agent`, `send_input`, `send_message`, `followup_task`, `list_agents`, `interrupt_agent`, or `close_agent`) and summarize their findings clearly once finished.";
+const ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS: &str = "# Workspace Scoping & Context Discipline\n\n\
+- Keep file reads, directory listings, and searches (`rg`, `find`, `ls`) strictly inside the active workspace (`cwd`) unless the user explicitly specifies an external path, a clearly relevant skill under `$CODEX_HOME/skills` requires reading its files, or temporary outputs in `/tmp` are needed.\n\
+- Never scan parent directories or `$HOME` hunting for `AGENTS.md` or unrelated project files.\n\
+- Open a skill's `SKILL.md` only when the user's request clearly matches that skill's description; read only the needed section/workflow once, and never repeatedly re-read `SKILL.md` or `WORKFLOW.md` in loops or after context compaction.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1008,11 +1012,11 @@ fn build_router_model_instructions(slug: &str) -> String {
         || trimmed.eq_ignore_ascii_case("default")
     {
         return format!(
-            "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}"
+            "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}"
         );
     }
     format!(
-        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
+        "{ROUTER_MODEL_BASE_INSTRUCTIONS}\n\n{ROUTER_WEB_TOOLS_INSTRUCTIONS}\n\n{ROUTER_SUBAGENT_INSTRUCTIONS}\n\n{ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS}\n\n# Runtime Model Identity\n\nYou are running as model `{trimmed}` via the configured router provider. When asked which model you are, report `{trimmed}` rather than guessing an older pretraining cutoff model name."
     )
 }
 
@@ -1080,7 +1084,7 @@ fn build_catalog_model_entry(
         "web_search_tool_type": "text",
         "truncation_policy": {
             "mode": "tokens",
-            "limit": 10_000
+            "limit": 6_000
         },
         "supports_image_detail_original": false,
         "context_window": resolved_ctx,
@@ -1112,6 +1116,10 @@ fn refresh_catalog_entry_metadata(
     let desired_auto_limit = auto_compact_limit_for_window(desired_ctx, auto_compact_percent);
     let desired_auto_limit_opt = (desired_auto_limit > 0).then_some(desired_auto_limit);
     let desired_instructions = build_router_model_instructions(slug);
+    let desired_truncation_policy = json!({
+        "mode": "tokens",
+        "limit": 6_000
+    });
 
     let Some(obj) = entry.as_object_mut() else {
         return false;
@@ -1134,6 +1142,10 @@ fn refresh_catalog_entry_metadata(
     }
     if obj.get("base_instructions").and_then(Value::as_str) != Some(desired_instructions.as_str()) {
         obj.insert("base_instructions".to_string(), json!(&desired_instructions));
+        changed = true;
+    }
+    if obj.get("truncation_policy") != Some(&desired_truncation_policy) {
+        obj.insert("truncation_policy".to_string(), desired_truncation_policy);
         changed = true;
     }
     if obj.get("multi_agent_version").is_some_and(|v| !v.is_null()) {
@@ -1437,15 +1449,60 @@ fn save_auto_compact_percent_in(
     Ok(())
 }
 
+fn router_catalog_path_in(candidates: &[PathBuf], explicit_override: bool) -> Option<PathBuf> {
+    let dir = active_writable_codex_home_dir_in(candidates, explicit_override)?;
+    Some(dir.join(ROUTER_CATALOG_FILENAME))
+}
+
+fn router_catalog_path() -> Option<PathBuf> {
+    let (candidates, explicit_override) = candidate_codex_homes();
+    router_catalog_path_in(&candidates, explicit_override)
+}
+
+fn router_catalog_contains_model_at(path: &Path, slug: &str) -> bool {
+    let needle = slug.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(raw) = read_to_string_resilient(path) else {
+        return false;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(Value::Array(items)) = map.get("models") else {
+        return false;
+    };
+    items.iter().any(|entry| {
+        entry
+            .as_object()
+            .and_then(|obj| obj.get("slug"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == needle)
+    })
+}
+
+/// Returns `true` when `desktop-router-catalog.json` exists and lists an entry
+/// whose `"slug"` matches `slug.trim()` (when non-empty).
+pub fn router_catalog_contains_model(slug: &str) -> bool {
+    let needle = slug.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let _guard = lock_file();
+    let Some(target) = router_catalog_path() else {
+        return false;
+    };
+    router_catalog_contains_model_at(&target, needle)
+}
+
 /// Returns `true` when `desktop-router-catalog.json` is missing or contains at
 /// most one fallback entry so startup can populate the full router catalog.
 pub fn router_catalog_needs_bootstrap() -> bool {
     let _guard = lock_file();
-    let (candidates, explicit_override) = candidate_codex_homes();
-    let Some(dir) = active_writable_codex_home_dir_in(&candidates, explicit_override) else {
+    let Some(target) = router_catalog_path() else {
         return false;
     };
-    let target = dir.join(ROUTER_CATALOG_FILENAME);
     read_existing_catalog_entries(&target).len() <= 1
 }
 
@@ -3129,6 +3186,7 @@ mod tests {
 
     #[test]
     fn apply_extended_does_not_lock_context_window_without_env_override() {
+        assert_eq!(MAX_SKILLS_CONTEXT_TOKENS, 2_500);
         let mut cmd = Command::new("codex");
         let cfg = sample();
         let catalog = Path::new("/tmp/desktop-router-catalog.json");
@@ -3145,6 +3203,7 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == &format!("skills.max_context_tokens={MAX_SKILLS_CONTEXT_TOKENS}")));
+        assert!(args.iter().any(|a| a == "skills.max_context_tokens=2500"));
         assert!(args.iter().any(|a| a == "web_search=\"disabled\""));
         assert!(args
             .iter()
@@ -3166,6 +3225,10 @@ mod tests {
         assert_eq!(luna["context_window"].as_u64(), Some(1_000_000));
         assert_eq!(luna["max_context_window"].as_u64(), Some(1_000_000));
         assert_eq!(luna["auto_compact_token_limit"].as_u64(), Some(850_000));
+        assert_eq!(
+            luna["truncation_policy"],
+            json!({ "mode": "tokens", "limit": 6_000 })
+        );
         let luna_base = luna["base_instructions"].as_str().unwrap();
         let luna_tmpl = luna["model_messages"]["instructions_template"]
             .as_str()
@@ -3174,6 +3237,18 @@ mod tests {
         assert!(luna_tmpl.contains("`gpt-6-luna[1m]`"));
         assert!(luna_base.contains("codex-web-search"));
         assert!(luna_base.contains("codex-web-fetch"));
+        assert!(luna_base.contains(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS));
+        assert!(luna_tmpl.contains(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS));
+        let ws_idx = luna_base
+            .find(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS)
+            .expect("workspace instructions present");
+        let id_idx = luna_base
+            .find("# Runtime Model Identity")
+            .expect("runtime identity present");
+        assert!(
+            ws_idx < id_idx,
+            "workspace instructions must appear before Runtime Model Identity"
+        );
         assert_eq!(luna["multi_agent_version"], Value::Null);
 
         let auto = build_catalog_model_entry(
@@ -3185,6 +3260,10 @@ mod tests {
         );
         assert_eq!(auto["context_window"].as_u64(), Some(200_000));
         assert_eq!(auto["auto_compact_token_limit"].as_u64(), Some(170_000));
+        assert_eq!(
+            auto["truncation_policy"],
+            json!({ "mode": "tokens", "limit": 6_000 })
+        );
         assert_eq!(auto["multi_agent_version"], Value::Null);
         let auto_base = auto["base_instructions"].as_str().unwrap();
         let auto_tmpl = auto["model_messages"]["instructions_template"]
@@ -3194,10 +3273,12 @@ mod tests {
         assert!(auto_base.contains("codex-web-fetch"));
         assert!(auto_base.contains("spawn_agent"));
         assert!(auto_base.contains("fork_turns"));
+        assert!(auto_base.contains(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS));
         assert!(!auto_base.contains("# Runtime Model Identity"));
         assert!(auto_tmpl.contains("codex-web-search"));
         assert!(auto_tmpl.contains("codex-web-fetch"));
         assert!(auto_tmpl.contains("spawn_agent"));
+        assert!(auto_tmpl.contains(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS));
         assert!(!auto_tmpl.contains("# Runtime Model Identity"));
 
         // Stale catalog entry from an older version upgrades in-place cleanly.
@@ -3206,6 +3287,7 @@ mod tests {
             "context_window": 200_000,
             "max_context_window": 200_000,
             "auto_compact_token_limit": null,
+            "truncation_policy": { "mode": "tokens", "limit": 10_000 },
             "base_instructions": ROUTER_MODEL_BASE_INSTRUCTIONS,
             "model_messages": { "instructions_template": ROUTER_MODEL_BASE_INSTRUCTIONS }
         });
@@ -3217,6 +3299,10 @@ mod tests {
         ));
         assert_eq!(stale["context_window"].as_u64(), Some(1_000_000));
         assert_eq!(stale["auto_compact_token_limit"].as_u64(), Some(850_000));
+        assert_eq!(
+            stale["truncation_policy"],
+            json!({ "mode": "tokens", "limit": 6_000 })
+        );
         assert!(stale["multi_agent_version"].is_null());
         assert!(stale["base_instructions"]
             .as_str()
@@ -3226,6 +3312,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("codex-web-search"));
+        assert!(stale["base_instructions"]
+            .as_str()
+            .unwrap()
+            .contains(ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS));
         assert!(!refresh_catalog_entry_metadata(
             &mut stale,
             "gpt-6-luna[1m]",
@@ -3266,6 +3356,47 @@ mod tests {
             None,
             75
         ));
+    }
+
+    #[test]
+    fn router_catalog_contains_model_matches_trimmed_non_empty_slugs() {
+        assert!(!router_catalog_contains_model(""));
+        assert!(!router_catalog_contains_model("   \t\n "));
+
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-catalog-contains-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog_path = router_catalog_path_in(&[dir.clone()], true).unwrap();
+        assert_eq!(catalog_path, dir.join(ROUTER_CATALOG_FILENAME));
+
+        assert!(!router_catalog_contains_model_at(&catalog_path, "auto"));
+
+        std::fs::write(&catalog_path, "{not-json").unwrap();
+        assert!(!router_catalog_contains_model_at(&catalog_path, "auto"));
+
+        std::fs::write(&catalog_path, r#"{"models":"invalid"}"#).unwrap();
+        assert!(!router_catalog_contains_model_at(&catalog_path, "auto"));
+
+        let payload = json!({
+            "models": [
+                "not-an-object",
+                { "slug": "auto" },
+                { "slug": "gpt-6-luna[1m]" },
+                { "slug": "" }
+            ]
+        });
+        std::fs::write(&catalog_path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+
+        assert!(router_catalog_contains_model_at(&catalog_path, "auto"));
+        assert!(router_catalog_contains_model_at(&catalog_path, "  gpt-6-luna[1m]  "));
+        assert!(!router_catalog_contains_model_at(&catalog_path, ""));
+        assert!(!router_catalog_contains_model_at(&catalog_path, "   "));
+        assert!(!router_catalog_contains_model_at(&catalog_path, "unknown-model"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

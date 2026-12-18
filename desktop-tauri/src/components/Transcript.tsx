@@ -584,6 +584,7 @@ export function TranscriptView({
                 durationMs={duration ?? null}
                 running={isActiveTurnTail}
                 turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
+                cwd={cwd}
               />
             );
           }

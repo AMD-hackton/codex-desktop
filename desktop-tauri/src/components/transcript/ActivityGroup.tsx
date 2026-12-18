@@ -16,6 +16,8 @@ export type ActivityGroupProps = {
   running: boolean;
   /** Wall clock at `turn/started`, used for the live elapsed timer while running. */
   turnStartedAt?: number | null;
+  /** Active thread/workspace directory for resolving relative paths. */
+  cwd?: string | null;
 };
 
 function areActivityGroupPropsEqual(
@@ -25,7 +27,8 @@ function areActivityGroupPropsEqual(
   if (
     prev.durationMs !== next.durationMs ||
     prev.running !== next.running ||
-    prev.turnStartedAt !== next.turnStartedAt
+    prev.turnStartedAt !== next.turnStartedAt ||
+    prev.cwd !== next.cwd
   ) {
     return false;
   }
@@ -60,6 +63,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   durationMs,
   running,
   turnStartedAt = null,
+  cwd = null,
 }: ActivityGroupProps): JSX.Element {
   const appearance = useSyncExternalStore(
     subscribeAppearance,
@@ -139,7 +143,7 @@ export const ActivityGroup = memo(function ActivityGroup({
             {rows.map((item) =>
               item.raw && typeof item.raw.type === "string" ? (
                 <div className="activity-group-row" key={item.id}>
-                  <ThreadItemView item={item.raw} streaming={running} />
+                  <ThreadItemView item={item.raw} streaming={running} cwd={cwd} />
                 </div>
               ) : null,
             )}

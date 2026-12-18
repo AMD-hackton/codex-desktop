@@ -42,15 +42,15 @@ const NON_REMOVABLE_USER_SKILL_DIRS: ReadonlySet<string> = new Set([
 
 const DEFAULT_CURATED_ARCHIVE = "openai-skills.zip";
 const BUILTIN_SKILLS_STAMP_FILE = ".builtin-skills.json";
-const AUTO_PROVISIONED_CURATED_SKILLS: ReadonlyArray<{ id: string; version: string }> = [
-  { id: "academic-research-suite", version: "3.24.6" },
+const AUTO_PROVISIONED_CURATED_SKILLS: ReadonlyArray<{
+  id: string;
+  version: string;
+  enabledByDefault: boolean;
+}> = [
+  { id: "academic-research-suite", version: "3.24.6-optin", enabledByDefault: false },
 ];
 const AGENTS_SKILLS_START = "<!-- codex-desktop:skills-index:start -->";
 const AGENTS_SKILLS_END = "<!-- codex-desktop:skills-index:end -->";
-const ROUTER_INDEXED_SYSTEM_SKILLS: ReadonlySet<string> = new Set([
-  "skill-creator",
-  "skill-installer",
-]);
 const SKILL_CREATOR_STDLIB_MARKER = "# CODEX_STDLIB_YAML_FALLBACK";
 const SKILL_CREATOR_DEFAULT_PROMPT =
   "Use $skill-creator to create a new Codex skill in $CODEX_HOME/skills with a clear SKILL.md, agents/openai.yaml, and validated structure.";
@@ -847,6 +847,8 @@ async function installCuratedSkillToFolder(params: {
   codexHome: string;
   cwd?: string;
   overwrite?: boolean;
+  enabled?: boolean;
+  skipSkillConfigWrite?: boolean;
 }): Promise<CuratedInstallResult> {
   const entry = getCuratedEntry(params.skillId);
   const targetFolderName = validateSafeFolderName(params.targetFolderName);
@@ -986,7 +988,12 @@ async function installCuratedSkillToFolder(params: {
     await removePath({ path: stagingDir, recursive: true, force: true }).catch(() => undefined);
   }
 
-  await writeSkillConfig({ path: existing.skillMdPath, enabled: true }).catch(() => undefined);
+  if (!params.skipSkillConfigWrite) {
+    await writeSkillConfig({
+      path: existing.skillMdPath,
+      enabled: params.enabled ?? true,
+    }).catch(() => undefined);
+  }
   await listSkills({
     ...(params.cwd?.trim() ? { cwds: [params.cwd.trim()] } : {}),
     forceReload: true,
@@ -1006,6 +1013,7 @@ export function installCuratedSkill(params: {
   codexHome: string;
   cwd?: string;
   overwrite?: boolean;
+  enabled?: boolean;
 }): Promise<CuratedInstallResult> {
   const validSkillId = validateSafeFolderName(params.skillId);
   return installCuratedSkillToFolder({
@@ -1014,6 +1022,7 @@ export function installCuratedSkill(params: {
     codexHome: params.codexHome,
     cwd: params.cwd,
     overwrite: params.overwrite,
+    enabled: params.enabled,
   });
 }
 
@@ -1836,15 +1845,57 @@ async function runEnsureBuiltInSkillsInstalled(
       continue;
     }
     const existing = await checkUserSkillExists(spec.id, trimmedHome);
+    let configSynced = true;
     if (!existing.exists) {
-      await installCuratedSkill({
+      await installCuratedSkillToFolder({
         skillId: spec.id,
+        targetFolderName: spec.id,
         codexHome: trimmedHome,
+        enabled: spec.enabledByDefault,
+        skipSkillConfigWrite: !spec.enabledByDefault,
       });
       installedAny = true;
+      if (!spec.enabledByDefault) {
+        try {
+          await writeSkillConfig({
+            path: existing.skillMdPath,
+            enabled: false,
+          });
+        } catch (err) {
+          configSynced = false;
+          console.warn(
+            `Failed to persist disabled config for built-in skill '${spec.id}':`,
+            err,
+          );
+          const pendingStamp = `${spec.version}:pending-disable`;
+          if (stamp[spec.id] !== "3.24.6" && stamp[spec.id] !== pendingStamp) {
+            stamp[spec.id] = pendingStamp;
+            stampChanged = true;
+          }
+        }
+      }
+    } else if (
+      !spec.enabledByDefault &&
+      (stamp[spec.id] === "3.24.6" || stamp[spec.id] === `${spec.version}:pending-disable`)
+    ) {
+      try {
+        await writeSkillConfig({
+          path: existing.skillMdPath,
+          enabled: false,
+        });
+        installedAny = true;
+      } catch (err) {
+        configSynced = false;
+        console.warn(
+          `Failed to disable built-in skill '${spec.id}' in config:`,
+          err,
+        );
+      }
     }
-    stamp[spec.id] = spec.version;
-    stampChanged = true;
+    if (configSynced) {
+      stamp[spec.id] = spec.version;
+      stampChanged = true;
+    }
   }
 
   if (stampChanged) {
@@ -1934,67 +1985,34 @@ export async function ensureBuiltInSkillsInstalled(
   }
 }
 
-function formatAgentsSkillBullet(skill: SkillMetadata): string {
-  const rawDesc = (skill.description || skill.shortDescription || "")
-    .trim()
-    .replace(/\s+/g, " ");
-  const cappedDesc =
-    rawDesc.length > 420 ? `${rawDesc.slice(0, 417).trimEnd()}...` : rawDesc;
-  const normName = skill.name.trim().toLowerCase();
-  let extraNote = "";
-  if (normName === "skill-creator") {
-    extraNote =
-      "Run helper scripts from this skill's own scripts/ directory next to SKILL.md (never relative scripts/... from the project cwd); when creating or updating user skills in $CODEX_HOME/skills outside the workspace sandbox, request escalated sandbox permissions on the shell command (or write project-scoped skills under <workspace>/.agents/skills/).";
-  } else if (normName === "skill-installer") {
-    extraNote =
-      "Run helper scripts from this skill's own scripts/ directory next to SKILL.md and request escalated sandbox permissions for network and $CODEX_HOME/skills writes.";
-  }
-  const desc = extraNote
-    ? cappedDesc
-      ? `${cappedDesc} ${extraNote}`
-      : extraNote
-    : cappedDesc;
-  return desc
-    ? `- **\`${skill.name}\`** (\`${skill.path}\`): ${desc}`
-    : `- **\`${skill.name}\`** (\`${skill.path}\`)`;
-}
-
-function buildAgentsSkillsBlock(skills: ReadonlyArray<SkillMetadata>): string {
-  const seenPaths = new Set<string>();
-  const chosenByName = new Map<string, SkillMetadata>();
-  for (const skill of skills) {
-    if (skill.enabled === false) continue;
-    const normName = skill.name.trim().toLowerCase();
-    if (skill.scope === "system" && !ROUTER_INDEXED_SYSTEM_SKILLS.has(normName)) {
-      continue;
-    }
-    const pathKey = skill.path.trim();
-    if (!pathKey || seenPaths.has(pathKey)) continue;
-    seenPaths.add(pathKey);
-    const nameKey = normName || pathKey;
-    const existing = chosenByName.get(nameKey);
-    if (!existing || (existing.scope === "system" && skill.scope !== "system")) {
-      chosenByName.set(nameKey, skill);
-    }
-  }
-  const filtered = Array.from(chosenByName.values());
-  filtered.sort((a, b) => a.name.localeCompare(b.name));
-  if (filtered.length === 0) return "";
-  const bullets = filtered.map(formatAgentsSkillBullet);
-  return [
-    AGENTS_SKILLS_START,
-    "## Installed Skills (`$CODEX_HOME/skills`)",
-    "",
-    "The following skills are installed and enabled in this Codex Desktop environment. Use progressive disclosure: only load a skill when the user's request clearly matches its domain or names it explicitly; never load unrelated skills.",
-    "",
-    "When a request matches one of the skills below, **before drafting or executing the task**, you MUST read its `SKILL.md` file completely from the exact path listed below and follow its internal workflow routing (loading only the specific `WORKFLOW.md`, command recipe, or reference file required for the current stage):",
-    "",
-    ...bullets,
-    AGENTS_SKILLS_END,
-  ].join("\n");
-}
-
 function mergeAgentsSkillsBlock(existingText: string, block: string): string {
+  if (block.trim() === "") {
+    let current = existingText;
+    while (true) {
+      const startIdx = current.indexOf(AGENTS_SKILLS_START);
+      if (startIdx < 0) break;
+      const endIdx = current.indexOf(
+        AGENTS_SKILLS_END,
+        startIdx + AGENTS_SKILLS_START.length,
+      );
+      if (endIdx < 0) break;
+      const before = current.slice(0, startIdx);
+      const after = current.slice(endIdx + AGENTS_SKILLS_END.length);
+      const cleanBefore = before.replace(/\s+$/, "");
+      const cleanAfter = after.replace(/^\s+/, "");
+      if (cleanBefore && cleanAfter) {
+        current = `${cleanBefore}\n\n${cleanAfter}`;
+      } else if (cleanBefore) {
+        current = `${cleanBefore}\n`;
+      } else if (cleanAfter) {
+        current = `${cleanAfter.replace(/\s+$/, "")}\n`;
+      } else {
+        current = "";
+      }
+    }
+    return current;
+  }
+
   const startIdx = existingText.indexOf(AGENTS_SKILLS_START);
   const endIdx =
     startIdx >= 0
@@ -2003,24 +2021,15 @@ function mergeAgentsSkillsBlock(existingText: string, block: string): string {
   if (startIdx >= 0 && endIdx >= 0) {
     const before = existingText.slice(0, startIdx);
     const after = existingText.slice(endIdx + AGENTS_SKILLS_END.length);
-    if (block) {
-      return `${before}${block}${after}`;
-    }
-    const cleanBefore = before.replace(/\s+$/, "");
-    const cleanAfter = after.replace(/^\s+/, "");
-    if (cleanBefore && cleanAfter) return `${cleanBefore}\n\n${cleanAfter}`;
-    if (cleanBefore) return `${cleanBefore}\n`;
-    if (cleanAfter) return `${cleanAfter.replace(/\s+$/, "")}\n`;
-    return "";
+    return `${before}${block}${after}`;
   }
-  if (!block) return existingText;
   if (existingText.trim().length === 0) return `${block}\n`;
   return `${existingText.replace(/\s+$/, "")}\n\n${block}\n`;
 }
 
 async function runSyncRouterSkillsAgentsIndex(
   trimmedHome: string,
-  skills: ReadonlyArray<SkillMetadata>,
+  _skills: ReadonlyArray<SkillMetadata>,
 ): Promise<{ updated: boolean }> {
   const sep = trimmedHome.includes("\\") && !trimmedHome.includes("/") ? "\\" : "/";
   const agentsPath = `${trimmedHome}${sep}AGENTS.md`;
@@ -2029,11 +2038,14 @@ async function runSyncRouterSkillsAgentsIndex(
     const res = await readFile({ path: agentsPath });
     existingText = new TextDecoder().decode(base64ToBytes(res.dataBase64));
   } catch {
-    // Missing AGENTS.md is normal before first sync.
+    return { updated: false };
   }
 
-  const block = buildAgentsSkillsBlock(skills);
-  const nextText = mergeAgentsSkillsBlock(existingText, block);
+  if (!existingText.includes(AGENTS_SKILLS_START)) {
+    return { updated: false };
+  }
+
+  const nextText = mergeAgentsSkillsBlock(existingText, "");
   if (nextText === existingText) {
     return { updated: false };
   }
@@ -2047,14 +2059,13 @@ async function runSyncRouterSkillsAgentsIndex(
 }
 
 /**
- * Synchronizes the enabled skills index (including router-indexed system skills
- * such as `skill-creator` and `skill-installer`) into `$CODEX_HOME/AGENTS.md`
- * so custom/router backends that drop `role: "developer"` items still receive
- * progressive-disclosure skill discovery cleanly inside `$CODEX_HOME/AGENTS.md`.
+ * Strips any legacy Codex Desktop skills-index block from `$CODEX_HOME/AGENTS.md`
+ * while preserving user instructions outside the markers, since `codex-cli`
+ * natively injects enabled skills via `<skills_instructions>`.
  */
 export async function syncRouterSkillsAgentsIndex(
   codexHome: string | null | undefined,
-  skills: ReadonlyArray<SkillMetadata>,
+  skills: ReadonlyArray<SkillMetadata> = [],
 ): Promise<{ updated: boolean }> {
   const trimmedHome = (codexHome ?? "").trim().replace(/[\\/]+$/, "");
   if (!trimmedHome) {

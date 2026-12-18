@@ -1,5 +1,5 @@
-/* Compact image thumbnails for `imageView` transcript items.
-   Deliberately chrome-free: a single 132×88 tile plus a muted path caption. */
+/* Compact interactive image thumbnails and lightbox for `imageView` items.
+   Every color, radius, border, shadow, and duration uses `styles/tokens.css`. */
 
 .image-view {
   display: flex;
@@ -14,20 +14,46 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  width: 132px;
+  width: 180px;
+  max-width: 100%;
   margin: 0;
 }
 
 .image-view__frame {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 132px;
-  height: 88px;
+  width: 180px;
+  max-width: 100%;
+  height: 120px;
+  padding: 0;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-inset);
+}
+
+.image-view__frame--interactive {
+  cursor: zoom-in;
+  transition:
+    border-color var(--dur-fast) var(--ease-out-smooth),
+    box-shadow var(--dur-fast) var(--ease-out-smooth),
+    transform var(--dur-fast) var(--ease-out-smooth);
+}
+
+.image-view__frame--interactive:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card);
+}
+
+.image-view__frame--interactive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.image-view__frame--loading {
+  opacity: 0.72;
 }
 
 .image-view__img {
@@ -35,6 +61,30 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.image-view__expand-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-overlay);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out-smooth);
+}
+
+.image-view__frame--interactive:hover .image-view__expand-badge,
+.image-view__frame--interactive:focus-visible .image-view__expand-badge {
+  opacity: 1;
 }
 
 .image-view__placeholder {
@@ -58,4 +108,183 @@
   min-height: 28px;
   color: var(--text-faint);
   font-size: 12.5px;
+}
+
+/* ---------------------------------------------------------------------------
+   Top-layer modal image viewer (`ImageLightbox`)
+   --------------------------------------------------------------------------- */
+
+.image-lightbox {
+  width: min(1080px, calc(100vw - 32px));
+  height: min(86vh, 820px);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-dialog);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+.image-lightbox:not([open]) {
+  display: none;
+}
+
+.image-lightbox[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.image-lightbox::backdrop {
+  background: var(--bg-backdrop);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.image-lightbox__shell {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.image-lightbox__header {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.image-lightbox__identity {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.image-lightbox__title {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-lightbox__meta {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-lightbox__controls {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.image-lightbox__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-out-smooth),
+    border-color var(--dur-micro) var(--ease-out-smooth);
+}
+
+.image-lightbox__btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.image-lightbox__btn:active:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.image-lightbox__btn:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.image-lightbox__btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.image-lightbox__btn--zoom {
+  min-width: 54px;
+  font-variant-numeric: tabular-nums;
+}
+
+.image-lightbox__btn--icon {
+  width: 28px;
+  padding: 0;
+}
+
+.image-lightbox__stage {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+  background: var(--bg-inset);
+}
+
+.image-lightbox__img {
+  display: block;
+  border-radius: var(--radius-xs);
+  box-shadow: var(--shadow-card);
+  cursor: zoom-out;
+  user-select: none;
+}
+
+.image-lightbox__img--fit {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+
+.image-lightbox__error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 13px;
 }

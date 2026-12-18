@@ -1,13 +1,13 @@
 # Threads and projects
 
-Threads and projects let a user create, search, sort, rename, archive, and delete chats in the sidebar, switch active workspace destinations from the composer project chip or sidebar `Projects` list, and group folders into named user projects.
+Threads and projects let a user create, search, sort, rename, archive, and delete chats in the sidebar, switch active workspace destinations from the composer project chip, `Create project`, or sidebar `Projects` list (immediately updating `store.cwd` for an empty `"New chat"` while keeping non-empty open transcripts untouched, and resetting empty `"New chat"` / `New chat` back to the default engine launch folder `workspace` on `Don't work in this project` / `Don’t work in a project`), and group folders into named user projects.
 
 ## Sub-features
 
 - `thread-new` starts a new persistent chat from sidebar `New chat`, `WindowBar` `File → New Chat`, or `desktop://new-chat` menu event.
 - `thread-search-sort` searches chats by title/preview and toggles `Newest first` / `Oldest first` order.
 - `thread-rename-remove` renames a chat inline and removes chats via `Archive` or `Delete`.
-- `workspace-switch-and-project` switches the target workspace via the composer chip / `Open folder…`, creates a named project in `Create project`, and manages projects/workspaces via `Project options for <name>` (`Rename project`, `Archive project`, `Delete project`) and `Workspace options for <name>` (`Archive workspace`, `Delete workspace`).
+- `workspace-switch-and-project` switches the target workspace via the composer chip / `Open folder…`, inactive single-folder sidebar project clicks, or `Create project` (immediately switching an empty `"New chat"` `store.cwd` while leaving non-empty open chats untouched; `Don't work in this project` / `Don’t work in a project` resets empty `"New chat"` / `New chat` to the default engine launch folder `workspace`), and manages projects/workspaces via `Project options for <name>` (`Rename project`, `Archive project`, `Delete project`) and `Workspace options for <name>` (`Archive workspace`, `Delete workspace`).
 
 ## How to get to it (user POV)
 
@@ -33,6 +33,7 @@ Preconditions:
 ## Gotchas
 
 - There is now a single `New chat` button in `ThreadList` (the top button in `IconRail` is `Chats`, which reveals the sidebar rather than starting a new chat). Folder switching lives in the sidebar `Projects` list and Composer `ProjectBar` (`ProjectPicker`), while the sidebar header `"Codex ⌄"` / `"Work ⌄"` button has accessible name `Interface mode` and opens `#interface-mode-menu` (tested in [Interface mode](./interface-mode.md)). Meanwhile, both `IconRail` (`--nth 0`) and `TopBar` (`--nth 1`) expose `More`.
+- Selecting a workspace via `ProjectBar`, `Create project`, or an inactive single-folder sidebar project click immediately updates `store.cwd` for an empty, non-running `"New chat"`, whereas non-empty open chats keep their transcript untouched. Clearing via `Don’t work in a project` (or the chip `Don't work in this project` button) resets empty `"New chat"` / `New chat` back to the default engine launch folder (`workspace`).
 - Two buttons carry `Add` substrings in `Create project` (`Add a folder on this computer` vs `Add`); always pass `--exact` with `--name "Add"`.
 - In `ThreadList.tsx`, inline chat/project rename inputs cancel on blur (`onBlur={cancel...}`); press `Enter` without clicking away first to commit the rename.
 - Creating a project groups existing folders in `localStorage` (`codex.desktop.projects`) without creating directories on disk; archiving or deleting a project/workspace archives or deletes its Codex threads while leaving workspace folders and files untouched on disk, and records hidden folder keys in `codex.desktop.hidden-workspaces` until opened or created again.

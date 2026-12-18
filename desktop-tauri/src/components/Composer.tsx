@@ -30,6 +30,7 @@ import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
 import { detectActiveMention, removeMentionToken } from "../lib/composerMentions";
 import {
   activeContextTokens,
+  isContextOverflowErrorText,
   resolveContextWindow,
   resolveRouterModelContextWindow,
   validContextWindow,
@@ -1034,6 +1035,7 @@ export function Composer({
       await startTurn({
         threadId: targetThreadId,
         clientUserMessageId,
+        cwd: store.cwd.trim() || undefined,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -1319,6 +1321,7 @@ export function Composer({
       await startTurn({
         threadId: targetThreadId,
         clientUserMessageId,
+        cwd: store.cwd.trim() || undefined,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -1500,6 +1503,12 @@ export function Composer({
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
     }
 
+    const overflowFailed =
+      !stopped &&
+      !store.quotaExhausted &&
+      completed.status === "failed" &&
+      isContextOverflowErrorText(store.errorText);
+
     const failedOrStopped =
       stopped ||
       completed.status === "failed" ||
@@ -1510,7 +1519,18 @@ export function Composer({
       if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
         pendingDrainThreadRef.current = null;
       }
-      if (completedThreadId) {
+      if (
+        overflowFailed &&
+        completedThreadId &&
+        completedThreadId === store.threadId &&
+        getThreadQueue(queueByThread, completedThreadId).length === 0 &&
+        !compacting &&
+        !compactInFlight.current &&
+        !autoCompactedThreadsRef.current.has(completedThreadId) &&
+        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+      ) {
+        setPendingAutoCompactThreadId(completedThreadId);
+      } else if (completedThreadId) {
         setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
       }
       return;
@@ -1545,6 +1565,7 @@ export function Composer({
     store.lastCompletedTurn,
     store.threadId,
     store.quotaExhausted,
+    store.errorText,
     queueByThread,
     compacting,
     compactionCount,
@@ -1625,6 +1646,7 @@ export function Composer({
     void startTurn({
       threadId: targetThreadId,
       clientUserMessageId,
+      cwd: store.cwd.trim() || undefined,
       input,
       ...(collaborationModePayload
         ? { collaborationMode: collaborationModePayload }

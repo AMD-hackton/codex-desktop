@@ -160,7 +160,18 @@ export function resolveContextWindow(args: {
 }
 
 export function activeContextTokens(usage: ThreadTokenUsage | null | undefined): number {
-  return tokenCount(usage?.last?.totalTokens) || tokenCount(usage?.total?.totalTokens);
+  if (usage?.last != null) {
+    const lastTotal = Number.isFinite(usage.last.totalTokens) ? usage.last.totalTokens : 0;
+    if (lastTotal > 0) return lastTotal;
+    const lastInput = Number.isFinite(usage.last.inputTokens)
+      ? Math.max(0, usage.last.inputTokens)
+      : 0;
+    const lastOutput = Number.isFinite(usage.last.outputTokens)
+      ? Math.max(0, usage.last.outputTokens)
+      : 0;
+    return lastInput + lastOutput;
+  }
+  return tokenCount(usage?.total?.totalTokens);
 }
 
 /**
@@ -211,4 +222,13 @@ export function contextLeftPercent(
   if (window === null) return null;
   const used = activeContextTokens(usage);
   return Math.max(0, Math.min(100, Math.round((1 - used / window) * 100)));
+}
+
+export function isContextOverflowErrorText(raw: string | null | undefined): boolean {
+  return (
+    typeof raw === "string" &&
+    /context[_ -]?length[_ -]?exceeded|context window|maximum context length|prompt is too long|input is too long|too many tokens/i.test(
+      raw,
+    )
+  );
 }

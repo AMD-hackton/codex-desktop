@@ -90,12 +90,20 @@ async fn app_start(
     // the webview learns about it so it can stop offering the OpenAI catalog.
     let provider = ProviderConfig::load();
     if let Some(ref config) = provider {
-        if provider::router_catalog_needs_bootstrap() {
+        let needs_fetch = provider::router_catalog_needs_bootstrap()
+            || config
+                .model
+                .as_deref()
+                .is_some_and(|m| !provider::router_catalog_contains_model(m));
+        if needs_fetch {
             if let Some(key) = config.resolved_api_key() {
                 if let Ok(models) = router::fetch_models(&config.base_url, &key).await {
                     let _ = provider::sync_router_catalog(&models);
                 }
             }
+        }
+        if let Some(ref model) = config.model {
+            let _ = provider::ensure_model_in_router_catalog(model, config.context_length);
         }
     }
     let provider_summary = provider.as_ref().map(|config| {

@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 256 * 1024;
+const MAX_ERROR_NORMALIZE_BYTES: usize = 256 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
@@ -1305,11 +1306,18 @@ fn flush_sse_event(
     is_responses_post: bool,
     map: &NamespaceMap,
 ) -> std::io::Result<()> {
-    if is_responses_post && !map.is_empty() && !data_lines.is_empty() {
+    if is_responses_post && !data_lines.is_empty() {
         let joined = data_lines.join("\n");
-        if joined.trim_start().starts_with('{') {
+        if joined.trim_start().starts_with('{')
+            && (!map.is_empty()
+                || joined.contains("\"response.completed\"")
+                || joined.contains("\"response.incomplete\""))
+        {
             if let Ok(mut val) = serde_json::from_str::<Value>(&joined) {
-                unflatten_response_json(&mut val, map);
+                if !map.is_empty() {
+                    unflatten_response_json(&mut val, map);
+                }
+                normalize_response_usage(&mut val);
                 if let Ok(compact) = serde_json::to_string(&val) {
                     let mut frame = String::with_capacity(compact.len() + 32);
                     for line in non_data_lines {
@@ -1393,6 +1401,26 @@ fn stream_sse_response<R: BufRead>(
     }
 
     Ok(())
+}
+
+fn has_bounded_error_content_length(headers: &[(String, String)]) -> bool {
+    let mut found: Option<usize> = None;
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            let Ok(len) = val.trim().parse::<usize>() else {
+                return false;
+            };
+            if let Some(prev) = found {
+                if prev != len {
+                    return false;
+                }
+            }
+            found = Some(len);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return false;
+        }
+    }
+    found.is_some_and(|len| len > 0 && len <= MAX_ERROR_NORMALIZE_BYTES)
 }
 
 fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
@@ -1603,7 +1631,12 @@ fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
         return;
     }
 
-    if is_sse {
+    let should_buffer_sse_error = is_sse
+        && is_responses_post
+        && matches!(head.status, 400 | 413)
+        && has_bounded_error_content_length(&head.headers);
+
+    if is_sse && !should_buffer_sse_error {
         let stream_res = stream_sse_response(
             &mut stdout_reader,
             &mut stream,
@@ -1664,7 +1697,43 @@ fn handle_connection(stream: TcpStream, config: &BridgeConfig) {
         return;
     }
 
-    let final_body = if is_responses_post && !ns_map.is_empty() && !body_buf.is_empty() {
+    if is_responses_post && matches!(head.status, 400 | 413) {
+        if let Some(normalized_body) = normalize_context_overflow_error(head.status, &body_buf) {
+            let head_out = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                normalized_body.len()
+            );
+            if stream.write_all(head_out.as_bytes()).is_ok() {
+                let _ = stream.write_all(&normalized_body);
+            }
+            let _ = stream.flush();
+            return;
+        }
+    }
+
+    if is_sse {
+        let mut cursor = BufReader::new(std::io::Cursor::new(&body_buf));
+        if stream_sse_response(
+            &mut cursor,
+            &mut stream,
+            &head,
+            &filtered_headers,
+            is_responses_post,
+            &ns_map,
+        )
+        .is_ok()
+        {
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        }
+        return;
+    }
+
+    let final_body = if is_responses_post
+        && (200..300).contains(&head.status)
+        && !ns_map.is_empty()
+        && !body_buf.is_empty()
+    {
         if let Ok(mut json_val) = serde_json::from_slice::<Value>(&body_buf) {
             unflatten_response_json(&mut json_val, &ns_map);
             serde_json::to_vec(&json_val).unwrap_or(body_buf)
@@ -2134,6 +2203,198 @@ fn unflatten_response_json(val: &mut Value, map: &NamespaceMap) {
             }
         }
     }
+}
+
+fn non_neg_i64(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        Some(n.max(0))
+    } else if let Some(n) = v.as_u64() {
+        Some(i64::try_from(n).unwrap_or(i64::MAX))
+    } else {
+        None
+    }
+}
+
+fn normalize_response_usage(val: &mut Value) {
+    if !matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("response.completed" | "response.incomplete")
+    ) {
+        return;
+    }
+
+    let has_response_usage = val
+        .pointer("/response/usage")
+        .is_some_and(Value::is_object);
+    let usage_val = if has_response_usage {
+        val.pointer_mut("/response/usage")
+    } else if val.get("usage").is_some_and(Value::is_object) {
+        val.get_mut("usage")
+    } else {
+        None
+    };
+    let Some(Value::Object(usage)) = usage_val else {
+        return;
+    };
+
+    let mut input = match non_neg_i64(usage.get("input_tokens")) {
+        Some(n) => {
+            if usage.get("input_tokens").and_then(Value::as_i64) != Some(n) {
+                usage.insert("input_tokens".to_string(), Value::from(n));
+            }
+            n
+        }
+        None => {
+            let fallback = non_neg_i64(usage.get("prompt_tokens")).unwrap_or(0);
+            usage.insert("input_tokens".to_string(), Value::from(fallback));
+            fallback
+        }
+    };
+
+    let output = match non_neg_i64(usage.get("output_tokens")) {
+        Some(n) => {
+            if usage.get("output_tokens").and_then(Value::as_i64) != Some(n) {
+                usage.insert("output_tokens".to_string(), Value::from(n));
+            }
+            n
+        }
+        None => {
+            let fallback = non_neg_i64(usage.get("completion_tokens")).unwrap_or(0);
+            usage.insert("output_tokens".to_string(), Value::from(fallback));
+            fallback
+        }
+    };
+
+    let cache_read = non_neg_i64(usage.get("cache_read_input_tokens"));
+    let has_details_obj = usage
+        .get("input_tokens_details")
+        .is_some_and(Value::is_object);
+    let cached = if cache_read.is_some() || has_details_obj {
+        if !has_details_obj {
+            usage.insert(
+                "input_tokens_details".to_string(),
+                Value::Object(Map::new()),
+            );
+        }
+        if let Some(Value::Object(details)) = usage.get_mut("input_tokens_details") {
+            match non_neg_i64(details.get("cached_tokens")) {
+                Some(n) => {
+                    if details.get("cached_tokens").and_then(Value::as_i64) != Some(n) {
+                        details.insert("cached_tokens".to_string(), Value::from(n));
+                    }
+                    n
+                }
+                None => {
+                    let fallback = cache_read.unwrap_or(0);
+                    details.insert("cached_tokens".to_string(), Value::from(fallback));
+                    fallback
+                }
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    if let Some(Value::Object(out_details)) = usage.get_mut("output_tokens_details") {
+        let reasoning = non_neg_i64(out_details.get("reasoning_tokens")).unwrap_or(0);
+        if out_details.get("reasoning_tokens").and_then(Value::as_i64) != Some(reasoning) {
+            out_details.insert("reasoning_tokens".to_string(), Value::from(reasoning));
+        }
+    }
+
+    if cached > input {
+        input = input.saturating_add(cached);
+        usage.insert("input_tokens".to_string(), Value::from(input));
+    }
+
+    let sum_io = input.saturating_add(output);
+    let mut total = non_neg_i64(usage.get("total_tokens")).unwrap_or(0);
+    if total <= 0 && sum_io > 0 {
+        total = sum_io;
+    } else if cached > 0 && input >= cached && total == sum_io.saturating_add(cached) {
+        total = sum_io;
+    }
+    if usage.get("total_tokens").and_then(Value::as_i64) != Some(total) {
+        usage.insert("total_tokens".to_string(), Value::from(total));
+    }
+}
+
+fn extract_error_message(parsed: Option<&Value>, raw_text: &str) -> String {
+    if let Some(val) = parsed {
+        let candidates = [
+            val.pointer("/error/message"),
+            val.pointer("/error/error/message"),
+            val.get("error").filter(|v| v.is_string()),
+            val.get("message"),
+            val.get("detail"),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(s) = candidate.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        "context length exceeded".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_context_overflow_error(status: u16, body: &[u8]) -> Option<Vec<u8>> {
+    if !(status == 400 || status == 413)
+        || body.is_empty()
+        || body.len() > MAX_ERROR_NORMALIZE_BYTES
+    {
+        return None;
+    }
+
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let has_context_length_code = parsed
+        .as_ref()
+        .and_then(|val| val.pointer("/error/code"))
+        .and_then(Value::as_str)
+        == Some("context_length_exceeded");
+    if status == 400 && has_context_length_code {
+        return None;
+    }
+
+    let raw_text = String::from_utf8_lossy(body);
+    let lower = raw_text.to_ascii_lowercase();
+    let is_overflow = has_context_length_code
+        || [
+            "context_length_exceeded",
+            "prompt is too long",
+            "maximum context length",
+            "context window",
+            "too many tokens",
+            "input is too long",
+            "exceeds context length",
+            "exceeded model's maximum context",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+
+    if !is_overflow {
+        return None;
+    }
+
+    let message = extract_error_message(parsed.as_ref(), &raw_text);
+    let payload = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+        }
+    });
+    serde_json::to_vec(&payload).ok()
 }
 
 #[cfg(test)]
@@ -3179,6 +3440,580 @@ mod tests {
         assert!(nc_head.starts_with("HTTP/1.1 204 No Content"), "{nc_head}");
         assert!(nc_head.contains("X-No-Body: 1"), "{nc_head}");
         assert!(nc_body.is_empty(), "{nc_body:?}");
+
+        drop(bridge);
+        stop_upstream.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", upstream_port));
+        let _ = upstream_handle.join();
+    }
+
+    #[test]
+    fn normalizes_response_completed_usage_fields_and_double_counting() {
+        // 1. Backfills prompt_tokens / completion_tokens and fixes total_tokens == 0.
+        let mut ev1 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 0
+                }
+            }
+        });
+        normalize_response_usage(&mut ev1);
+        assert_eq!(
+            ev1["response"]["usage"],
+            json!({
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "total_tokens": 150
+            })
+        );
+
+        // 2. Fixes prompt-cache double-counting when total == input + output + cached.
+        let mut ev2 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_2",
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                    "total_tokens": 205,
+                    "input_tokens_details": {
+                        "cached_tokens": 80
+                    }
+                }
+            }
+        });
+        normalize_response_usage(&mut ev2);
+        assert_eq!(ev2["response"]["usage"]["total_tokens"], 125);
+
+        // 3. Backfills cache_read_input_tokens into input_tokens_details.cached_tokens and fixes reasoning_tokens.
+        let mut ev3 = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_3",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 50,
+                    "cache_read_input_tokens": 150,
+                    "total_tokens": 400,
+                    "output_tokens_details": {}
+                }
+            }
+        });
+        normalize_response_usage(&mut ev3);
+        assert_eq!(
+            ev3["response"]["usage"]["input_tokens_details"],
+            json!({ "cached_tokens": 150 })
+        );
+        assert_eq!(
+            ev3["response"]["usage"]["output_tokens_details"],
+            json!({ "reasoning_tokens": 0 })
+        );
+        // total == 200 + 50 + 150 -> corrected to 250.
+        assert_eq!(ev3["response"]["usage"]["total_tokens"], 250);
+
+        // 4. Fallback top-level usage object and negative clamping.
+        let mut ev4 = json!({
+            "type": "response.completed",
+            "usage": {
+                "input_tokens": -5,
+                "output_tokens": -1,
+                "input_tokens_details": { "cached_tokens": -10 },
+                "output_tokens_details": { "reasoning_tokens": -3 },
+                "total_tokens": -2
+            }
+        });
+        normalize_response_usage(&mut ev4);
+        assert_eq!(
+            ev4["usage"],
+            json!({
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "input_tokens_details": { "cached_tokens": 0 },
+                "output_tokens_details": { "reasoning_tokens": 0 },
+                "total_tokens": 0
+            })
+        );
+
+        // 5. Non-response.completed event and response.completed without usage are untouched.
+        let mut non_completed = json!({
+            "type": "response.output_item.done",
+            "response": { "usage": { "prompt_tokens": 10 } }
+        });
+        let before = non_completed.clone();
+        normalize_response_usage(&mut non_completed);
+        assert_eq!(non_completed, before);
+
+        let mut no_usage = json!({
+            "type": "response.completed",
+            "response": { "id": "resp_no_usage" }
+        });
+        normalize_response_usage(&mut no_usage);
+        assert!(no_usage["response"].get("usage").is_none());
+    }
+
+    #[test]
+    fn normalizes_context_overflow_errors_and_passes_through_others() {
+        // 1. Anthropic/LiteLLM 400 "prompt is too long" -> normalized 400 context_length_exceeded.
+        let anthropic_400 = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Prompt is too long: 215000 tokens > 200000 maximum"}}"#;
+        let norm_400 = normalize_context_overflow_error(400, anthropic_400).unwrap();
+        let parsed_400: Value = serde_json::from_slice(&norm_400).unwrap();
+        assert_eq!(parsed_400["error"]["code"], "context_length_exceeded");
+        assert_eq!(parsed_400["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            parsed_400["error"]["message"],
+            "Prompt is too long: 215000 tokens > 200000 maximum"
+        );
+
+        // 2. HTTP 413 with "too many tokens" / "prompt is too long" -> normalized.
+        let litellm_413 = br#"{"detail":"Input is too long for this model (too many tokens)."}"#;
+        let norm_413 = normalize_context_overflow_error(413, litellm_413).unwrap();
+        let parsed_413: Value = serde_json::from_slice(&norm_413).unwrap();
+        assert_eq!(parsed_413["error"]["code"], "context_length_exceeded");
+        assert_eq!(
+            parsed_413["error"]["message"],
+            "Input is too long for this model (too many tokens)."
+        );
+
+        // 3. Plain-text overflow error on 413 -> normalized with raw message.
+        let plain_413 = b"maximum context length exceeded for model";
+        let norm_plain = normalize_context_overflow_error(413, plain_413).unwrap();
+        let parsed_plain: Value = serde_json::from_slice(&norm_plain).unwrap();
+        assert_eq!(parsed_plain["error"]["code"], "context_length_exceeded");
+        assert_eq!(
+            parsed_plain["error"]["message"],
+            "maximum context length exceeded for model"
+        );
+
+        // 4. Already-normalized error passes through unmodified (returns None).
+        let already = br#"{"error":{"message":"context window full","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+        assert!(normalize_context_overflow_error(400, already).is_none());
+
+        // 5. Unrelated 400 invalid_api_key passes through untouched.
+        let unrelated = br#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        assert!(normalize_context_overflow_error(400, unrelated).is_none());
+
+        // 6. Other status codes and >256 KiB bodies are not touched.
+        assert!(normalize_context_overflow_error(500, anthropic_400).is_none());
+        let oversized = vec![b'a'; MAX_ERROR_NORMALIZE_BYTES + 1];
+        assert!(normalize_context_overflow_error(400, &oversized).is_none());
+    }
+
+    #[test]
+    fn end_to_end_loopback_normalizes_sse_usage_without_ns_map_and_overflow_errors() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let stop_upstream = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_upstream);
+
+        let upstream_handle = std::thread::spawn(move || {
+            for conn in upstream_listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut sock) = conn else { continue };
+                std::thread::spawn(move || {
+                    let (_method, _target, body) = read_test_http_request(&mut sock);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    match parsed["mode"].as_str() {
+                        Some("sse_usage") => {
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(head);
+                            let ev = format!(
+                                "event: response.completed\ndata: {}\n\n",
+                                json!({
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_u",
+                                        "usage": {
+                                            "prompt_tokens": 100,
+                                            "completion_tokens": 20,
+                                            "cache_read_input_tokens": 60,
+                                            "total_tokens": 180
+                                        }
+                                    }
+                                })
+                            );
+                            let _ = sock.write_all(ev.as_bytes());
+                            let _ = sock.write_all(b"data: [DONE]\n\n");
+                            let _ = sock.flush();
+                        }
+                        Some("overflow_413") => {
+                            let err = br#"{"error":{"message":"prompt is too long: 250000 > 200000","type":"invalid_request_error"}}"#;
+                            let head = format!(
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                err.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.write_all(err);
+                            let _ = sock.flush();
+                            // Keep socket open briefly to verify Content-Length keeps proxy non-blocking.
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Some("invalid_key_400") => {
+                            let err = br#"{"error":{"message":"bad key","code":"invalid_api_key"}}"#;
+                            let head = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nX-Upstream-Tag: keep\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                err.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.write_all(err);
+                            let _ = sock.flush();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let bridge =
+            RouterNamespaceBridge::start(&format!("http://127.0.0.1:{upstream_port}/v1")).unwrap();
+        let bridge_port: u16 = bridge
+            .local_base_url()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 1. SSE usage normalization runs even with empty tools / empty NamespaceMap.
+        let sse_req_body = serde_json::to_vec(&json!({
+            "mode": "sse_usage",
+            "stream": true,
+            "tools": [],
+            "input": []
+        }))
+        .unwrap();
+        let sse_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            sse_req_body.len()
+        );
+        let mut full_sse = sse_req.into_bytes();
+        full_sse.extend_from_slice(&sse_req_body);
+        let sse_resp = send_http_request(bridge_port, &full_sse);
+        let (sse_head, sse_raw_body) = sse_resp.split_once("\r\n\r\n").unwrap();
+        assert!(sse_head.starts_with("HTTP/1.1 200 OK"), "{sse_head}");
+        let decoded_sse = decode_chunked_http_body(sse_raw_body);
+        let data_line = decoded_sse
+            .lines()
+            .find(|l| l.starts_with("data: {"))
+            .expect("expected data json line");
+        let ev_json: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(ev_json["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(ev_json["response"]["usage"]["output_tokens"], 20);
+        assert_eq!(
+            ev_json["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            60
+        );
+        assert_eq!(ev_json["response"]["usage"]["total_tokens"], 120);
+
+        // 2. Upstream 413 prompt overflow is rewritten to HTTP 400 context_length_exceeded.
+        let ovf_req_body = serde_json::to_vec(&json!({ "mode": "overflow_413" })).unwrap();
+        let ovf_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            ovf_req_body.len()
+        );
+        let mut full_ovf = ovf_req.into_bytes();
+        full_ovf.extend_from_slice(&ovf_req_body);
+        let ovf_resp = send_http_request(bridge_port, &full_ovf);
+        let (ovf_head, ovf_body) = ovf_resp.split_once("\r\n\r\n").unwrap();
+        assert!(ovf_head.starts_with("HTTP/1.1 400 Bad Request"), "{ovf_head}");
+        assert!(ovf_head.contains("Connection: close"), "{ovf_head}");
+        let ovf_json: Value = serde_json::from_str(ovf_body).unwrap();
+        assert_eq!(ovf_json["error"]["code"], "context_length_exceeded");
+        assert_eq!(
+            ovf_json["error"]["message"],
+            "prompt is too long: 250000 > 200000"
+        );
+
+        // 3. Unrelated 400 passes through untouched with exact status, headers, and body.
+        let key_req_body = serde_json::to_vec(&json!({ "mode": "invalid_key_400" })).unwrap();
+        let key_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            key_req_body.len()
+        );
+        let mut full_key = key_req.into_bytes();
+        full_key.extend_from_slice(&key_req_body);
+        let key_resp = send_http_request(bridge_port, &full_key);
+        let (key_head, key_body) = key_resp.split_once("\r\n\r\n").unwrap();
+        assert!(key_head.starts_with("HTTP/1.1 400 Bad Request"), "{key_head}");
+        assert!(key_head.contains("X-Upstream-Tag: keep"), "{key_head}");
+        assert_eq!(
+            key_body,
+            r#"{"error":{"message":"bad key","code":"invalid_api_key"}}"#
+        );
+
+        drop(bridge);
+        stop_upstream.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", upstream_port));
+        let _ = upstream_handle.join();
+    }
+
+    #[test]
+    fn normalizes_413_with_context_length_exceeded_code_and_extra_patterns() {
+        let coded_413 =
+            br#"{"error":{"message":"Request entity too large","code":"context_length_exceeded"}}"#;
+        let norm_413 = normalize_context_overflow_error(413, coded_413).unwrap();
+        let parsed_413: Value = serde_json::from_slice(&norm_413).unwrap();
+        assert_eq!(parsed_413["error"]["code"], "context_length_exceeded");
+        assert_eq!(parsed_413["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            parsed_413["error"]["message"],
+            "Request entity too large"
+        );
+
+        let exceeds_400 =
+            br#"{"error":{"message":"This request exceeds context length for the model"}}"#;
+        let norm_exceeds = normalize_context_overflow_error(400, exceeds_400).unwrap();
+        let parsed_exceeds: Value = serde_json::from_slice(&norm_exceeds).unwrap();
+        assert_eq!(parsed_exceeds["error"]["code"], "context_length_exceeded");
+
+        let max_ctx_413 =
+            br#"{"error":{"message":"Prompt exceeded model's maximum context length"}}"#;
+        let norm_max_ctx = normalize_context_overflow_error(413, max_ctx_413).unwrap();
+        let parsed_max_ctx: Value = serde_json::from_slice(&norm_max_ctx).unwrap();
+        assert_eq!(parsed_max_ctx["error"]["code"], "context_length_exceeded");
+
+        let unrelated_413 =
+            br#"{"error":{"message":"Upload exceeds 10MB limit","code":"payload_too_large"}}"#;
+        assert!(normalize_context_overflow_error(413, unrelated_413).is_none());
+    }
+
+    #[test]
+    fn normalizes_anthropic_split_cache_and_response_incomplete_usage() {
+        // 1. Anthropic split-cache with total_tokens == 0 folds cached into input_tokens.
+        let mut split_ev = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_split_1",
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_read_input_tokens": 10000,
+                    "output_tokens": 200,
+                    "total_tokens": 0
+                }
+            }
+        });
+        normalize_response_usage(&mut split_ev);
+        assert_eq!(
+            split_ev["response"]["usage"],
+            json!({
+                "input_tokens": 10050,
+                "cache_read_input_tokens": 10000,
+                "input_tokens_details": { "cached_tokens": 10000 },
+                "output_tokens": 200,
+                "total_tokens": 10250
+            })
+        );
+
+        // 2. Anthropic split-cache with 0 uncached input and missing total_tokens.
+        let mut all_cached_ev = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_split_2",
+                "usage": {
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 8000,
+                    "output_tokens": 150
+                }
+            }
+        });
+        normalize_response_usage(&mut all_cached_ev);
+        assert_eq!(all_cached_ev["response"]["usage"]["input_tokens"], 8000);
+        assert_eq!(
+            all_cached_ev["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            8000
+        );
+        assert_eq!(all_cached_ev["response"]["usage"]["total_tokens"], 8150);
+
+        // 3. Anthropic split-cache where total_tokens already reflects uncached + cached + output.
+        let mut split_with_total = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_split_3",
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_read_input_tokens": 10000,
+                    "output_tokens": 200,
+                    "total_tokens": 10250
+                }
+            }
+        });
+        normalize_response_usage(&mut split_with_total);
+        assert_eq!(split_with_total["response"]["usage"]["input_tokens"], 10050);
+        assert_eq!(split_with_total["response"]["usage"]["total_tokens"], 10250);
+
+        // 4. response.incomplete normalizes prompt_tokens / completion_tokens / total_tokens.
+        let mut incomplete_ev = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_inc_1",
+                "usage": {
+                    "prompt_tokens": 140,
+                    "completion_tokens": 35,
+                    "total_tokens": 0
+                }
+            }
+        });
+        normalize_response_usage(&mut incomplete_ev);
+        assert_eq!(
+            incomplete_ev["response"]["usage"],
+            json!({
+                "prompt_tokens": 140,
+                "completion_tokens": 35,
+                "input_tokens": 140,
+                "output_tokens": 35,
+                "total_tokens": 175
+            })
+        );
+
+        // 5. response.incomplete also folds Anthropic split-cache.
+        let mut incomplete_split = json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_inc_2",
+                "usage": {
+                    "input_tokens": 40,
+                    "cache_read_input_tokens": 4000,
+                    "output_tokens": 60,
+                    "total_tokens": 0
+                }
+            }
+        });
+        normalize_response_usage(&mut incomplete_split);
+        assert_eq!(incomplete_split["response"]["usage"]["input_tokens"], 4040);
+        assert_eq!(
+            incomplete_split["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            4000
+        );
+        assert_eq!(incomplete_split["response"]["usage"]["total_tokens"], 4100);
+    }
+
+    #[test]
+    fn end_to_end_loopback_rewrites_413_with_code_and_normalizes_response_incomplete_sse() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let stop_upstream = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_upstream);
+
+        let upstream_handle = std::thread::spawn(move || {
+            for conn in upstream_listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut sock) = conn else { continue };
+                std::thread::spawn(move || {
+                    let (_method, _target, body) = read_test_http_request(&mut sock);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    match parsed["mode"].as_str() {
+                        Some("coded_413") => {
+                            let err = br#"{"error":{"message":"Request entity too large","code":"context_length_exceeded"}}"#;
+                            let head = format!(
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                err.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.write_all(err);
+                            let _ = sock.flush();
+                        }
+                        Some("incomplete_split_sse") => {
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(head);
+                            let ev = format!(
+                                "event: response.incomplete\ndata: {}\n\n",
+                                json!({
+                                    "type": "response.incomplete",
+                                    "response": {
+                                        "id": "resp_inc_stream",
+                                        "usage": {
+                                            "input_tokens": 50,
+                                            "cache_read_input_tokens": 10000,
+                                            "output_tokens": 200,
+                                            "total_tokens": 0
+                                        }
+                                    }
+                                })
+                            );
+                            let _ = sock.write_all(ev.as_bytes());
+                            let _ = sock.write_all(b"data: [DONE]\n\n");
+                            let _ = sock.flush();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let bridge =
+            RouterNamespaceBridge::start(&format!("http://127.0.0.1:{upstream_port}/v1")).unwrap();
+        let bridge_port: u16 = bridge
+            .local_base_url()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 1. Upstream 413 with code == "context_length_exceeded" is rewritten to HTTP/1.1 400 Bad Request.
+        let coded_req_body = serde_json::to_vec(&json!({ "mode": "coded_413" })).unwrap();
+        let coded_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            coded_req_body.len()
+        );
+        let mut full_coded = coded_req.into_bytes();
+        full_coded.extend_from_slice(&coded_req_body);
+        let coded_resp = send_http_request(bridge_port, &full_coded);
+        let (coded_head, coded_body) = coded_resp.split_once("\r\n\r\n").unwrap();
+        assert!(
+            coded_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "{coded_head}"
+        );
+        assert!(coded_head.contains("Connection: close"), "{coded_head}");
+        let coded_json: Value = serde_json::from_str(coded_body).unwrap();
+        assert_eq!(coded_json["error"]["code"], "context_length_exceeded");
+        assert_eq!(coded_json["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            coded_json["error"]["message"],
+            "Request entity too large"
+        );
+
+        // 2. response.incomplete SSE usage normalization + split-cache folding runs with empty tools.
+        let sse_req_body = serde_json::to_vec(&json!({
+            "mode": "incomplete_split_sse",
+            "stream": true,
+            "tools": [],
+            "input": []
+        }))
+        .unwrap();
+        let sse_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{bridge_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            sse_req_body.len()
+        );
+        let mut full_sse = sse_req.into_bytes();
+        full_sse.extend_from_slice(&sse_req_body);
+        let sse_resp = send_http_request(bridge_port, &full_sse);
+        let (sse_head, sse_raw_body) = sse_resp.split_once("\r\n\r\n").unwrap();
+        assert!(sse_head.starts_with("HTTP/1.1 200 OK"), "{sse_head}");
+        let decoded_sse = decode_chunked_http_body(sse_raw_body);
+        let data_line = decoded_sse
+            .lines()
+            .find(|l| l.starts_with("data: {"))
+            .expect("expected data json line");
+        let ev_json: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(ev_json["response"]["usage"]["input_tokens"], 10050);
+        assert_eq!(ev_json["response"]["usage"]["output_tokens"], 200);
+        assert_eq!(
+            ev_json["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            10000
+        );
+        assert_eq!(ev_json["response"]["usage"]["total_tokens"], 10250);
 
         drop(bridge);
         stop_upstream.store(true, Ordering::SeqCst);

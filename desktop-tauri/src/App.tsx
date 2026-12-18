@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { connect, resetConnection, type JsonRpcMessage } from "./lib/rpc";
+import { connect, resetConnection, type EngineProvider, type JsonRpcMessage } from "./lib/rpc";
 import {
   providerListModels,
   providerSelectModel,
@@ -116,6 +116,7 @@ import { Composer, type ComposerDraftSignal } from "./components/Composer";
 import { ProjectBar } from "./components/composer/ProjectBar";
 import { CreateProjectDialog } from "./components/CreateProjectDialog";
 import { ApprovalStack } from "./components/ApprovalStack";
+import { ImageLightboxHost } from "./components/items/ImageLightbox";
 import { ErrorBanner } from "./components/panels/ErrorBanner";
 import { GuardianReviewBanner } from "./components/panels/GuardianReviewBanner";
 import { GoalTrackerStrip, LiveProgressDock } from "./components/panels/LiveProgressDock";
@@ -244,12 +245,11 @@ let bootGeneration = 0;
 let threadsSeq = 0;
 let modelsSeq = 0;
 let contextWindowSyncSeq = 0;
+let engineLimitsSyncSeq = 0;
 let modelSelectSeq = 0;
 let activeContextSyncPromise: Promise<void> | null = null;
+let activeEngineLimitsSyncPromise: Promise<void> | null = null;
 let threadsRefreshInFlight = false;
-let skillsSyncTimer: number | null = null;
-let skillsSyncSeq = 0;
-let lastKnownSkillPathsKey = "";
 const automationTurnWaiters = new Map<string, PendingTurnCompletion>();
 
 function rejectAutomationTurnWaiters(reason: string): void {
@@ -259,64 +259,6 @@ function rejectAutomationTurnWaiters(reason: string): void {
   }
 }
 
-function buildSkillPathsKey(skills: ReadonlyArray<{ path: string; enabled: boolean }>): string {
-  return skills
-    .map((s) => `${s.path}:${s.enabled !== false ? "1" : "0"}`)
-    .sort()
-    .join("\n");
-}
-
-function scheduleSkillsIndexRefresh(forceReload = true, delayMs = 250): void {
-  if (typeof window === "undefined") return;
-  if (skillsSyncTimer !== null) {
-    window.clearTimeout(skillsSyncTimer);
-  }
-  const gen = bootGeneration;
-  const seq = ++skillsSyncSeq;
-  skillsSyncTimer = window.setTimeout(() => {
-    skillsSyncTimer = null;
-    void (async () => {
-      if (gen !== bootGeneration || seq !== skillsSyncSeq) return;
-      const codexHome = store.engine?.codexHome?.trim() ?? "";
-      const activeCwd =
-        store.threads.find((entry) => entry.id === store.threadId)?.cwd?.trim() ?? "";
-      const cwds = [codexHome, activeCwd].filter((v) => v.length > 0);
-      if (cwds.length === 0) return;
-
-      const skillsRes = await listSkills({ cwds, forceReload }).catch(() => null);
-      if (!skillsRes || gen !== bootGeneration || seq !== skillsSyncSeq) return;
-
-      const seenPaths = new Set<string>();
-      const flatSkills = skillsRes.data.flatMap((entry) =>
-        entry.skills.filter((s) => {
-          if (seenPaths.has(s.path)) return false;
-          seenPaths.add(s.path);
-          return true;
-        }),
-      );
-
-      let didChange = false;
-      const nextKey = buildSkillPathsKey(flatSkills);
-      if (nextKey !== lastKnownSkillPathsKey) {
-        lastKnownSkillPathsKey = nextKey;
-        didChange = true;
-      }
-
-      if (store.provider && codexHome) {
-        const syncRes = await syncRouterSkillsAgentsIndex(codexHome, flatSkills).catch(() => ({
-          updated: false,
-        }));
-        if (gen !== bootGeneration || seq !== skillsSyncSeq) return;
-        if (syncRes.updated) didChange = true;
-      }
-
-      if (didChange) {
-        store.bumpSkillsRevision();
-      }
-    })();
-  }, delayMs);
-}
-
 function handleEngineMessage(msg: JsonRpcMessage): void {
   store.handleMessage(msg);
   sideChatRegistry.handleMessage(msg);
@@ -324,12 +266,7 @@ function handleEngineMessage(msg: JsonRpcMessage): void {
     rejectAutomationTurnWaiters("Engine disconnected before automation finished.");
     return;
   }
-  if (msg.method === "skills/changed") {
-    scheduleSkillsIndexRefresh(true, 150);
-    return;
-  }
   if (msg.method === "turn/completed") {
-    scheduleSkillsIndexRefresh(true, 300);
     const params = (msg.params ?? {}) as {
       threadId?: unknown;
       turn?: {
@@ -596,8 +533,64 @@ async function refreshModels(generation: number = bootGeneration): Promise<void>
 }
 
 const DEFAULT_ROUTER_CONTEXT_WINDOW = 200_000;
-const MAX_SKILLS_CONTEXT_TOKENS = 10_000;
+const MAX_SKILLS_CONTEXT_TOKENS = 2_500;
 const ROUTER_REASONING_EFFORTS = ["low", "medium", "high"];
+
+async function reloadEngineRouterCatalogConfig(options?: {
+  provider?: EngineProvider | null;
+  generation?: number;
+}): Promise<void> {
+  const generation = options?.generation ?? bootGeneration;
+  if (generation !== bootGeneration) return;
+  const provider = options?.provider ?? store.provider;
+  if (!provider || provider.contextFromEnv) return;
+
+  const syncSeq = ++engineLimitsSyncSeq;
+  const prev = activeEngineLimitsSyncPromise;
+  let p!: Promise<void>;
+  p = (async () => {
+    try {
+      await prev;
+      if (generation !== bootGeneration || syncSeq !== engineLimitsSyncSeq) return;
+      const clearEdits = [
+        {
+          keyPath: "model_context_window",
+          value: null,
+          mergeStrategy: "replace" as const,
+        },
+        {
+          keyPath: "model_auto_compact_token_limit",
+          value: null,
+          mergeStrategy: "replace" as const,
+        },
+      ];
+      await batchWriteConfig({
+        reloadUserConfig: true,
+        edits: [
+          {
+            keyPath: "skills.max_context_tokens",
+            value: MAX_SKILLS_CONTEXT_TOKENS,
+            mergeStrategy: "replace",
+          },
+          ...clearEdits,
+        ],
+      }).catch(() =>
+        batchWriteConfig({
+          reloadUserConfig: true,
+          edits: clearEdits,
+        }),
+      );
+    } catch (err) {
+      console.warn("batchWriteConfig router catalog reload failed:", err);
+    } finally {
+      if (activeEngineLimitsSyncPromise === p) {
+        activeEngineLimitsSyncPromise = null;
+      }
+    }
+  })();
+  activeEngineLimitsSyncPromise = p;
+  return p;
+}
 
 async function syncProviderContextWindow(
   modelId: string | null | undefined,
@@ -635,6 +628,11 @@ async function syncProviderContextWindow(
       await providerSelectModel(modelId, resolvedModelCtx).catch((err) => {
         console.warn("provider_select_model failed:", err);
       });
+      if (generation !== bootGeneration || syncSeq !== contextWindowSyncSeq) return;
+      await reloadEngineRouterCatalogConfig({
+        provider: store.provider ?? provider,
+        generation,
+      });
     } catch (err) {
       console.warn("provider_select_model sync failed:", err);
     } finally {
@@ -655,7 +653,12 @@ async function refreshRouterModels(generation: number = bootGeneration): Promise
     const models = await providerListModels();
     if (generation !== bootGeneration || seq !== modelsSeq) return;
     store.setRouterModels(models);
-    await syncProviderContextWindow(store.provider?.model ?? store.model, models, generation);
+    const targetModel = store.provider?.model?.trim() || store.model?.trim() || null;
+    if (targetModel) {
+      await syncProviderContextWindow(targetModel, models, generation);
+    } else {
+      await reloadEngineRouterCatalogConfig({ generation });
+    }
   } catch (err) {
     if (generation !== bootGeneration || seq !== modelsSeq) return;
     console.warn("provider_list_models failed:", err);
@@ -767,9 +770,12 @@ async function boot(
   generation: number,
   onThreadAttached?: (threadId: string) => void,
   shouldClearSavedWorkspace: () => boolean = () => true,
+  onConnectedCwd?: (cwd: string) => void,
+  getTargetWorkspace?: () => { changed: boolean; workspace: string | null },
 ): Promise<string | null> {
   const { cwd, init, provider } = await connect(handleEngineMessage);
   if (generation !== bootGeneration) return null;
+  onConnectedCwd?.(cwd);
   const engine = engineInfo(init);
   store.setEngine(engine);
   let activeProvider = provider ?? null;
@@ -789,6 +795,9 @@ async function boot(
   }
   store.setProvider(activeProvider);
   const codexHome = engine?.codexHome?.trim() ?? "";
+  if (codexHome) {
+    void syncRouterSkillsAgentsIndex(codexHome, []).catch(() => undefined);
+  }
   if (activeProvider && codexHome) {
     let shouldReloadSkills = false;
     await ensureWebToolsInstalled(codexHome)
@@ -807,61 +816,22 @@ async function boot(
         console.warn("built-in skills install failed:", err);
       });
     if (generation !== bootGeneration) return null;
-    const skillsRes = await listSkills({
-      cwds: [codexHome, ...(workspace ? [workspace] : cwd ? [cwd] : [])],
-      forceReload: shouldReloadSkills,
-    }).catch(() => null);
-    if (generation !== bootGeneration) return null;
-    if (skillsRes) {
-      const seenPaths = new Set<string>();
-      const flatSkills = skillsRes.data.flatMap((entry) =>
-        entry.skills.filter((s) => {
-          if (seenPaths.has(s.path)) return false;
-          seenPaths.add(s.path);
-          return true;
-        }),
-      );
-      lastKnownSkillPathsKey = buildSkillPathsKey(flatSkills);
-      await syncRouterSkillsAgentsIndex(codexHome, flatSkills).catch((err) => {
-        console.warn("AGENTS.md skills sync failed:", err);
-      });
+    if (shouldReloadSkills) {
+      await listSkills({ cwds: [codexHome], forceReload: true }).catch(() => null);
       if (generation !== bootGeneration) return null;
     }
   }
   if (activeProvider && !activeProvider.contextFromEnv) {
-    if (activeProvider.model) {
+    if (activeProvider.model?.trim()) {
       await syncProviderContextWindow(activeProvider.model, [], generation);
       if (generation !== bootGeneration) return null;
-    }
-    const clearEdits = [
-      { keyPath: "model_context_window", value: null, mergeStrategy: "replace" as const },
-      {
-        keyPath: "model_auto_compact_token_limit",
-        value: null,
-        mergeStrategy: "replace" as const,
-      },
-    ];
-    await batchWriteConfig({
-      reloadUserConfig: true,
-      edits: [
-        ...clearEdits,
-        {
-          keyPath: "skills.max_context_tokens",
-          value: MAX_SKILLS_CONTEXT_TOKENS,
-          mergeStrategy: "replace",
-        },
-      ],
-    })
-      .catch(() =>
-        batchWriteConfig({
-          reloadUserConfig: true,
-          edits: clearEdits,
-        }),
-      )
-      .catch((err) => {
-        console.warn("batchWriteConfig failed:", err);
+    } else {
+      await reloadEngineRouterCatalogConfig({
+        provider: store.provider ?? activeProvider,
+        generation,
       });
-    if (generation !== bootGeneration) return null;
+      if (generation !== bootGeneration) return null;
+    }
   }
   if (activeProvider && activeProvider.contextFromEnv) {
     await batchWriteConfig({
@@ -876,21 +846,25 @@ async function boot(
     }).catch(() => {});
     if (generation !== bootGeneration) return null;
   }
-  await ensureDefaultMultiAgentV2(workspace ?? cwd, generation);
+  const latestForConfig = getTargetWorkspace?.();
+  const configWorkspace = latestForConfig?.changed ? latestForConfig.workspace : workspace;
+  await ensureDefaultMultiAgentV2(configWorkspace ?? cwd, generation);
   if (generation !== bootGeneration) return null;
   // `ephemeral` stays false: the desktop client must persist and resume
   // threads, not create a throwaway one per launch.
-  let used = workspace;
+  const latest = getTargetWorkspace?.();
+  const targetWorkspace = latest?.changed ? latest.workspace : workspace;
+  let used = targetWorkspace;
   let result;
   try {
     result = await startThread({
-      cwd: workspace ?? cwd,
+      cwd: targetWorkspace ?? cwd,
       ephemeral: false,
       model: provider?.model ?? undefined,
     });
   } catch (err) {
     if (generation !== bootGeneration) return null;
-    if (!workspace) throw err;
+    if (!targetWorkspace) throw err;
     // The remembered project can be renamed or deleted between launches; a
     // stale choice must not turn into a boot failure. Fall back to the folder
     // the engine was started in and forget it.
@@ -981,6 +955,7 @@ export default function App() {
   };
   const reviewOriginSwitchSeqRef = useRef(0);
   const pendingThreadIdRef = useRef<string | null>(null);
+  const engineDefaultCwdRef = useRef("");
   const chatSectionRef = useRef<HTMLElement | null>(null);
   const usageCardRef = useRef<HTMLDivElement | null>(null);
   const composerSlotRef = useRef<HTMLDivElement | null>(null);
@@ -1645,7 +1620,11 @@ export default function App() {
       pendingThreadIdRef.current = null;
       setSwitching(false);
       if (!store.threadId && !isStartChatInFlight() && store.connection === "ready") {
-        void startChatIn(activeWorkspaceRef.current ?? store.cwd);
+        if (activeWorkspaceRef.current) {
+          void startChatIn(activeWorkspaceRef.current);
+        } else {
+          void startChatIn(engineDefaultCwdRef.current || store.cwd, { remember: false });
+        }
       }
     }
   };
@@ -2059,8 +2038,10 @@ export default function App() {
     threadsSeq += 1;
     modelsSeq += 1;
     contextWindowSyncSeq += 1;
+    engineLimitsSyncSeq += 1;
     modelSelectSeq += 1;
     activeContextSyncPromise = null;
+    activeEngineLimitsSyncPromise = null;
     threadsRefreshInFlight = false;
     const switchSeqAtStart = switchSeqRef.current;
     const workspaceSeqAtStart = workspaceSeqRef.current;
@@ -2077,6 +2058,15 @@ export default function App() {
         }
       },
       () => generation === bootGeneration && workspaceSeqAtStart === workspaceSeqRef.current,
+      (connectedCwd) => {
+        if (generation === bootGeneration) {
+          engineDefaultCwdRef.current = connectedCwd;
+        }
+      },
+      () => ({
+        changed: workspaceSeqAtStart !== workspaceSeqRef.current,
+        workspace: activeWorkspaceRef.current,
+      }),
     )
       .then((used) => {
         if (generation !== bootGeneration) return;
@@ -2089,6 +2079,22 @@ export default function App() {
         ) {
           activeWorkspaceRef.current = used;
           setActiveWorkspace(used);
+        } else if (
+          switchSeqAtStart === switchSeqRef.current &&
+          store.items.length === 0 &&
+          !store.isThreadRunning(store.threadId) &&
+          !isStartChatInFlight()
+        ) {
+          const desired = activeWorkspaceRef.current;
+          if (desired && !sameWorkspace(store.cwd, desired)) {
+            void startChatIn(desired);
+          } else if (
+            !desired &&
+            engineDefaultCwdRef.current &&
+            !sameWorkspace(store.cwd, engineDefaultCwdRef.current)
+          ) {
+            void startChatIn(engineDefaultCwdRef.current, { remember: false });
+          }
         }
       })
       .catch((err: unknown) => {
@@ -2130,6 +2136,7 @@ export default function App() {
     setTranscriptActionBusy(false);
     reviewOriginSwitchSeqRef.current = switchSeqRef.current;
     pendingThreadIdRef.current = null;
+    engineDefaultCwdRef.current = "";
     setSwitching(false);
     setBootError(null);
     setBootSeq((n) => n + 1);
@@ -2141,6 +2148,40 @@ export default function App() {
   };
 
   const connected = store.connection === "ready";
+  const hasMutableRouterProvider = Boolean(store.provider && !store.provider.contextFromEnv);
+  const prevAutoCompactPercentRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!connected) {
+      prevAutoCompactPercentRef.current = null;
+      return undefined;
+    }
+    const provider = store.provider;
+    if (!hasMutableRouterProvider || !provider) {
+      prevAutoCompactPercentRef.current = appearance.autoCompactPercent;
+      return undefined;
+    }
+    if (prevAutoCompactPercentRef.current === null) {
+      prevAutoCompactPercentRef.current = appearance.autoCompactPercent;
+      return undefined;
+    }
+    if (prevAutoCompactPercentRef.current === appearance.autoCompactPercent) {
+      return undefined;
+    }
+    prevAutoCompactPercentRef.current = appearance.autoCompactPercent;
+    const gen = bootGeneration;
+    let cancelled = false;
+    void (async () => {
+      await providerSetAutoCompactPercent(appearance.autoCompactPercent).catch(() => {});
+      if (cancelled || gen !== bootGeneration) return;
+      await reloadEngineRouterCatalogConfig({
+        provider: store.provider ?? provider,
+        generation: gen,
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, appearance.autoCompactPercent, hasMutableRouterProvider]);
   const canEditThread = connected && !!store.threadId;
   const canGoBack = connected && historyNav.index > 0;
   const canGoForward =
@@ -2232,7 +2273,7 @@ export default function App() {
   /** Starts a thread in `folder` (or the engine's folder) and makes it active. */
   const startChatIn = async (
     folder: string | null | undefined,
-    options: { preserveError?: boolean } = {},
+    options: { preserveError?: boolean; remember?: boolean } = {},
   ) => {
     if (store.connection !== "ready") return;
     const gen = bootGeneration;
@@ -2242,8 +2283,8 @@ export default function App() {
     pendingThreadIdRef.current = null;
     setSwitching(true);
     try {
-      while (activeContextSyncPromise) {
-        await activeContextSyncPromise;
+      while (activeContextSyncPromise || activeEngineLimitsSyncPromise) {
+        await (activeContextSyncPromise ?? activeEngineLimitsSyncPromise);
         if (gen !== bootGeneration || seq !== switchSeqRef.current) return;
       }
       const result = await startThread({
@@ -2255,7 +2296,9 @@ export default function App() {
       if (startChatSeqRef.current === seq) startChatSeqRef.current = 0;
       const preservedError = options.preserveError ? store.errorText : "";
       const attachedCwd = result?.cwd ?? folder ?? store.cwd;
-      unhideWorkspacePaths([attachedCwd]);
+      if (options.remember !== false) {
+        unhideWorkspacePaths([attachedCwd]);
+      }
       store.attachThread(result?.thread, attachedCwd, metaOf(result));
       if (preservedError) store.pushError(preservedError);
       recordHistoryThread(result?.thread?.id);
@@ -2300,15 +2343,28 @@ export default function App() {
     setPickedWorkspaces(next);
   };
 
-  // New chats land in the active project.
-  const newThread = () => startChatIn(activeWorkspaceRef.current ?? store.cwd);
+  // New chats land in the active project, or fall back to the engine's default folder.
+  const newThread = () =>
+    activeWorkspaceRef.current
+      ? startChatIn(activeWorkspaceRef.current)
+      : startChatIn(engineDefaultCwdRef.current || store.cwd, { remember: false });
 
   /**
-   * Points new chats at a folder and remembers it. The open transcript is left
-   * alone: picking a project must not destroy work in progress. Starting a chat
-   * in a project is the explicit version (`newChatIn`) and does switch threads.
+   * Points new chats at a folder and remembers it. Non-empty open transcripts are
+   * left alone so picking a project does not destroy work in progress; an empty
+   * "New chat" switches its engine cwd immediately.
    */
-  const chooseWorkspace = (path: string) => rememberWorkspace(path);
+  const chooseWorkspace = (path: string) => {
+    rememberWorkspace(path);
+    const emptyOrStarting = store.items.length === 0 || isStartChatInFlight();
+    if (
+      emptyOrStarting &&
+      !store.isThreadRunning(store.threadId) &&
+      (!sameWorkspace(store.cwd, path) || isStartChatInFlight())
+    ) {
+      void startChatIn(path);
+    }
+  };
 
   const newChatIn = (path: string) => {
     setView("chat");
@@ -2327,7 +2383,18 @@ export default function App() {
   };
 
   /** "Don't work in a project": new chats fall back to the engine folder. */
-  const clearWorkspace = () => rememberWorkspace(null);
+  const clearWorkspace = () => {
+    rememberWorkspace(null);
+    const emptyOrStarting = store.items.length === 0 || isStartChatInFlight();
+    if (
+      emptyOrStarting &&
+      !store.isThreadRunning(store.threadId) &&
+      engineDefaultCwdRef.current &&
+      (!sameWorkspace(store.cwd, engineDefaultCwdRef.current) || isStartChatInFlight())
+    ) {
+      void startChatIn(engineDefaultCwdRef.current, { remember: false });
+    }
+  };
 
   const openNewProject = () => {
     createProjectOpenRef.current = true;
@@ -2354,7 +2421,7 @@ export default function App() {
     pickedWorkspacesRef.current = nextPicked;
     saveWorkspaces(nextPicked);
     setPickedWorkspaces(nextPicked);
-    rememberWorkspace(folders[0]);
+    chooseWorkspace(folders[0]);
   };
 
   const renameProject = (projectKey: string, paths: string[], name: string) => {
@@ -2650,7 +2717,14 @@ export default function App() {
         pendingThreadIdRef.current = null;
         setSwitching(false);
         if (shouldRecoverEmptyThread && !isStartChatInFlight()) {
-          void startChatIn(activeWorkspaceRef.current ?? store.cwd, { preserveError: true });
+          if (activeWorkspaceRef.current) {
+            void startChatIn(activeWorkspaceRef.current, { preserveError: true });
+          } else {
+            void startChatIn(engineDefaultCwdRef.current || store.cwd, {
+              preserveError: true,
+              remember: false,
+            });
+          }
         }
       }
     }
@@ -2937,8 +3011,8 @@ export default function App() {
     );
 
     try {
-      while (activeContextSyncPromise) {
-        await activeContextSyncPromise;
+      while (activeContextSyncPromise || activeEngineLimitsSyncPromise) {
+        await (activeContextSyncPromise ?? activeEngineLimitsSyncPromise);
         if (gen !== bootGeneration) {
           resetAbortedByRestart();
           return;
@@ -3470,6 +3544,7 @@ export default function App() {
         await startTurn({
           threadId: effectiveThreadId,
           clientUserMessageId,
+          cwd: store.cwd.trim() || undefined,
           input: retryInput,
           ...(collaborationModePayload
             ? { collaborationMode: collaborationModePayload }
@@ -3606,7 +3681,11 @@ export default function App() {
       !isStartChatInFlight() &&
       store.connection === "ready"
     ) {
-      void startChatIn(activeWorkspaceRef.current ?? store.cwd);
+      if (activeWorkspaceRef.current) {
+        void startChatIn(activeWorkspaceRef.current);
+      } else {
+        void startChatIn(engineDefaultCwdRef.current || store.cwd, { remember: false });
+      }
     }
   };
 
@@ -5388,6 +5467,7 @@ export default function App() {
           />
         </Suspense>
       ) : null}
+      <ImageLightboxHost />
     </div>
   );
 }

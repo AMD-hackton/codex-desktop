@@ -37,6 +37,7 @@ import { detectActiveMention, removeMentionToken } from "../../lib/composerMenti
 import {
   activeContextTokens,
   formatTokens,
+  isContextOverflowErrorText,
   resolveContextWindow,
   resolveRouterModelContextWindow,
   validContextWindow,
@@ -1341,10 +1342,12 @@ export function SideChatPane({
     if (clearComposerDraft) {
       clearSentDraft(sentAttachments);
     }
+    const effectiveCwd = (currentSession.cwd || sessionCwd || initialCwd).trim();
     try {
       await startTurn({
         threadId: activeThreadId,
         clientUserMessageId,
+        cwd: effectiveCwd || undefined,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -2121,10 +2124,12 @@ export function SideChatPane({
       content: input,
       turnId: null,
     });
+    const effectiveCwd = (currentSession.cwd || sessionCwd || initialCwd).trim();
     try {
       await startTurn({
         threadId: activeThreadId,
         clientUserMessageId,
+        cwd: effectiveCwd || undefined,
         input,
         ...(collaborationModePayload
           ? { collaborationMode: collaborationModePayload }
@@ -2342,6 +2347,12 @@ export function SideChatPane({
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
     }
 
+    const overflowFailed =
+      !stopped &&
+      !store.quotaExhausted &&
+      completed.status === "failed" &&
+      isContextOverflowErrorText(errorText);
+
     const failedOrStopped =
       stopped ||
       completed.status === "failed" ||
@@ -2352,7 +2363,17 @@ export function SideChatPane({
       if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
         pendingDrainThreadRef.current = null;
       }
-      if (completedThreadId) {
+      if (
+        overflowFailed &&
+        completedThreadId &&
+        queuedMessages.length === 0 &&
+        !compacting &&
+        !compactInFlight.current &&
+        !autoCompactedThreadsRef.current.has(completedThreadId) &&
+        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+      ) {
+        setPendingAutoCompactThreadId(completedThreadId);
+      } else if (completedThreadId) {
         setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
       }
       return;
@@ -2387,6 +2408,7 @@ export function SideChatPane({
     lastCompletedTurn,
     threadId,
     store.quotaExhausted,
+    errorText,
     queuedMessages.length,
     compacting,
     compactionCount,
@@ -2473,9 +2495,11 @@ export function SideChatPane({
       content: input,
       turnId: null,
     });
+    const effectiveCwd = (currentSession.cwd || sessionCwd || initialCwd).trim();
     void startTurn({
       threadId: activeThreadId,
       clientUserMessageId,
+      cwd: effectiveCwd || undefined,
       input,
       ...(collaborationModePayload
         ? { collaborationMode: collaborationModePayload }

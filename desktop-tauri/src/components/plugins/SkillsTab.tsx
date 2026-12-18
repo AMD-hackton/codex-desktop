@@ -17,7 +17,6 @@ import {
   installCuratedSkill,
   isRemovableUserSkillPath,
   readCuratedOrInstalledSkillMarkdown,
-  syncRouterSkillsAgentsIndex,
   uninstallUserSkill,
 } from "../../lib/curatedSkills";
 import { errorMessage } from "../../lib/plugins";
@@ -199,9 +198,6 @@ export function SkillsTab({
         setSkills(flat);
         onCountChangeRef.current?.(flat.length);
         setError("");
-        if (store.provider && effectiveCodexHome) {
-          void syncRouterSkillsAgentsIndex(effectiveCodexHome, flat).catch(() => {});
-        }
       } catch (err) {
         if (!mounted.current || gen !== genRef.current || !enabledRef.current) return;
         setError(errorMessage(err));

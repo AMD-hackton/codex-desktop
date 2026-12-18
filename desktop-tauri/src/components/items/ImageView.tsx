@@ -1,21 +1,70 @@
-import { useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { Icon } from "../icons";
+import {
+  base64ToBytes,
+  joinWorkspaceSubpath,
+  readFile,
+  validateRelativeWorkspaceSubpath,
+} from "../../lib/api/files";
 import type { ThreadItem } from "../../lib/protocol/v2/ThreadItem";
+import { store } from "../../store/appStore";
+import { Icon } from "../icons";
+import { openImageLightbox } from "./ImageLightbox";
 import "./image-view.css";
 
 type ImageViewItem = Extract<ThreadItem, { type: "imageView" }>;
 
-/**
- * Anything that already carries a scheme is used verbatim; everything else is a
- * filesystem path and goes through the Tauri asset protocol. Note that a Windows
- * drive letter (`C:`) must not match, hence the named schemes instead of a
- * generic `scheme:` pattern.
- */
-const EXTERNAL_SCHEME = /^(?:https?|data|blob|asset|file|ipc):/i;
-
 const MAX_CAPTION_SEGMENTS = 2;
+const MAX_IMAGE_VIEW_BYTES = 24 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 36;
+const MAX_CACHE_TOTAL_BYTES = 48 * 1024 * 1024;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const DIRECT_IMAGE_SCHEME_RE = /^(?:data:image\/|blob:|https?:\/\/)/i;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+
+type CachedImageEntry = {
+  bytes: Uint8Array;
+  mimeType: string;
+};
+
+const imageCache = new Map<string, CachedImageEntry>();
+let imageCacheBytes = 0;
+
+function readCachedImage(key: string): CachedImageEntry | undefined {
+  const entry = imageCache.get(key);
+  if (!entry) return undefined;
+  // Refresh LRU order.
+  imageCache.delete(key);
+  imageCache.set(key, entry);
+  return entry;
+}
+
+function writeCachedImage(key: string, entry: CachedImageEntry): void {
+  const existing = imageCache.get(key);
+  if (existing) {
+    imageCacheBytes -= existing.bytes.byteLength;
+    imageCache.delete(key);
+  }
+  if (entry.bytes.byteLength > MAX_CACHE_TOTAL_BYTES) {
+    return;
+  }
+  imageCache.set(key, entry);
+  imageCacheBytes += entry.bytes.byteLength;
+  while (
+    imageCache.size > MAX_CACHE_ENTRIES ||
+    imageCacheBytes > MAX_CACHE_TOTAL_BYTES
+  ) {
+    const oldestKey = imageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = imageCache.get(oldestKey);
+    imageCache.delete(oldestKey);
+    if (evicted) {
+      imageCacheBytes -= evicted.bytes.byteLength;
+    }
+  }
+}
 
 function fileNameOf(path: string): string {
   const withoutTrailing = path.replace(/[\\/]+$/, "");
@@ -24,10 +73,6 @@ function fileNameOf(path: string): string {
   return name && name.length > 0 ? name : path;
 }
 
-/**
- * The caption sits under a 132px thumbnail, so deep paths are reduced to their
- * last two segments. The full path stays available through `title`.
- */
 function shortPath(path: string): string {
   const normalized = path.replace(/[\\/]+$/, "");
   const separator = normalized.includes("\\") ? "\\" : "/";
@@ -40,33 +85,280 @@ function shortPath(path: string): string {
   return `${lead}${segments.slice(-MAX_CAPTION_SEGMENTS).join(separator)}`;
 }
 
-/**
- * Resolve a thumbnail source. Outside the Tauri webview (a plain `vite` browser
- * session) there is no asset protocol, so this returns null and the tile falls
- * back to a plain path caption instead of a broken image.
- */
-function resolveSource(path: string): string | null {
-  if (!path) return null;
-  if (EXTERNAL_SCHEME.test(path)) return path;
+function safeDecodeFileUriPath(rawPath: string): string {
   try {
-    return convertFileSrc(path);
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+function parseFileUri(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol.toLowerCase() !== "file:") return null;
+    if (parsed.host && parsed.host.toLowerCase() !== "localhost") {
+      // UNC share: file://server/share/file.png -> \\server\share\file.png
+      const decodedPath = safeDecodeFileUriPath(parsed.pathname).replace(/\//g, "\\");
+      return `\\\\${parsed.host}${decodedPath}`;
+    }
+    let decoded = safeDecodeFileUriPath(parsed.pathname);
+    if (/^\/[A-Za-z]:\//.test(decoded)) {
+      decoded = decoded.slice(1);
+    }
+    return decoded || null;
   } catch {
     return null;
   }
 }
 
-/**
- * A bare thumbnail strip for a thread `imageView` item: no card chrome, just a
- * 132×88 tile with the truncated path underneath. Nothing is clickable — there
- * is no viewer wired up yet — so the frame must not pretend to be a button.
- */
-export function ImageView({ item }: { item: ImageViewItem }): ReactElement {
-  const path = typeof item.path === "string" ? item.path.trim() : "";
-  const source = resolveSource(path);
-  const [failedSource, setFailedSource] = useState<string | null>(null);
-  const name = fileNameOf(path);
+function isAbsoluteFsPath(path: string): boolean {
+  return (
+    path.startsWith("/") ||
+    path.startsWith("\\\\") ||
+    WINDOWS_DRIVE_RE.test(path)
+  );
+}
 
-  if (!path) {
+type ResolvedTarget =
+  | { kind: "direct"; url: string; displayPath: string }
+  | { kind: "fs"; fsPath: string; displayPath: string }
+  | { kind: "invalid"; displayPath: string };
+
+function resolveImageTarget(rawPath: string, cwd?: string | null): ResolvedTarget {
+  const trimmed = rawPath.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) {
+    return { kind: "invalid", displayPath: trimmed };
+  }
+  if (DIRECT_IMAGE_SCHEME_RE.test(trimmed)) {
+    return { kind: "direct", url: trimmed, displayPath: trimmed };
+  }
+
+  let candidate = trimmed;
+  if (/^file:/i.test(trimmed)) {
+    const parsed = parseFileUri(trimmed);
+    if (!parsed || CONTROL_CHARS_RE.test(parsed)) {
+      return { kind: "invalid", displayPath: trimmed };
+    }
+    candidate = parsed;
+  } else if (URI_SCHEME_RE.test(trimmed) && !WINDOWS_DRIVE_RE.test(trimmed)) {
+    return { kind: "invalid", displayPath: trimmed };
+  }
+
+  if (isAbsoluteFsPath(candidate)) {
+    if (candidate.split(/[\\/]/).includes("..")) {
+      return { kind: "invalid", displayPath: trimmed };
+    }
+    return { kind: "fs", fsPath: candidate, displayPath: candidate };
+  }
+
+  const trimmedCwd = typeof cwd === "string" ? cwd.trim() : "";
+  if (!trimmedCwd) {
+    return { kind: "invalid", displayPath: trimmed };
+  }
+  try {
+    const segments = validateRelativeWorkspaceSubpath(candidate);
+    const joined = joinWorkspaceSubpath(trimmedCwd, segments);
+    return { kind: "fs", fsPath: joined, displayPath: joined };
+  } catch {
+    return { kind: "invalid", displayPath: trimmed };
+  }
+}
+
+const EXTENSION_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  avif: "image/avif",
+  svg: "image/svg+xml",
+};
+
+function asciiSlice(bytes: Uint8Array, start: number, end: number): string {
+  if (bytes.byteLength < end) return "";
+  let out = "";
+  for (let i = start; i < end; i += 1) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function detectImageMimeType(path: string, bytes: Uint8Array): string {
+  // Check magic bytes first.
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  const head6 = asciiSlice(bytes, 0, 6);
+  if (head6 === "GIF87a" || head6 === "GIF89a") {
+    return "image/gif";
+  }
+  if (asciiSlice(bytes, 0, 4) === "RIFF" && asciiSlice(bytes, 8, 12) === "WEBP") {
+    return "image/webp";
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return "image/bmp";
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x01 &&
+    bytes[3] === 0x00
+  ) {
+    return "image/x-icon";
+  }
+  const ftyp = asciiSlice(bytes, 4, 12);
+  if (ftyp === "ftypavif" || ftyp === "ftypavis") {
+    return "image/avif";
+  }
+  if (bytes.byteLength > 0) {
+    const sample = new TextDecoder("utf-8", { fatal: false })
+      .decode(bytes.subarray(0, Math.min(bytes.byteLength, 512)))
+      .trimStart()
+      .toLowerCase();
+    if (sample.startsWith("<svg") || (sample.startsWith("<?xml") && sample.includes("<svg"))) {
+      return "image/svg+xml";
+    }
+  }
+
+  const clean = path.split(/[?#]/, 1)[0] ?? path;
+  const base = clean.split(/[\\/]/).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot > 0 && dot < base.length - 1) {
+    const ext = base.slice(dot + 1).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(EXTENSION_MIME, ext)) {
+      return EXTENSION_MIME[ext];
+    }
+  }
+  return "image/png";
+}
+
+type LoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; bytes: Uint8Array; mimeType: string }
+  | { status: "error"; message: string };
+
+/**
+ * Interactive thumbnail tile for a thread `imageView` item: reads local images
+ * through `fs/readFile` (into a `Blob` object URL backed by a bounded LRU cache)
+ * and opens the full-resolution lightbox modal on click.
+ */
+export function ImageView({
+  item,
+  cwd,
+}: {
+  item: ImageViewItem;
+  cwd?: string | null;
+}): ReactElement {
+  const rawPath = typeof item.path === "string" ? item.path : "";
+  const trimmedPath = rawPath.trim();
+  const target = resolveImageTarget(rawPath, cwd);
+  const connected = useSyncExternalStore(
+    store.subscribeShell,
+    () => store.connection === "ready",
+    () => false,
+  );
+
+  const fsPath = target.kind === "fs" ? target.fsPath : null;
+  const cacheKey = fsPath ? `${item.id || ""}\u0000${fsPath}` : null;
+
+  const [loadState, setLoadState] = useState<LoadState>(() => {
+    if (cacheKey) {
+      const cached = readCachedImage(cacheKey);
+      if (cached) {
+        return { status: "ready", bytes: cached.bytes, mimeType: cached.mimeType };
+      }
+      return { status: "loading" };
+    }
+    return { status: "idle" };
+  });
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [imgError, setImgError] = useState(false);
+  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
+
+  useEffect(() => {
+    setImgError(false);
+    setDimensions(null);
+
+    if (!fsPath || !cacheKey) {
+      setLoadState({ status: "idle" });
+      return;
+    }
+
+    const cached = readCachedImage(cacheKey);
+    if (cached) {
+      setLoadState({ status: "ready", bytes: cached.bytes, mimeType: cached.mimeType });
+      return;
+    }
+
+    let cancelled = false;
+    setLoadState({ status: "loading" });
+
+    readFile({ path: fsPath })
+      .then((res) => {
+        if (cancelled) return;
+        const rawBase64 = typeof res?.dataBase64 === "string" ? res.dataBase64 : "";
+        const maxEncodedLen = Math.ceil((MAX_IMAGE_VIEW_BYTES * 4) / 3) + 64;
+        if (rawBase64.length > maxEncodedLen) {
+          setLoadState({ status: "error", message: "Image exceeds 24 MB preview limit" });
+          return;
+        }
+        const bytes = base64ToBytes(rawBase64);
+        if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_VIEW_BYTES) {
+          setLoadState({
+            status: "error",
+            message: bytes.byteLength === 0 ? "Empty image file" : "Image exceeds 24 MB preview limit",
+          });
+          return;
+        }
+        const mimeType = detectImageMimeType(fsPath, bytes);
+        writeCachedImage(cacheKey, { bytes, mimeType });
+        setLoadState({ status: "ready", bytes, mimeType });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setLoadState({
+          status: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fsPath, cacheKey, connected]);
+
+  useEffect(() => {
+    if (loadState.status !== "ready") {
+      setBlobUrl(null);
+      return;
+    }
+    const blob = new Blob([new Uint8Array(loadState.bytes)], { type: loadState.mimeType });
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [loadState]);
+
+  if (!trimmedPath) {
     return (
       <div className="image-view">
         <div className="image-view__empty">
@@ -77,29 +369,88 @@ export function ImageView({ item }: { item: ImageViewItem }): ReactElement {
     );
   }
 
+  const displayPath = target.displayPath || trimmedPath;
+  const name = fileNameOf(displayPath);
+  const activeSrc =
+    target.kind === "direct"
+      ? target.url
+      : loadState.status === "ready"
+        ? blobUrl
+        : null;
+
+  const isLoading = target.kind === "fs" && (loadState.status === "loading" || (loadState.status === "ready" && !blobUrl));
+  const errorMessage =
+    target.kind === "invalid"
+      ? `Unsupported image path: ${displayPath}`
+      : loadState.status === "error"
+        ? `${displayPath} (${loadState.message})`
+        : imgError
+          ? `Could not decode image: ${displayPath}`
+          : "";
+
+  const handleOpenLightbox = () => {
+    if (!activeSrc || imgError) return;
+    openImageLightbox({
+      title: name || "Image",
+      displayPath,
+      fsPath,
+      cwd,
+      bytes: loadState.status === "ready" ? loadState.bytes : null,
+      mimeType: loadState.status === "ready" ? loadState.mimeType : null,
+      directSrc: target.kind === "direct" ? target.url : null,
+      initialDimensions: dimensions,
+    });
+  };
+
   return (
     <div className="image-view">
       <figure className="image-view__thumb">
-        <div className="image-view__frame">
-          {source !== null && source !== failedSource ? (
+        {activeSrc && !imgError ? (
+          <button
+            type="button"
+            className="image-view__frame image-view__frame--interactive"
+            aria-label={`View image ${name || "Image"}`}
+            title={`Click to view ${displayPath}`}
+            onClick={handleOpenLightbox}
+          >
             <img
               className="image-view__img"
-              src={source}
+              src={activeSrc}
               alt={name || "Image"}
-              title={path}
-              loading="lazy"
               decoding="async"
               draggable={false}
-              onError={() => setFailedSource(source)}
+              onLoad={(event) => {
+                const img = event.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setDimensions({ width: img.naturalWidth, height: img.naturalHeight });
+                }
+              }}
+              onError={() => setImgError(true)}
             />
-          ) : (
+            <span className="image-view__expand-badge" aria-hidden="true">
+              <Icon name="expand" size={13} />
+            </span>
+          </button>
+        ) : isLoading ? (
+          <div
+            className="image-view__frame image-view__frame--loading"
+            role="status"
+            aria-label={`Loading ${name || "Image"}`}
+            title={displayPath}
+          >
             <span className="image-view__placeholder" aria-hidden="true">
               <Icon name="image" size={18} />
             </span>
-          )}
-        </div>
-        <figcaption className="image-view__caption" dir="ltr" title={path}>
-          {shortPath(path)}
+          </div>
+        ) : (
+          <div className="image-view__frame" title={errorMessage || displayPath}>
+            <span className="image-view__placeholder" aria-hidden="true">
+              <Icon name="image" size={18} />
+            </span>
+          </div>
+        )}
+        <figcaption className="image-view__caption" dir="ltr" title={displayPath}>
+          {shortPath(displayPath)}
         </figcaption>
       </figure>
     </div>

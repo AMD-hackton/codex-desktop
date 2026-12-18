@@ -463,6 +463,7 @@ class AppStore {
   private clientIdToItemId = new Map<string, string>();
   private fileChangesByItem = new Map<string, { threadId: string | null; changes: any[] }>();
   private memoryModeByThread = new Map<string, ThreadMemoryMode>();
+  private threadUsageById = new Map<string, ThreadTokenUsage>();
   private stickyCollaborationModeThreads = new Set<string>();
   private truncatedItems = new Set<string>();
   private backgroundThreadIds = new Set<string>();
@@ -1020,6 +1021,8 @@ class AppStore {
       this.threadId = thread.id;
       this.upsertThreadInternal(thread);
     }
+    const nextId = typeof thread?.id === "string" && thread.id ? thread.id : this.threadId;
+    this.setUsageInternal(nextId ? (this.threadUsageById.get(nextId) ?? null) : null);
     if (cwd) this.cwd = cwd;
     this.applyMeta(meta);
     this.connection = "ready";
@@ -1153,6 +1156,7 @@ class AppStore {
     this.pruneFileChanges(thread.id);
     this.clearTurnDispatchPending(thread.id);
     this.clearThreadProgressOnRollback(thread.id);
+    this.threadUsageById.delete(thread.id);
     if (previousThreadId && previousThreadId !== thread.id) {
       this.runningThreadIds.delete(previousThreadId);
       this.clearLastTurnDiff(previousThreadId);
@@ -1163,6 +1167,7 @@ class AppStore {
       this.clearThreadCompletionSeq(previousThreadId);
       this.rollbackTokenByThread.delete(previousThreadId);
       this.clearRollbackInFlight(previousThreadId);
+      this.threadUsageById.delete(previousThreadId);
       this.bumpGoalSeq(previousThreadId);
       const prevMemMode = this.memoryModeByThread.get(previousThreadId);
       if (prevMemMode !== undefined) {
@@ -1218,6 +1223,7 @@ class AppStore {
     }
     this.threads = this.threads.filter((thread) => thread.id !== id);
     this.memoryModeByThread.delete(id);
+    this.threadUsageById.delete(id);
     this.stickyCollaborationModeThreads.delete(id);
     this.runningThreadIds.delete(id);
     this.clearLastTurnDiff(id);
@@ -1899,7 +1905,7 @@ class AppStore {
    */
   hydrateItems(turns: unknown[]): void {
     this.resetTranscript();
-    this.setUsageInternal(null);
+    this.setUsageInternal(this.threadId ? (this.threadUsageById.get(this.threadId) ?? null) : null);
     this.turnStatus = "idle";
     this.activeTurnId = null;
     this.turnStartedAt = null;
@@ -1966,6 +1972,10 @@ class AppStore {
   }
 
   setUsage(usage: ThreadTokenUsage | null): void {
+    if (this.threadId) {
+      if (usage) this.threadUsageById.set(this.threadId, usage);
+      else this.threadUsageById.delete(this.threadId);
+    }
     this.setUsageInternal(usage);
     this.bump();
   }
@@ -2038,6 +2048,7 @@ class AppStore {
     this.collaborationMode = "default";
     this.collaborationModes = [];
     this.memoryModeByThread.clear();
+    this.threadUsageById.clear();
     this.stickyCollaborationModeThreads.clear();
     this.configWarnings = [];
     this.externalImportStatus = {};
@@ -2800,6 +2811,14 @@ class AppStore {
         this.bump();
       }
       return;
+    }
+
+    if (method === "thread/tokenUsage/updated") {
+      const msgThreadId = eventThreadId ?? this.threadId;
+      if (msgThreadId && params.tokenUsage && typeof params.tokenUsage === "object") {
+        this.threadUsageById.set(msgThreadId, params.tokenUsage);
+      }
+      if (foreignThread) return;
     }
 
     if (foreignThread && transcriptScoped) {

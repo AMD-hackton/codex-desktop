@@ -61,7 +61,7 @@ export const ThreadItemView = memo(
       case "webSearch":
         return <WebSearchCard item={item} />;
       case "imageView":
-        return <ImageView item={item} />;
+        return <ImageView item={item} cwd={cwd} />;
       case "imageGeneration":
         return <ImageGenerationCard item={item} />;
       case "sleep":

@@ -487,13 +487,18 @@ Whole sidebar column inside `.app-sidebar` (`--sidebar-w` `266px`):
   live in localStorage (`codex.desktop.projects`, `src/lib/projects.ts`) and only group
   existing folders; hidden/removed folders live in `codex.desktop.hidden-workspaces` so an
   empty archived/deleted workspace never immediately resurrects from `store.cwd` while
-  files on disk remain untouched. Picking a workspace in the `Projects` tree (or Composer
-  `ProjectBar`) changes where `New chat` / `thread/start` run without touching the open
-  transcript.
+  files on disk remain untouched. Picking a workspace in the `Projects` tree (including
+  clicking an inactive single-folder project row), Composer `ProjectBar`, or `Create project`
+  updates where `New chat` / `thread/start` run, immediately switching an empty non-running
+  `"New chat"` (`store.items.length === 0`) to that folder while leaving non-empty open
+  transcripts untouched; `"Don’t work in a project"` / `clearWorkspace` clears
+  `activeWorkspace` (`Choose a project`) and falls back to the engine's default launch folder
+  (`engineDefaultCwd`) rather than staying stuck in the cleared folder.
 - Chats are listed **project → workspace → chat**:
   - Project row (`.thread-list-project-row`): `30px`, `13.5px 500` `--text`, `folder` 15,
     `padding: 0 6px 0 7px`, `radius: 8px`, hover/menu-open `--bg-hover`, `.is-active`
     `--bg-selected` (when its sole workspace is active and none of its chats is active). Click
+    activates its sole workspace when inactive (and expands if collapsed), otherwise
     folds/unfolds (`codex.desktop.collapsed-projects`); searching expands every project.
     Hover/focus/menu-open reveals `.thread-list-group-actions` (`24×24` `new-chat` button
     when single-folder + `24×24` `more` button `aria-label="Project options for <label>"`
@@ -1154,8 +1159,7 @@ All three become `ToolRow`-based rows (no cards):
 
 ### 22. ImageView + CollabAgentCard + SubAgentRow
 
-- ImageView: image thumbnails 132×88, radius 10, border `--border`, object-fit cover,
-  path caption 11.5px `--text-muted`, truncate; row gap 8; click opens nothing.
+- ImageView + ImageLightbox (`components/items/ImageView.tsx`, `components/items/ImageLightbox.tsx`, `components/items/image-view.css`): interactive image thumbnails 180×120, radius 10 (`--radius-md`), border `--border`, object-fit cover, truncated path caption 11.5px `--text-muted` below, row gap 8. Local/relative paths load via `fs/readFile` → magic-byte/extension MIME detection → `Blob` object URL backed by a bounded per-item LRU cache (no `asset://` scheme), retrying when connection reaches `"ready"`; missing/unreadable paths render a non-clickable placeholder. Clicking a loaded thumbnail opens a standalone top-layer `<dialog class="image-lightbox">` portal (`<ImageLightboxHost />`) with Fit / zoom controls (`25%`–`300%`), keyboard `Escape`/`+`/`-`/`0`, `Open in split view`, auto-dismiss when `ApprovalStack` becomes active, and zero `App` re-renders.
 - CollabAgentCard: `ToolRow`-style, icon `agent`, verb `Spawned`/`Messaged`/`Waiting for` (`Waited for` when completed)/`Closed`,
   label = resolved sub-agent nickname (`role`) + optional prompt preview (falling back to `sub-agents` for `wait` when receivers are omitted), optional `meta` (model or
   agent count), detail = optional task prompt + agent list (name + status + message) 12.5px.
@@ -2612,3 +2616,19 @@ activity collapsed during active turns, and persisting across restarts under Lig
 - **Full subscribers** (render item text): `Transcript.tsx`, `SideChatPane.tsx`, `SubAgentRow.tsx`, `CollabAgentCard.tsx`, `ShareConversationDialog.tsx`.
 - Rule: a component that reads item text/output that changes via the deltas above must use `store.subscribe`; anything else should use `store.subscribeShell`. Measured with the `stream benchmark` fixture (400 deltas): `App` renders 154 → 12, `Composer` 160 → 16 per turn.
 - **Per-frame coalescing.** Store notifications were already batched per `requestAnimationFrame` (one `subscribe`/`subscribeShell` notification per frame). State writes are now coalesced too: `items` is a getter that marks the array as shared; `updateItemRef` / `appendItem` copy the array only on the first write after a read and patch that private copy for every further delta in the same frame (item objects are still replaced, never mutated). With the `stream burst` fixture (1,500 items + 3,000 deltas in bursts of 50/frame) this is 10 array copies instead of ~7,500. Internal store code must use `this._items` for reads; assigning `this.items = …` marks the new array as shared.
+
+---
+
+### 54. Workspace CWD Scoping, Skill/AGENTS De-Bloating & Context Hardening
+
+- **Workspace `cwd` retargeting & `startTurn` scoping (`App.tsx`, `ThreadList.tsx`, `Composer.tsx`, `SideChatPane.tsx`, `fake-codex-server.py`)**:
+  - `chooseWorkspace`, `createProject`, `clearWorkspace`, and clicking an inactive single-folder project row in `ThreadList` immediately retarget an empty, non-running `"New chat"` (`store.items.length === 0` or pending start) to the chosen folder — or back to `engineDefaultCwd` when clearing via `"Don’t work in a project"` / `clearWorkspace` — while leaving non-empty open transcripts untouched.
+  - `Composer`, `SideChatPane`, and `handleRetryTurn` (in `App.tsx` and `SideChatPane.tsx`) forward the active `cwd` in `turn/start`, and `.cursor/skills/verify-codex-desktop/scripts/fake-codex-server.py` honors `turn/start.cwd` on the active thread record.
+- **Opt-in built-in skill & `AGENTS.md` de-bloating (`src/lib/curatedSkills.ts`, `src-tauri/src/provider.rs`)**:
+  - On router-authenticated `--gate` boot, `ensureBuiltInSkillsInstalled` unpacks `academic-research-suite` offline (`public/curated-skills/academic-research-suite.zip`) into `$CODEX_HOME/skills/academic-research-suite/` with `.builtin-skills.json` stamp `"3.24.6-optin"` and `enabled: false` (one-time migration from legacy `"3.24.6"` without overriding manual user toggles; manual OpenAI Curated catalog and GitHub installs remain `enabled: true`).
+  - `syncRouterSkillsAgentsIndex` strips any legacy `<!-- codex-desktop:skills-index:start/end -->` block from `$CODEX_HOME/AGENTS.md` (preserving user instructions outside the markers) instead of duplicating native `<skills_instructions>`, and router-backed launches cap `skills.max_context_tokens` at `2_500` (with router catalog `truncation_policy` `{ mode: "tokens", limit: 6_000 }`).
+- **Catalog bootstrap, usage caching & overflow normalization (`src-tauri/src/{lib,provider,proxy}.rs`, `router_bridge.py`, `App.tsx`, `appStore.ts`, `tokens.ts`, `Composer.tsx`, `SideChatPane.tsx`)**:
+  - `app_start` checks `router_catalog_needs_bootstrap()` and `router_catalog_contains_model`, refreshes router models if needed, and guarantees `ensure_model_in_router_catalog` populates `desktop-router-catalog.json` before spawning `codex`.
+  - `reloadEngineRouterCatalogConfig` reloads `desktop-router-catalog.json` via `config/batchWrite` (`skills.max_context_tokens = 2500`, `model_context_window = null`, `model_auto_compact_token_limit = null`, `reloadUserConfig: true`) on boot, model selection/refresh, and `autoCompactPercent` updates.
+  - Router catalog metadata (`provider.rs` and `router_bridge.py`) appends workspace & single-read skill discipline (`ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS`) into `base_instructions` and `model_messages.instructions_template`, while `RouterNamespaceBridge` (`proxy.rs` and `router_bridge.py`) normalizes `response.completed` / `response.incomplete` token usage (`prompt_tokens`/`completion_tokens` backfill, Anthropic split-cache fold when `cached_tokens > input_tokens`, and cache double-count deduplication in `total_tokens`) and rewrites HTTP `400`/`413` context-overflow errors (including `413` + `context_length_exceeded`) to HTTP `400` `invalid_request_error` / `context_length_exceeded`.
+  - `AppStore` (`store/appStore.ts`) caches per-thread usage in `threadUsageById` across thread switches, `activeContextTokens` (`lib/format/tokens.ts`) handles zero `last.totalTokens` via `last.inputTokens + last.outputTokens` without falling through to cumulative `total`, and `Composer` / `SideChatPane` trigger auto-compaction on context-overflow turn failures (`isContextOverflowErrorText`) when the thread queue is empty.
