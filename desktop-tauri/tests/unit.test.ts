@@ -504,9 +504,9 @@ test("appearance defaults, interfaceMode, and autoCompactPercent normalization",
 // ---------------------------------------------------------------------------
 
 test("updater version normalization and formatting", () => {
-  assert.equal(FALLBACK_DESKTOP_VERSION, "0.2.9");
-  assert.equal(normalizeDesktopVersion("0.2.9"), "0.2.9");
-  assert.equal(normalizeDesktopVersion("v0.2.9"), "0.2.9");
+  assert.equal(FALLBACK_DESKTOP_VERSION, "0.2.10");
+  assert.equal(normalizeDesktopVersion("0.2.10"), "0.2.10");
+  assert.equal(normalizeDesktopVersion("v0.2.10"), "0.2.10");
   assert.equal(normalizeDesktopVersion("  V1.4.0-rc.2  "), "1.4.0-rc.2");
   assert.equal(normalizeDesktopVersion(""), FALLBACK_DESKTOP_VERSION);
   assert.equal(normalizeDesktopVersion("   "), FALLBACK_DESKTOP_VERSION);
@@ -514,9 +514,9 @@ test("updater version normalization and formatting", () => {
   assert.equal(normalizeDesktopVersion(null), FALLBACK_DESKTOP_VERSION);
   assert.equal(normalizeDesktopVersion(undefined), FALLBACK_DESKTOP_VERSION);
 
-  assert.equal(formatDesktopAppVersion("0.2.9"), "Desktop app v0.2.9");
+  assert.equal(formatDesktopAppVersion("0.2.10"), "Desktop app v0.2.10");
   assert.equal(formatDesktopAppVersion("v0.3.1"), "Desktop app v0.3.1");
-  assert.equal(formatDesktopAppVersion(null), "Desktop app v0.2.9");
+  assert.equal(formatDesktopAppVersion(null), "Desktop app v0.2.10");
 });
 
 // ---------------------------------------------------------------------------

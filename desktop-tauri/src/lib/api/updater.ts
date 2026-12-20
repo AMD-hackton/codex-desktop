@@ -63,7 +63,7 @@ export interface UpdaterPrefs {
   autoCheck: boolean;
 }
 
-export const FALLBACK_DESKTOP_VERSION = "0.2.9";
+export const FALLBACK_DESKTOP_VERSION = "0.2.10";
 
 export function normalizeDesktopVersion(version?: string | null): string {
   const trimmed = typeof version === "string" ? version.trim().replace(/^v/i, "") : "";

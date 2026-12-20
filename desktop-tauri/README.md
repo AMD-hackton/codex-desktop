@@ -1,6 +1,6 @@
 # Codex Desktop — Tauri 2 shell
 
-Native desktop window for the existing Codex engine (`v0.2.9`). It is a JSON-RPC client of
+Native desktop window for the existing Codex engine (`v0.2.10`). It is a JSON-RPC client of
 `codex app-server` over stdio; the engine is not reimplemented here. See `UI-SPEC.md` for the
 component design contract.
 
