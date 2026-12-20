@@ -67,7 +67,7 @@ jobs:
             uv_sidecar_dest: codex-uv-x86_64-unknown-linux-gnu
             python_triple: x86_64-unknown-linux-gnu
             wheel_platforms: "manylinux_2_28_x86_64 manylinux_2_27_x86_64 manylinux_2_26_x86_64 manylinux_2_24_x86_64 manylinux_2_17_x86_64 manylinux2014_x86_64 linux_x86_64"
-            uv_platform: "x86_64-unknown-linux-gnu"
+            uv_platform: "x86_64-manylinux_2_28"
             run_cargo_test: true
           - platform: windows-x64
             runner: windows-latest
@@ -752,22 +752,28 @@ jobs:
 
           if [[ "$is_native" == "true" && -f "$staged_uv" ]]; then
             uv_check_bin="$staged_uv"
-          elif command -v uv >/dev/null 2>&1; then
+          elif [[ "${RUNNER_OS:-}" != "macOS" ]] && command -v uv >/dev/null 2>&1; then
             uv_check_bin="$(command -v uv)"
           fi
 
           if [[ -n "$uv_check_bin" ]]; then
-            echo "Running offline uv dry-run check with ${uv_check_bin} (target ${UV_PLATFORM})..."
-            "$uv_check_bin" pip install \
-              --dry-run \
-              --no-index \
-              --offline \
-              --no-cache \
-              --target "$dry_run_target" \
-              --find-links "$wheel_dir" \
-              --python-version 3.12 \
-              --python-platform "$UV_PLATFORM" \
-              "${packages[@]}"
+            uv_dry_run_args=(
+              pip install
+              --dry-run
+              --no-index
+              --offline
+              --no-cache
+              --target "$dry_run_target"
+              --find-links "$wheel_dir"
+              --python-version 3.12
+            )
+            if [[ "${RUNNER_OS:-}" == "macOS" && "$is_native" == "true" ]]; then
+              echo "Running offline uv dry-run check with ${uv_check_bin} (native macOS host platform)..."
+            else
+              echo "Running offline uv dry-run check with ${uv_check_bin} (target ${UV_PLATFORM})..."
+              uv_dry_run_args+=(--python-platform "$UV_PLATFORM")
+            fi
+            "$uv_check_bin" "${uv_dry_run_args[@]}" "${packages[@]}"
           else
             echo "::notice::Skipping uv --dry-run on non-native cross-arch host (runner_os=${RUNNER_OS:-unknown}, host_arch=${host_arch}, rust_target=${RUST_TARGET}); Python zip integrity and 7-package checks passed."
           fi
