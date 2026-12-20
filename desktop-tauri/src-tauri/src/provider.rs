@@ -51,7 +51,7 @@ const ROUTER_WORKSPACE_AND_CONTEXT_INSTRUCTIONS: &str = "# Workspace Scoping & C
 - Never scan parent directories or `$HOME` hunting for `AGENTS.md` or unrelated project files.\n\
 - Open a skill's `SKILL.md` only when the user's request clearly matches that skill's description; read only the needed section/workflow once, and never repeatedly re-read `SKILL.md` or `WORKFLOW.md` in loops or after context compaction.";
 const ROUTER_PYTHON_RUNTIME_INSTRUCTIONS: &str = "# Portable Python & Document Runtime\n\n\
-- Portable Python 3.12 (`$CODEX_PYTHON_BIN`, or `python3` / `python`) and `uv` (`$CODEX_UV_BIN`, or `uv run --with <pkg>`) are bundled on `PATH` with pre-installed document packages (`reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`).\n\
+- Portable Python 3.12 (`$CODEX_PYTHON_BIN`, or `python3` / `python`) and `uv` (`$CODEX_UV_BIN`, or `uv run --with <pkg>`) are bundled on `PATH` with pre-installed document packages (`reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`, `matplotlib`) and bundled Unicode DejaVu TrueType fonts (e.g. `matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf`).\n\
 - Use them directly when generating PDF, DOCX, XLSX, PPTX, journals, or scripts instead of wasting turns searching for LibreOffice, Pandoc, LaTeX, or system Python.";
 
 /// A provider the shell should select instead of the built-in OpenAI backend.
@@ -3881,6 +3881,8 @@ mod tests {
             "openpyxl",
             "python-pptx",
             "pillow",
+            "matplotlib",
+            "matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
         ] {
             assert!(
                 auto_instructions.contains(token),

@@ -429,6 +429,7 @@ test("appearance defaults, interfaceMode, and autoCompactPercent normalization",
   assert.equal(DEFAULT_APPEARANCE.interfaceMode, "code");
   assert.equal(DEFAULT_APPEARANCE.autoCompactPercent, 85);
   assert.equal(DEFAULT_APPEARANCE.keepInMenuBar, true);
+  assert.equal(DEFAULT_APPEARANCE.desktopNotifications, true);
 
   // If sanitizeAppearance is exported, exercise it directly as well.
   const maybeSanitize = Reflect.get(appearanceModule, "sanitizeAppearance");
@@ -801,3 +802,6 @@ test("webToolsAssets skill markdown emits PowerShell-safe Python fallback on Win
   assert.ok(posixFetchMd.includes(`"\${CODEX_PYTHON_BIN:-python3}" -B "${posixPy}" fetch`));
   assert.equal(posixFetchMd.includes("$env:CODEX_PYTHON_BIN"), false);
 });
+
+await import("./store.test");
+await import("./features.test");

@@ -15,6 +15,13 @@ import { store } from "../store/appStore";
 import type { UiItem } from "../store/appStore";
 import { ThreadItemView } from "./items/registry";
 import { ActivityGroup } from "./transcript/ActivityGroup";
+import {
+  computeWindowSizeForSegment,
+  findTranscriptMatches,
+  type TranscriptSearchMatch,
+} from "./transcript/transcriptSearch";
+import { TranscriptSearchBar } from "./transcript/TranscriptSearchBar";
+import "./transcript/transcript-search.css";
 import { MessageActions } from "./message/MessageActions";
 import { UserPromptActions } from "./message/UserPromptActions";
 import { CodexMark, Icon } from "./icons";
@@ -41,6 +48,11 @@ const ACTIVITY_TYPES = new Set([
 ]);
 
 const WINDOW_EXPAND_STEP = 50;
+
+const EMPTY_SEARCH_RESULT: {
+  matches: TranscriptSearchMatch[];
+  totalOccurrences: number;
+} = { matches: [], totalOccurrences: 0 };
 
 const WORK_STARTER_PROMPTS = [
   "Summarize a document",
@@ -321,6 +333,9 @@ export interface TranscriptViewProps extends TranscriptActionProps {
   compact?: boolean;
   active?: boolean;
   windowLimitOverride?: number;
+  searchOpen?: boolean;
+  searchOpenNonce?: number;
+  onCloseSearch?(): void;
 }
 
 export function TranscriptView({
@@ -338,6 +353,9 @@ export function TranscriptView({
   compact = false,
   active = true,
   windowLimitOverride,
+  searchOpen = false,
+  searchOpenNonce = 0,
+  onCloseSearch,
   actionBusy = false,
   onRetryTurn,
   onEditTurn,
@@ -361,11 +379,39 @@ export function TranscriptView({
   );
   const [extraVisible, setExtraVisible] = useState(0);
   const [scrolledUp, setScrolledUp] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [searchJumpSeq, setSearchJumpSeq] = useState(0);
+  const lastSearchJumpSeqRef = useRef(0);
   const [prevWindowThreadId, setPrevWindowThreadId] = useState(threadId);
   if (prevWindowThreadId !== threadId) {
     setPrevWindowThreadId(threadId);
+    lastSearchJumpSeqRef.current = searchJumpSeq;
     if (extraVisible !== 0) setExtraVisible(0);
     if (scrolledUp) setScrolledUp(false);
+    if (activeMatchIndex !== 0) setActiveMatchIndex(0);
+  }
+  let shouldBumpJumpSeq = false;
+  const [prevSearchOpen, setPrevSearchOpen] = useState(searchOpen);
+  if (prevSearchOpen !== searchOpen) {
+    setPrevSearchOpen(searchOpen);
+    if (!searchOpen) {
+      lastSearchJumpSeqRef.current = searchJumpSeq;
+      if (activeMatchIndex !== 0) setActiveMatchIndex(0);
+    } else if (searchQuery.trim()) {
+      shouldBumpJumpSeq = true;
+    }
+  }
+  const [prevSearchOpenNonce, setPrevSearchOpenNonce] = useState(searchOpenNonce);
+  if (prevSearchOpenNonce !== searchOpenNonce) {
+    setPrevSearchOpenNonce(searchOpenNonce);
+    if (searchOpen && searchQuery.trim()) {
+      shouldBumpJumpSeq = true;
+    }
+  }
+  if (shouldBumpJumpSeq) {
+    setSearchJumpSeq((seq) => seq + 1);
   }
   if (items.length === 0 && scrolledUp) {
     setScrolledUp(false);
@@ -559,6 +605,123 @@ export function TranscriptView({
     setExtraVisible(next);
   };
 
+  const searchResult = useMemo(
+    () =>
+      searchOpen && searchQuery.trim()
+        ? findTranscriptMatches(segments, searchQuery, { caseSensitive })
+        : EMPTY_SEARCH_RESULT,
+    [searchOpen, searchQuery, caseSensitive, segments],
+  );
+  const matchCount = searchResult.matches.length;
+  const safeActiveMatchIndex =
+    matchCount > 0 ? Math.min(activeMatchIndex, matchCount - 1) : 0;
+  const activeMatch =
+    matchCount > 0 ? searchResult.matches[safeActiveMatchIndex] : null;
+  const activeMatchSegmentKey = activeMatch?.segmentKey ?? null;
+  const activeMatchSegmentIndex = activeMatch?.segmentIndex ?? -1;
+  const matchedSegmentKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const match of searchResult.matches) {
+      keys.add(match.segmentKey);
+    }
+    return keys;
+  }, [searchResult.matches]);
+
+  const handleSearchQueryChange = useCallback((next: string) => {
+    setSearchQuery(next);
+    setActiveMatchIndex(0);
+    if (next.trim()) {
+      setSearchJumpSeq((seq) => seq + 1);
+    }
+  }, []);
+
+  const handleToggleCaseSensitive = useCallback(() => {
+    setCaseSensitive((prev) => !prev);
+    setActiveMatchIndex(0);
+    if (searchQuery.trim()) {
+      setSearchJumpSeq((seq) => seq + 1);
+    }
+  }, [searchQuery]);
+
+  const handleNextMatch = useCallback(() => {
+    if (matchCount === 0) return;
+    setActiveMatchIndex((safeActiveMatchIndex + 1) % matchCount);
+    setSearchJumpSeq((seq) => seq + 1);
+  }, [matchCount, safeActiveMatchIndex]);
+
+  const handlePrevMatch = useCallback(() => {
+    if (matchCount === 0) return;
+    setActiveMatchIndex((safeActiveMatchIndex - 1 + matchCount) % matchCount);
+    setSearchJumpSeq((seq) => seq + 1);
+  }, [matchCount, safeActiveMatchIndex]);
+
+  const handleCloseSearch = useCallback(() => {
+    onCloseSearch?.();
+  }, [onCloseSearch]);
+
+  useEffect(() => {
+    if (!searchOpen || activeMatchSegmentKey === null || activeMatchSegmentIndex < 0) return;
+    if (lastSearchJumpSeqRef.current === searchJumpSeq) return;
+
+    stickToBottom.current = false;
+    jumpingToBottomRef.current = false;
+
+    if (limit > 0 && hiddenCount > 0 && activeMatchSegmentIndex < hiddenCount) {
+      expandWindow((prev) => {
+        const currentWindow = limit + prev;
+        const targetWindow = computeWindowSizeForSegment(
+          segments.length,
+          activeMatchSegmentIndex,
+          currentWindow,
+        );
+        if (targetWindow <= 0) return prev;
+        return Math.max(prev, targetWindow - limit);
+      });
+      return;
+    }
+
+    const scrollEl = containerRef.current;
+    if (!scrollEl) return;
+
+    const targetKey = activeMatchSegmentKey;
+    const targetSeq = searchJumpSeq;
+    const rafId = requestAnimationFrame(() => {
+      let target: HTMLElement | null = null;
+      const candidates = scrollEl.querySelectorAll<HTMLElement>("[data-segment-key]");
+      for (const candidate of candidates) {
+        if (candidate.getAttribute("data-segment-key") === targetKey) {
+          target = candidate;
+          break;
+        }
+      }
+      lastSearchJumpSeqRef.current = targetSeq;
+      if (target && typeof target.scrollIntoView === "function") {
+        const reducedMotion =
+          appearance.motion === "reduced" ||
+          (typeof window !== "undefined" &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        target.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
+      }
+    });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [
+    searchOpen,
+    activeMatchSegmentKey,
+    activeMatchSegmentIndex,
+    searchJumpSeq,
+    limit,
+    hiddenCount,
+    segments.length,
+    appearance.motion,
+  ]);
+
   useLayoutEffect(() => {
     prevSegmentLenRef.current = segments.length;
     if (scrolledUpDelta > 0) {
@@ -624,6 +787,21 @@ export function TranscriptView({
         minHeight: 0,
       }}
     >
+      {searchOpen ? (
+        <TranscriptSearchBar
+          query={searchQuery}
+          caseSensitive={caseSensitive}
+          matchCount={matchCount}
+          activeMatchIndex={safeActiveMatchIndex}
+          totalOccurrences={searchResult.totalOccurrences}
+          openNonce={searchOpenNonce}
+          onQueryChange={handleSearchQueryChange}
+          onToggleCaseSensitive={handleToggleCaseSensitive}
+          onNext={handleNextMatch}
+          onPrev={handlePrevMatch}
+          onClose={handleCloseSearch}
+        />
+      ) : null}
       <div
         className={scrollClassName}
         ref={containerRef}
@@ -746,6 +924,13 @@ export function TranscriptView({
           ) : null}
 
           {visibleSegments.map((segment) => {
+            const matchState =
+              activeMatchSegmentKey === segment.key
+                ? "active"
+                : matchedSegmentKeys.has(segment.key)
+                  ? "hit"
+                  : undefined;
+
             if (segment.kind === "activity") {
               const isTail = activityTails.has(segment.key);
               const duration =
@@ -758,14 +943,21 @@ export function TranscriptView({
                 segment.turnId !== null &&
                 segment.turnId === activeTurnId;
               return (
-                <ActivityGroup
+                <div
                   key={segment.key}
-                  items={segment.items}
-                  durationMs={duration ?? null}
-                  running={isActiveTurnTail}
-                  turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
-                  cwd={cwd}
-                />
+                  className="transcript-segment"
+                  data-segment-key={segment.key}
+                  data-search-match={matchState}
+                  style={{ display: "flex", flexDirection: "column", minWidth: 0 }}
+                >
+                  <ActivityGroup
+                    items={segment.items}
+                    durationMs={duration ?? null}
+                    running={isActiveTurnTail}
+                    turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
+                    cwd={cwd}
+                  />
+                </div>
               );
             }
 
@@ -780,23 +972,30 @@ export function TranscriptView({
               !running && !item.optimistic && item.type === "userMessage" && showPromptActions;
 
             return (
-              <TranscriptItemRow
+              <div
                 key={segment.key}
-                item={item}
-                streaming={!item.completed && running}
-                cwd={cwd}
-                showMessageActions={showMessageActions}
-                showUserPromptActions={showUserPromptActions}
-                threadId={threadId}
-                turnsFromEnd={turnMeta?.turnsFromEnd}
-                userPromptText={turnMeta?.userPromptText}
-                actionBusy={actionBusy}
-                onRetryTurn={memoRetryTurn}
-                onEditTurn={memoEditTurn}
-                onRollbackTurn={memoRollbackTurn}
-                onReusePrompt={memoReusePrompt}
-                onForkThread={memoForkThread}
-              />
+                className="transcript-segment"
+                data-segment-key={segment.key}
+                data-search-match={matchState}
+                style={{ display: "flex", flexDirection: "column", minWidth: 0 }}
+              >
+                <TranscriptItemRow
+                  item={item}
+                  streaming={!item.completed && running}
+                  cwd={cwd}
+                  showMessageActions={showMessageActions}
+                  showUserPromptActions={showUserPromptActions}
+                  threadId={threadId}
+                  turnsFromEnd={turnMeta?.turnsFromEnd}
+                  userPromptText={turnMeta?.userPromptText}
+                  actionBusy={actionBusy}
+                  onRetryTurn={memoRetryTurn}
+                  onEditTurn={memoEditTurn}
+                  onRollbackTurn={memoRollbackTurn}
+                  onReusePrompt={memoReusePrompt}
+                  onForkThread={memoForkThread}
+                />
+              </div>
             );
           })}
         </div>
@@ -863,12 +1062,18 @@ export interface TranscriptProps extends TranscriptActionProps {
   workspaceName?: string | null;
   active?: boolean;
   windowLimitOverride?: number;
+  searchOpen?: boolean;
+  searchOpenNonce?: number;
+  onCloseSearch?(): void;
 }
 
 export function Transcript({
   workspaceName = null,
   active = true,
   windowLimitOverride,
+  searchOpen = false,
+  searchOpenNonce = 0,
+  onCloseSearch,
   actionBusy,
   onRetryTurn,
   onEditTurn,
@@ -895,6 +1100,9 @@ export function Transcript({
       cwd={store.cwd}
       active={active}
       windowLimitOverride={windowLimitOverride}
+      searchOpen={searchOpen}
+      searchOpenNonce={searchOpenNonce}
+      onCloseSearch={onCloseSearch}
       actionBusy={actionBusy}
       onRetryTurn={onRetryTurn}
       onEditTurn={onEditTurn}

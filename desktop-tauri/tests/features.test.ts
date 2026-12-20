@@ -1,0 +1,707 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  computeWindowSizeForSegment,
+  countSubstringOccurrences,
+  extractItemSearchText,
+  findTranscriptMatches,
+  type SearchableTranscriptSegment,
+} from "../src/components/transcript/transcriptSearch";
+import {
+  formatApprovalNotification,
+  formatTurnCompletedNotification,
+  sendDesktopNotification,
+} from "../src/lib/api/notifications";
+import {
+  DEFAULT_APPEARANCE,
+  getAppearance,
+  resetAppearance,
+  updateAppearance,
+} from "../src/lib/appearance";
+import {
+  formatPythonRuntimeSummary,
+  type PythonRuntimeStatus,
+} from "../src/lib/api/pythonRuntime";
+import {
+  WORK_MODE_DEVELOPER_INSTRUCTIONS,
+  buildRetryCollaborationMode,
+} from "../src/lib/app/workMode";
+import {
+  isSameOrSubpath,
+  outputsOf,
+  rebaseFilePath,
+  sourcesOf,
+} from "../src/lib/app/appHelpers";
+import {
+  clearStoppedTurnsForThread,
+  firstLine,
+  stopKey,
+  threadOptionLabel,
+} from "../src/components/preview/sideChatHelpers";
+import type { Thread } from "../src/lib/protocol/v2/Thread";
+import type { UiItem } from "../src/store/appStore";
+
+function saveGlobalDescriptor(key: PropertyKey): PropertyDescriptor | undefined {
+  return Object.getOwnPropertyDescriptor(globalThis, key);
+}
+
+function restoreGlobalDescriptor(
+  key: PropertyKey,
+  descriptor: PropertyDescriptor | undefined,
+): void {
+  if (descriptor === undefined) {
+    Reflect.deleteProperty(globalThis, key);
+  } else {
+    Object.defineProperty(globalThis, key, descriptor);
+  }
+}
+
+function setGlobalValue(key: PropertyKey, value: unknown): void {
+  Object.defineProperty(globalThis, key, {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function makeUiItem(overrides: Partial<UiItem> & Pick<UiItem, "id" | "type">): UiItem {
+  return {
+    raw: { id: overrides.id, type: overrides.type },
+    agentText: "",
+    reasoningText: "",
+    outputText: "",
+    planText: "",
+    completed: true,
+    turnId: "turn-1",
+    ...overrides,
+  };
+}
+
+function makePythonRuntimeStatus(
+  overrides: Partial<PythonRuntimeStatus> = {},
+): PythonRuntimeStatus {
+  return {
+    ready: false,
+    state: "unavailable",
+    uvBin: null,
+    uvVersion: null,
+    uvBundled: false,
+    pythonBin: null,
+    pythonVersion: null,
+    pythonBundled: false,
+    venvDir: null,
+    docPackagesReady: false,
+    docPackages: [],
+    message: null,
+    ...overrides,
+  };
+}
+
+function makeThread(overrides: Partial<Thread> = {}): Thread {
+  return {
+    id: "thr-1",
+    sessionId: "sess-1",
+    forkedFromId: null,
+    parentThreadId: null,
+    preview: "",
+    ephemeral: false,
+    modelProvider: "openai",
+    createdAt: 1_700_000_000,
+    updatedAt: 1_700_000_000,
+    recencyAt: null,
+    status: { type: "idle" },
+    path: null,
+    cwd: "/workspace",
+    cliVersion: "0.0.0",
+    source: "appServer",
+    threadSource: null,
+    agentNickname: null,
+    agentRole: null,
+    gitInfo: null,
+    name: null,
+    turns: [],
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// transcriptSearch.ts
+// ---------------------------------------------------------------------------
+
+test("transcriptSearch matches user, agent, activity, collabAgentToolCall, subAgentActivity, commandExecution, and fileChange fields", () => {
+  const userItem = makeUiItem({
+    id: "u1",
+    type: "userMessage",
+    raw: {
+      id: "u1",
+      type: "userMessage",
+      content: [{ type: "text", text: "Check AlphaWidget in [a-z](foo)+" }],
+    },
+  });
+  const agentItem = makeUiItem({
+    id: "a1",
+    type: "agentMessage",
+    agentText: "Found alphawidget usage and [a-z](foo)+ pattern.",
+    raw: { id: "a1", type: "agentMessage", text: "short" },
+  });
+  const cmdItem = makeUiItem({
+    id: "c1",
+    type: "commandExecution",
+    outputText: "longer outputToken from stream",
+    raw: {
+      id: "c1",
+      type: "commandExecution",
+      command: ["pnpm", "test"],
+      cwd: "/repo/desktop-tauri",
+      aggregatedOutput: "short",
+    },
+  });
+  const fileChangeItem = makeUiItem({
+    id: "f1",
+    type: "fileChange",
+    raw: {
+      id: "f1",
+      type: "fileChange",
+      changes: [
+        {
+          path: "src/old.ts",
+          kind: { type: "update", move_path: "src/renamedTarget.ts" },
+          diff: "+export const diffNeedle = true;",
+        },
+      ],
+    },
+  });
+  const collabItem = makeUiItem({
+    id: "co1",
+    type: "collabAgentToolCall",
+    raw: {
+      id: "co1",
+      type: "collabAgentToolCall",
+      tool: "spawnAgent",
+      receiverThreadIds: ["child-thread-9"],
+      prompt: "Audit search indexing",
+      model: "gpt-5.3-codex",
+      agentsStates: {
+        a: { status: "completed", message: "collabStateSummary" },
+      },
+    },
+  });
+  const subAgentItem = makeUiItem({
+    id: "sa1",
+    type: "subAgentActivity",
+    raw: {
+      id: "sa1",
+      type: "subAgentActivity",
+      kind: "subAgentCompleted",
+      agentThreadId: "worker-thr-42",
+      agentPath: "/root/reviewer",
+    },
+  });
+
+  const segments: SearchableTranscriptSegment[] = [
+    { kind: "item", key: "seg-u", item: userItem },
+    { kind: "item", key: "seg-a", item: agentItem },
+    {
+      kind: "activity",
+      key: "seg-act",
+      turnId: "turn-1",
+      items: [cmdItem, fileChangeItem, collabItem, subAgentItem],
+    },
+  ];
+
+  // Case-insensitive vs case-sensitive.
+  assert.deepEqual(findTranscriptMatches(segments, "AlphaWidget"), {
+    matches: [
+      { segmentIndex: 0, segmentKey: "seg-u", matchCount: 1 },
+      { segmentIndex: 1, segmentKey: "seg-a", matchCount: 1 },
+    ],
+    totalOccurrences: 2,
+  });
+  assert.deepEqual(
+    findTranscriptMatches(segments, "AlphaWidget", { caseSensitive: true }),
+    {
+      matches: [{ segmentIndex: 0, segmentKey: "seg-u", matchCount: 1 }],
+      totalOccurrences: 1,
+    },
+  );
+
+  // Regex metacharacters must be searched literally.
+  assert.deepEqual(findTranscriptMatches(segments, "[a-z](foo)+"), {
+    matches: [
+      { segmentIndex: 0, segmentKey: "seg-u", matchCount: 1 },
+      { segmentIndex: 1, segmentKey: "seg-a", matchCount: 1 },
+    ],
+    totalOccurrences: 2,
+  });
+  assert.equal(countSubstringOccurrences("bfoo", "[a-z](foo)+"), 0);
+
+  // Activity item field coverage.
+  assert.equal(findTranscriptMatches(segments, "/repo/desktop-tauri").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "outputToken").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "src/renamedTarget.ts").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "diffNeedle").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "spawnAgent").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "collabStateSummary").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "subAgentCompleted").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "worker-thr-42").totalOccurrences, 1);
+  assert.equal(findTranscriptMatches(segments, "/root/reviewer").totalOccurrences, 1);
+
+  // Verify subAgentActivity extracted text includes kind, agentThreadId, and agentPath.
+  assert.equal(
+    extractItemSearchText(subAgentItem),
+    "subAgentCompleted\nworker-thr-42\n/root/reviewer",
+  );
+
+  // Zero matches and whitespace query.
+  assert.deepEqual(findTranscriptMatches(segments, "does-not-exist"), {
+    matches: [],
+    totalOccurrences: 0,
+  });
+  assert.deepEqual(findTranscriptMatches(segments, "   "), {
+    matches: [],
+    totalOccurrences: 0,
+  });
+});
+
+test("computeWindowSizeForSegment handles padding, bounds, All-messages sentinel, and empty transcripts", () => {
+  assert.equal(computeWindowSizeForSegment(100, 10, 40, 4), 94);
+  assert.equal(computeWindowSizeForSegment(100, 95, 40, 4), 40);
+  assert.equal(computeWindowSizeForSegment(100, 0, 40, 10), 100);
+  // windowLimit === 0 sentinel means "All messages" (unwindowed).
+  assert.equal(computeWindowSizeForSegment(100, 5, 0, 4), 0);
+  // Empty / negative totalSegments returns 0.
+  assert.equal(computeWindowSizeForSegment(0, 0, 40, 4), 0);
+  assert.equal(computeWindowSizeForSegment(-5, 0, 40, 4), 0);
+});
+
+// ---------------------------------------------------------------------------
+// notifications.ts
+// ---------------------------------------------------------------------------
+
+test("formatTurnCompletedNotification and formatApprovalNotification sanitize multiline, control, and bidi chars", () => {
+  const completed = formatTurnCompletedNotification({
+    status: "completed",
+    threadTitle: "Quarterly\n\tReport\u001b[31m\u202e",
+    summary: "Generated\r\nPDF\u007f output\u2066",
+  });
+  assert.deepEqual(completed, {
+    title: "Task finished",
+    body: "Quarterly Report[31m — Generated PDF output",
+    tag: "codex-turn-completed",
+  });
+
+  const failed = formatTurnCompletedNotification({
+    status: " failed ",
+    threadTitle: "Data import",
+    summary: "   \n  ",
+  });
+  assert.deepEqual(failed, {
+    title: "Task failed",
+    body: "Data import encountered an error.",
+    tag: "codex-turn-failed",
+  });
+
+  const bareFailed = formatTurnCompletedNotification({ status: "failed" });
+  assert.deepEqual(bareFailed, {
+    title: "Task failed",
+    body: "A Codex task failed.",
+    tag: "codex-turn-failed",
+  });
+
+  const approval = formatApprovalNotification({
+    method: "item/commandExecution/requestApproval",
+    detail: "rm -rf\nbuild\u202e",
+  });
+  assert.deepEqual(approval, {
+    title: "Approval needed",
+    body: "Command execution requires approval: rm -rf build",
+    tag: "codex-approval-item-commandExecution-requestApproval",
+  });
+
+  const unknownApproval = formatApprovalNotification({ method: "custom/method" });
+  assert.deepEqual(unknownApproval, {
+    title: "Approval needed",
+    body: "Action requires your approval.",
+    tag: "codex-approval-custom-method",
+  });
+});
+
+test("sendDesktopNotification respects appearance toggle, window focus, and web Notification fallback guards", async () => {
+  const prevWindow = saveGlobalDescriptor("window");
+  const prevDocument = saveGlobalDescriptor("document");
+  const prevNotification = saveGlobalDescriptor("Notification");
+  const prevLocalStorage = saveGlobalDescriptor("localStorage");
+
+  const storageMap = new Map<string, string>();
+  const mockLocalStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    },
+  };
+
+  const created: Array<{ title: string; options?: NotificationOptions }> = [];
+  class MockNotification {
+    static permission: NotificationPermission = "granted";
+    constructor(title: string, options?: NotificationOptions) {
+      created.push({ title, options });
+    }
+  }
+
+  let focused = true;
+  let visibilityState: DocumentVisibilityState = "visible";
+
+  setGlobalValue("localStorage", mockLocalStorage);
+  setGlobalValue("window", { localStorage: mockLocalStorage });
+  setGlobalValue("document", {
+    get visibilityState() {
+      return visibilityState;
+    },
+    hasFocus: () => focused,
+    documentElement: {
+      setAttribute: () => {},
+      getAttribute: () => null,
+    },
+  });
+  setGlobalValue("Notification", MockNotification);
+
+  try {
+    // 1. Disabled via appearance setting.
+    updateAppearance({ desktopNotifications: false }, { persistRemote: false, localOverride: false });
+    const disabledRes = await sendDesktopNotification({ title: "Hi", body: "Done" });
+    assert.deepEqual(disabledRes, {
+      delivered: false,
+      skippedReason: "disabled",
+      backend: "none",
+    });
+    assert.equal(created.length, 0);
+
+    // 2. Enabled but window is visible and focused.
+    updateAppearance({ desktopNotifications: true }, { persistRemote: false, localOverride: false });
+    focused = true;
+    visibilityState = "visible";
+    const focusedRes = await sendDesktopNotification({ title: "Hi", body: "Done" });
+    assert.deepEqual(focusedRes, {
+      delivered: false,
+      skippedReason: "window_focused",
+      backend: "none",
+    });
+    assert.equal(created.length, 0);
+
+    // 3. Unfocused -> web Notification fallback strips control/bidi chars.
+    focused = false;
+    const deliveredRes = await sendDesktopNotification({
+      title: "Done\u0007\u202e",
+      body: "Line 1\nLine 2\u007f\u2066",
+      tag: "tag\u202e-1",
+    });
+    assert.deepEqual(deliveredRes, {
+      delivered: true,
+      skippedReason: null,
+      backend: "web",
+    });
+    assert.deepEqual(created[0], {
+      title: "Done",
+      options: { body: "Line 1 Line 2", tag: "tag-1" },
+    });
+
+    // 4. Empty title + body after sanitization is skipped.
+    const emptyRes = await sendDesktopNotification({
+      title: "  \u0007\u202e ",
+      body: "\n\t\u007f",
+    });
+    assert.deepEqual(emptyRes, {
+      delivered: false,
+      skippedReason: "empty",
+      backend: "none",
+    });
+    assert.equal(created.length, 1);
+
+    // 5. Missing title uses default title when body is present.
+    const defaultTitleRes = await sendDesktopNotification({
+      title: "   ",
+      body: "Finished compiling",
+    });
+    assert.deepEqual(defaultTitleRes, {
+      delivered: true,
+      skippedReason: null,
+      backend: "web",
+    });
+    assert.deepEqual(created[1], {
+      title: "Codex Desktop",
+      options: { body: "Finished compiling", tag: undefined },
+    });
+  } finally {
+    resetAppearance({ persistRemote: false });
+    restoreGlobalDescriptor("window", prevWindow);
+    restoreGlobalDescriptor("document", prevDocument);
+    restoreGlobalDescriptor("Notification", prevNotification);
+    restoreGlobalDescriptor("localStorage", prevLocalStorage);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// appearance.ts (desktopNotifications)
+// ---------------------------------------------------------------------------
+
+test("appearance desktopNotifications defaults to true, toggles, sanitizes invalid values, and resets", () => {
+  const prevWindow = saveGlobalDescriptor("window");
+  const prevDocument = saveGlobalDescriptor("document");
+  const prevLocalStorage = saveGlobalDescriptor("localStorage");
+  const storageMap = new Map<string, string>();
+  const mockLocalStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+  };
+  setGlobalValue("localStorage", mockLocalStorage);
+  setGlobalValue("window", { localStorage: mockLocalStorage });
+  setGlobalValue("document", {
+    documentElement: {
+      setAttribute: () => {},
+      getAttribute: () => null,
+    },
+  });
+
+  try {
+    assert.equal(DEFAULT_APPEARANCE.desktopNotifications, true);
+    resetAppearance({ persistRemote: false });
+    assert.equal(getAppearance().desktopNotifications, true);
+
+    const invalidWhileTrue = updateAppearance(
+      { desktopNotifications: "yes" as unknown as boolean },
+      { persistRemote: false, localOverride: false },
+    );
+    assert.equal(invalidWhileTrue.desktopNotifications, true);
+
+    const toggledOff = updateAppearance(
+      { desktopNotifications: false },
+      { persistRemote: false, localOverride: false },
+    );
+    assert.equal(toggledOff.desktopNotifications, false);
+
+    const invalidWhileFalse = updateAppearance(
+      { desktopNotifications: 1 as unknown as boolean },
+      { persistRemote: false, localOverride: false },
+    );
+    assert.equal(invalidWhileFalse.desktopNotifications, false);
+
+    const reset = resetAppearance({ persistRemote: false });
+    assert.equal(reset.desktopNotifications, true);
+  } finally {
+    resetAppearance({ persistRemote: false });
+    restoreGlobalDescriptor("window", prevWindow);
+    restoreGlobalDescriptor("document", prevDocument);
+    restoreGlobalDescriptor("localStorage", prevLocalStorage);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// pythonRuntime.ts (wheelhouseBundled)
+// ---------------------------------------------------------------------------
+
+test("formatPythonRuntimeSummary distinguishes offline bundled wheelhouse from standard ready state", () => {
+  const baseReady = {
+    ready: true,
+    state: "ready" as const,
+    uvBin: "/mock/uv",
+    uvVersion: "0.14.0",
+    pythonBin: "/mock/python3",
+    pythonVersion: "3.12.16",
+    docPackagesReady: true,
+    docPackages: ["reportlab", "matplotlib"],
+  };
+
+  assert.equal(
+    formatPythonRuntimeSummary(makePythonRuntimeStatus({ ...baseReady, wheelhouseBundled: true })),
+    "Python 3.12.16 · uv 0.14.0 · Document libraries ready (offline)",
+  );
+  assert.equal(
+    formatPythonRuntimeSummary(makePythonRuntimeStatus({ ...baseReady, wheelhouseBundled: false })),
+    "Python 3.12.16 · uv 0.14.0 · Document libraries ready",
+  );
+  assert.equal(
+    formatPythonRuntimeSummary(makePythonRuntimeStatus(baseReady)),
+    "Python 3.12.16 · uv 0.14.0 · Document libraries ready",
+  );
+  assert.equal(
+    formatPythonRuntimeSummary(
+      makePythonRuntimeStatus({ ...baseReady, ready: false, wheelhouseBundled: true }),
+    ),
+    "Python 3.12.16 · uv 0.14.0 · Document libraries ready",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// workMode.ts, appHelpers.ts, sideChatHelpers.ts
+// ---------------------------------------------------------------------------
+
+test("workMode exports matplotlib/DejaVu instructions and builds collaboration mode correctly", () => {
+  assert.ok(WORK_MODE_DEVELOPER_INSTRUCTIONS.includes("matplotlib"));
+  assert.ok(WORK_MODE_DEVELOPER_INSTRUCTIONS.includes("DejaVu"));
+
+  const masks = [
+    {
+      name: "Default",
+      mode: "default" as const,
+      model: "mask-default-model",
+      reasoning_effort: "medium" as const,
+    },
+    {
+      name: "Plan",
+      mode: "plan" as const,
+      model: "mask-plan-model",
+      reasoning_effort: "high" as const,
+    },
+  ];
+
+  const workDefault = buildRetryCollaborationMode(
+    "default",
+    masks,
+    null,
+    null,
+    "fallback-model",
+    true,
+  );
+  assert.deepEqual(workDefault, {
+    mode: "default",
+    settings: {
+      model: "mask-default-model",
+      reasoning_effort: "medium",
+      developer_instructions: WORK_MODE_DEVELOPER_INSTRUCTIONS,
+    },
+  });
+
+  const workPlan = buildRetryCollaborationMode("plan", masks, "custom-model", "low", null, true);
+  assert.deepEqual(workPlan, {
+    mode: "plan",
+    settings: {
+      model: "custom-model",
+      reasoning_effort: "low",
+      developer_instructions: null,
+    },
+  });
+
+  const codeDefault = buildRetryCollaborationMode("default", [], null, null, null, false);
+  assert.deepEqual(codeDefault, {
+    mode: "default",
+    settings: {
+      model: "gpt-5.3-codex",
+      reasoning_effort: null,
+      developer_instructions: null,
+    },
+  });
+});
+
+test("appHelpers covers outputsOf, sourcesOf, rebaseFilePath, and isSameOrSubpath", () => {
+  const items: UiItem[] = [
+    makeUiItem({
+      id: "fc-1",
+      type: "fileChange",
+      raw: {
+        id: "fc-1",
+        type: "fileChange",
+        changes: [
+          { path: "/repo/out/summary.md", kind: { type: "add" } },
+          {
+            path: "/repo/out/old.txt",
+            kind: { type: "update", move_path: "/repo/out/new.txt" },
+          },
+          { path: "/repo/out/deleted.txt", kind: { type: "delete" } },
+          { path: "/repo/out/summary.md", kind: { type: "update" } },
+        ],
+      },
+    }),
+    makeUiItem({
+      id: "am-1",
+      type: "agentMessage",
+      agentText: "Saved chart report to `/repo/out/report.pdf`.",
+      raw: { id: "am-1", type: "agentMessage", text: "" },
+    }),
+    makeUiItem({
+      id: "ws-1",
+      type: "webSearch",
+      raw: { id: "ws-1", type: "webSearch", query: "React 19 release notes" },
+    }),
+    makeUiItem({
+      id: "ws-2",
+      type: "webSearch",
+      raw: {
+        id: "ws-2",
+        type: "webSearch",
+        action: { queries: ["  ", "react 19 release notes"] },
+      },
+    }),
+    makeUiItem({
+      id: "ws-3",
+      type: "webSearch",
+      raw: {
+        id: "ws-3",
+        type: "webSearch",
+        action: { queries: ["  ", "Tauri v2 IPC"] },
+      },
+    }),
+  ];
+
+  const outputs = outputsOf(items);
+  assert.deepEqual(
+    outputs.map((entry) => entry.path),
+    ["/repo/out/summary.md", "/repo/out/new.txt", "/repo/out/report.pdf"],
+  );
+
+  const sources = sourcesOf(items);
+  assert.deepEqual(
+    sources.map((entry) => entry.title),
+    ["Tauri v2 IPC", "React 19 release notes"],
+  );
+
+  assert.equal(isSameOrSubpath("/repo/sub/file.ts", "/repo"), true);
+  assert.equal(isSameOrSubpath("/repo", "/repo"), true);
+  assert.equal(isSameOrSubpath("/repo-other/file.ts", "/repo"), false);
+  assert.equal(isSameOrSubpath(null, "/repo"), false);
+  assert.equal(isSameOrSubpath("/repo/a", ""), false);
+
+  assert.equal(rebaseFilePath("/repo", "/repo", "/moved"), "/moved");
+  assert.equal(rebaseFilePath("/repo/src/a.ts", "/repo", "/moved"), "/moved/src/a.ts");
+  assert.equal(
+    rebaseFilePath("C:\\repo\\src\\a.ts", "C:\\repo", "D:\\next"),
+    "D:\\next\\src\\a.ts",
+  );
+  assert.equal(rebaseFilePath("/repo-extra/a.ts", "/repo", "/moved"), null);
+});
+
+test("sideChatHelpers covers firstLine, threadOptionLabel, stopKey, and clearStoppedTurnsForThread", () => {
+  assert.equal(firstLine(null), "");
+  assert.equal(firstLine("  First line\r\nSecond line  "), "First line");
+  const longLine = "a".repeat(95);
+  assert.equal(firstLine(longLine), `${"a".repeat(80)}…`);
+
+  assert.equal(threadOptionLabel(makeThread({ name: "  Named  ", preview: "Preview" })), "Named");
+  assert.equal(
+    threadOptionLabel(makeThread({ name: "   ", preview: "First preview\nSecond line" })),
+    "First preview",
+  );
+  assert.equal(threadOptionLabel(makeThread({ name: null, preview: "" }), "Fallback"), "Fallback");
+
+  assert.equal(stopKey("thr-1", "turn-9"), "thr-1:turn-9");
+
+  const stopped = new Set<string>([
+    stopKey("thr-1", "turn-a"),
+    stopKey("thr-1", "turn-b"),
+    stopKey("thr-10", "turn-c"),
+    stopKey("thr-2", "turn-d"),
+  ]);
+  clearStoppedTurnsForThread(stopped, "thr-1");
+  assert.deepEqual([...stopped].sort(), ["thr-10:turn-c", "thr-2:turn-d"]);
+});

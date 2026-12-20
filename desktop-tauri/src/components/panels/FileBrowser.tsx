@@ -15,8 +15,10 @@ import {
   joinWorkspaceSubpath,
   readDirectory,
   removePath,
+  unwatchPath,
   validateRelativeWorkspaceSubpath,
   validateSingleEntryName,
+  watchPath,
   writeTextFile,
 } from "../../lib/api/files";
 import type { FsReadDirectoryEntry } from "../../lib/protocol/v2/FsReadDirectoryEntry";
@@ -36,6 +38,8 @@ export type FileBrowserSuggestion = {
 export type FileBrowserProps = {
   cwd: string;
   suggested: FileBrowserSuggestion[];
+  connected?: boolean;
+  refreshNonce?: number;
   isPathDirty?: (path: string) => boolean;
   onOpenFile?(path: string, options?: { edit?: boolean }): void;
   onOpenTerminal?(): void;
@@ -48,6 +52,8 @@ export type FileBrowserProps = {
 };
 
 const SEARCH_DEBOUNCE_MS = 180;
+const FS_REFRESH_DEBOUNCE_MS = 250;
+const MAX_ACTIVE_WATCHES = 16;
 const MIN_QUERY_LENGTH = 2;
 const MAX_RESULTS = 40;
 const MAX_TREE_DEPTH = 32;
@@ -58,9 +64,78 @@ const NOT_FOUND_ERROR_RE =
 type SearchStatus = "idle" | "searching" | "ready" | "error";
 type DirStatus = "loading" | "ready" | "error";
 type CreateKind = "file" | "folder";
+type FsChangedEventDetail = {
+  path?: unknown;
+  changedPaths?: unknown;
+};
 
 function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
+}
+
+function normalizeWatchPath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return "";
+  let normalized = toForwardSlashes(trimmed);
+  if (/^[A-Za-z]:/.test(normalized)) {
+    normalized = `${normalized.charAt(0).toLowerCase()}${normalized.slice(1)}`;
+  }
+  if (/^\/+$/.test(normalized)) {
+    return "/";
+  }
+  if (/^[a-z]:\/+$/.test(normalized)) {
+    return `${normalized.slice(0, 2)}/`;
+  }
+  return normalized.replace(/\/+$/, "");
+}
+
+function isPathWithin(candidate: string, root: string): boolean {
+  const normCandidate = normalizeWatchPath(candidate);
+  const normRoot = normalizeWatchPath(root);
+  if (!normCandidate || !normRoot) return false;
+  if (normCandidate === normRoot) return true;
+  const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
+  return normCandidate.startsWith(prefix);
+}
+
+function parentDirectoryPath(normalizedPath: string): string {
+  if (!normalizedPath || normalizedPath === "/" || /^[a-z]:\/$/.test(normalizedPath)) {
+    return "";
+  }
+  const index = normalizedPath.lastIndexOf("/");
+  if (index < 0) return "";
+  if (index === 0) return "/";
+  if (index === 2 && /^[a-z]:\//.test(normalizedPath)) {
+    return normalizedPath.slice(0, 3);
+  }
+  return normalizedPath.slice(0, index);
+}
+
+function watchPathDepth(normalizedPath: string): number {
+  if (!normalizedPath || normalizedPath === "/" || /^[a-z]:\/$/.test(normalizedPath)) {
+    return 0;
+  }
+  return normalizedPath.split("/").filter(Boolean).length;
+}
+
+function startFsWatch(watchId: string, dirPath: string): void {
+  try {
+    if (typeof watchPath === "function") {
+      Promise.resolve(watchPath({ watchId, path: dirPath })).catch(() => {});
+    }
+  } catch {
+    // Best-effort: unit/mock environments without fs/watch must not break browsing.
+  }
+}
+
+function stopFsWatch(watchId: string): void {
+  try {
+    if (typeof unwatchPath === "function") {
+      Promise.resolve(unwatchPath({ watchId })).catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
 }
 
 function normalizeRootPath(raw: string): string {
@@ -236,6 +311,8 @@ function FileRow({ icon, name, detail, onOpen }: FileRowProps): ReactElement {
 export function FileBrowser({
   cwd,
   suggested,
+  connected,
+  refreshNonce,
   isPathDirty,
   onOpenFile,
   onOpenTerminal,
@@ -259,6 +336,19 @@ export function FileBrowser({
   const createInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const expandedDirsRef = useRef<Record<string, boolean>>({});
+  const dirEntriesRef = useRef<Record<string, FsReadDirectoryEntry[]>>({});
+  const dirStatusRef = useRef<Record<string, DirStatus>>({});
+  const normalizedRootRef = useRef("");
+  const queryRef = useRef("");
+  const connectedRef = useRef(connected);
+  const activeWatchesRef = useRef<Map<string, string>>(new Map());
+  const watchSeqRef = useRef(0);
+  const fsRefreshTimerRef = useRef<number | null>(null);
+  const pendingDirsRef = useRef<Set<string>>(new Set());
+  const refreshDirectoriesRef = useRef<
+    (targetDirs: string[], expandedSnapshot?: Record<string, boolean>) => Promise<void>
+  >(async () => {});
+  const lastRefreshNonceRef = useRef<number | undefined>(refreshNonce);
 
   const [query, setQuery] = useState("");
   const [searchRefreshTick, setSearchRefreshTick] = useState(0);
@@ -284,6 +374,10 @@ export function FileBrowser({
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
 
   expandedDirsRef.current = expandedDirs;
+  dirEntriesRef.current = dirEntries;
+  dirStatusRef.current = dirStatus;
+  queryRef.current = query;
+  connectedRef.current = connected;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -292,6 +386,15 @@ export function FileBrowser({
       // Invalidate anything still in flight for this instance.
       sequenceRef.current += 1;
       treeSeqRef.current += 1;
+      if (fsRefreshTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(fsRefreshTimerRef.current);
+      }
+      fsRefreshTimerRef.current = null;
+      pendingDirsRef.current.clear();
+      for (const watchId of activeWatchesRef.current.values()) {
+        stopFsWatch(watchId);
+      }
+      activeWatchesRef.current.clear();
     };
   }, []);
 
@@ -335,10 +438,16 @@ export function FileBrowser({
   }, [query, cwd, instanceId, searchRefreshTick]);
 
   const normalizedRoot = typeof cwd === "string" ? normalizeRootPath(cwd) : "";
+  normalizedRootRef.current = normalizedRoot;
 
   useEffect(() => {
     const seq = treeSeqRef.current + 1;
     treeSeqRef.current = seq;
+    if (fsRefreshTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(fsRefreshTimerRef.current);
+    }
+    fsRefreshTimerRef.current = null;
+    pendingDirsRef.current.clear();
 
     setExpandedDirs({});
     setDirEntries({});
@@ -393,7 +502,7 @@ export function FileBrowser({
 
   const refreshDirectories = async (
     targetDirs: string[],
-    expandedSnapshot: Record<string, boolean> = expandedDirsRef.current,
+    expandedSnapshot?: Record<string, boolean>,
   ): Promise<void> => {
     if (!normalizedRoot) return;
     const seq = treeSeqRef.current;
@@ -429,6 +538,10 @@ export function FileBrowser({
 
     if (!aliveRef.current || treeSeqRef.current !== seq) return;
 
+    const missingDirs = resultsList
+      .filter((item) => item.missing)
+      .map((item) => item.dirPath);
+
     setDirEntries((prev) => {
       const next = { ...prev };
       for (const item of resultsList) {
@@ -436,6 +549,13 @@ export function FileBrowser({
           next[item.dirPath] = item.entries;
         } else if (item.missing) {
           delete next[item.dirPath];
+        }
+      }
+      if (missingDirs.length > 0) {
+        for (const key of Object.keys(next)) {
+          if (missingDirs.some((missing) => isExactOrDescendantPath(key, missing))) {
+            delete next[key];
+          }
         }
       }
       return next;
@@ -452,12 +572,16 @@ export function FileBrowser({
           next[item.dirPath] = "error";
         }
       }
+      if (missingDirs.length > 0) {
+        for (const key of Object.keys(next)) {
+          if (missingDirs.some((missing) => isExactOrDescendantPath(key, missing))) {
+            delete next[key];
+          }
+        }
+      }
       return next;
     });
 
-    const missingDirs = resultsList
-      .filter((item) => item.missing)
-      .map((item) => item.dirPath);
     if (missingDirs.length > 0) {
       setExpandedDirs((prev) => {
         const next = { ...prev };
@@ -468,10 +592,202 @@ export function FileBrowser({
         }
         return next;
       });
-    } else if (expandedSnapshot !== expandedDirsRef.current) {
+    } else if (expandedSnapshot !== undefined) {
       setExpandedDirs((prev) => ({ ...prev, ...expandedSnapshot }));
     }
   };
+  refreshDirectoriesRef.current = refreshDirectories;
+
+  useEffect(() => {
+    const activeWatches = activeWatchesRef.current;
+    const normalizedRootKey = normalizedRoot ? normalizeWatchPath(normalizedRoot) : "";
+
+    if (connected === false || !normalizedRootKey) {
+      if (fsRefreshTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(fsRefreshTimerRef.current);
+      }
+      fsRefreshTimerRef.current = null;
+      pendingDirsRef.current.clear();
+      for (const watchId of activeWatches.values()) {
+        stopFsWatch(watchId);
+      }
+      activeWatches.clear();
+      return;
+    }
+
+    const expandedCandidates: Array<{ dirPath: string; normPath: string; depth: number }> = [];
+    const seenNorm = new Set<string>([normalizedRootKey]);
+
+    for (const [dirPath, isOpen] of Object.entries(expandedDirs)) {
+      if (!isOpen) continue;
+      const normPath = normalizeWatchPath(dirPath);
+      if (!normPath || seenNorm.has(normPath)) continue;
+      if (!isPathWithin(normPath, normalizedRootKey)) continue;
+      seenNorm.add(normPath);
+      expandedCandidates.push({
+        dirPath,
+        normPath,
+        depth: watchPathDepth(normPath),
+      });
+    }
+
+    expandedCandidates.sort(
+      (a, b) => a.depth - b.depth || a.normPath.localeCompare(b.normPath),
+    );
+
+    const desired = new Map<string, string>([[normalizedRootKey, normalizedRoot]]);
+    for (const candidate of expandedCandidates) {
+      if (desired.size >= MAX_ACTIVE_WATCHES) break;
+      desired.set(candidate.normPath, candidate.dirPath);
+    }
+
+    // Stop obsolete watches first so we do not transiently exceed MAX_ACTIVE_WATCHES.
+    for (const [normPath, watchId] of Array.from(activeWatches.entries())) {
+      if (!desired.has(normPath)) {
+        stopFsWatch(watchId);
+        activeWatches.delete(normPath);
+      }
+    }
+
+    for (const [normPath, dirPath] of desired.entries()) {
+      if (!activeWatches.has(normPath)) {
+        const watchId = `file-browser-${instanceId}-${++watchSeqRef.current}`;
+        activeWatches.set(normPath, watchId);
+        startFsWatch(watchId, dirPath);
+      }
+    }
+  }, [connected, normalizedRoot, expandedDirs, instanceId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const onFsChanged = (event: Event) => {
+      if (connectedRef.current === false) return;
+      const currentRoot = normalizedRootRef.current;
+      if (!currentRoot) return;
+      const normRoot = normalizeWatchPath(currentRoot);
+      if (!normRoot) return;
+
+      const detail = (event as CustomEvent<FsChangedEventDetail | undefined>).detail;
+      if (!detail || typeof detail !== "object") return;
+
+      const candidatePaths: string[] = [];
+      if (typeof detail.path === "string" && detail.path.trim().length > 0) {
+        candidatePaths.push(detail.path);
+      }
+      if (Array.isArray(detail.changedPaths)) {
+        for (const item of detail.changedPaths) {
+          if (typeof item === "string" && item.trim().length > 0) {
+            candidatePaths.push(item);
+          }
+        }
+      }
+      if (candidatePaths.length === 0) return;
+
+      // Map normalized directory paths back to their exact stored state keys
+      // so Windows drive-letter casing or separator style stays consistent.
+      const knownDirs = new Map<string, string>([[normRoot, currentRoot]]);
+      for (const [dirPath, isOpen] of Object.entries(expandedDirsRef.current)) {
+        if (!isOpen) continue;
+        const normDir = normalizeWatchPath(dirPath);
+        if (normDir && isPathWithin(normDir, normRoot) && !knownDirs.has(normDir)) {
+          knownDirs.set(normDir, dirPath);
+        }
+      }
+      for (const dirPath of Object.keys(dirEntriesRef.current)) {
+        const normDir = normalizeWatchPath(dirPath);
+        if (normDir && isPathWithin(normDir, normRoot) && !knownDirs.has(normDir)) {
+          knownDirs.set(normDir, dirPath);
+        }
+      }
+      for (const [dirPath, dirState] of Object.entries(dirStatusRef.current)) {
+        if (dirState !== "ready") continue;
+        const normDir = normalizeWatchPath(dirPath);
+        if (normDir && isPathWithin(normDir, normRoot) && !knownDirs.has(normDir)) {
+          knownDirs.set(normDir, dirPath);
+        }
+      }
+
+      let matchedAny = false;
+      for (const candidate of candidatePaths) {
+        const normCandidate = normalizeWatchPath(candidate);
+        if (!normCandidate || !isPathWithin(normCandidate, normRoot)) continue;
+        matchedAny = true;
+
+        if (normCandidate === normRoot) {
+          pendingDirsRef.current.add(currentRoot);
+          continue;
+        }
+
+        if (knownDirs.has(normCandidate)) {
+          pendingDirsRef.current.add(knownDirs.get(normCandidate)!);
+        }
+
+        let targetDir = currentRoot;
+        let cursor = parentDirectoryPath(normCandidate);
+        while (cursor && isPathWithin(cursor, normRoot)) {
+          const existing = knownDirs.get(cursor);
+          if (existing) {
+            targetDir = existing;
+            break;
+          }
+          if (cursor === normRoot) break;
+          cursor = parentDirectoryPath(cursor);
+        }
+        pendingDirsRef.current.add(targetDir);
+      }
+
+      if (!matchedAny) return;
+
+      if (fsRefreshTimerRef.current !== null) {
+        window.clearTimeout(fsRefreshTimerRef.current);
+      }
+      fsRefreshTimerRef.current = window.setTimeout(() => {
+        fsRefreshTimerRef.current = null;
+        if (!aliveRef.current || connectedRef.current === false) {
+          pendingDirsRef.current.clear();
+          return;
+        }
+        const dirsToRefresh = Array.from(pendingDirsRef.current);
+        pendingDirsRef.current.clear();
+        if (dirsToRefresh.length > 0) {
+          void refreshDirectoriesRef.current(dirsToRefresh);
+        }
+        if (queryRef.current.trim().length >= MIN_QUERY_LENGTH) {
+          setSearchRefreshTick((n) => n + 1);
+        }
+      }, FS_REFRESH_DEBOUNCE_MS);
+    };
+
+    window.addEventListener("codex:fs-changed", onFsChanged);
+    return () => {
+      window.removeEventListener("codex:fs-changed", onFsChanged);
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = lastRefreshNonceRef.current;
+    if (refreshNonce === prev) return;
+    if (
+      typeof refreshNonce !== "number" ||
+      !Number.isFinite(refreshNonce) ||
+      refreshNonce <= 0
+    ) {
+      lastRefreshNonceRef.current = refreshNonce;
+      return;
+    }
+    if (connected === false) return;
+    lastRefreshNonceRef.current = refreshNonce;
+    if (!normalizedRoot) return;
+
+    const currentlyExpanded = Object.keys(expandedDirsRef.current).filter(
+      (dir) => expandedDirsRef.current[dir] && isPathWithin(dir, normalizedRoot),
+    );
+    void refreshDirectoriesRef.current([normalizedRoot, ...currentlyExpanded]);
+    if (queryRef.current.trim().length >= MIN_QUERY_LENGTH) {
+      setSearchRefreshTick((n) => n + 1);
+    }
+  }, [refreshNonce, connected, normalizedRoot]);
 
   const refreshWorkspaceTree = async (extraDirs: string[] = []): Promise<void> => {
     if (!normalizedRoot) return;

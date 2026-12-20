@@ -66,6 +66,8 @@ jobs:
             uv_asset: uv-x86_64-unknown-linux-musl.tar.gz
             uv_sidecar_dest: codex-uv-x86_64-unknown-linux-gnu
             python_triple: x86_64-unknown-linux-gnu
+            wheel_platforms: "manylinux_2_28_x86_64 manylinux_2_27_x86_64 manylinux_2_26_x86_64 manylinux_2_24_x86_64 manylinux_2_17_x86_64 manylinux2014_x86_64 linux_x86_64"
+            uv_platform: "x86_64-unknown-linux-gnu"
             run_cargo_test: true
           - platform: windows-x64
             runner: windows-latest
@@ -77,6 +79,8 @@ jobs:
             uv_asset: uv-x86_64-pc-windows-msvc.zip
             uv_sidecar_dest: codex-uv-x86_64-pc-windows-msvc.exe
             python_triple: x86_64-pc-windows-msvc
+            wheel_platforms: "win_amd64"
+            uv_platform: "x86_64-pc-windows-msvc"
             run_cargo_test: true
           - platform: macos-arm64
             runner: macos-latest
@@ -88,6 +92,8 @@ jobs:
             uv_asset: uv-aarch64-apple-darwin.tar.gz
             uv_sidecar_dest: codex-uv-aarch64-apple-darwin
             python_triple: aarch64-apple-darwin
+            wheel_platforms: "macosx_14_0_arm64 macosx_13_0_arm64 macosx_12_0_arm64 macosx_11_0_arm64"
+            uv_platform: "aarch64-apple-darwin"
             run_cargo_test: true
           - platform: macos-x64
             runner: macos-latest
@@ -99,6 +105,8 @@ jobs:
             uv_asset: uv-x86_64-apple-darwin.tar.gz
             uv_sidecar_dest: codex-uv-x86_64-apple-darwin
             python_triple: x86_64-apple-darwin
+            wheel_platforms: "macosx_14_0_x86_64 macosx_13_0_x86_64 macosx_12_0_x86_64 macosx_11_0_x86_64 macosx_10_15_x86_64 macosx_10_14_x86_64 macosx_10_13_x86_64 macosx_10_12_x86_64 macosx_10_9_x86_64"
+            uv_platform: "x86_64-apple-darwin"
             run_cargo_test: false
     env:
       INPUT_TAG: ${{ inputs.tag || 'v0.2.9' }}
@@ -304,36 +312,14 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             exe_suffix=".exe"
           fi
-          standalone_bin="desktop-tauri/src-tauri/target/router_standalone_test${exe_suffix}"
-          rustc --edition 2021 --test --cfg router_standalone \
-            desktop-tauri/src-tauri/src/router.rs \
-            -o "$standalone_bin"
-          "$standalone_bin"
-          rm -f "$standalone_bin"
-          browser_standalone_bin="desktop-tauri/src-tauri/target/browser_standalone_test${exe_suffix}"
-          rustc --edition 2021 --test --cfg browser_standalone \
-            desktop-tauri/src-tauri/src/browser.rs \
-            -o "$browser_standalone_bin"
-          "$browser_standalone_bin"
-          rm -f "$browser_standalone_bin"
-          tray_standalone_bin="desktop-tauri/src-tauri/target/tray_standalone_test${exe_suffix}"
-          rustc --edition 2021 --test --cfg tray_standalone \
-            desktop-tauri/src-tauri/src/tray.rs \
-            -o "$tray_standalone_bin"
-          "$tray_standalone_bin"
-          rm -f "$tray_standalone_bin"
-          updater_standalone_bin="desktop-tauri/src-tauri/target/updater_standalone_test${exe_suffix}"
-          rustc --edition 2021 --test --cfg updater_standalone \
-            desktop-tauri/src-tauri/src/updater.rs \
-            -o "$updater_standalone_bin"
-          "$updater_standalone_bin"
-          rm -f "$updater_standalone_bin"
-          python_runtime_standalone_bin="desktop-tauri/src-tauri/target/python_runtime_standalone_test${exe_suffix}"
-          rustc --edition 2021 --test --cfg python_runtime_standalone \
-            desktop-tauri/src-tauri/src/python_runtime.rs \
-            -o "$python_runtime_standalone_bin"
-          "$python_runtime_standalone_bin"
-          rm -f "$python_runtime_standalone_bin"
+          for target in router browser tray updater python_runtime notifications; do
+            bin="desktop-tauri/src-tauri/target/${target}_standalone_test${exe_suffix}"
+            rustc --edition 2021 --test -W warnings -D warnings --cfg "${target}_standalone" \
+              "desktop-tauri/src-tauri/src/${target}.rs" \
+              -o "$bin"
+            "$bin"
+            rm -f "$bin"
+          done
 
       - name: Stage and SHA-256 verify upstream codex sidecar
         if: inputs.bundle_sidecar != false
@@ -623,6 +609,233 @@ jobs:
           ls -lh "desktop-tauri/src-tauri/binaries/${UV_SIDECAR_DEST}"
           ls -lh "desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
 
+      - name: Stage offline Python document-kit wheelhouse
+        if: inputs.bundle_python != false
+        shell: bash
+        env:
+          WHEEL_PLATFORMS: ${{ matrix.wheel_platforms }}
+          UV_PLATFORM: ${{ matrix.uv_platform }}
+          UV_SIDECAR_DEST: ${{ matrix.uv_sidecar_dest }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          safe_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          for var_name in UV_PLATFORM UV_SIDECAR_DEST RUST_TARGET; do
+            val="${!var_name}"
+            if [[ -z "$val" || "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *".."* || "$val" == *"/"* || "$val" == *"\\"* ]]; then
+              echo "Error: ${var_name} contains empty or unsafe characters" >&2
+              exit 1
+            fi
+            if [[ ! "$val" =~ $safe_re ]]; then
+              echo "Error: ${var_name} '$val' does not match ${safe_re}" >&2
+              exit 1
+            fi
+          done
+
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Error: Python 3 is required" >&2
+            exit 1
+          fi
+
+          if ! "$PY" -m pip --version >/dev/null 2>&1; then
+            "$PY" -m ensurepip --upgrade
+          fi
+
+          read -r -a platforms <<< "$WHEEL_PLATFORMS"
+          if (( ${#platforms[@]} == 0 )); then
+            echo "Error: WHEEL_PLATFORMS is empty" >&2
+            exit 1
+          fi
+          platform_args=()
+          for p in "${platforms[@]}"; do
+            if [[ ! "$p" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+              echo "Error: unsafe wheel platform tag '$p'" >&2
+              exit 1
+            fi
+            platform_args+=(--platform "$p")
+          done
+
+          stage_dir="${RUNNER_TEMP}/python-wheels"
+          wheel_dir="${stage_dir}/wheels"
+          dry_run_target="${stage_dir}/dry-run-target"
+          wheels_archive="desktop-tauri/src-tauri/resources/python-wheels.tar.gz"
+          rm -rf "$stage_dir"
+          mkdir -p "$wheel_dir" "$dry_run_target"
+
+          packages=(reportlab pypdf python-docx openpyxl python-pptx pillow matplotlib)
+
+          "$PY" -m pip download \
+            --no-cache-dir \
+            --only-binary=:all: \
+            --python-version 3.12 \
+            --implementation cp \
+            --abi cp312 \
+            "${platform_args[@]}" \
+            --dest "$wheel_dir" \
+            "${packages[@]}"
+
+          "$PY" - "$wheel_dir" <<'PY'
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          wheel_dir = Path(sys.argv[1])
+          required = {
+              "reportlab",
+              "pypdf",
+              "python_docx",
+              "openpyxl",
+              "python_pptx",
+              "pillow",
+              "matplotlib",
+          }
+
+          entries = sorted(wheel_dir.iterdir(), key=lambda p: p.name)
+          wheel_files = []
+          for entry in entries:
+              if entry.is_symlink() or not entry.is_file():
+                  raise SystemExit(f"Unexpected non-regular entry in wheelhouse: {entry}")
+              if entry.suffix != ".whl":
+                  raise SystemExit(f"Unexpected non-wheel file in wheelhouse: {entry.name}")
+              wheel_files.append(entry)
+
+          if not wheel_files:
+              raise SystemExit(f"No wheel files downloaded into {wheel_dir}")
+
+          found_dists = set()
+          for whl in wheel_files:
+              with zipfile.ZipFile(whl, "r") as zf:
+                  bad_member = zf.testzip()
+                  if bad_member is not None:
+                      raise SystemExit(f"Corrupt wheel {whl.name}: bad zip entry {bad_member!r}")
+              dist_raw = whl.name.split("-", 1)[0]
+              dist_norm = re.sub(r"[-_.]+", "_", dist_raw).lower()
+              found_dists.add(dist_norm)
+
+          missing = sorted(required - found_dists)
+          if missing:
+              raise SystemExit(
+                  f"Wheelhouse is missing required package(s): {', '.join(missing)}; "
+                  f"found distributions: {', '.join(sorted(found_dists))}"
+              )
+          print(f"Validated {len(wheel_files)} wheel file(s) covering all {len(required)} core packages")
+          PY
+
+          host_arch="$(uname -m)"
+          staged_uv="desktop-tauri/src-tauri/binaries/${UV_SIDECAR_DEST}"
+          uv_check_bin=""
+          is_native=false
+          case "${RUNNER_OS:-}" in
+            Windows)
+              if [[ "$RUST_TARGET" == "x86_64-pc-windows-msvc" ]]; then
+                is_native=true
+              fi
+              ;;
+            Linux)
+              if [[ "$RUST_TARGET" == "x86_64-unknown-linux-gnu" && ( "$host_arch" == "x86_64" || "$host_arch" == "amd64" ) ]]; then
+                is_native=true
+              fi
+              ;;
+            macOS)
+              if [[ "$RUST_TARGET" == "aarch64-apple-darwin" && "$host_arch" == "arm64" ]]; then
+                is_native=true
+              elif [[ "$RUST_TARGET" == "x86_64-apple-darwin" && ( "$host_arch" == "x86_64" || "$host_arch" == "amd64" ) ]]; then
+                is_native=true
+              fi
+              ;;
+          esac
+
+          if [[ "$is_native" == "true" && -f "$staged_uv" ]]; then
+            uv_check_bin="$staged_uv"
+          elif command -v uv >/dev/null 2>&1; then
+            uv_check_bin="$(command -v uv)"
+          fi
+
+          if [[ -n "$uv_check_bin" ]]; then
+            echo "Running offline uv dry-run check with ${uv_check_bin} (target ${UV_PLATFORM})..."
+            "$uv_check_bin" pip install \
+              --dry-run \
+              --no-index \
+              --offline \
+              --no-cache \
+              --target "$dry_run_target" \
+              --find-links "$wheel_dir" \
+              --python-version 3.12 \
+              --python-platform "$UV_PLATFORM" \
+              "${packages[@]}"
+          else
+            echo "::notice::Skipping uv --dry-run on non-native cross-arch host (runner_os=${RUNNER_OS:-unknown}, host_arch=${host_arch}, rust_target=${RUST_TARGET}); Python zip integrity and 7-package checks passed."
+          fi
+
+          "$PY" - "$wheel_dir" "$wheels_archive" <<'PY'
+          import gzip
+          import sys
+          import tarfile
+          from pathlib import Path, PurePosixPath
+
+          wheel_dir = Path(sys.argv[1])
+          archive_path = Path(sys.argv[2])
+          wheel_files = sorted(wheel_dir.glob("*.whl"), key=lambda p: p.name)
+          if not wheel_files:
+              raise SystemExit(f"No wheel files found to archive in {wheel_dir}")
+
+          archive_path.parent.mkdir(parents=True, exist_ok=True)
+          with archive_path.open("wb") as raw_f:
+              with gzip.GzipFile(filename="", mode="wb", mtime=0, fileobj=raw_f) as gz_f:
+                  with tarfile.open(fileobj=gz_f, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                      for whl in wheel_files:
+                          if whl.is_symlink() or not whl.is_file():
+                              raise SystemExit(f"Refusing to pack non-regular file: {whl}")
+                          arcname = f"wheels/{whl.name}"
+                          posix = PurePosixPath(arcname)
+                          if posix.is_absolute() or ".." in posix.parts or posix.parts[0] != "wheels":
+                              raise SystemExit(f"Unsafe archive member path: {arcname!r}")
+                          info = tarfile.TarInfo(name=arcname)
+                          info.size = whl.stat().st_size
+                          info.mode = 0o644
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mtime = 0
+                          with whl.open("rb") as src:
+                              tf.addfile(info, src)
+
+          if not archive_path.is_file() or archive_path.stat().st_size == 0:
+              raise SystemExit(f"Wheelhouse archive is missing or empty: {archive_path}")
+
+          with tarfile.open(archive_path, "r:gz") as tf:
+              members = tf.getmembers()
+              if len(members) != len(wheel_files):
+                  raise SystemExit(
+                      f"Expected {len(wheel_files)} archive entries in {archive_path}, found {len(members)}"
+                  )
+              for member in members:
+                  posix = PurePosixPath(member.name)
+                  if (
+                      posix.is_absolute()
+                      or ".." in posix.parts
+                      or member.issym()
+                      or member.islnk()
+                      or not member.isfile()
+                  ):
+                      raise SystemExit(
+                          f"Unsafe or non-regular archive member in {archive_path}: {member.name!r}"
+                      )
+
+          print(
+              f"Packed offline wheelhouse -> {archive_path} "
+              f"({len(wheel_files)} wheels, {archive_path.stat().st_size} bytes)"
+          )
+          PY
+
+          ls -lh "$wheels_archive"
+
       - name: Generate CI Tauri config and build installers
         working-directory: desktop-tauri
         shell: bash
@@ -670,7 +883,8 @@ jobs:
           }
           if bundle_python:
               bundle_config["resources"] = {
-                  "resources/python-runtime.tar.gz": "python-runtime.tar.gz"
+                  "resources/python-runtime.tar.gz": "python-runtime.tar.gz",
+                  "resources/python-wheels.tar.gz": "python-wheels.tar.gz",
               }
           config = {
               "version": match.group(1),
@@ -714,6 +928,11 @@ jobs:
                 printf '%s\n' "$deb_list" >&2
                 exit 1
               fi
+              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
+                echo "Error: $deb is missing python-wheels.tar.gz under usr/lib or usr/share" >&2
+                printf '%s\n' "$deb_list" >&2
+                exit 1
+              fi
               echo "Verified .deb contents: $deb"
             done
             if (( deb_count == 0 )); then
@@ -741,6 +960,11 @@ jobs:
                   printf '%s\n' "$rpm_list" >&2
                   exit 1
                 fi
+                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
+                  echo "Error: $rpm_pkg is missing python-wheels.tar.gz" >&2
+                  printf '%s\n' "$rpm_list" >&2
+                  exit 1
+                fi
                 echo "Verified .rpm contents: $rpm_pkg"
               done
               if [[ "$BUNDLES" == *"rpm"* ]] && (( rpm_count == 0 )); then
@@ -762,6 +986,11 @@ jobs:
               fi
               if ! find "${appdir_pkg}/usr" -type f -name 'python-runtime.tar.gz' | grep -q .; then
                 echo "Error: ${appdir_pkg} is missing python-runtime.tar.gz under usr/" >&2
+                find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
+                exit 1
+              fi
+              if ! find "${appdir_pkg}/usr" -type f -name 'python-wheels.tar.gz' | grep -q .; then
+                echo "Error: ${appdir_pkg} is missing python-wheels.tar.gz under usr/" >&2
                 find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
                 exit 1
               fi
@@ -810,6 +1039,7 @@ jobs:
 
             uv_bin="${app_bundle}/Contents/MacOS/codex-uv"
             py_res="${app_bundle}/Contents/Resources/python-runtime.tar.gz"
+            wheels_res="${app_bundle}/Contents/Resources/python-wheels.tar.gz"
             if [[ ! -x "$uv_bin" ]]; then
               echo "Error: missing executable ${uv_bin}" >&2
               ls -la "${app_bundle}/Contents/MacOS" >&2 || true
@@ -829,12 +1059,18 @@ jobs:
               ls -la "${app_bundle}/Contents/Resources" >&2 || true
               exit 1
             fi
+            if [[ ! -s "$wheels_res" ]]; then
+              echo "Error: missing or empty macOS resource ${wheels_res}" >&2
+              ls -la "${app_bundle}/Contents/Resources" >&2 || true
+              exit 1
+            fi
             echo "Verified macOS bundle (${expected_arch}): ${app_bundle}"
             cleanup_macos_mount
             trap - EXIT
           elif [[ "${RUNNER_OS:-}" == "Windows" ]]; then
             uv_bin="desktop-tauri/src-tauri/binaries/codex-uv-x86_64-pc-windows-msvc.exe"
             py_res="desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
+            wheels_res="desktop-tauri/src-tauri/resources/python-wheels.tar.gz"
             if [[ ! -s "$uv_bin" ]]; then
               echo "Error: missing or empty Windows uv sidecar ${uv_bin}" >&2
               exit 1
@@ -843,7 +1079,11 @@ jobs:
               echo "Error: missing or empty Windows Python archive ${py_res}" >&2
               exit 1
             fi
-            echo "Verified Windows staged sidecar & archive: ${uv_bin}, ${py_res}"
+            if [[ ! -s "$wheels_res" ]]; then
+              echo "Error: missing or empty Windows Python wheelhouse archive ${wheels_res}" >&2
+              exit 1
+            fi
+            echo "Verified Windows staged sidecar & archives: ${uv_bin}, ${py_res}, ${wheels_res}"
           fi
 
       - name: Stage and normalize installer filenames
@@ -1150,7 +1390,9 @@ jobs:
               python_summary = (
                   f"- **Bundled portable Python & uv runtime:** Included (uv {uv_version} + "
                   f"CPython {python_version} from python-build-standalone {python_standalone_tag}, "
-                  "SHA-256 verified during CI)."
+                  "SHA-256 verified during CI), plus offline document-kit wheelhouse "
+                  "(`reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`, "
+                  "`matplotlib`, and bundled Unicode DejaVu fonts)."
               )
           else:
               python_summary = (

@@ -59,16 +59,22 @@ component design contract.
   usage-limit card when the account runs out of allowance.
 - Settings dialog with Account / General / Model / Permissions / Config / Experimental / About /
   Plugins / Web tools / Computer use tabs (`Config` and `Experimental` hidden in `Work` mode),
+  OS native notifications toggle (`GeneralSettingsPanel` in `Settings > General`),
   plus SHA-256 verified cross-platform Auto Update (`updater.rs`) and System Tray / Keep in menu
   bar background mode (`tray.rs`).
 - **Bundled portable Python 3.12 + `uv` runtime** (`python_runtime.rs`): CI release installers
   for Linux (`.deb`, `.rpm`, `.AppImage`), macOS (Apple Silicon `arm64` & Intel `x64` `.dmg`),
   and Windows (`x64`) bundle portable CPython 3.12 (`resources/python-runtime.tar.gz` from
-  `python-build-standalone`) and the `codex-uv` sidecar (`binaries/codex-uv`), provision an
-  isolated OS/arch-scoped virtual environment under `$CODEX_HOME/runtime/` (pre-installing
-  `reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`), export
-  `CODEX_PYTHON_BIN` / `CODEX_UV_BIN` to `codex app-server`, and expose setup status & on-demand
-  provisioning in `Settings > About`.
+  `python-build-standalone`), the offline document-kit wheelhouse
+  (`resources/python-wheels.tar.gz`), and the `codex-uv` sidecar (`binaries/codex-uv`), provision
+  an isolated OS/arch-scoped virtual environment under `$CODEX_HOME/runtime/` (pre-installing
+  `reportlab`, `pypdf`, `python-docx`, `openpyxl`, `python-pptx`, `pillow`, and `matplotlib` with
+  bundled Unicode DejaVu fonts), export `CODEX_PYTHON_BIN` / `CODEX_UV_BIN` to `codex app-server`,
+  and expose setup status, on-demand provisioning, and a **Repair Python** button in
+  `Settings > About`.
+- **Workspace & transcript conveniences**: live workspace auto-refresh in `FileBrowser`
+  (`fs/watch` notifications with turn-completion refresh fallback) and in-conversation search
+  (`Ctrl/Cmd+F`).
 - Transcript renders the full item catalogue: messages, reasoning, plans, commands, file changes,
   MCP / dynamic tool calls, collab agents, web searches, images (with lightbox), hooks, review
   banners, document deliverable cards, and compaction dividers. A run of tool/reasoning rows folds
@@ -111,17 +117,19 @@ The working directory passed to `thread/start` is resolved in this order:
 The portable Python + `uv` runtime is managed by `src-tauri/src/python_runtime.rs` under
 `$CODEX_HOME/runtime/` across Linux (`.deb`/`.rpm`/`AppImage`), macOS (`arm64`/`x64` `.dmg`),
 and Windows, pre-installing document libraries (`reportlab`, `pypdf`, `python-docx`, `openpyxl`,
-`python-pptx`, `pillow`) and exporting `CODEX_PYTHON_BIN` and `CODEX_UV_BIN` (overridable via
-those environment variables, or falling back to `$CODEX_HOME/runtime/` / bundled `codex-uv` and
-`python-runtime.tar.gz`).
+`python-pptx`, `pillow`, `matplotlib` with bundled Unicode DejaVu fonts) from the bundled offline
+wheelhouse (`python-wheels.tar.gz`) and exporting `CODEX_PYTHON_BIN` and `CODEX_UV_BIN`
+(overridable via those environment variables, or falling back to `$CODEX_HOME/runtime/` / bundled
+`codex-uv`, `python-runtime.tar.gz`, and `python-wheels.tar.gz`; recoverable via **Repair Python**
+in `Settings > About`).
 
 > In dev mode neither the engine sidecar nor the portable Python runtime is bundled
 > (`bundle.externalBin` is `[]` in `src-tauri/tauri.conf.json`). Release packaging merges
 > `src-tauri/tauri.release.conf.json` (or CI-generated `src-tauri/tauri.ci.conf.json` in
 > `.github/workflows/desktop-release.yml` via `workflow_dispatch`) so Tauri bundles
 > `codex-<target-triple>[.exe]` and `codex-uv-<target-triple>[.exe]` from `src-tauri/binaries/`
-> (avoiding Linux `/usr/bin/uv` system package conflicts) alongside `python-runtime.tar.gz` from
-> `src-tauri/resources/` when `bundle_python=true`.
+> (avoiding Linux `/usr/bin/uv` system package conflicts) alongside `python-runtime.tar.gz` and
+> `python-wheels.tar.gz` from `src-tauri/resources/` when `bundle_python=true`.
 
 ## Custom provider (router)
 
@@ -198,11 +206,12 @@ thread uses the first model by default.
 - **Rust crate & standalone tests**:
   - `cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked` (requires Linux
     WebKitGTK / desktop system dependencies).
-  - Dependency-free standalone unit test targets (including `python_runtime_standalone`) can
-    also be compiled directly with `rustc` even without GTK/WebKit headers:
+  - Dependency-free standalone unit test targets (including `python_runtime_standalone` and
+    `notifications_standalone`) can also be compiled directly with `rustc` even without GTK/WebKit
+    headers:
     ```bash
-    for target in router browser tray updater python_runtime; do
-      rustc --edition 2021 --test --cfg "${target}_standalone" "desktop-tauri/src-tauri/src/${target}.rs" -o "/tmp/${target}_test"
+    for target in router browser tray updater python_runtime notifications; do
+      rustc --edition 2021 --test -W warnings -D warnings --cfg "${target}_standalone" "desktop-tauri/src-tauri/src/${target}.rs" -o "/tmp/${target}_test"
       "/tmp/${target}_test"
     done
     ```
@@ -210,8 +219,11 @@ thread uses the first model by default.
   `control-desktop` harness, `fake-codex-server.py`, and `router_bridge.py` to drive real UI
   interactions, Playwright browser assertions, and JSON-RPC sidecar/router state checks (see
   `.cursor/skills/verify-codex-desktop/SKILL.md` and `features/*.md`).
-- **CI**: `.github/workflows/desktop-ci.yml` runs frontend build + `pnpm test`, Cargo &
-  standalone Rust tests, Python `py_compile` checks, and cross-file version consistency checks.
+- **CI**: `.github/workflows/desktop-ci.yml` runs frontend build + `pnpm test`, Cargo tests,
+  Rust Clippy (`-D clippy::correctness -D clippy::suspicious`), standalone Rust tests with
+  `-W warnings -D warnings` (all 6 modules including `notifications`), Python `py_compile` +
+  unit tests, cross-file version consistency checks, and cross-platform macOS/Windows compilation
+  & standalone test checks (`verify-cross-platform`).
 
 ## Layout
 
@@ -239,10 +251,11 @@ desktop-tauri/
     │   ├── lib.rs           `app_start`, `rpc_*`, `open_path`, `pick_folder`, `pick_files`
     │   ├── rpc.rs           NDJSON transport, request table, reader task
     │   ├── menu.rs          native File / Edit / View / Help menu
+    │   ├── notifications.rs OS native notification helper
     │   ├── projects.rs      workspace git-root grouping (`workspace_projects`)
     │   ├── provider.rs      custom-provider `-c` overrides, catalog sync & stored login
     │   ├── proxy.rs         local `RouterNamespaceBridge` (Responses API namespace/schema/SSE normalization)
-    │   ├── python_runtime.rs  portable CPython 3.12 + `uv` runtime under `$CODEX_HOME/runtime/` & doc libs
+    │   ├── python_runtime.rs  portable CPython 3.12 + `uv` runtime under `$CODEX_HOME/runtime/`, offline wheelhouse & doc libs (`matplotlib` + DejaVu fonts)
     │   ├── router.rs        router `/models` & `/models/web` discovery over curl
     │   ├── browser.rs       embedded Split View child WebView & URL policy enforcement
     │   ├── tray.rs          system tray icon, menu & keep-in-menu-bar background lifecycle

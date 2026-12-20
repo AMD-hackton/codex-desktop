@@ -66,6 +66,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -96,14 +98,20 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked
 
+      - name: Run Rust Clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+
       - name: Run standalone Rust tests
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p desktop-tauri/src-tauri/target
-          for target in router browser tray updater python_runtime; do
+          for target in router browser tray updater python_runtime notifications; do
             bin="desktop-tauri/src-tauri/target/${target}_standalone_test"
-            rustc --edition 2021 --test --cfg "${target}_standalone" \
+            rustc --edition 2021 --test -W warnings -D warnings --cfg "${target}_standalone" \
               "desktop-tauri/src-tauri/src/${target}.rs" \
               -o "$bin"
             "$bin"
@@ -206,3 +214,52 @@ jobs:
 
           print(f"All desktop version references match {pkg_version}")
           PY
+
+  verify-cross-platform:
+    name: Check & Standalone Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop-tauri/src-tauri -> target"
+          key: ${{ matrix.os }}
+
+      - name: Run standalone Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop-tauri/src-tauri/target
+          exe_suffix=""
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            exe_suffix=".exe"
+          fi
+          for target in router browser tray updater python_runtime notifications; do
+            bin="desktop-tauri/src-tauri/target/${target}_standalone_test${exe_suffix}"
+            rustc --edition 2021 --test -W warnings -D warnings --cfg "${target}_standalone" \
+              "desktop-tauri/src-tauri/src/${target}.rs" \
+              -o "$bin"
+            "$bin"
+            rm -f "$bin"
+          done
+
+      - name: Check Rust crate compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f desktop-tauri/dist/index.html ]]; then
+            mkdir -p desktop-tauri/dist
+            printf '<!doctype html><title>codex-desktop-ci</title>\n' > desktop-tauri/dist/index.html
+          fi
+          cargo check --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked --tests

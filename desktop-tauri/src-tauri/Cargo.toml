@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macr
 # `router_standalone` / `browser_standalone` / `tray_standalone` / `updater_standalone`
 # let `rustc --test --cfg ...` check the dependency-free halves of those modules
 # without building Tauri.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(router_standalone)', 'cfg(browser_standalone)', 'cfg(tray_standalone)', 'cfg(updater_standalone)', 'cfg(python_runtime_standalone)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(router_standalone)', 'cfg(browser_standalone)', 'cfg(tray_standalone)', 'cfg(updater_standalone)', 'cfg(python_runtime_standalone)', 'cfg(notifications_standalone)'] }
 
 [profile.release]
 lto = "thin"

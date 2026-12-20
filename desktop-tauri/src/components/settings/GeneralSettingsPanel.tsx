@@ -71,6 +71,7 @@ const SHORTCUTS: ReadonlyArray<{ keys: string; label: string }> = [
   { keys: "Ctrl/Cmd+N", label: "New Chat" },
   { keys: "Ctrl/Cmd+B", label: "Sidebar" },
   { keys: "Ctrl/Cmd+Shift+B", label: "Inspector" },
+  { keys: "Ctrl/Cmd+F", label: "Find in conversation" },
 ];
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -513,6 +514,30 @@ export function GeneralSettingsPanel({
               aria-checked={appearance.keepInMenuBar}
               onClick={() =>
                 updateAppearance({ keepInMenuBar: !appearance.keepInMenuBar })
+              }
+            >
+              <span className="settings-switch__thumb" />
+            </button>
+          </div>
+
+          <div className="settings-control-row">
+            <div className="settings-control-row__label">
+              <span className="settings-control-row__title">Desktop notifications</span>
+              <span className="settings-control-row__hint">
+                Notify when a task finishes or needs approval while Codex Desktop is in the
+                background.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              className="settings-switch"
+              aria-label="Desktop notifications"
+              aria-checked={appearance.desktopNotifications}
+              onClick={() =>
+                updateAppearance({
+                  desktopNotifications: !appearance.desktopNotifications,
+                })
               }
             >
               <span className="settings-switch__thumb" />

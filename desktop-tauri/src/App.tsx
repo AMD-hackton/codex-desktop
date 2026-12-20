@@ -1,6 +1,7 @@
 import {
   Suspense,
   lazy,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -16,15 +17,28 @@ import {
   type RouterModel,
 } from "./lib/api/provider";
 import { desktopSetKeepInMenuBar, desktopTrayStatus } from "./lib/api/tray";
-import type { PythonRuntimeStatus } from "./lib/api/pythonRuntime";
-import {
-  ensureBuiltInSkillsInstalled,
-  syncRouterSkillsAgentsIndex,
-} from "./lib/curatedSkills";
-import { ensureWebToolsInstalled } from "./lib/webTools";
 import { batchWriteConfig, readConfig, readConfigRequirements } from "./lib/api/config";
 import { isMultiAgentDeprecationWarning } from "./lib/api/liveProgress";
+import {
+  formatApprovalNotification,
+  formatTurnCompletedNotification,
+  sendDesktopNotification,
+} from "./lib/api/notifications";
 import { listMcpServerStatus, listSkills } from "./lib/api/plugins";
+import {
+  basename,
+  engineInfo,
+  errorMessage,
+  findClosestHistoryIndex,
+  isMacPlatform,
+  isSameOrSubpath,
+  metaOf,
+  outputsOf,
+  rebaseFilePath,
+  sourcesOf,
+} from "./lib/app/appHelpers";
+import { buildCommandPaletteItems } from "./lib/app/commandPaletteItems";
+import { buildRetryCollaborationMode } from "./lib/app/workMode";
 import {
   getAppearance,
   getAppearanceSnapshot,
@@ -41,7 +55,6 @@ import {
   resolveRouterModelContextWindow,
   validContextWindow,
 } from "./lib/format/tokens";
-import { extractDocumentPathsFromMarkdown } from "./lib/format/documentFiles";
 import {
   archiveThread,
   deleteThread,
@@ -112,7 +125,6 @@ import {
 } from "./lib/scheduledTasks";
 import { store } from "./store/appStore";
 import { sideChatRegistry } from "./store/sideChatStore";
-import type { EngineInfo, ThreadMeta, UiItem } from "./store/appStore";
 import { Transcript } from "./components/Transcript";
 import { Composer, type ComposerDraftSignal } from "./components/Composer";
 import { ProjectBar } from "./components/composer/ProjectBar";
@@ -125,7 +137,7 @@ import { GoalTrackerStrip, LiveProgressDock } from "./components/panels/LiveProg
 import { ThreadList } from "./components/panels/ThreadList";
 import { ModelPicker } from "./components/panels/ModelPicker";
 import { PermissionPicker } from "./components/panels/PermissionPicker";
-import { CommandPalette, type CommandPaletteItem } from "./components/panels/CommandPalette";
+import type { CommandPaletteItem } from "./components/panels/CommandPalette";
 import { WindowBar } from "./components/chrome/WindowBar";
 import { IconRail, type RailSectionId } from "./components/chrome/IconRail";
 import type { RailMoreActions } from "./components/chrome/RailMoreMenu";
@@ -134,16 +146,8 @@ import { TabBar } from "./components/chrome/TabBar";
 import { FileBrowser } from "./components/panels/FileBrowser";
 import { RightPanel } from "./components/panels/RightPanel";
 import { UsageLimitCard } from "./components/panels/UsageLimitCard";
-import { BrowserPreviewPane } from "./components/preview/BrowserPreviewPane";
-import { ReviewDialog } from "./components/panels/ReviewDialog";
-import { HooksDialog } from "./components/panels/HooksDialog";
-import { MemoriesDialog } from "./components/panels/MemoriesDialog";
-import type { PanelEntry } from "./components/panels/RightPanel";
 import type { SettingsTabKey } from "./components/panels/SettingsTabs";
-import type { CollaborationMode } from "./lib/protocol/CollaborationMode";
 import type { ModeKind } from "./lib/protocol/ModeKind";
-import type { ReasoningEffort } from "./lib/protocol/ReasoningEffort";
-import type { CollaborationModeMask } from "./lib/protocol/v2/CollaborationModeMask";
 import type { McpServerStatus } from "./lib/protocol/v2/McpServerStatus";
 import type { ReviewDelivery } from "./lib/protocol/v2/ReviewDelivery";
 import type { ReviewStartResponse } from "./lib/protocol/v2/ReviewStartResponse";
@@ -151,6 +155,18 @@ import type { Thread } from "./lib/protocol/v2/Thread";
 
 const SettingsDialog = lazy(() =>
   import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/panels/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const ReviewDialog = lazy(() =>
+  import("./components/panels/ReviewDialog").then((m) => ({ default: m.ReviewDialog })),
+);
+const HooksDialog = lazy(() =>
+  import("./components/panels/HooksDialog").then((m) => ({ default: m.HooksDialog })),
+);
+const MemoriesDialog = lazy(() =>
+  import("./components/panels/MemoriesDialog").then((m) => ({ default: m.MemoriesDialog })),
 );
 const ShareConversationDialog = lazy(() =>
   import("./components/panels/ShareConversationDialog").then((m) => ({
@@ -189,6 +205,11 @@ const AppsPage = lazy(() =>
 );
 const FilePreviewPane = lazy(() =>
   import("./components/preview/FilePreviewPane").then((m) => ({ default: m.FilePreviewPane })),
+);
+const BrowserPreviewPane = lazy(() =>
+  import("./components/preview/BrowserPreviewPane").then((m) => ({
+    default: m.BrowserPreviewPane,
+  })),
 );
 const GitDiffPane = lazy(() =>
   import("./components/preview/GitDiffPane").then((m) => ({ default: m.GitDiffPane })),
@@ -302,234 +323,8 @@ function handleEngineMessage(msg: JsonRpcMessage): void {
   }
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const uaDataPlatform = (
-    navigator as Navigator & { userAgentData?: { platform?: string } }
-  ).userAgentData?.platform;
-  const platform = uaDataPlatform || navigator.platform;
-  if (platform) return /mac/i.test(platform);
-  return /Macintosh|Mac OS/i.test(navigator.userAgent);
-}
-
-function findClosestHistoryIndex(
-  stack: string[],
-  targetId: string,
-  preferredIndex: number,
-): number {
-  let bestIndex = -1;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < stack.length; i += 1) {
-    if (stack[i] !== targetId) continue;
-    const distance =
-      preferredIndex >= 0 ? Math.abs(i - preferredIndex) : stack.length - 1 - i;
-    if (distance < bestDistance || (distance === bestDistance && i > bestIndex)) {
-      bestDistance = distance;
-      bestIndex = i;
-    }
-  }
-  return bestIndex;
-}
-
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
-
-function normalizeHostPath(raw: string): string {
-  if (/^\\\\\?\\unc\\/i.test(raw)) {
-    return `\\\\${raw.slice(8)}`;
-  }
-  if (/^\\\\\?\\[A-Za-z]:\\/.test(raw)) {
-    return raw.slice(4);
-  }
-  return raw;
-}
-
-function engineInfo(
-  init: unknown,
-  pythonRuntime?: PythonRuntimeStatus | null,
-): EngineInfo | null {
-  if (!init || typeof init !== "object") return null;
-  const record = init as Record<string, unknown>;
-  const text = (value: unknown): string =>
-    typeof value === "string" && value ? value : "unknown";
-  return {
-    userAgent: text(record.userAgent),
-    codexHome: normalizeHostPath(text(record.codexHome)),
-    platformOs: text(record.platformOs),
-    platformFamily: text(record.platformFamily),
-    pythonRuntime: pythonRuntime ?? null,
-  };
-}
-
-function metaOf(result: {
-  model?: string;
-  reasoningEffort?: string | null;
-  activePermissionProfile?: { id?: string } | null;
-}): ThreadMeta {
-  return {
-    model: result?.model,
-    effort: result?.reasoningEffort ?? null,
-    permissionProfile: result?.activePermissionProfile?.id ?? null,
-  };
-}
-
-function basename(path: string): string {
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : path;
-}
-
-function dirname(path: string): string {
-  const normalized = path.replace(/[\\/]+$/, "");
-  const index = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
-  return index > 0 ? normalized.slice(0, index) : "";
-}
-
-function isSameOrSubpath(
-  candidate: string | null | undefined,
-  root: string,
-): boolean {
-  if (typeof candidate !== "string") return false;
-  const normR = normalizePathForEquality(root);
-  if (!normR) return false;
-  const normC = normalizePathForEquality(candidate);
-  if (!normC) return false;
-  const prefix = normR.endsWith("/") ? normR : `${normR}/`;
-  return normC === normR || normC.startsWith(prefix);
-}
-
-function rebaseFilePath(candidate: string, oldPath: string, newPath: string): string | null {
-  const normOld = normalizePathForEquality(oldPath);
-  const normCandidate = normalizePathForEquality(candidate);
-  if (!normOld || !normCandidate) return null;
-  if (normCandidate === normOld) return newPath;
-  const prefix = normOld.endsWith("/") ? normOld : `${normOld}/`;
-  if (!normCandidate.startsWith(prefix)) return null;
-
-  const trimmedOld = oldPath.replace(/[\\/]+$/, "");
-  const trimmedNew = newPath.replace(/[\\/]+$/, "");
-  const sep = trimmedNew.includes("\\") && !trimmedNew.includes("/") ? "\\" : "/";
-  const cleanCandidate = candidate.replace(/[\\/]+$/, "");
-  const oldSlash = trimmedOld.replace(/\\/g, "/");
-  const candSlash = cleanCandidate.replace(/\\/g, "/");
-  const rel = candSlash.toLowerCase().startsWith(`${oldSlash.toLowerCase()}/`)
-    ? cleanCandidate.slice(trimmedOld.length + 1)
-    : normCandidate.slice(prefix.length);
-  if (!rel) return trimmedNew;
-  const normalizedRel = sep === "\\" ? rel.replace(/\//g, "\\") : rel.replace(/\\/g, "/");
-  return `${trimmedNew}${sep}${normalizedRel}`;
-}
-
-const WORK_MODE_DEVELOPER_INSTRUCTIONS =
-  "You are operating in Work mode, a general-purpose collaboration workspace for writing, research, analysis, planning, and document tasks. Prefer clear, direct outcomes and plain language over developer jargon unless asked. Portable Python 3.12 ($CODEX_PYTHON_BIN / python3) and uv ($CODEX_UV_BIN / uv run --with <pkg>) with pre-installed reportlab, pypdf, python-docx, openpyxl, python-pptx, and pillow are bundled—use them directly for PDF, DOCX, XLSX, PPTX, reports, and journals without probing for LibreOffice, Pandoc, LaTeX, or system Python.";
-
-function buildRetryCollaborationMode(
-  mode: ModeKind,
-  modes: readonly CollaborationModeMask[],
-  activeModelId: string | null,
-  effort: string | null,
-  fallbackModel: string | null = null,
-  isWorkMode = false,
-): CollaborationMode {
-  const mask = modes.find((entry) => entry.mode === mode) ?? null;
-  return {
-    mode,
-    settings: {
-      model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
-      reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
-      developer_instructions:
-        mode === "default" && isWorkMode ? WORK_MODE_DEVELOPER_INSTRUCTIONS : null,
-    },
-  };
-}
-
-/** Files the agent wrote, newest last, deduplicated by path. */
-function outputsOf(items: UiItem[]): PanelEntry[] {
-  const seen = new Map<string, PanelEntry>();
-  for (const item of items) {
-    if (item.type === "fileChange") {
-      const changes = item.raw?.changes;
-      if (!Array.isArray(changes)) continue;
-      for (const change of changes) {
-        if (change?.kind?.type === "delete") continue;
-        const movePath =
-          change?.kind?.type === "update" && typeof change.kind.move_path === "string"
-            ? change.kind.move_path.trim()
-            : "";
-        const rawPath = typeof change?.path === "string" ? change.path.trim() : "";
-        const path = movePath || rawPath;
-        if (!path || seen.has(path)) continue;
-        seen.set(path, {
-          id: `out:${path}`,
-          title: basename(path),
-          detail: dirname(path),
-          path,
-          kind: "file",
-        });
-      }
-      continue;
-    }
-    if (item.type === "agentMessage") {
-      const text =
-        typeof item.agentText === "string" && item.agentText
-          ? item.agentText
-          : typeof item.raw?.text === "string"
-            ? item.raw.text
-            : "";
-      if (!text) continue;
-      for (const doc of extractDocumentPathsFromMarkdown(text)) {
-        if (!doc.path || seen.has(doc.path)) continue;
-        seen.set(doc.path, {
-          id: `out:${doc.path}`,
-          title: doc.fileName || basename(doc.path),
-          detail: doc.directory || dirname(doc.path),
-          path: doc.path,
-          kind: "file",
-        });
-      }
-    }
-  }
-  return [...seen.values()];
-}
-
-/** The search text a `webSearch` item actually carries, whichever shape it used. */
-function searchTextOf(item: UiItem): string {
-  const raw = item.raw;
-  const direct = typeof raw?.query === "string" ? raw.query.trim() : "";
-  if (direct) return direct;
-
-  const action = raw?.action;
-  if (!action || typeof action !== "object") return "";
-  const record = action as Record<string, unknown>;
-  for (const key of ["query", "url", "pattern"] as const) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  const queries = record.queries;
-  if (Array.isArray(queries)) {
-    for (const entry of queries) {
-      if (typeof entry === "string" && entry.trim()) return entry.trim();
-    }
-  }
-  return "";
-}
-
-/** Pages and searches the agent looked at, deduplicated by text. */
-function sourcesOf(items: UiItem[]): PanelEntry[] {
-  const seen = new Map<string, PanelEntry>();
-  for (const item of items) {
-    if (item.type !== "webSearch") continue;
-    const query = searchTextOf(item);
-    if (!query) continue;
-    const key = query.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.set(key, { id: `src:${key}`, title: query, detail: "Web search", kind: "web" });
-  }
-  return [...seen.values()].reverse();
-}
 
 /**
  * Loads the sidebar. A failure keeps the previous list and clears the "stale"
@@ -845,29 +640,55 @@ async function boot(
   store.setProvider(activeProvider);
   const codexHome = engine?.codexHome?.trim() ?? "";
   if (codexHome) {
-    void syncRouterSkillsAgentsIndex(codexHome, []).catch(() => undefined);
-  }
-  if (activeProvider && codexHome) {
-    let shouldReloadSkills = false;
-    await ensureWebToolsInstalled(codexHome)
-      .then((installed) => {
-        if (installed.updated) shouldReloadSkills = true;
-      })
-      .catch((err) => {
-        console.warn("web-tools install failed:", err);
-      });
-    if (generation !== bootGeneration) return null;
-    await ensureBuiltInSkillsInstalled(codexHome)
-      .then((installed) => {
-        if (installed.updated) shouldReloadSkills = true;
-      })
-      .catch((err) => {
-        console.warn("built-in skills install failed:", err);
-      });
-    if (generation !== bootGeneration) return null;
-    if (shouldReloadSkills) {
-      await listSkills({ cwds: [codexHome], forceReload: true }).catch(() => null);
+    if (!activeProvider) {
+      void import("./lib/curatedSkills")
+        .then(({ syncRouterSkillsAgentsIndex }) => {
+          if (generation !== bootGeneration) return;
+          return syncRouterSkillsAgentsIndex(codexHome, []);
+        })
+        .catch(() => undefined);
+    } else {
+      const [curatedSkillsMod, webToolsMod] = await Promise.all([
+        import("./lib/curatedSkills").catch((err) => {
+          console.warn("built-in skills module load failed:", err);
+          return null;
+        }),
+        import("./lib/webTools").catch((err) => {
+          console.warn("web-tools module load failed:", err);
+          return null;
+        }),
+      ]);
       if (generation !== bootGeneration) return null;
+      if (curatedSkillsMod) {
+        void curatedSkillsMod.syncRouterSkillsAgentsIndex(codexHome, []).catch(() => undefined);
+      }
+      let shouldReloadSkills = false;
+      if (webToolsMod) {
+        await webToolsMod
+          .ensureWebToolsInstalled(codexHome)
+          .then((installed) => {
+            if (installed.updated) shouldReloadSkills = true;
+          })
+          .catch((err) => {
+            console.warn("web-tools install failed:", err);
+          });
+        if (generation !== bootGeneration) return null;
+      }
+      if (curatedSkillsMod) {
+        await curatedSkillsMod
+          .ensureBuiltInSkillsInstalled(codexHome)
+          .then((installed) => {
+            if (installed.updated) shouldReloadSkills = true;
+          })
+          .catch((err) => {
+            console.warn("built-in skills install failed:", err);
+          });
+        if (generation !== bootGeneration) return null;
+      }
+      if (shouldReloadSkills) {
+        await listSkills({ cwds: [codexHome], forceReload: true }).catch(() => null);
+        if (generation !== bootGeneration) return null;
+      }
     }
   }
   if (activeProvider && !activeProvider.contextFromEnv) {
@@ -965,11 +786,100 @@ export default function App() {
   useLayoutEffect(() => {
     settingsOpenRef.current = settingsOpen;
   }, [settingsOpen]);
+  const [commandPaletteMounted, setCommandPaletteMounted] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const commandPaletteOpenRef = useRef(commandPaletteOpen);
   useLayoutEffect(() => {
     commandPaletteOpenRef.current = commandPaletteOpen;
   }, [commandPaletteOpen]);
+  const [transcriptSearchOpen, setTranscriptSearchOpen] = useState(false);
+  const transcriptSearchOpenRef = useRef(transcriptSearchOpen);
+  useLayoutEffect(() => {
+    transcriptSearchOpenRef.current = transcriptSearchOpen;
+  }, [transcriptSearchOpen]);
+  const [transcriptSearchNonce, setTranscriptSearchNonce] = useState(0);
+  const openTranscriptSearch = () => {
+    if (!store.threadId) return;
+    transcriptSearchOpenRef.current = true;
+    setTranscriptSearchOpen(true);
+    setTranscriptSearchNonce((n) => n + 1);
+  };
+  const closeTranscriptSearch = useCallback(() => {
+    transcriptSearchOpenRef.current = false;
+    setTranscriptSearchOpen(false);
+  }, []);
+  const lastNotifiedTurnSeqRef = useRef<number>(store.lastCompletedTurn?.seq ?? 0);
+  const notifiedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const notifSeededRef = useRef(false);
+  const lastCompletedTurnSeq = store.lastCompletedTurn?.seq ?? 0;
+  useEffect(() => {
+    const completed = store.lastCompletedTurn;
+    if (!completed || completed.seq <= lastNotifiedTurnSeqRef.current) return;
+    lastNotifiedTurnSeqRef.current = completed.seq;
+    if (completed.status !== "completed" && completed.status !== "failed") return;
+    const completedThread = completed.threadId
+      ? (store.threads.find((entry) => entry.id === completed.threadId) ?? null)
+      : null;
+    const threadTitle =
+      (typeof completedThread?.name === "string" && completedThread.name.trim()) ||
+      (typeof completedThread?.preview === "string" && completedThread.preview.trim()) ||
+      null;
+    let summary: string | null = null;
+    if (completed.threadId === store.threadId) {
+      for (let i = store.items.length - 1; i >= 0; i -= 1) {
+        const item = store.items[i];
+        if (item.type !== "agentMessage" || !item.completed) continue;
+        const text =
+          (typeof item.agentText === "string" && item.agentText.trim()) ||
+          (typeof item.raw?.text === "string" && item.raw.text.trim()) ||
+          "";
+        if (text) {
+          summary = text.slice(0, 200);
+          break;
+        }
+      }
+    }
+    void sendDesktopNotification({
+      ...formatTurnCompletedNotification({
+        status: completed.status,
+        threadTitle,
+        summary,
+      }),
+      onlyWhenUnfocused: true,
+    });
+  }, [lastCompletedTurnSeq]);
+  useEffect(() => {
+    const reqKey = (id: string | number) => `${typeof id}:${String(id)}`;
+    const currentIds = new Set(store.serverRequests.map((req) => reqKey(req.id)));
+    if (!notifSeededRef.current) {
+      notifSeededRef.current = true;
+      notifiedApprovalIdsRef.current = currentIds;
+      return;
+    }
+    for (const id of notifiedApprovalIdsRef.current) {
+      if (!currentIds.has(id)) {
+        notifiedApprovalIdsRef.current.delete(id);
+      }
+    }
+    for (const req of store.serverRequests) {
+      const id = reqKey(req.id);
+      if (notifiedApprovalIdsRef.current.has(id)) continue;
+      notifiedApprovalIdsRef.current.add(id);
+      const params =
+        req.params && typeof req.params === "object"
+          ? (req.params as Record<string, unknown>)
+          : null;
+      const detail =
+        (typeof params?.command === "string" && params.command.trim()) ||
+        (typeof params?.reason === "string" && params.reason.trim()) ||
+        (typeof params?.message === "string" && params.message.trim()) ||
+        null;
+      void sendDesktopNotification({
+        ...formatApprovalNotification({ method: req.method, detail }),
+        onlyWhenUnfocused: true,
+      });
+    }
+  }, [store.serverRequests]);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
   const [settingsTabNonce, setSettingsTabNonce] = useState(0);
   const [switching, setSwitching] = useState(false);
@@ -1078,6 +988,16 @@ export default function App() {
   const [view, setView] = useState<RailSectionId>("chat");
   const effectiveView: RailSectionId =
     isWorkMode && view === "worktrees" ? "chat" : view;
+  const effectiveViewRef = useRef(effectiveView);
+  useLayoutEffect(() => {
+    effectiveViewRef.current = effectiveView;
+  }, [effectiveView]);
+  useEffect(() => {
+    if (effectiveView !== "chat") {
+      transcriptSearchOpenRef.current = false;
+      setTranscriptSearchOpen(false);
+    }
+  }, [effectiveView]);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitExpanded, setSplitExpanded] = useState(false);
@@ -1816,18 +1736,21 @@ export default function App() {
     createProjectOpenRef.current = createProjectOpen;
   }, [createProjectOpen]);
 
+  const [reviewMounted, setReviewMounted] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const reviewOpenRef = useRef(reviewOpen);
   useLayoutEffect(() => {
     reviewOpenRef.current = reviewOpen;
   }, [reviewOpen]);
 
+  const [hooksMounted, setHooksMounted] = useState(false);
   const [hooksOpen, setHooksOpen] = useState(false);
   const hooksOpenRef = useRef(hooksOpen);
   useLayoutEffect(() => {
     hooksOpenRef.current = hooksOpen;
   }, [hooksOpen]);
 
+  const [memoriesMounted, setMemoriesMounted] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const memoriesOpenRef = useRef(memoriesOpen);
   useLayoutEffect(() => {
@@ -3448,6 +3371,7 @@ export default function App() {
     autoUpdateOpenRef.current = false;
     setAutoUpdateOpen(false);
     commandPaletteOpenRef.current = true;
+    setCommandPaletteMounted(true);
     setCommandPaletteOpen(true);
   };
 
@@ -3455,17 +3379,20 @@ export default function App() {
     if (getAppearanceSnapshot().interfaceMode === "work") return;
     reviewOriginSwitchSeqRef.current = switchSeqRef.current;
     reviewOpenRef.current = true;
+    setReviewMounted(true);
     setReviewOpen(true);
   };
 
   const openHooksDialog = () => {
     if (getAppearanceSnapshot().interfaceMode === "work") return;
     hooksOpenRef.current = true;
+    setHooksMounted(true);
     setHooksOpen(true);
   };
 
   const openMemoriesDialog = () => {
     memoriesOpenRef.current = true;
+    setMemoriesMounted(true);
     setMemoriesOpen(true);
   };
 
@@ -3897,6 +3824,7 @@ export default function App() {
     openAutoUpdate: openAutoUpdateDialog,
     openCommandPalette,
     closeCommandPalette,
+    openTranscriptSearch,
     toggleDarkMode: handleToggleDarkMode,
     forkCurrentThread,
     toggleSidebar: () => setSidebarOpen((open) => !open),
@@ -3923,6 +3851,7 @@ export default function App() {
       openAutoUpdate: openAutoUpdateDialog,
       openCommandPalette,
       closeCommandPalette,
+      openTranscriptSearch,
       toggleDarkMode: handleToggleDarkMode,
       forkCurrentThread,
       toggleSidebar: () => setSidebarOpen((open) => !open),
@@ -4158,6 +4087,21 @@ export default function App() {
       if (key === "n" && !event.shiftKey) {
         event.preventDefault();
         void actions.current.newThread();
+      } else if (key === "f" && !event.shiftKey) {
+        if (effectiveViewRef.current !== "chat") return;
+        const targetEl = event.target instanceof Element ? event.target : null;
+        const activeEl =
+          document.activeElement instanceof Element ? document.activeElement : null;
+        const nativeFindSelector =
+          ".cm-editor, .xterm, [data-native-find], .preview-editor, .preview-editor__textarea, .file-editor, .code-editor";
+        if (
+          targetEl?.closest(nativeFindSelector) ||
+          activeEl?.closest(nativeFindSelector)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        actions.current.openTranscriptSearch();
       } else if (key === "b" && event.shiftKey) {
         event.preventDefault();
         actions.current.togglePanel();
@@ -4458,6 +4402,7 @@ export default function App() {
     openSideChatTab,
     openTerminalTab,
     openBrowserPreviewTab,
+    openTranscriptSearch,
     openSettings,
     openAutoUpdateDialog,
     handleToggleDarkMode,
@@ -4476,6 +4421,7 @@ export default function App() {
     openSideChatTab,
     openTerminalTab,
     openBrowserPreviewTab,
+    openTranscriptSearch,
     openSettings,
     openAutoUpdateDialog,
     handleToggleDarkMode,
@@ -4488,343 +4434,45 @@ export default function App() {
     restart,
   };
   const commandPaletteItems: CommandPaletteItem[] = useMemo(
-    () => [
-      {
-        id: "new-chat",
-        label: "New chat",
-        category: "Workspace",
-        description: "Start a new conversation in the active workspace",
-        shortcut: `${shortcutMod}+N`,
-        keywords: ["thread", "conversation", "create"],
-        disabled: !connected,
-        onSelect: () => {
-          void paletteActionsRef.current.openNewChat();
+    () =>
+      buildCommandPaletteItems({
+        shortcutMod,
+        connected,
+        sidebarOpen,
+        rightPanelOpen,
+        splitOpen,
+        isWorkMode,
+        threadId: store.threadId,
+        appearance: {
+          resolvedTheme: appearance.resolvedTheme,
+          theme: appearance.theme,
+          fontScale: appearance.fontScale,
         },
-      },
-      {
-        id: "toggle-sidebar",
-        label: "Toggle sidebar",
-        category: "Workspace",
-        description: sidebarOpen ? "Hide the thread sidebar" : "Show the thread sidebar",
-        shortcut: `${shortcutMod}+B`,
-        keywords: ["threads", "panel", "nav"],
-        active: sidebarOpen,
-        onSelect: () => setSidebarOpen((open) => !open),
-      },
-      {
-        id: "toggle-right-panel",
-        label: "Toggle Outputs & sources",
-        category: "Workspace",
-        description: rightPanelOpen
-          ? "Hide Outputs & sources inspector"
-          : "Show Outputs & sources inspector",
-        shortcut: `${shortcutMod}+Shift+B`,
-        keywords: ["inspector", "right panel", "outputs", "sources"],
-        active: rightPanelOpen,
-        onSelect: () => {
-          setView("chat");
-          setRightPanelOpen((open) => !open);
+        actions: {
+          openNewChat: () => paletteActionsRef.current.openNewChat(),
+          toggleSidebar: () => setSidebarOpen((open) => !open),
+          toggleRightPanel: () => setRightPanelOpen((open) => !open),
+          setChatView: () => setView("chat"),
+          toggleSplit: () => paletteActionsRef.current.toggleSplit(),
+          openGitDiffTab: (opts) => paletteActionsRef.current.openGitDiffTab(opts),
+          openSideChatTab: () => paletteActionsRef.current.openSideChatTab(),
+          openTerminalTab: () => paletteActionsRef.current.openTerminalTab(),
+          openBrowserPreviewTab: () => paletteActionsRef.current.openBrowserPreviewTab(),
+          openTranscriptSearch: () => paletteActionsRef.current.openTranscriptSearch(),
+          openSettings: (tab) => paletteActionsRef.current.openSettings(tab),
+          openAutoUpdateDialog: () => paletteActionsRef.current.openAutoUpdateDialog(),
+          handleToggleDarkMode: () => paletteActionsRef.current.handleToggleDarkMode(),
+          setInterfaceMode: (mode) => updateAppearance({ interfaceMode: mode }),
+          stepFontScale: (delta) => stepFontScale(delta),
+          openReviewDialog: () => paletteActionsRef.current.openReviewDialog(),
+          openHooksDialog: () => paletteActionsRef.current.openHooksDialog(),
+          openMemoriesDialog: () => paletteActionsRef.current.openMemoriesDialog(),
+          openShareDialog: () => paletteActionsRef.current.openShareDialog(),
+          openRemoteControlDialog: () => paletteActionsRef.current.openRemoteControlDialog(),
+          openMcpInspectorDialog: () => paletteActionsRef.current.openMcpInspectorDialog(),
+          restart: () => paletteActionsRef.current.restart(),
         },
-      },
-      {
-        id: "toggle-split",
-        label: "Toggle split view",
-        category: "Workspace",
-        description: splitOpen ? "Close the split workspace pane" : "Open the split workspace pane",
-        keywords: ["pane", "split", "tabs"],
-        active: splitOpen,
-        onSelect: () => {
-          setView("chat");
-          paletteActionsRef.current.toggleSplit();
-        },
-      },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "open-git-diff",
-              label: "Open Git diff",
-              category: "Workspace",
-              description: "Inspect repository changes in split view",
-              keywords: ["diff", "git", "changes", "review"],
-              onSelect: () => paletteActionsRef.current.openGitDiffTab({ scope: "head" }),
-            },
-          ]
-        : []),
-      {
-        id: "open-side-chat",
-        label: "Open Side chat",
-        category: "Workspace",
-        description: "Open a parallel side conversation in split view",
-        keywords: ["sidechat", "split", "chat"],
-        onSelect: () => paletteActionsRef.current.openSideChatTab(),
-      },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "open-terminal",
-              label: "Open Terminal",
-              category: "Workspace",
-              description: "Open an interactive terminal tab in split view",
-              keywords: ["shell", "bash", "pty", "console"],
-              onSelect: () => {
-                setView("chat");
-                paletteActionsRef.current.openTerminalTab();
-              },
-            },
-          ]
-        : []),
-      {
-        id: "open-browser",
-        label: "Open Browser preview",
-        category: "Workspace",
-        description: "Open the built-in browser preview pane",
-        keywords: ["web", "preview", "url"],
-        onSelect: () => {
-          setView("chat");
-          paletteActionsRef.current.openBrowserPreviewTab();
-        },
-      },
-      {
-        id: "settings-general",
-        label: "Open Settings",
-        category: "Settings",
-        description: "Open application settings",
-        shortcut: `${shortcutMod}+,`,
-        keywords: ["preferences", "general", "appearance"],
-        onSelect: () => paletteActionsRef.current.openSettings("general"),
-      },
-      {
-        id: "settings-model",
-        label: "Settings: Model",
-        category: "Settings",
-        description: "Select model and reasoning effort",
-        keywords: ["llm", "reasoning", "effort"],
-        onSelect: () => paletteActionsRef.current.openSettings("model"),
-      },
-      {
-        id: "settings-permissions",
-        label: "Settings: Permissions",
-        category: "Settings",
-        description: "Manage approval and sandbox permission profiles",
-        keywords: ["approvals", "sandbox", "security"],
-        onSelect: () => paletteActionsRef.current.openSettings("permissions"),
-      },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "settings-config",
-              label: "Settings: Config",
-              category: "Settings",
-              description: "Inspect effective config layers and config.toml",
-              keywords: ["toml", "configuration", "layers"],
-              onSelect: () => paletteActionsRef.current.openSettings("config"),
-            },
-            {
-              id: "settings-experimental",
-              label: "Settings: Experimental",
-              category: "Settings",
-              description: "Toggle experimental engine feature flags",
-              keywords: ["flags", "beta", "features"],
-              onSelect: () => paletteActionsRef.current.openSettings("experimental"),
-            },
-          ]
-        : []),
-      {
-        id: "settings-plugins",
-        label: "Settings: Plugins",
-        category: "Settings",
-        description: "Manage plugins, MCP servers, skills, and marketplaces",
-        keywords: ["mcp", "skills", "extensions"],
-        onSelect: () => paletteActionsRef.current.openSettings("plugins"),
-      },
-      {
-        id: "settings-web-tools",
-        label: "Settings: Web tools",
-        category: "Settings",
-        description: "Configure web search and web fetch tools",
-        keywords: ["search", "fetch", "browser"],
-        onSelect: () => paletteActionsRef.current.openSettings("web-tools"),
-      },
-      {
-        id: "settings-computer-use",
-        label: "Settings: Computer use",
-        category: "Settings",
-        description: "Configure allowed apps and browser extension",
-        keywords: ["desktop", "automation", "chrome", "edge"],
-        onSelect: () => paletteActionsRef.current.openSettings("computer-use"),
-      },
-      {
-        id: "settings-about",
-        label: "Settings: About",
-        category: "Settings",
-        description: "Build info, engine version, and session diagnostics",
-        keywords: ["version", "diagnostics", "info"],
-        onSelect: () => paletteActionsRef.current.openSettings("about"),
-      },
-      {
-        id: "check-for-updates",
-        label: "Check for Updates",
-        category: "Settings",
-        description: "Check GitHub releases and install SHA-256 verified updates",
-        keywords: ["auto update", "upgrade", "version", "release", "download"],
-        onSelect: () => paletteActionsRef.current.openAutoUpdateDialog(),
-      },
-      {
-        id: "toggle-theme",
-        label:
-          appearance.resolvedTheme === "dark"
-            ? "Switch to Light mode"
-            : "Switch to Dark mode",
-        category: "Appearance",
-        description: `Current theme: ${appearance.theme} (${appearance.resolvedTheme})`,
-        shortcut: `${shortcutMod}+Shift+D`,
-        keywords: ["theme", "dark", "light", "color"],
-        onSelect: () => paletteActionsRef.current.handleToggleDarkMode(),
-      },
-      {
-        id: "interface-mode-code",
-        label: "Interface mode: Code",
-        category: "Appearance",
-        description:
-          "Show all developer tools including worktrees, Git diff, terminal, review, and hooks",
-        keywords: ["interface", "mode", "code", "codex", "developer", "work", "layout"],
-        active: !isWorkMode,
-        onSelect: () => {
-          updateAppearance({ interfaceMode: "code" });
-        },
-      },
-    {
-      id: "interface-mode-work",
-      label: "Interface mode: Work",
-      category: "Appearance",
-      description:
-        "Focus on chat, files, side chat, and preview without developer tools",
-      keywords: ["interface", "mode", "work", "focus", "simple", "code", "layout"],
-      active: isWorkMode,
-      onSelect: () => {
-        updateAppearance({ interfaceMode: "work" });
-      },
-    },
-    {
-      id: "font-zoom-in",
-      label: "Font size: Zoom in",
-      category: "Appearance",
-      description: "Increase UI and transcript text size",
-      shortcut: `${shortcutMod}+=`,
-      keywords: ["text", "scale", "larger", "zoom"],
-      onSelect: () => {
-        stepFontScale(1);
-      },
-    },
-    {
-      id: "font-zoom-out",
-      label: "Font size: Zoom out",
-      category: "Appearance",
-      description: "Decrease UI and transcript text size",
-      shortcut: `${shortcutMod}+-`,
-      keywords: ["text", "scale", "smaller", "zoom"],
-      onSelect: () => {
-        stepFontScale(-1);
-      },
-    },
-    {
-      id: "font-zoom-reset",
-      label: "Font size: Reset default",
-      category: "Appearance",
-      description: "Reset text size to default",
-      shortcut: `${shortcutMod}+0`,
-      keywords: ["text", "scale", "reset", "default", "zoom"],
-      active: appearance.fontScale === "md",
-      onSelect: () => {
-        stepFontScale(0);
-      },
-    },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "start-review",
-              label: "Start code review",
-              category: "Tools",
-              description: "Run a structured code review on workspace or commit changes",
-              keywords: ["review", "git", "pr"],
-              disabled: !connected || !store.threadId,
-              onSelect: () => paletteActionsRef.current.openReviewDialog(),
-            },
-            {
-              id: "workspace-hooks",
-              label: "Workspace hooks",
-              category: "Tools",
-              description: "Inspect configured lifecycle hooks",
-              keywords: ["hooks", "events", "lifecycle"],
-              disabled: !connected,
-              onSelect: () => paletteActionsRef.current.openHooksDialog(),
-            },
-          ]
-        : []),
-      {
-        id: "thread-memories",
-        label: "Thread memories",
-        category: "Tools",
-        description: "Manage thread memory mode or reset memories",
-        keywords: ["memory", "memories", "context"],
-        disabled: !connected || !store.threadId,
-        onSelect: () => paletteActionsRef.current.openMemoriesDialog(),
-      },
-      {
-        id: "share-conversation",
-        label: "Share / Export Conversation",
-        category: "Workspace",
-        description: isWorkMode
-          ? "Export or share the current conversation as Markdown or Plain text"
-          : "Export or share the current conversation as Markdown, JSON, HTML, or Plain text",
-        shortcut: `${shortcutMod}+Shift+E`,
-        keywords: isWorkMode
-          ? ["share", "export", "markdown", "text", "plain text", "download"]
-          : ["share", "export", "markdown", "json", "html", "text", "plain text", "download"],
-        disabled: !store.threadId,
-        onSelect: () => paletteActionsRef.current.openShareDialog(),
-      },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "remote-control",
-              label: "Remote Control",
-              category: "Tools",
-              description: "Configure and pair remote Codex environments",
-              keywords: ["remote", "control", "pair", "environment"],
-              onSelect: () => paletteActionsRef.current.openRemoteControlDialog(),
-            },
-            {
-              id: "mcp-inspector",
-              label: "MCP Inspector",
-              category: "Tools",
-              description: "Inspect MCP server tools, resources, and templates",
-              keywords: ["mcp", "inspector", "tools", "resources", "servers"],
-              onSelect: () => paletteActionsRef.current.openMcpInspectorDialog(),
-            },
-          ]
-        : []),
-      {
-        id: "security-sandbox-settings",
-        label: "Security & Sandbox Settings",
-        category: "Settings",
-        description: "Review Guardian approvals, Windows Sandbox readiness, and managed requirements",
-        keywords: ["security", "guardian", "sandbox", "permissions", "requirements"],
-        onSelect: () => paletteActionsRef.current.openSettings("permissions"),
-      },
-      ...(!isWorkMode
-        ? [
-            {
-              id: "restart-engine",
-              label: "Restart engine",
-              category: "Tools",
-              description: "Restart the Codex engine sidecar process",
-              keywords: ["restart", "reconnect", "sidecar", "engine"],
-              onSelect: () => paletteActionsRef.current.restart(),
-            },
-          ]
-        : []),
-    ],
+      }),
     [
       shortcutMod,
       connected,
@@ -5336,6 +4984,9 @@ export default function App() {
                   <Transcript
                     active={effectiveView === "chat"}
                     workspaceName={activeWorkspace ? workspaceName(activeWorkspace) : null}
+                    searchOpen={transcriptSearchOpen}
+                    searchOpenNonce={transcriptSearchNonce}
+                    onCloseSearch={closeTranscriptSearch}
                     actionBusy={
                       !connected ||
                       !store.threadId ||
@@ -5519,6 +5170,8 @@ export default function App() {
                         {tab.kind === "launcher" ? (
                           <FileBrowser
                             cwd={store.connection === "starting" ? "" : store.cwd}
+                            connected={connected}
+                            refreshNonce={store.lastCompletedTurn?.seq ?? 0}
                             interfaceMode={appearance.interfaceMode}
                             suggested={outputs.map((entry) => ({
                               id: entry.id,
@@ -5596,29 +5249,31 @@ export default function App() {
                             );
                           })()
                         ) : tab.kind === "browser" ? (
-                          <BrowserPreviewPane
-                            sessionKey={tab.id}
-                            active={
-                              splitOpen && effectiveView === "chat" && tab.id === activeSplitTabId
-                            }
-                            initialUrl={tab.initialUrl}
-                            htmlPath={tab.htmlPath}
-                            cwd={store.cwd}
-                            onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
-                            onOpenExternal={(target) => {
-                              const trimmed = typeof target === "string" ? target.trim() : "";
-                              if (!trimmed) return;
-                              if (/^https?:/i.test(trimmed)) {
-                                void openExternalUrl(trimmed).catch(() =>
-                                  navigator.clipboard?.writeText(trimmed).catch(() => undefined),
-                                );
-                                return;
+                          <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
+                            <BrowserPreviewPane
+                              sessionKey={tab.id}
+                              active={
+                                splitOpen && effectiveView === "chat" && tab.id === activeSplitTabId
                               }
-                              void openPath(trimmed, store.cwd).catch((err) =>
-                                store.pushError(errorMessage(err)),
-                              );
-                            }}
-                          />
+                              initialUrl={tab.initialUrl}
+                              htmlPath={tab.htmlPath}
+                              cwd={store.cwd}
+                              onTitleChange={(nextTitle) => updateSplitTabTitle(tab.id, nextTitle)}
+                              onOpenExternal={(target) => {
+                                const trimmed = typeof target === "string" ? target.trim() : "";
+                                if (!trimmed) return;
+                                if (/^https?:/i.test(trimmed)) {
+                                  void openExternalUrl(trimmed).catch(() =>
+                                    navigator.clipboard?.writeText(trimmed).catch(() => undefined),
+                                  );
+                                  return;
+                                }
+                                void openPath(trimmed, store.cwd).catch((err) =>
+                                  store.pushError(errorMessage(err)),
+                                );
+                              }}
+                            />
+                          </Suspense>
                         ) : tab.kind === "sideChat" ? (
                           <Suspense fallback={<div className="lazy-pane-fallback" role="status">Loading…</div>}>
                             <SideChatPane
@@ -5778,11 +5433,15 @@ export default function App() {
           />
         </Suspense>
       ) : null}
-      <CommandPalette
-        open={commandPaletteOpen && store.serverRequests.length === 0}
-        onClose={closeCommandPalette}
-        items={commandPaletteItems}
-      />
+      {commandPaletteMounted ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={commandPaletteOpen && store.serverRequests.length === 0}
+            onClose={closeCommandPalette}
+            items={commandPaletteItems}
+          />
+        </Suspense>
+      ) : null}
       <CreateProjectDialog
         open={createProjectOpen}
         onClose={() => {
@@ -5792,54 +5451,66 @@ export default function App() {
         onCreate={createProject}
         onPickFolder={pickFolder}
       />
-      <ReviewDialog
-        open={reviewOpen && !isWorkMode && store.serverRequests.length === 0}
-        threadId={store.threadId}
-        running={store.turnStatus === "inProgress"}
-        onClose={() => {
-          reviewOpenRef.current = false;
-          setReviewOpen(false);
-        }}
-        onStarted={(result: ReviewStartResponse, delivery: ReviewDelivery) => {
-          if (
-            delivery === "detached" &&
-            result.reviewThreadId &&
-            result.reviewThreadId !== store.threadId
-          ) {
-            const gen = bootGeneration;
-            const originSwitchSeq = reviewOriginSwitchSeqRef.current;
-            void refreshThreads(gen).then(() => {
+      {reviewMounted ? (
+        <Suspense fallback={null}>
+          <ReviewDialog
+            open={reviewOpen && !isWorkMode && store.serverRequests.length === 0}
+            threadId={store.threadId}
+            running={store.turnStatus === "inProgress"}
+            onClose={() => {
+              reviewOpenRef.current = false;
+              setReviewOpen(false);
+            }}
+            onStarted={(result: ReviewStartResponse, delivery: ReviewDelivery) => {
               if (
-                gen === bootGeneration &&
-                originSwitchSeq === switchSeqRef.current &&
+                delivery === "detached" &&
+                result.reviewThreadId &&
                 result.reviewThreadId !== store.threadId
               ) {
-                void selectThread(result.reviewThreadId);
+                const gen = bootGeneration;
+                const originSwitchSeq = reviewOriginSwitchSeqRef.current;
+                void refreshThreads(gen).then(() => {
+                  if (
+                    gen === bootGeneration &&
+                    originSwitchSeq === switchSeqRef.current &&
+                    result.reviewThreadId !== store.threadId
+                  ) {
+                    void selectThread(result.reviewThreadId);
+                  }
+                });
               }
-            });
-          }
-        }}
-      />
-      <HooksDialog
-        open={hooksOpen && !isWorkMode && store.serverRequests.length === 0}
-        cwd={store.cwd}
-        connected={connected}
-        onClose={() => {
-          hooksOpenRef.current = false;
-          setHooksOpen(false);
-        }}
-      />
-      <MemoriesDialog
-        open={memoriesOpen && store.serverRequests.length === 0}
-        threadId={store.threadId}
-        memoryMode={store.getThreadMemoryMode(store.threadId)}
-        connected={connected}
-        onMemoryModeChanged={(tid, mode) => store.setThreadMemoryModeState(tid, mode)}
-        onClose={() => {
-          memoriesOpenRef.current = false;
-          setMemoriesOpen(false);
-        }}
-      />
+            }}
+          />
+        </Suspense>
+      ) : null}
+      {hooksMounted ? (
+        <Suspense fallback={null}>
+          <HooksDialog
+            open={hooksOpen && !isWorkMode && store.serverRequests.length === 0}
+            cwd={store.cwd}
+            connected={connected}
+            onClose={() => {
+              hooksOpenRef.current = false;
+              setHooksOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
+      {memoriesMounted ? (
+        <Suspense fallback={null}>
+          <MemoriesDialog
+            open={memoriesOpen && store.serverRequests.length === 0}
+            threadId={store.threadId}
+            memoryMode={store.getThreadMemoryMode(store.threadId)}
+            connected={connected}
+            onMemoryModeChanged={(tid, mode) => store.setThreadMemoryModeState(tid, mode)}
+            onClose={() => {
+              memoriesOpenRef.current = false;
+              setMemoriesOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
       {shareMounted ? (
         <Suspense fallback={null}>
           <ShareConversationDialog

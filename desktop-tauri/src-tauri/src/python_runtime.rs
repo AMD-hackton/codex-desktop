@@ -35,10 +35,11 @@ pub const BUNDLED_UV_BIN_NAME: &str = if cfg!(windows) {
 };
 pub const PYTHON_BIN_NAME: &str = if cfg!(windows) { "python.exe" } else { "python3" };
 pub const PYTHON_ARCHIVE_FILENAME: &str = "python-runtime.tar.gz";
+pub const PYTHON_WHEELS_ARCHIVE_FILENAME: &str = "python-wheels.tar.gz";
 pub const BUNDLED_PYTHON_RELEASE: &str = "cpython-3.12.16+20261215";
 pub const BUNDLED_PYTHON_VERSION: &str = "3.12.16";
 pub const BUNDLED_UV_VERSION: &str = "0.14.0";
-pub const DOC_KIT_VERSION: &str = "2026-12-18-v1";
+pub const DOC_KIT_VERSION: &str = "2026-12-20-v2";
 pub const DOC_KIT_PACKAGES: &[&str] = &[
     "reportlab",
     "pypdf",
@@ -46,6 +47,7 @@ pub const DOC_KIT_PACKAGES: &[&str] = &[
     "openpyxl",
     "python-pptx",
     "pillow",
+    "matplotlib",
 ];
 const RUNTIME_STATE_FILENAME: &str = "runtime-state.json";
 
@@ -68,6 +70,7 @@ pub struct RuntimePaths {
     pub runtime_root: PathBuf,
     pub python_install_dir: PathBuf,
     pub bundled_python_dir: PathBuf,
+    pub wheelhouse_dir: PathBuf,
     pub venv_dir: PathBuf,
     pub venv_bin_dir: PathBuf,
     pub venv_python: PathBuf,
@@ -84,6 +87,11 @@ impl RuntimePaths {
         let runtime_root = codex_home.join("runtime");
         let python_install_dir = runtime_root.join("python");
         let bundled_python_dir = python_install_dir.join(bundled_python_release_id());
+        let wheelhouse_dir = runtime_root.join("wheelhouse").join(format!(
+            "{DOC_KIT_VERSION}-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
         let venv_dir = runtime_root.join("venv");
         let venv_bin_dir = if cfg!(windows) {
             venv_dir.join("Scripts")
@@ -100,6 +108,7 @@ impl RuntimePaths {
             runtime_root,
             python_install_dir,
             bundled_python_dir,
+            wheelhouse_dir,
             venv_dir,
             venv_bin_dir,
             venv_python,
@@ -256,22 +265,20 @@ pub fn resolve_uv_bin() -> Option<(PathBuf, bool)> {
     .map(|(path, bundled)| (strip_windows_verbatim_prefix(&path), bundled))
 }
 
-fn check_archive_dir(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join(PYTHON_ARCHIVE_FILENAME);
+fn check_archive_dir_for(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = dir.join(filename);
     if direct.is_file() {
         return Some(strip_windows_verbatim_prefix(&direct));
     }
-    let nested = dir.join("resources").join(PYTHON_ARCHIVE_FILENAME);
+    let nested = dir.join("resources").join(filename);
     if nested.is_file() {
         return Some(strip_windows_verbatim_prefix(&nested));
     }
     None
 }
 
-/// Resolves the bundled `python-runtime.tar.gz` archive across explicit env
-/// overrides, Tauri `resource_dir`, executable-relative locations (Windows,
-/// macOS `.app/Contents/Resources`, Linux `.deb`/`.rpm`), and Linux AppImage `APPDIR`.
-pub fn resolve_bundled_python_archive_with_appdir(
+fn resolve_bundled_archive_with_appdir(
+    filename: &str,
     env_archive: Option<&str>,
     resource_dir: Option<&Path>,
     current_exe: Option<&Path>,
@@ -290,18 +297,18 @@ pub fn resolve_bundled_python_archive_with_appdir(
     if let Some(res_dir) = resource_dir {
         let base_res_dir = strip_windows_verbatim_prefix(res_dir);
         for candidate_dir in [base_res_dir.as_path(), res_dir] {
-            if let Some(found) = check_archive_dir(candidate_dir) {
+            if let Some(found) = check_archive_dir_for(candidate_dir, filename) {
                 return Some(found);
             }
         }
     }
 
     if let Some(exe_dir) = current_exe.and_then(Path::parent) {
-        if let Some(found) = check_archive_dir(exe_dir) {
+        if let Some(found) = check_archive_dir_for(exe_dir, filename) {
             return Some(found);
         }
         let macos_res_dir = exe_dir.join("..").join("Resources");
-        if let Some(found) = check_archive_dir(&macos_res_dir) {
+        if let Some(found) = check_archive_dir_for(&macos_res_dir, filename) {
             return Some(found);
         }
         // Linux `.deb` / `.rpm`: `/usr/bin/codex-desktop` -> `/usr/lib/{Codex Desktop,codex-desktop}`
@@ -315,7 +322,7 @@ pub fn resolve_bundled_python_archive_with_appdir(
             linux_prefix.join("lib").join("codex-desktop"),
             linux_prefix.join("share").join("codex-desktop"),
         ] {
-            if let Some(found) = check_archive_dir(&rel_dir) {
+            if let Some(found) = check_archive_dir_for(&rel_dir, filename) {
                 return Some(found);
             }
         }
@@ -327,13 +334,31 @@ pub fn resolve_bundled_python_archive_with_appdir(
             dir.join("usr").join("lib").join("codex-desktop"),
             dir.join("usr").join("share").join("codex-desktop"),
         ] {
-            if let Some(found) = check_archive_dir(&rel_dir) {
+            if let Some(found) = check_archive_dir_for(&rel_dir, filename) {
                 return Some(found);
             }
         }
     }
 
     None
+}
+
+/// Resolves the bundled `python-runtime.tar.gz` archive across explicit env
+/// overrides, Tauri `resource_dir`, executable-relative locations (Windows,
+/// macOS `.app/Contents/Resources`, Linux `.deb`/`.rpm`), and Linux AppImage `APPDIR`.
+pub fn resolve_bundled_python_archive_with_appdir(
+    env_archive: Option<&str>,
+    resource_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    appdir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_archive_with_appdir(
+        PYTHON_ARCHIVE_FILENAME,
+        env_archive,
+        resource_dir,
+        current_exe,
+        appdir,
+    )
 }
 
 pub fn resolve_bundled_python_archive_with(
@@ -349,6 +374,47 @@ pub fn resolve_bundled_python_archive(resource_dir: Option<&Path>) -> Option<Pat
     let current_exe = std::env::current_exe().ok();
     let appdir = std::env::var_os("APPDIR").filter(|val| !val.to_string_lossy().trim().is_empty());
     resolve_bundled_python_archive_with_appdir(
+        env_archive.as_deref(),
+        resource_dir,
+        current_exe.as_deref(),
+        appdir.as_deref().map(Path::new),
+    )
+}
+
+/// Resolves the bundled `python-wheels.tar.gz` archive across explicit env
+/// overrides, Tauri `resource_dir`, executable-relative locations (Windows,
+/// macOS `.app/Contents/Resources`, Linux `.deb`/`.rpm`), and Linux AppImage `APPDIR`.
+pub fn resolve_bundled_python_wheels_with_appdir(
+    env_archive: Option<&str>,
+    resource_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    appdir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_archive_with_appdir(
+        PYTHON_WHEELS_ARCHIVE_FILENAME,
+        env_archive,
+        resource_dir,
+        current_exe,
+        appdir,
+    )
+}
+
+pub fn resolve_bundled_python_wheels_with(
+    env_archive: Option<&str>,
+    resource_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_bundled_python_wheels_with_appdir(env_archive, resource_dir, current_exe, None)
+}
+
+pub fn resolve_bundled_python_wheels(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let env_archive = first_nonempty_env(&[
+        "CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE",
+        "CODEX_PYTHON_WHEELS_ARCHIVE",
+    ]);
+    let current_exe = std::env::current_exe().ok();
+    let appdir = std::env::var_os("APPDIR").filter(|val| !val.to_string_lossy().trim().is_empty());
+    resolve_bundled_python_wheels_with_appdir(
         env_archive.as_deref(),
         resource_dir,
         current_exe.as_deref(),
@@ -1009,6 +1075,42 @@ pub fn ensure_venv_python_aliases(venv_bin_dir: &Path) {
     }
 }
 
+fn allocate_temp_extract_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = EXTRACT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{prefix}-{pid}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "cannot create temporary extraction dir {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate temporary extraction dir in {}",
+        parent.display()
+    ))
+}
+
+fn new_tar_command() -> StdCommand {
+    let mut command = StdCommand::new(resolve_tar_bin());
+    command
+        .stdin(StdStdio::null())
+        .stderr(StdStdio::piped());
+    sanitize_child_python_env_std(&mut command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 /// Extracts a bundled `.tar.gz` Python distribution atomically into
 /// `target_dir` and returns the located Python interpreter path.
 pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Result<PathBuf, String> {
@@ -1022,49 +1124,17 @@ pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Resu
     fs::create_dir_all(parent)
         .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
 
-    let pid = std::process::id();
-    let mut allocated_dir: Option<PathBuf> = None;
-    for _ in 0..128 {
-        let seq = EXTRACT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".extract-{pid}-{seq}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                allocated_dir = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "cannot create temporary extraction dir {}: {err}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    let temp_dir = allocated_dir.ok_or_else(|| {
-        format!(
-            "failed to allocate temporary extraction dir in {}",
-            parent.display()
-        )
-    })?;
+    let temp_dir = allocate_temp_extract_dir(parent, "extract")?;
 
     let archive_arg = strip_windows_verbatim_prefix(archive);
     let temp_dir_arg = strip_windows_verbatim_prefix(&temp_dir);
-    let mut command = StdCommand::new(resolve_tar_bin());
+    let mut command = new_tar_command();
     command
         .arg("-xzf")
         .arg(&archive_arg)
         .arg("-C")
         .arg(&temp_dir_arg)
-        .stdin(StdStdio::null())
-        .stdout(StdStdio::null())
-        .stderr(StdStdio::piped());
-    sanitize_child_python_env_std(&mut command);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
+        .stdout(StdStdio::null());
 
     let output = match command.output() {
         Ok(output) => output,
@@ -1135,6 +1205,308 @@ pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Resu
     find_python_in_dir(target_dir).ok_or_else(|| {
         format!(
             "Python interpreter missing in {} after extraction",
+            target_dir.display()
+        )
+    })
+}
+
+/// Returns `true` when `dir` directly contains at least one regular `.whl` file
+/// (ignoring symlinks and subdirectories).
+pub fn directory_has_wheels(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_whl = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("whl"));
+        if !is_whl {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locates a directory containing `.whl` files directly inside `dir` or 1
+/// subdirectory level deep (sorted deterministically, ignoring symlink subdirs).
+pub fn find_wheelhouse_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if directory_has_wheels(dir) {
+        return Some(dir.to_path_buf());
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()))
+        .collect();
+    subdirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+
+    subdirs
+        .into_iter()
+        .find(|subdir| directory_has_wheels(subdir))
+}
+
+fn is_safe_archive_entry_path(entry: &str) -> bool {
+    if entry.is_empty() || entry.contains('\0') {
+        return false;
+    }
+    if entry.starts_with('/') || entry.starts_with('\\') {
+        return false;
+    }
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    entry.split(['/', '\\']).all(|part| part != "..")
+}
+
+fn tar_file_arg(archive_arg: &Path) -> OsString {
+    let mut arg = OsString::from("--file=");
+    arg.push(archive_arg);
+    arg
+}
+
+fn run_tar_listing(archive: &Path, archive_arg: &Path, flag: &str) -> Result<String, String> {
+    let mut cmd = new_tar_command();
+    cmd.arg(flag)
+        .arg(tar_file_arg(archive_arg))
+        .stdout(StdStdio::piped());
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "failed to run tar inspecting {}: {err}",
+            archive.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!(
+                "tar failed inspecting {} with status {}",
+                archive.display(),
+                output.status
+            )
+        } else {
+            format!("tar failed inspecting {}: {stderr}", archive.display())
+        });
+    }
+    String::from_utf8(output.stdout).map_err(|err| {
+        format!(
+            "wheelhouse archive {} contains non-UTF-8 listing output: {err}",
+            archive.display()
+        )
+    })
+}
+
+fn validate_wheelhouse_archive_entries(archive: &Path) -> Result<(), String> {
+    let archive_arg = strip_windows_verbatim_prefix(archive);
+    let paths_listing = run_tar_listing(archive, &archive_arg, "-tz")?;
+    let mut entry_count = 0usize;
+    for raw_line in paths_listing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        entry_count += 1;
+        if !is_safe_archive_entry_path(line) {
+            return Err(format!(
+                "wheelhouse archive {} contains unsafe path entry: {line:?}",
+                archive.display()
+            ));
+        }
+    }
+    if entry_count == 0 {
+        return Err(format!("wheelhouse archive {} is empty", archive.display()));
+    }
+
+    let verbose_listing = run_tar_listing(archive, &archive_arg, "-tvz")?;
+    let mut verbose_count = 0usize;
+    for raw_line in verbose_listing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        verbose_count += 1;
+        let first_char = line.chars().next();
+        if !matches!(first_char, Some('-') | Some('d')) {
+            return Err(format!(
+                "wheelhouse archive {} contains disallowed entry: {line}",
+                archive.display()
+            ));
+        }
+    }
+    if verbose_count == 0 {
+        return Err(format!("wheelhouse archive {} is empty", archive.display()));
+    }
+    if entry_count != verbose_count {
+        return Err(format!(
+            "wheelhouse archive {} listing entry count mismatch ({entry_count} vs {verbose_count})",
+            archive.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_extracted_wheelhouse_tree_inner(dir: &Path, canon_root: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("cannot read extracted wheelhouse dir {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "cannot inspect extracted wheelhouse entry in {}: {err}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            format!(
+                "cannot stat extracted wheelhouse entry {}: {err}",
+                path.display()
+            )
+        })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "wheelhouse archive contained symlink {}",
+                path.display()
+            ));
+        }
+        let canon_path = fs::canonicalize(&path).map_err(|err| {
+            format!(
+                "cannot canonicalize extracted wheelhouse entry {}: {err}",
+                path.display()
+            )
+        })?;
+        if !canon_path.starts_with(canon_root) {
+            return Err(format!(
+                "wheelhouse entry {} escaped extraction root",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            validate_extracted_wheelhouse_tree_inner(&path, canon_root)?;
+        } else if file_type.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(format!(
+                        "wheelhouse archive contained hardlink {}",
+                        path.display()
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "wheelhouse archive contained unsupported special file {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_extracted_wheelhouse_tree(root: &Path) -> Result<(), String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|err| format!("cannot canonicalize {}: {err}", root.display()))?;
+    validate_extracted_wheelhouse_tree_inner(root, &canon_root)
+}
+
+/// Validates and extracts a bundled `.tar.gz` wheelhouse archive atomically
+/// into `target_dir`, returning the directory containing `.whl` files.
+pub fn extract_bundled_python_wheels(archive: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(wheel_dir) = find_wheelhouse_dir(target_dir) {
+        return Ok(wheel_dir);
+    }
+
+    validate_wheelhouse_archive_entries(archive)?;
+
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| format!("invalid extraction target {}", target_dir.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+
+    let temp_dir = allocate_temp_extract_dir(parent, "extract-wheels")?;
+
+    let archive_arg = strip_windows_verbatim_prefix(archive);
+    let temp_dir_arg = strip_windows_verbatim_prefix(&temp_dir);
+    let mut command = new_tar_command();
+    command
+        .arg("-xz")
+        .arg(tar_file_arg(&archive_arg))
+        .arg("-C")
+        .arg(&temp_dir_arg)
+        .stdout(StdStdio::null());
+
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(format!(
+                "failed to run tar extracting {}: {err}",
+                archive.display()
+            ));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(if stderr.is_empty() {
+            format!(
+                "tar failed extracting {} with status {}",
+                archive.display(),
+                output.status
+            )
+        } else {
+            format!("tar failed extracting {}: {stderr}", archive.display())
+        });
+    }
+
+    if let Err(err) = validate_extracted_wheelhouse_tree(&temp_dir) {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(err);
+    }
+
+    if find_wheelhouse_dir(&temp_dir).is_none() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "extracted wheelhouse archive {} did not contain any .whl files",
+            archive.display()
+        ));
+    }
+
+    if let Err(err) = rename_with_windows_backoff(&temp_dir, target_dir, &[20, 50, 100]) {
+        if let Some(wheel_dir) = find_wheelhouse_dir(target_dir) {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Ok(wheel_dir);
+        }
+        let removed_stale = match fs::symlink_metadata(target_dir) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(target_dir).is_ok(),
+            Ok(_) => fs::remove_file(target_dir).is_ok(),
+            Err(_) => false,
+        };
+        if removed_stale
+            && rename_with_windows_backoff(&temp_dir, target_dir, &[20, 50, 100]).is_ok()
+        {
+            return find_wheelhouse_dir(target_dir).ok_or_else(|| {
+                format!(
+                    "wheelhouse .whl files missing in {} after extraction",
+                    target_dir.display()
+                )
+            });
+        }
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "cannot finalize extracted wheelhouse at {}: {err}",
+            target_dir.display()
+        ));
+    }
+
+    find_wheelhouse_dir(target_dir).ok_or_else(|| {
+        format!(
+            "wheelhouse .whl files missing in {} after extraction",
             target_dir.display()
         )
     })
@@ -1463,6 +1835,7 @@ pub struct PythonRuntimeStatus {
     pub python_bin: Option<String>,
     pub python_version: Option<String>,
     pub python_bundled: bool,
+    pub wheelhouse_bundled: bool,
     pub venv_dir: Option<String>,
     pub doc_packages_ready: bool,
     pub doc_packages: Vec<String>,
@@ -1485,6 +1858,7 @@ impl PythonRuntimeStatus {
             python_bin: None,
             python_version: None,
             python_bundled: false,
+            wheelhouse_bundled: false,
             venv_dir: None,
             doc_packages_ready: false,
             doc_packages: Self::default_doc_packages(),
@@ -1757,6 +2131,8 @@ struct Stage1Output {
     effective_uv: Option<PathBuf>,
     uv_bundled: bool,
     python_bundled: bool,
+    wheels_archive: Option<PathBuf>,
+    wheelhouse_bundled: bool,
     needs_stage2: bool,
 }
 
@@ -1769,6 +2145,7 @@ fn prepare_stage1_sync(
         codex_home,
         resolve_uv_bin(),
         resolve_bundled_python_archive(resource_dir),
+        resolve_bundled_python_wheels(resource_dir),
         is_bg_install_disabled(),
     );
     apply_python_override_to_env(&mut output.env, resolve_python_override().as_deref());
@@ -1780,6 +2157,7 @@ fn prepare_stage1_sync_with(
     codex_home: Option<&Path>,
     uv_resolved: Option<(PathBuf, bool)>,
     archive: Option<PathBuf>,
+    wheels_archive: Option<PathBuf>,
     bg_disabled: bool,
 ) -> Stage1Output {
     let Some(home) = codex_home else {
@@ -1804,6 +2182,7 @@ fn prepare_stage1_sync_with(
             _ => Vec::new(),
         };
         let python_bundled = archive.is_some();
+        let wheelhouse_bundled = wheels_archive.is_some();
         let state = if uv_path_opt.is_some() || python_bundled {
             "bundled_only"
         } else {
@@ -1827,6 +2206,7 @@ fn prepare_stage1_sync_with(
                 python_bin: None,
                 python_version: None,
                 python_bundled,
+                wheelhouse_bundled,
                 venv_dir: None,
                 doc_packages_ready: false,
                 doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -1839,6 +2219,8 @@ fn prepare_stage1_sync_with(
             effective_uv: None,
             uv_bundled,
             python_bundled,
+            wheels_archive,
+            wheelhouse_bundled,
             needs_stage2: false,
         };
     };
@@ -1927,6 +2309,8 @@ fn prepare_stage1_sync_with(
     let venv_ready = paths.venv_python.is_file();
     let python_bundled =
         find_python_in_dir(&paths.bundled_python_dir).is_some() || archive.is_some();
+    let wheelhouse_bundled =
+        wheels_archive.is_some() || find_wheelhouse_dir(&paths.wheelhouse_dir).is_some();
 
     let stamp = read_runtime_stamp(&paths.state_file);
     let doc_packages_ready = stamp
@@ -1994,6 +2378,7 @@ fn prepare_stage1_sync_with(
         python_bin: venv_ready.then(|| paths.venv_python.to_string_lossy().into_owned()),
         python_version,
         python_bundled,
+        wheelhouse_bundled,
         venv_dir: venv_ready.then(|| paths.venv_dir.to_string_lossy().into_owned()),
         doc_packages_ready,
         doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -2007,6 +2392,8 @@ fn prepare_stage1_sync_with(
         effective_uv,
         uv_bundled,
         python_bundled,
+        wheels_archive,
+        wheelhouse_bundled,
         needs_stage2,
     }
 }
@@ -2070,6 +2457,8 @@ impl PythonRuntimeManager {
         uv_bin: Option<PathBuf>,
         uv_bundled: bool,
         python_bundled: bool,
+        wheels_archive: Option<PathBuf>,
+        wheelhouse_bundled: bool,
     ) {
         let Some(uv_path) = uv_bin else {
             drop(op_guard);
@@ -2085,6 +2474,8 @@ impl PythonRuntimeManager {
             guard.uv_bundled = uv_bundled;
             guard.python_bundled =
                 python_bundled || find_python_in_dir(&paths.bundled_python_dir).is_some();
+            guard.wheelhouse_bundled =
+                wheelhouse_bundled || find_wheelhouse_dir(&paths.wheelhouse_dir).is_some();
             if venv_ready {
                 guard.python_bin = Some(paths.venv_python.to_string_lossy().into_owned());
                 guard.venv_dir = Some(paths.venv_dir.to_string_lossy().into_owned());
@@ -2212,18 +2603,60 @@ impl PythonRuntimeManager {
                     Some("Installing Python document packages in background...".to_string());
             }
 
-            let venv_python_arg = strip_windows_verbatim_prefix(&paths.venv_python);
-            let mut pip_args: Vec<&OsStr> = Vec::with_capacity(6 + DOC_KIT_PACKAGES.len());
-            pip_args.push(OsStr::new("pip"));
-            pip_args.push(OsStr::new("install"));
-            pip_args.push(OsStr::new("--python"));
-            pip_args.push(venv_python_arg.as_os_str());
-            pip_args.push(OsStr::new("--no-progress"));
-            for pkg in DOC_KIT_PACKAGES {
-                pip_args.push(OsStr::new(pkg));
+            let mut wheel_dir = find_wheelhouse_dir(&paths.wheelhouse_dir);
+            let mut wheelhouse_extract_err: Option<String> = None;
+            if wheel_dir.is_none() {
+                if let Some(arch) = wheels_archive {
+                    let target_dir = paths.wheelhouse_dir.clone();
+                    let extract_res = tokio::task::spawn_blocking(move || {
+                        extract_bundled_python_wheels(&arch, &target_dir)
+                    })
+                    .await;
+                    match extract_res {
+                        Ok(Ok(extracted_dir)) => {
+                            wheel_dir = Some(extracted_dir);
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("[python_runtime] failed to extract bundled wheelhouse: {err}");
+                            wheelhouse_extract_err = Some(err);
+                        }
+                        Err(join_err) => {
+                            let msg = format!("wheelhouse extraction task panicked: {join_err}");
+                            eprintln!("[python_runtime] {msg}");
+                            wheelhouse_extract_err = Some(msg);
+                        }
+                    }
+                }
             }
+            let wheelhouse_bundled_now = wheel_dir.is_some();
 
-            let pip_result = run_uv_command(&uv_path, &pip_args, &paths, setup_timeout).await;
+            let venv_python_arg = strip_windows_verbatim_prefix(&paths.venv_python);
+            let pip_result = if let Some(ref wdir) = wheel_dir {
+                let wheel_dir_arg = strip_windows_verbatim_prefix(wdir);
+                let offline_args = build_uv_pip_install_args(
+                    venv_python_arg.as_os_str(),
+                    Some(wheel_dir_arg.as_os_str()),
+                    true,
+                );
+                match run_uv_command(&uv_path, &offline_args, &paths, setup_timeout).await {
+                    Ok(()) => Ok(()),
+                    Err(offline_err) => {
+                        eprintln!(
+                            "[python_runtime] offline wheelhouse install failed, retrying with index fallback: {offline_err}"
+                        );
+                        let fallback_args = build_uv_pip_install_args(
+                            venv_python_arg.as_os_str(),
+                            Some(wheel_dir_arg.as_os_str()),
+                            false,
+                        );
+                        run_uv_command(&uv_path, &fallback_args, &paths, setup_timeout).await
+                    }
+                }
+            } else {
+                let pip_args = build_uv_pip_install_args(venv_python_arg.as_os_str(), None, false);
+                run_uv_command(&uv_path, &pip_args, &paths, setup_timeout).await
+            };
+
             let bundled_py_now =
                 python_bundled || find_python_in_dir(&paths.bundled_python_dir).is_some();
 
@@ -2244,10 +2677,17 @@ impl PythonRuntimeManager {
                     guard.python_bin = Some(paths.venv_python.to_string_lossy().into_owned());
                     guard.python_version = py_ver;
                     guard.python_bundled = bundled_py_now;
+                    guard.wheelhouse_bundled = wheelhouse_bundled_now;
                     guard.venv_dir = Some(paths.venv_dir.to_string_lossy().into_owned());
                     guard.doc_packages_ready = stamp_err.is_none();
                     guard.doc_packages = PythonRuntimeStatus::default_doc_packages();
-                    guard.message = stamp_err;
+                    guard.message = stamp_err.or_else(|| {
+                        wheelhouse_extract_err.as_ref().map(|extract_err| {
+                            format!(
+                                "Document packages installed online after bundled wheelhouse failed: {extract_err}"
+                            )
+                        })
+                    });
                 }
                 Err(err) => {
                     let stamp = RuntimeStamp {
@@ -2256,6 +2696,12 @@ impl PythonRuntimeManager {
                         doc_packages_ready: false,
                     };
                     let _ = write_runtime_stamp(&paths.state_file, &stamp);
+                    let detail = match wheelhouse_extract_err {
+                        Some(ref extract_err) => {
+                            format!("{err} (wheelhouse extraction: {extract_err})")
+                        }
+                        None => err,
+                    };
                     let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                     guard.ready = true;
                     guard.state = "ready".to_string();
@@ -2265,11 +2711,12 @@ impl PythonRuntimeManager {
                     guard.python_bin = Some(paths.venv_python.to_string_lossy().into_owned());
                     guard.python_version = py_ver;
                     guard.python_bundled = bundled_py_now;
+                    guard.wheelhouse_bundled = wheelhouse_bundled_now;
                     guard.venv_dir = Some(paths.venv_dir.to_string_lossy().into_owned());
                     guard.doc_packages_ready = false;
                     guard.doc_packages = PythonRuntimeStatus::default_doc_packages();
                     guard.message = Some(format!(
-                        "Python runtime is ready; document package installation deferred: {err}"
+                        "Python runtime is ready; document package installation deferred: {detail}"
                     ));
                 }
             }
@@ -2326,6 +2773,116 @@ impl PythonRuntimeManager {
         (env, current)
     }
 
+    async fn drive_stage1_with_guard<F>(
+        &self,
+        op_guard: tokio::sync::OwnedMutexGuard<()>,
+        codex_home: Option<&Path>,
+        stage1_timeout: Duration,
+        stage1_runner: F,
+    ) -> Result<(PythonRuntimeEnv, PythonRuntimeStatus), String>
+    where
+        F: FnOnce(Option<PathBuf>, Option<PathBuf>) -> Result<Stage1Output, String> + Send + 'static,
+    {
+        let codex_home_owned = codex_home.map(Path::to_path_buf);
+        let resource_dir = self.resource_dir_snapshot();
+        let stage1_home = codex_home_owned.clone();
+        let driver_status_arc = self.status.clone();
+        let driver_home = codex_home_owned.clone();
+        let stage1_completed = Arc::new(AtomicBool::new(false));
+        let driver_completed = stage1_completed.clone();
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<Result<(PythonRuntimeEnv, PythonRuntimeStatus), String>>();
+
+        tokio::spawn(async move {
+            let blocking_res = tokio::task::spawn_blocking(move || {
+                // Keep `op_guard` locked inside the blocking closure until Stage 1
+                // finishes completely, then hand it back to the async driver so
+                // Stage 1 -> Stage 2 transition has zero unlock gap.
+                let guard = op_guard;
+                let result = stage1_runner(stage1_home, resource_dir);
+                (result, guard)
+            })
+            .await;
+
+            let result = match blocking_res {
+                Ok((Ok(output), guard)) => {
+                    {
+                        let mut status_guard =
+                            driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        driver_completed.store(true, Ordering::SeqCst);
+                        *status_guard = output.status.clone();
+                    }
+                    if output.needs_stage2 {
+                        if let Some(paths) = output.paths {
+                            Self::spawn_background_setup_with_guard(
+                                driver_status_arc.clone(),
+                                guard,
+                                paths,
+                                output.effective_uv,
+                                output.uv_bundled,
+                                output.python_bundled,
+                                output.wheels_archive,
+                                output.wheelhouse_bundled,
+                            );
+                        } else {
+                            drop(guard);
+                        }
+                    } else {
+                        drop(guard);
+                    }
+                    let final_status = driver_status_arc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    Ok((output.env, final_status))
+                }
+                Ok((Err(err), guard)) => {
+                    drop(guard);
+                    let (_, status) =
+                        fallback_after_stage1_failure(driver_home.as_deref(), err.clone());
+                    let mut status_guard =
+                        driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    driver_completed.store(true, Ordering::SeqCst);
+                    *status_guard = status;
+                    Err(err)
+                }
+                Err(join_err) => {
+                    let err = format!("Python runtime preparation task panicked: {join_err}");
+                    let (_, status) =
+                        fallback_after_stage1_failure(driver_home.as_deref(), err.clone());
+                    let mut status_guard =
+                        driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    driver_completed.store(true, Ordering::SeqCst);
+                    *status_guard = status;
+                    Err(err)
+                }
+            };
+
+            let _ = done_tx.send(result);
+        });
+
+        match tokio::time::timeout(stage1_timeout, done_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                let err = "Python runtime preparation channel closed unexpectedly.".to_string();
+                let (_, status) =
+                    fallback_after_stage1_failure(codex_home_owned.as_deref(), err.clone());
+                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = status;
+                Err(err)
+            }
+            Err(_) => {
+                let (env, installing_status) = installing_status_for_boot_timeout(codex_home);
+                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                if stage1_completed.load(Ordering::SeqCst) {
+                    return Ok((env, guard.clone()));
+                }
+                *guard = installing_status.clone();
+                Ok((env, installing_status))
+            }
+        }
+    }
+
     async fn prepare_for_boot_with<F>(
         &self,
         codex_home: Option<&Path>,
@@ -2348,93 +2905,14 @@ impl PythonRuntimeManager {
             return self.in_progress_env_and_status(codex_home);
         };
 
-        let codex_home_owned = codex_home.map(Path::to_path_buf);
-        let resource_dir = self.resource_dir_snapshot();
-        let stage1_home = codex_home_owned.clone();
-        let driver_status_arc = self.status.clone();
-        let driver_home = codex_home_owned.clone();
-        let stage1_completed = Arc::new(AtomicBool::new(false));
-        let driver_completed = stage1_completed.clone();
-        let (done_tx, done_rx) =
-            tokio::sync::oneshot::channel::<(PythonRuntimeEnv, PythonRuntimeStatus)>();
-
-        tokio::spawn(async move {
-            let blocking_res = tokio::task::spawn_blocking(move || {
-                // Keep `op_guard` locked inside the blocking closure until Stage 1
-                // finishes completely, then hand it back to the async driver so
-                // Stage 1 -> Stage 2 transition has zero unlock gap.
-                let guard = op_guard;
-                let output = stage1_runner(stage1_home, resource_dir);
-                (output, guard)
+        match self
+            .drive_stage1_with_guard(op_guard, codex_home, stage1_timeout, move |home, res_dir| {
+                Ok(stage1_runner(home, res_dir))
             })
-            .await;
-
-            let result = match blocking_res {
-                Ok((output, guard)) => {
-                    {
-                        let mut status_guard =
-                            driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        driver_completed.store(true, Ordering::SeqCst);
-                        *status_guard = output.status.clone();
-                    }
-                    if output.needs_stage2 {
-                        if let Some(paths) = output.paths {
-                            Self::spawn_background_setup_with_guard(
-                                driver_status_arc.clone(),
-                                guard,
-                                paths,
-                                output.effective_uv,
-                                output.uv_bundled,
-                                output.python_bundled,
-                            );
-                        } else {
-                            drop(guard);
-                        }
-                    } else {
-                        drop(guard);
-                    }
-                    let final_status = driver_status_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    (output.env, final_status)
-                }
-                Err(join_err) => {
-                    let (env, status) = fallback_after_stage1_failure(
-                        driver_home.as_deref(),
-                        format!("Python runtime preparation task panicked: {join_err}"),
-                    );
-                    let mut status_guard =
-                        driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    driver_completed.store(true, Ordering::SeqCst);
-                    *status_guard = status.clone();
-                    (env, status)
-                }
-            };
-
-            let _ = done_tx.send(result);
-        });
-
-        match tokio::time::timeout(stage1_timeout, done_rx).await {
-            Ok(Ok((env, status))) => (env, status),
-            Ok(Err(_)) => {
-                let (env, status) = fallback_after_stage1_failure(
-                    codex_home_owned.as_deref(),
-                    "Python runtime preparation channel closed unexpectedly.".to_string(),
-                );
-                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = status.clone();
-                (env, status)
-            }
-            Err(_) => {
-                let (env, installing_status) = installing_status_for_boot_timeout(codex_home);
-                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                if stage1_completed.load(Ordering::SeqCst) {
-                    return (env, guard.clone());
-                }
-                *guard = installing_status.clone();
-                (env, installing_status)
-            }
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => fallback_after_stage1_failure(codex_home, err),
         }
     }
 
@@ -2447,6 +2925,142 @@ impl PythonRuntimeManager {
         })
         .await
     }
+
+    async fn reset_and_prepare_with<F>(
+        &self,
+        codex_home: Option<&Path>,
+        full_reset: bool,
+        stage1_timeout: Duration,
+        stage1_runner: F,
+    ) -> Result<(PythonRuntimeEnv, PythonRuntimeStatus), String>
+    where
+        F: FnOnce(Option<PathBuf>, Option<PathBuf>) -> Stage1Output + Send + 'static,
+    {
+        let Ok(op_guard) = self.op_lock.clone().try_lock_owned() else {
+            return Err(
+                "Python runtime setup is already in progress. Please wait for it to finish."
+                    .to_string(),
+            );
+        };
+
+        let Some(home) = codex_home else {
+            return Err(
+                "No writable CODEX_HOME directory is available to reset the Python runtime."
+                    .to_string(),
+            );
+        };
+
+        {
+            let mut guard = self.codex_home.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(home.to_path_buf());
+        }
+
+        {
+            let mut status_guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_uv_bin = status_guard.uv_bin.clone();
+            let prev_uv_version = status_guard.uv_version.clone();
+            let prev_uv_bundled = status_guard.uv_bundled;
+            let prev_python_bundled = status_guard.python_bundled;
+            *status_guard = PythonRuntimeStatus {
+                ready: false,
+                state: "installing".to_string(),
+                uv_bin: prev_uv_bin,
+                uv_version: prev_uv_version,
+                uv_bundled: prev_uv_bundled,
+                python_bin: None,
+                python_version: None,
+                python_bundled: prev_python_bundled,
+                wheelhouse_bundled: false,
+                venv_dir: None,
+                doc_packages_ready: false,
+                doc_packages: PythonRuntimeStatus::default_doc_packages(),
+                message: Some("Resetting portable Python runtime...".to_string()),
+            };
+        }
+
+        // Remove runtime artifacts and run Stage 1 under the same `op_guard`,
+        // handing the guard straight into Stage 2 with zero unlock gap.
+        self.drive_stage1_with_guard(op_guard, Some(home), stage1_timeout, move |home, res_dir| {
+            if let Some(codex_home) = home.as_deref() {
+                reset_runtime_dirs_sync(codex_home, full_reset)?;
+            }
+            Ok(stage1_runner(home, res_dir))
+        })
+        .await
+    }
+
+    pub async fn reset_and_prepare(
+        &self,
+        codex_home: Option<&Path>,
+        full_reset: bool,
+    ) -> Result<(PythonRuntimeEnv, PythonRuntimeStatus), String> {
+        self.reset_and_prepare_with(
+            codex_home,
+            full_reset,
+            Duration::from_secs(15),
+            |home, res_dir| prepare_stage1_sync(home.as_deref(), res_dir.as_deref()),
+        )
+        .await
+    }
+}
+
+#[cfg(not(python_runtime_standalone))]
+fn build_uv_pip_install_args<'a>(
+    venv_python: &'a OsStr,
+    wheel_dir: Option<&'a OsStr>,
+    offline: bool,
+) -> Vec<&'a OsStr> {
+    let mut args: Vec<&'a OsStr> = Vec::with_capacity(9 + DOC_KIT_PACKAGES.len());
+    args.push(OsStr::new("pip"));
+    args.push(OsStr::new("install"));
+    args.push(OsStr::new("--python"));
+    args.push(venv_python);
+    if let Some(wdir) = wheel_dir {
+        if offline {
+            args.push(OsStr::new("--no-index"));
+            args.push(OsStr::new("--offline"));
+        }
+        args.push(OsStr::new("--find-links"));
+        args.push(wdir);
+    }
+    args.push(OsStr::new("--no-progress"));
+    for pkg in DOC_KIT_PACKAGES {
+        args.push(OsStr::new(pkg));
+    }
+    args
+}
+
+#[cfg(not(python_runtime_standalone))]
+fn remove_path_if_exists(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let res = if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            };
+            match res {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("cannot remove {}: {err}", path.display())),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot inspect {}: {err}", path.display())),
+    }
+}
+
+#[cfg(not(python_runtime_standalone))]
+fn reset_runtime_dirs_sync(codex_home: &Path, full_reset: bool) -> Result<(), String> {
+    let paths = RuntimePaths::for_codex_home(codex_home);
+    remove_path_if_exists(&paths.venv_dir)?;
+    remove_path_if_exists(&paths.wheelhouse_dir)?;
+    remove_path_if_exists(&paths.state_file)?;
+    if full_reset {
+        remove_path_if_exists(&paths.bundled_python_dir)?;
+        remove_path_if_exists(&paths.uv_cache_dir)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(python_runtime_standalone))]
@@ -2472,6 +3086,7 @@ fn installing_status_for_boot_timeout(
             python_bin: venv_ready.then(|| paths.venv_python.to_string_lossy().into_owned()),
             python_version: None,
             python_bundled: find_python_in_dir(&paths.bundled_python_dir).is_some(),
+            wheelhouse_bundled: find_wheelhouse_dir(&paths.wheelhouse_dir).is_some(),
             venv_dir: venv_ready.then(|| paths.venv_dir.to_string_lossy().into_owned()),
             doc_packages_ready: false,
             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -2494,6 +3109,7 @@ fn installing_status_for_boot_timeout(
             python_bin: None,
             python_version: None,
             python_bundled: false,
+            wheelhouse_bundled: false,
             venv_dir: None,
             doc_packages_ready: false,
             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -2533,6 +3149,7 @@ fn fallback_after_stage1_failure(
             python_bin: venv_ready.then(|| paths.venv_python.to_string_lossy().into_owned()),
             python_version: None,
             python_bundled: find_python_in_dir(&paths.bundled_python_dir).is_some(),
+            wheelhouse_bundled: find_wheelhouse_dir(&paths.wheelhouse_dir).is_some(),
             venv_dir: venv_ready.then(|| paths.venv_dir.to_string_lossy().into_owned()),
             doc_packages_ready: false,
             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -2553,6 +3170,7 @@ fn fallback_after_stage1_failure(
             python_bin: None,
             python_version: None,
             python_bundled: false,
+            wheelhouse_bundled: false,
             venv_dir: None,
             doc_packages_ready: false,
             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -2659,6 +3277,24 @@ pub async fn desktop_python_runtime_prepare(
     Ok(status)
 }
 
+#[cfg(not(python_runtime_standalone))]
+#[tauri::command]
+pub async fn desktop_python_runtime_reset(
+    caller: tauri::Webview,
+    full_reset: Option<bool>,
+    state: tauri::State<'_, Arc<PythonRuntimeManager>>,
+) -> Result<PythonRuntimeStatus, String> {
+    ensure_main_caller(caller.label())?;
+    let codex_home = state
+        .cached_codex_home()
+        .or_else(crate::provider::resolve_engine_codex_home)
+        .or_else(crate::provider::resolve_active_codex_home);
+    let (_, status) = state
+        .reset_and_prepare(codex_home.as_deref(), full_reset.unwrap_or(false))
+        .await?;
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2677,6 +3313,7 @@ mod tests {
     #[test]
     fn runtime_paths_and_constants_follow_expected_layout() {
         assert_eq!(PYTHON_ARCHIVE_FILENAME, "python-runtime.tar.gz");
+        assert_eq!(PYTHON_WHEELS_ARCHIVE_FILENAME, "python-wheels.tar.gz");
         assert_eq!(BUNDLED_PYTHON_RELEASE, "cpython-3.12.16+20261215");
         assert_eq!(
             bundled_python_release_id(),
@@ -2696,7 +3333,7 @@ mod tests {
         );
         assert_eq!(BUNDLED_PYTHON_VERSION, "3.12.16");
         assert_eq!(BUNDLED_UV_VERSION, "0.14.0");
-        assert_eq!(DOC_KIT_VERSION, "2026-12-18-v1");
+        assert_eq!(DOC_KIT_VERSION, "2026-12-20-v2");
         assert_eq!(
             DOC_KIT_PACKAGES,
             &[
@@ -2706,6 +3343,7 @@ mod tests {
                 "openpyxl",
                 "python-pptx",
                 "pillow",
+                "matplotlib",
             ]
         );
 
@@ -2718,6 +3356,14 @@ mod tests {
             home.join("runtime")
                 .join("python")
                 .join(bundled_python_release_id())
+        );
+        assert_eq!(
+            paths.wheelhouse_dir,
+            home.join("runtime").join("wheelhouse").join(format!(
+                "{DOC_KIT_VERSION}-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
         );
         assert_eq!(paths.venv_dir, home.join("runtime").join("venv"));
         if cfg!(windows) {
@@ -3434,6 +4080,346 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn resolve_bundled_python_wheels_checks_all_locations_in_order() {
+        let root = scratch_dir("resolve-wheels");
+        let env_file = root.join("explicit").join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let res_dir = root.join("resources-root");
+        let res_file = res_dir.join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let exe_dir = root.join("bundle").join("Contents").join("MacOS");
+        let exe_sibling = exe_dir.join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let exe_sub_res = exe_dir.join("resources").join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let mac_res = exe_dir
+            .join("..")
+            .join("Resources")
+            .join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+
+        for p in [&env_file, &res_file, &exe_sibling, &exe_sub_res, &mac_res] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"wheels").unwrap();
+        }
+        let exe = exe_dir.join("codex-desktop");
+
+        assert_eq!(
+            resolve_bundled_python_wheels_with(
+                Some(&format!(" {} ", env_file.display())),
+                Some(&res_dir),
+                Some(&exe),
+            ),
+            Some(env_file)
+        );
+        assert_eq!(
+            resolve_bundled_python_wheels_with(None, Some(&res_dir), Some(&exe)),
+            Some(res_file.clone())
+        );
+
+        fs::remove_file(&res_file).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with(None, Some(&res_dir), Some(&exe)),
+            Some(exe_sibling.clone())
+        );
+
+        fs::remove_file(&exe_sibling).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with(None, Some(&res_dir), Some(&exe)),
+            Some(exe_sub_res.clone())
+        );
+
+        fs::remove_file(&exe_sub_res).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with(None, Some(&res_dir), Some(&exe)),
+            Some(mac_res.clone())
+        );
+
+        fs::remove_file(&mac_res).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with(None, Some(&res_dir), Some(&exe)),
+            None
+        );
+
+        let linux_exe = root.join("usr").join("bin").join("codex-desktop");
+        fs::create_dir_all(linux_exe.parent().unwrap()).unwrap();
+        fs::write(&linux_exe, b"bin").unwrap();
+        let deb_prod = root
+            .join("usr")
+            .join("lib")
+            .join("Codex Desktop")
+            .join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let deb_kebab = root
+            .join("usr")
+            .join("lib")
+            .join("codex-desktop")
+            .join("resources")
+            .join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let share_res = root
+            .join("usr")
+            .join("share")
+            .join("codex-desktop")
+            .join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        let appdir = root.join("appimage-mount");
+        let appimage_res = appdir
+            .join("usr")
+            .join("lib")
+            .join("Codex Desktop")
+            .join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        for p in [&deb_prod, &deb_kebab, &share_res, &appimage_res] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"wheels").unwrap();
+        }
+        assert_eq!(
+            resolve_bundled_python_wheels_with_appdir(None, None, Some(&linux_exe), Some(&appdir)),
+            Some(deb_prod.clone())
+        );
+        fs::remove_file(&deb_prod).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with_appdir(None, None, Some(&linux_exe), Some(&appdir)),
+            Some(deb_kebab.clone())
+        );
+        fs::remove_file(&deb_kebab).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with_appdir(None, None, Some(&linux_exe), Some(&appdir)),
+            Some(share_res.clone())
+        );
+        fs::remove_file(&share_res).unwrap();
+        assert_eq!(
+            resolve_bundled_python_wheels_with_appdir(None, None, Some(&linux_exe), Some(&appdir)),
+            Some(appimage_res)
+        );
+
+        let _ = resolve_bundled_python_wheels(None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_has_wheels_and_find_wheelhouse_dir_handle_direct_nested_and_symlinks() {
+        let root = scratch_dir("find-wheelhouse");
+        assert!(!directory_has_wheels(&root.join("missing")));
+        assert!(!directory_has_wheels(&root));
+        assert_eq!(find_wheelhouse_dir(&root.join("missing")), None);
+        assert_eq!(find_wheelhouse_dir(&root), None);
+
+        // Non-wheel files do not qualify.
+        fs::write(root.join("README.txt"), b"hello").unwrap();
+        assert!(!directory_has_wheels(&root));
+        assert_eq!(find_wheelhouse_dir(&root), None);
+
+        // Sorted 1-level subdirectory resolution.
+        let sub_b = root.join("z-wheels");
+        let sub_a = root.join("a-wheels");
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::write(sub_b.join("b-1.0.whl"), b"b").unwrap();
+        fs::write(sub_a.join("a-1.0.WHL"), b"a").unwrap();
+        assert!(!directory_has_wheels(&root));
+        assert_eq!(find_wheelhouse_dir(&root), Some(sub_a.clone()));
+
+        #[cfg(unix)]
+        {
+            // Symlinked subdirs and symlinked wheel files are ignored.
+            let outside = scratch_dir("find-wheelhouse-outside");
+            fs::write(outside.join("ext-1.0.whl"), b"ext").unwrap();
+            let sym_root = scratch_dir("find-wheelhouse-sym");
+            std::os::unix::fs::symlink(&outside, sym_root.join("00-link")).unwrap();
+            assert_eq!(find_wheelhouse_dir(&sym_root), None);
+            std::os::unix::fs::symlink(outside.join("ext-1.0.whl"), sym_root.join("link.whl"))
+                .unwrap();
+            assert!(!directory_has_wheels(&sym_root));
+            assert_eq!(find_wheelhouse_dir(&sym_root), None);
+            fs::remove_dir_all(&sym_root).unwrap();
+            fs::remove_dir_all(&outside).unwrap();
+        }
+
+        // Direct .whl file takes precedence over nested subdirs.
+        fs::write(root.join("direct-1.0.whl"), b"d").unwrap();
+        assert!(directory_has_wheels(&root));
+        assert_eq!(find_wheelhouse_dir(&root), Some(root.clone()));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn extract_bundled_python_wheels_extracts_valid_and_rejects_unsafe_archives() {
+        assert!(is_safe_archive_entry_path("foo-1.0.whl"));
+        assert!(is_safe_archive_entry_path("./wheels/foo-1.0.whl"));
+        assert!(is_safe_archive_entry_path("wheels/"));
+        for unsafe_path in [
+            "",
+            "../escape.whl",
+            "wheels/../../escape.whl",
+            "wheels/..",
+            "/tmp/abs.whl",
+            r"\tmp\abs.whl",
+            r"C:\temp\abs.whl",
+            "a\0b.whl",
+            r"wheels\..\escape.whl",
+        ] {
+            assert!(
+                !is_safe_archive_entry_path(unsafe_path),
+                "expected unsafe path rejection for {unsafe_path:?}"
+            );
+        }
+
+        let root = scratch_dir("extract-wheels");
+        let wheelhouse_parent = root.join("runtime").join("wheelhouse");
+
+        // 1. Valid archive with .whl at archive root.
+        let direct_staging = root.join("direct-staging");
+        fs::create_dir_all(&direct_staging).unwrap();
+        fs::write(direct_staging.join("matplotlib-3.9.0.whl"), b"whl-data").unwrap();
+        let direct_archive = root.join("direct-wheels.tar.gz");
+        assert!(StdCommand::new(resolve_tar_bin())
+            .arg("-czf")
+            .arg(&direct_archive)
+            .arg("-C")
+            .arg(&direct_staging)
+            .arg("matplotlib-3.9.0.whl")
+            .status()
+            .unwrap()
+            .success());
+
+        let direct_target = wheelhouse_parent.join("direct-target");
+        let found_direct = extract_bundled_python_wheels(&direct_archive, &direct_target).unwrap();
+        assert_eq!(found_direct, direct_target);
+        assert_eq!(
+            fs::read(direct_target.join("matplotlib-3.9.0.whl")).unwrap(),
+            b"whl-data"
+        );
+
+        // Second call returns cached wheel dir even when archive is gone.
+        fs::remove_file(&direct_archive).unwrap();
+        assert_eq!(
+            extract_bundled_python_wheels(&direct_archive, &direct_target).unwrap(),
+            direct_target
+        );
+
+        // 2. Valid archive with nested wheels/*.whl and stale corrupt target recovery.
+        let nested_staging = root.join("nested-staging");
+        fs::create_dir_all(nested_staging.join("wheels")).unwrap();
+        fs::write(
+            nested_staging.join("wheels").join("reportlab-4.2.0.whl"),
+            b"rl-whl",
+        )
+        .unwrap();
+        let nested_archive = root.join("nested-wheels.tar.gz");
+        assert!(StdCommand::new(resolve_tar_bin())
+            .arg("-czf")
+            .arg(&nested_archive)
+            .arg("-C")
+            .arg(&nested_staging)
+            .arg("wheels")
+            .status()
+            .unwrap()
+            .success());
+
+        let nested_target = wheelhouse_parent.join("nested-target");
+        fs::create_dir_all(nested_target.join("stale")).unwrap();
+        fs::write(nested_target.join("stale").join("junk.txt"), b"old").unwrap();
+        let found_nested = extract_bundled_python_wheels(&nested_archive, &nested_target).unwrap();
+        assert_eq!(found_nested, nested_target.join("wheels"));
+        assert!(!nested_target.join("stale").exists());
+        assert_eq!(
+            fs::read(found_nested.join("reportlab-4.2.0.whl")).unwrap(),
+            b"rl-whl"
+        );
+
+        // 3. Invalid archive without .whl files fails and cleans up temp dirs.
+        let empty_staging = root.join("empty-staging");
+        fs::create_dir_all(&empty_staging).unwrap();
+        fs::write(empty_staging.join("readme.txt"), b"no wheels").unwrap();
+        let no_whl_archive = root.join("no-whl.tar.gz");
+        assert!(StdCommand::new(resolve_tar_bin())
+            .arg("-czf")
+            .arg(&no_whl_archive)
+            .arg("-C")
+            .arg(&empty_staging)
+            .arg("readme.txt")
+            .status()
+            .unwrap()
+            .success());
+        let no_whl_target = wheelhouse_parent.join("no-whl-target");
+        assert!(extract_bundled_python_wheels(&no_whl_archive, &no_whl_target).is_err());
+        assert!(!no_whl_target.exists());
+
+        // 4. Corrupt/non-gzip archive fails cleanly.
+        let corrupt_archive = root.join("corrupt.tar.gz");
+        fs::write(&corrupt_archive, b"not a tar archive").unwrap();
+        let corrupt_target = wheelhouse_parent.join("corrupt-target");
+        assert!(extract_bundled_python_wheels(&corrupt_archive, &corrupt_target).is_err());
+        assert!(!corrupt_target.exists());
+
+        // 5. Reject archives containing symlinks, hardlinks, and traversal entries.
+        #[cfg(unix)]
+        {
+            let sym_staging = root.join("sym-staging");
+            fs::create_dir_all(&sym_staging).unwrap();
+            fs::write(sym_staging.join("ok.whl"), b"ok").unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", sym_staging.join("evil.whl")).unwrap();
+            let sym_archive = root.join("sym-wheels.tar.gz");
+            assert!(StdCommand::new(resolve_tar_bin())
+                .arg("-czf")
+                .arg(&sym_archive)
+                .arg("-C")
+                .arg(&sym_staging)
+                .arg("ok.whl")
+                .arg("evil.whl")
+                .status()
+                .unwrap()
+                .success());
+            let sym_target = wheelhouse_parent.join("sym-target");
+            let sym_err = extract_bundled_python_wheels(&sym_archive, &sym_target).unwrap_err();
+            assert!(sym_err.contains("disallowed"), "unexpected error: {sym_err}");
+            assert!(!sym_target.exists());
+
+            let hl_staging = root.join("hl-staging");
+            fs::create_dir_all(&hl_staging).unwrap();
+            fs::write(hl_staging.join("a.whl"), b"a").unwrap();
+            fs::hard_link(hl_staging.join("a.whl"), hl_staging.join("b.whl")).unwrap();
+            let hl_archive = root.join("hl-wheels.tar.gz");
+            assert!(StdCommand::new(resolve_tar_bin())
+                .arg("-czf")
+                .arg(&hl_archive)
+                .arg("-C")
+                .arg(&hl_staging)
+                .arg("a.whl")
+                .arg("b.whl")
+                .status()
+                .unwrap()
+                .success());
+            let hl_target = wheelhouse_parent.join("hl-target");
+            let hl_err = extract_bundled_python_wheels(&hl_archive, &hl_target).unwrap_err();
+            assert!(hl_err.contains("disallowed"), "unexpected error: {hl_err}");
+            assert!(!hl_target.exists());
+
+            let trav_archive = root.join("trav-wheels.tar.gz");
+            let transform_ok = StdCommand::new(resolve_tar_bin())
+                .arg("-czf")
+                .arg(&trav_archive)
+                .arg("-C")
+                .arg(&direct_staging)
+                .arg("--transform=s|^matplotlib-3.9.0.whl$|../escape.whl|")
+                .arg("matplotlib-3.9.0.whl")
+                .status()
+                .is_ok_and(|s| s.success());
+            if transform_ok {
+                let trav_target = wheelhouse_parent.join("trav-target");
+                let trav_err =
+                    extract_bundled_python_wheels(&trav_archive, &trav_target).unwrap_err();
+                assert!(
+                    trav_err.contains("unsafe path"),
+                    "unexpected error: {trav_err}"
+                );
+                assert!(!trav_target.exists());
+            }
+        }
+
+        for entry in fs::read_dir(&wheelhouse_parent).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".extract-"), "leftover extract dir: {name}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(all(test, not(python_runtime_standalone)))]
@@ -3634,6 +4620,7 @@ mod async_tests {
             python_bin: Some("/tmp/python3".to_string()),
             python_version: Some("3.12.16".to_string()),
             python_bundled: true,
+            wheelhouse_bundled: true,
             venv_dir: Some("/tmp/venv".to_string()),
             doc_packages_ready: true,
             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -3648,9 +4635,11 @@ mod async_tests {
         assert_eq!(value["pythonBin"], "/tmp/python3");
         assert_eq!(value["pythonVersion"], "3.12.16");
         assert_eq!(value["pythonBundled"], true);
+        assert_eq!(value["wheelhouseBundled"], true);
         assert_eq!(value["venvDir"], "/tmp/venv");
         assert_eq!(value["docPackagesReady"], true);
         assert!(value.get("uv_bin").is_none());
+        assert!(value.get("wheelhouse_bundled").is_none());
         assert!(value.get("doc_packages_ready").is_none());
     }
 
@@ -3690,8 +4679,13 @@ mod async_tests {
 
         let mgr = PythonRuntimeManager::new();
         // When venv does not exist and bg install is disabled with uv available, state is bundled_only.
-        let unready_out =
-            prepare_stage1_sync_with(Some(&codex_home.join("fresh")), Some((mock_uv.clone(), true)), None, true);
+        let unready_out = prepare_stage1_sync_with(
+            Some(&codex_home.join("fresh")),
+            Some((mock_uv.clone(), true)),
+            None,
+            None,
+            true,
+        );
         assert!(!unready_out.status.ready);
         assert_eq!(unready_out.status.state, "bundled_only");
 
@@ -3915,11 +4909,12 @@ mod async_tests {
             .success();
         assert!(tar_ok);
 
-        let output = prepare_stage1_sync_with(Some(&codex_home), None, Some(archive), false);
+        let output = prepare_stage1_sync_with(Some(&codex_home), None, Some(archive), None, false);
 
         assert!(output.status.ready, "status: {:?}", output.status);
         assert_eq!(output.status.state, "ready");
         assert!(output.status.python_bundled);
+        assert!(!output.status.wheelhouse_bundled);
         assert!(!output.status.uv_bundled);
         assert_eq!(output.status.uv_bin, None);
         assert!(!output.status.doc_packages_ready);
@@ -3977,8 +4972,13 @@ mod async_tests {
             .success();
         assert!(tar_ok);
 
-        let output =
-            prepare_stage1_sync_with(Some(&codex_home), None, Some(archive.clone()), false);
+        let output = prepare_stage1_sync_with(
+            Some(&codex_home),
+            None,
+            Some(archive.clone()),
+            None,
+            false,
+        );
         assert!(output.status.ready);
         assert!(
             !output.status.doc_packages_ready,
@@ -4006,7 +5006,8 @@ mod async_tests {
         .unwrap();
         fs::write(&paths.venv_python, "#!/bin/sh\necho 'Python 3.12.16-kept'\n").unwrap();
         fs::set_permissions(&paths.venv_python, fs::Permissions::from_mode(0o755)).unwrap();
-        let cached_out = prepare_stage1_sync_with(Some(&codex_home), None, Some(archive), false);
+        let cached_out =
+            prepare_stage1_sync_with(Some(&codex_home), None, Some(archive), None, false);
         assert!(cached_out.status.doc_packages_ready);
         assert_eq!(cached_out.status.state, "ready");
         assert!(fs::read_to_string(&paths.venv_python)
@@ -4057,6 +5058,7 @@ mod async_tests {
                             python_bin: Some(paths.venv_python.to_string_lossy().into_owned()),
                             python_version: Some("3.12.16".to_string()),
                             python_bundled: true,
+                            wheelhouse_bundled: false,
                             venv_dir: Some(paths.venv_dir.to_string_lossy().into_owned()),
                             doc_packages_ready: true,
                             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -4066,6 +5068,8 @@ mod async_tests {
                         effective_uv: None,
                         uv_bundled: false,
                         python_bundled: true,
+                        wheels_archive: None,
+                        wheelhouse_bundled: false,
                         needs_stage2: false,
                     }
                 },
@@ -4122,6 +5126,7 @@ mod async_tests {
                             ),
                             python_version: Some("3.12.16".to_string()),
                             python_bundled: false,
+                            wheelhouse_bundled: false,
                             venv_dir: Some(paths_with_venv.venv_dir.to_string_lossy().into_owned()),
                             doc_packages_ready: false,
                             doc_packages: PythonRuntimeStatus::default_doc_packages(),
@@ -4131,6 +5136,8 @@ mod async_tests {
                         effective_uv: None,
                         uv_bundled: false,
                         python_bundled: false,
+                        wheels_archive: None,
+                        wheelhouse_bundled: false,
                         needs_stage2: false,
                     }
                 },
@@ -4250,6 +5257,449 @@ exit 1
             None => std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL"),
         }
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_extracts_wheelhouse_and_installs_offline_first() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let root = async_scratch_dir("stage2-wheelhouse-offline");
+        let codex_home = root.join("codex-home");
+        let paths = RuntimePaths::for_codex_home(&codex_home);
+
+        fs::create_dir_all(&paths.venv_bin_dir).unwrap();
+        fs::write(&paths.venv_python, "#!/bin/sh\necho 'Python 3.12.16'\n").unwrap();
+        fs::set_permissions(&paths.venv_python, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wh_staging = root.join("wh-staging");
+        fs::create_dir_all(&wh_staging).unwrap();
+        fs::write(wh_staging.join("matplotlib-3.9.0.whl"), b"whl").unwrap();
+        let wheels_archive = root.join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        assert!(StdCommand::new(resolve_tar_bin())
+            .arg("-czf")
+            .arg(&wheels_archive)
+            .arg("-C")
+            .arg(&wh_staging)
+            .arg("matplotlib-3.9.0.whl")
+            .status()
+            .unwrap()
+            .success());
+
+        let mock_uv = root.join("mock-uv");
+        let log_file = root.join("uv-offline.log");
+        fs::write(
+            &mock_uv,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.14.0'; exit 0; fi\nif [ \"$1\" = \"pip\" ]; then exit 0; fi\nexit 1\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_uv = std::env::var_os("CODEX_DESKTOP_UV_BIN");
+        let prev_bg = std::env::var_os("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        let prev_wh_desktop = std::env::var_os("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        let prev_wh = std::env::var_os("CODEX_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_DESKTOP_UV_BIN", &mock_uv);
+        std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", &wheels_archive);
+
+        let mgr = PythonRuntimeManager::new();
+        let (_, status1) = mgr.prepare_for_boot(Some(&codex_home)).await;
+        assert!(status1.wheelhouse_bundled);
+
+        for _ in 0..60 {
+            if mgr.status_snapshot().state == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let final_st = mgr.status_snapshot();
+        assert_eq!(final_st.state, "ready");
+        assert!(final_st.doc_packages_ready);
+        assert!(final_st.wheelhouse_bundled);
+        assert_eq!(
+            find_wheelhouse_dir(&paths.wheelhouse_dir),
+            Some(paths.wheelhouse_dir.clone())
+        );
+
+        let log_text = fs::read_to_string(&log_file).unwrap();
+        let pip_lines: Vec<&str> = log_text
+            .lines()
+            .filter(|line| line.starts_with("pip install"))
+            .collect();
+        assert_eq!(pip_lines.len(), 1, "expected 1 pip run:\n{log_text}");
+        let wheel_dir_str = paths.wheelhouse_dir.to_string_lossy();
+        assert!(pip_lines[0].contains("--no-index --offline --find-links"));
+        assert!(pip_lines[0].contains(wheel_dir_str.as_ref()));
+        for pkg in DOC_KIT_PACKAGES {
+            assert!(pip_lines[0].contains(pkg), "missing {pkg} in {}", pip_lines[0]);
+        }
+
+        match prev_uv {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_UV_BIN", v),
+            None => std::env::remove_var("CODEX_DESKTOP_UV_BIN"),
+        }
+        match prev_bg {
+            Some(v) => std::env::set_var("CODEX_DISABLE_PYTHON_BG_INSTALL", v),
+            None => std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL"),
+        }
+        match prev_wh_desktop {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE"),
+        }
+        match prev_wh {
+            Some(v) => std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE"),
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_falls_back_to_find_links_when_offline_wheelhouse_install_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let root = async_scratch_dir("stage2-wheelhouse-fallback");
+        let codex_home = root.join("codex-home");
+        let paths = RuntimePaths::for_codex_home(&codex_home);
+
+        fs::create_dir_all(&paths.venv_bin_dir).unwrap();
+        fs::write(&paths.venv_python, "#!/bin/sh\necho 'Python 3.12.16'\n").unwrap();
+        fs::set_permissions(&paths.venv_python, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(&paths.wheelhouse_dir).unwrap();
+        fs::write(paths.wheelhouse_dir.join("reportlab-4.2.0.whl"), b"whl").unwrap();
+
+        let mock_uv = root.join("mock-uv");
+        let log_file = root.join("uv-fallback.log");
+        fs::write(
+            &mock_uv,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> "{log}"
+if [ "$1" = "--version" ]; then echo "uv 0.14.0"; exit 0; fi
+if [ "$1" = "pip" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "--offline" ]; then
+      echo "wheel missing offline" >&2
+      exit 1
+    fi
+  done
+  exit 0
+fi
+exit 1
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_uv = std::env::var_os("CODEX_DESKTOP_UV_BIN");
+        let prev_bg = std::env::var_os("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        let prev_wh_desktop = std::env::var_os("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        let prev_wh = std::env::var_os("CODEX_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_DESKTOP_UV_BIN", &mock_uv);
+        std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE");
+
+        let mgr = PythonRuntimeManager::new();
+        let (_, _) = mgr.prepare_for_boot(Some(&codex_home)).await;
+
+        for _ in 0..60 {
+            if mgr.status_snapshot().state == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let final_st = mgr.status_snapshot();
+        assert_eq!(final_st.state, "ready");
+        assert!(final_st.doc_packages_ready);
+        assert!(final_st.wheelhouse_bundled);
+
+        let log_text = fs::read_to_string(&log_file).unwrap();
+        let pip_lines: Vec<&str> = log_text
+            .lines()
+            .filter(|line| line.starts_with("pip install"))
+            .collect();
+        assert_eq!(pip_lines.len(), 2, "expected offline + fallback:\n{log_text}");
+        let wheel_dir_str = paths.wheelhouse_dir.to_string_lossy();
+        assert!(pip_lines[0].contains("--no-index --offline --find-links"));
+        assert!(pip_lines[0].contains(wheel_dir_str.as_ref()));
+        assert!(pip_lines[1].contains("--find-links"));
+        assert!(pip_lines[1].contains(wheel_dir_str.as_ref()));
+        assert!(!pip_lines[1].contains("--no-index"));
+        assert!(!pip_lines[1].contains("--offline"));
+
+        match prev_uv {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_UV_BIN", v),
+            None => std::env::remove_var("CODEX_DESKTOP_UV_BIN"),
+        }
+        match prev_bg {
+            Some(v) => std::env::set_var("CODEX_DISABLE_PYTHON_BG_INSTALL", v),
+            None => std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL"),
+        }
+        match prev_wh_desktop {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE"),
+        }
+        match prev_wh {
+            Some(v) => std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE"),
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_and_prepare_clears_expected_paths_and_rejects_when_locked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let root = async_scratch_dir("reset-and-prepare");
+        let codex_home = root.join("codex-home");
+        let paths = RuntimePaths::for_codex_home(&codex_home);
+
+        let mock_uv = root.join("mock-uv");
+        fs::write(&mock_uv, "#!/bin/sh\necho 'uv 0.14.0'\n").unwrap();
+        fs::set_permissions(&mock_uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_uv = std::env::var_os("CODEX_DESKTOP_UV_BIN");
+        let prev_bg = std::env::var_os("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        let prev_wh_desktop = std::env::var_os("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        let prev_wh = std::env::var_os("CODEX_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_DESKTOP_UV_BIN", &mock_uv);
+        std::env::set_var("CODEX_DISABLE_PYTHON_BG_INSTALL", "1");
+        std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE");
+
+        let seed_dirs = |paths: &RuntimePaths| {
+            fs::create_dir_all(&paths.venv_bin_dir).unwrap();
+            fs::write(&paths.venv_python, "old-venv").unwrap();
+            fs::create_dir_all(&paths.wheelhouse_dir).unwrap();
+            fs::write(paths.wheelhouse_dir.join("old.whl"), "old-wheel").unwrap();
+            fs::create_dir_all(&paths.bundled_python_dir).unwrap();
+            fs::write(paths.bundled_python_dir.join("marker.txt"), "keep-me").unwrap();
+            fs::create_dir_all(&paths.uv_cache_dir).unwrap();
+            fs::write(paths.uv_cache_dir.join("cache.txt"), "keep-cache").unwrap();
+            write_runtime_stamp(
+                &paths.state_file,
+                &RuntimeStamp {
+                    doc_kit_version: DOC_KIT_VERSION.to_string(),
+                    python_release: bundled_python_release_id(),
+                    doc_packages_ready: true,
+                },
+            )
+            .unwrap();
+        };
+
+        let mgr = Arc::new(PythonRuntimeManager::new());
+
+        let pre_reset = PythonRuntimeStatus {
+            ready: true,
+            state: "ready".to_string(),
+            uv_bin: Some("/prev/uv".to_string()),
+            uv_version: Some("0.14.0".to_string()),
+            uv_bundled: true,
+            python_bin: Some("/prev/python3".to_string()),
+            python_version: Some("3.12.16".to_string()),
+            python_bundled: true,
+            wheelhouse_bundled: true,
+            venv_dir: Some("/prev/venv".to_string()),
+            doc_packages_ready: true,
+            doc_packages: PythonRuntimeStatus::default_doc_packages(),
+            message: None,
+        };
+        {
+            let mut guard = mgr.status.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = pre_reset.clone();
+        }
+
+        // Missing codex_home returns Err without mutating status.
+        let none_err = mgr.reset_and_prepare(None, false).await.unwrap_err();
+        assert!(
+            none_err.contains("CODEX_HOME"),
+            "unexpected none codex_home error: {none_err}"
+        );
+        assert_eq!(mgr.status_snapshot(), pre_reset);
+
+        // Locked op_lock causes reset_and_prepare to fail cleanly.
+        let op_guard = mgr.op_lock.clone().lock_owned().await;
+        let locked_err = mgr
+            .reset_and_prepare(Some(&codex_home), false)
+            .await
+            .unwrap_err();
+        assert!(
+            locked_err.contains("already in progress"),
+            "unexpected locked error: {locked_err}"
+        );
+        drop(op_guard);
+
+        // Venv-only reset clears stale status immediately while executing, and clears
+        // venv, wheelhouse, and state file while preserving bundled python & uv cache.
+        seed_dirs(&paths);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let reset_task = {
+            let mgr_bg = mgr.clone();
+            let home_bg = codex_home.clone();
+            tokio::spawn(async move {
+                mgr_bg
+                    .reset_and_prepare_with(
+                        Some(&home_bg),
+                        false,
+                        Duration::from_secs(5),
+                        move |h, res_dir| {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                            prepare_stage1_sync(h.as_deref(), res_dir.as_deref())
+                        },
+                    )
+                    .await
+            })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().expect("entered reset"))
+            .await
+            .unwrap();
+        let mid_st = mgr.status_snapshot();
+        assert!(!mid_st.ready);
+        assert_eq!(mid_st.state, "installing");
+        assert!(!mid_st.doc_packages_ready);
+        assert_eq!(mid_st.python_bin, None);
+        assert_eq!(mid_st.python_version, None);
+        assert_eq!(mid_st.venv_dir, None);
+        assert!(!mid_st.wheelhouse_bundled);
+        assert_eq!(mid_st.uv_bin.as_deref(), Some("/prev/uv"));
+        assert_eq!(mid_st.uv_version.as_deref(), Some("0.14.0"));
+        assert!(mid_st.uv_bundled);
+        assert!(mid_st.python_bundled);
+        assert_eq!(
+            mid_st.message.as_deref(),
+            Some("Resetting portable Python runtime...")
+        );
+        let _ = release_tx.send(());
+        let (_, venv_reset_st) = reset_task.await.unwrap().unwrap();
+        assert!(!venv_reset_st.ready);
+        assert!(!paths.venv_dir.exists());
+        assert!(!paths.wheelhouse_dir.exists());
+        assert!(!paths.state_file.exists());
+        assert!(paths.bundled_python_dir.join("marker.txt").is_file());
+        assert!(paths.uv_cache_dir.join("cache.txt").is_file());
+        assert!(mgr.op_lock.try_lock().is_ok());
+
+        // Full reset also clears bundled_python_dir and uv_cache_dir contents.
+        seed_dirs(&paths);
+        let (_, full_reset_st) = mgr.reset_and_prepare(Some(&codex_home), true).await.unwrap();
+        assert!(!full_reset_st.ready);
+        assert!(!paths.venv_dir.exists());
+        assert!(!paths.wheelhouse_dir.exists());
+        assert!(!paths.state_file.exists());
+        assert!(!paths.bundled_python_dir.exists());
+        assert!(!paths.uv_cache_dir.join("cache.txt").exists());
+        assert!(mgr.op_lock.try_lock().is_ok());
+
+        match prev_uv {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_UV_BIN", v),
+            None => std::env::remove_var("CODEX_DESKTOP_UV_BIN"),
+        }
+        match prev_bg {
+            Some(v) => std::env::set_var("CODEX_DISABLE_PYTHON_BG_INSTALL", v),
+            None => std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL"),
+        }
+        match prev_wh_desktop {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE"),
+        }
+        match prev_wh {
+            Some(v) => std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE"),
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_wheelhouse_extract_failure_clears_wheelhouse_bundled_on_online_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = TEST_ENV_LOCK.lock().await;
+        let root = async_scratch_dir("stage2-wheelhouse-corrupt");
+        let codex_home = root.join("codex-home");
+        let paths = RuntimePaths::for_codex_home(&codex_home);
+
+        fs::create_dir_all(&paths.venv_bin_dir).unwrap();
+        fs::write(&paths.venv_python, "#!/bin/sh\necho 'Python 3.12.16'\n").unwrap();
+        fs::set_permissions(&paths.venv_python, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let corrupt_wheels = root.join(PYTHON_WHEELS_ARCHIVE_FILENAME);
+        fs::write(&corrupt_wheels, b"not a valid wheelhouse archive").unwrap();
+
+        let mock_uv = root.join("mock-uv");
+        fs::write(
+            &mock_uv,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.14.0'; exit 0; fi\nif [ \"$1\" = \"pip\" ]; then exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_uv = std::env::var_os("CODEX_DESKTOP_UV_BIN");
+        let prev_bg = std::env::var_os("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        let prev_wh_desktop = std::env::var_os("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        let prev_wh = std::env::var_os("CODEX_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_DESKTOP_UV_BIN", &mock_uv);
+        std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL");
+        std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE");
+        std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", &corrupt_wheels);
+
+        let mgr = PythonRuntimeManager::new();
+        let (_, _) = mgr.prepare_for_boot(Some(&codex_home)).await;
+
+        for _ in 0..60 {
+            if mgr.status_snapshot().state == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let final_st = mgr.status_snapshot();
+        assert!(final_st.ready);
+        assert_eq!(final_st.state, "ready");
+        assert!(final_st.doc_packages_ready);
+        assert!(
+            !final_st.wheelhouse_bundled,
+            "failed extraction must report wheelhouse_bundled=false: {final_st:?}"
+        );
+        assert!(
+            final_st
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("installed online after bundled wheelhouse failed"),
+            "expected fallback note in message: {final_st:?}"
+        );
+
+        match prev_uv {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_UV_BIN", v),
+            None => std::env::remove_var("CODEX_DESKTOP_UV_BIN"),
+        }
+        match prev_bg {
+            Some(v) => std::env::set_var("CODEX_DISABLE_PYTHON_BG_INSTALL", v),
+            None => std::env::remove_var("CODEX_DISABLE_PYTHON_BG_INSTALL"),
+        }
+        match prev_wh_desktop {
+            Some(v) => std::env::set_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_DESKTOP_PYTHON_WHEELS_ARCHIVE"),
+        }
+        match prev_wh {
+            Some(v) => std::env::set_var("CODEX_PYTHON_WHEELS_ARCHIVE", v),
+            None => std::env::remove_var("CODEX_PYTHON_WHEELS_ARCHIVE"),
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

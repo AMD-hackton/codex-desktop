@@ -2,6 +2,7 @@
 
 mod browser;
 mod menu;
+mod notifications;
 mod projects;
 mod proxy;
 mod provider;
@@ -835,6 +836,7 @@ pub fn run() {
         .manage(Arc::new(browser::BrowserWebviewManager::new()))
         .manage(tray_flags)
         .manage(python_mgr)
+        .manage(Arc::new(notifications::NotificationManager::new()))
         .invoke_handler(tauri::generate_handler![
             app_start,
             rpc_request,
@@ -865,7 +867,9 @@ pub fn run() {
             browser::browser_webview_reload,
             browser::browser_webview_close,
             python_runtime::desktop_python_runtime_status,
-            python_runtime::desktop_python_runtime_prepare
+            python_runtime::desktop_python_runtime_prepare,
+            python_runtime::desktop_python_runtime_reset,
+            notifications::desktop_notify
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

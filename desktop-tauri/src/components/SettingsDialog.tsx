@@ -24,6 +24,7 @@ import {
 import { desktopUpdaterInfo, formatDesktopAppVersion } from "../lib/api/updater";
 import {
   desktopPythonRuntimePrepare,
+  desktopPythonRuntimeReset,
   desktopPythonRuntimeStatus,
   formatPythonRuntimeSummary,
   type PythonRuntimeStatus,
@@ -424,6 +425,7 @@ export function SettingsDialog({
   const [fetchedVersion, setFetchedVersion] = useState<string | null>(null);
   const [pythonRuntime, setPythonRuntime] = useState<PythonRuntimeStatus | null>(null);
   const [pythonPreparing, setPythonPreparing] = useState(false);
+  const [pythonResetting, setPythonResetting] = useState(false);
   const [pythonPrepareError, setPythonPrepareError] = useState<string | null>(null);
   const [bundleStatus, setBundleStatus] = useState<{
     redactedCount: number;
@@ -489,13 +491,14 @@ export function SettingsDialog({
       prepareSeqRef.current += 1;
       pythonPreparingRef.current = false;
       setPythonPreparing(false);
+      setPythonResetting(false);
       setPythonRuntime(null);
       setPythonPrepareError(null);
     }
   }, [open]);
 
   useEffect(() => {
-    if (!open || effectiveTab !== "about") return;
+    if (!open || effectiveTab !== "about" || pythonPreparingRef.current) return;
     let cancelled = false;
     const seq = prepareSeqRef.current;
     desktopPythonRuntimeStatus()
@@ -504,6 +507,7 @@ export function SettingsDialog({
           cancelled ||
           !mountedRef.current ||
           !openRef.current ||
+          pythonPreparingRef.current ||
           prepareSeqRef.current !== seq
         ) {
           return;
@@ -524,6 +528,7 @@ export function SettingsDialog({
     open &&
     effectiveTab === "about" &&
     !pythonPreparing &&
+    !pythonResetting &&
     effectivePythonRuntime !== null &&
     (effectivePythonRuntime.state === "installing" ||
       (effectivePythonRuntime.ready &&
@@ -534,6 +539,7 @@ export function SettingsDialog({
     if (!shouldPollPythonRuntime) return;
     let cancelled = false;
     const timer = window.setInterval(() => {
+      if (pythonPreparingRef.current) return;
       const seq = prepareSeqRef.current;
       void desktopPythonRuntimeStatus()
         .then((next) => {
@@ -541,6 +547,7 @@ export function SettingsDialog({
             cancelled ||
             !mountedRef.current ||
             !openRef.current ||
+            pythonPreparingRef.current ||
             prepareSeqRef.current !== seq
           ) {
             return;
@@ -575,8 +582,32 @@ export function SettingsDialog({
       setPythonPrepareError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && prepareSeqRef.current === seq) {
+        prepareSeqRef.current += 1;
         pythonPreparingRef.current = false;
         setPythonPreparing(false);
+      }
+    }
+  };
+
+  const handleResetPythonRuntime = async (fullReset = false) => {
+    if (pythonPreparingRef.current || effectivePythonRuntime?.state === "installing") return;
+    const seq = (prepareSeqRef.current += 1);
+    pythonPreparingRef.current = true;
+    setPythonResetting(true);
+    setPythonPrepareError(null);
+    try {
+      const next = await desktopPythonRuntimeReset(fullReset);
+      if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonRuntime(next);
+      store.setPythonRuntime(next);
+    } catch (err) {
+      if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonPrepareError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current && prepareSeqRef.current === seq) {
+        prepareSeqRef.current += 1;
+        pythonPreparingRef.current = false;
+        setPythonResetting(false);
       }
     }
   };
@@ -899,10 +930,21 @@ export function SettingsDialog({
                                 <button
                                   type="button"
                                   className="settings-btn settings-btn--secondary"
-                                  disabled={isPreparingNow}
+                                  disabled={isPreparingNow || pythonResetting}
                                   onClick={() => void handlePreparePythonRuntime()}
                                 >
                                   {buttonLabel}
+                                </button>
+                              ) : null}
+                              {effectivePythonRuntime ? (
+                                <button
+                                  type="button"
+                                  className="settings-btn settings-btn--secondary"
+                                  disabled={isPreparingNow || pythonResetting}
+                                  title="Rebuild the isolated Python virtualenv and document packages without touching your workspace files"
+                                  onClick={() => void handleResetPythonRuntime(false)}
+                                >
+                                  {pythonResetting ? "Repairing…" : "Repair Python"}
                                 </button>
                               ) : null}
                             </div>

@@ -19,6 +19,7 @@ export interface PythonRuntimeStatus {
   venvDir: string | null;
   docPackagesReady: boolean;
   docPackages: string[];
+  wheelhouseBundled?: boolean;
   message: string | null;
 }
 
@@ -28,6 +29,14 @@ export function desktopPythonRuntimeStatus(): Promise<PythonRuntimeStatus> {
 
 export function desktopPythonRuntimePrepare(): Promise<PythonRuntimeStatus> {
   return invoke<PythonRuntimeStatus>("desktop_python_runtime_prepare");
+}
+
+export function desktopPythonRuntimeReset(
+  fullReset = false,
+): Promise<PythonRuntimeStatus> {
+  return invoke<PythonRuntimeStatus>("desktop_python_runtime_reset", {
+    fullReset,
+  });
 }
 
 export function formatPythonRuntimeSummary(status: PythonRuntimeStatus | null): string {
@@ -76,7 +85,9 @@ export function formatPythonRuntimeSummary(status: PythonRuntimeStatus | null): 
 
   if (status.state === "ready" || status.ready) {
     const docStatus = status.docPackagesReady
-      ? "Document libraries ready"
+      ? status.ready && status.wheelhouseBundled === true
+        ? "Document libraries ready (offline)"
+        : "Document libraries ready"
       : runtimeMessage
         ? isOfflineMessage
           ? "Offline (base runtime ready)"

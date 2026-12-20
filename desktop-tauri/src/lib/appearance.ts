@@ -25,6 +25,7 @@ export type AppearanceSettings = {
   interfaceMode: InterfaceMode;
   autoCompactPercent: AutoCompactPercent;
   keepInMenuBar: boolean;
+  desktopNotifications: boolean;
 };
 
 export type AppearanceSnapshot = AppearanceSettings & {
@@ -40,6 +41,7 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = Object.freeze({
   interfaceMode: "code",
   autoCompactPercent: DEFAULT_AUTO_COMPACT_PERCENT,
   keepInMenuBar: true,
+  desktopNotifications: true,
 });
 
 const STORAGE_KEY = "codex.desktop.appearance.v1";
@@ -132,6 +134,11 @@ function sanitizeAppearance(
       ? raw.keepInMenuBar
       : fallback.keepInMenuBar;
 
+  const desktopNotifications =
+    typeof raw.desktopNotifications === "boolean"
+      ? raw.desktopNotifications
+      : fallback.desktopNotifications;
+
   return {
     theme,
     fontScale,
@@ -141,6 +148,7 @@ function sanitizeAppearance(
     interfaceMode,
     autoCompactPercent,
     keepInMenuBar,
+    desktopNotifications,
   };
 }
 
@@ -159,7 +167,8 @@ function hasRecognizedAppearanceField(raw: unknown): boolean {
       INTERFACE_MODES.has(raw.interfaceMode as InterfaceMode)) ||
     (typeof raw.autoCompactPercent === "number" &&
       AUTO_COMPACT_PERCENTS.has(raw.autoCompactPercent as AutoCompactPercent)) ||
-    typeof raw.keepInMenuBar === "boolean"
+    typeof raw.keepInMenuBar === "boolean" ||
+    typeof raw.desktopNotifications === "boolean"
   );
 }
 
@@ -249,6 +258,7 @@ function snapshotsEqual(
     a.interfaceMode === b.interfaceMode &&
     a.autoCompactPercent === b.autoCompactPercent &&
     a.keepInMenuBar === b.keepInMenuBar &&
+    a.desktopNotifications === b.desktopNotifications &&
     a.resolvedTheme === b.resolvedTheme
   );
 }
@@ -357,6 +367,7 @@ function persistRemoteAppearance(settings: AppearanceSettings): void {
       interfaceMode: settings.interfaceMode,
       autoCompactPercent: settings.autoCompactPercent,
       keepInMenuBar: settings.keepInMenuBar,
+      desktopNotifications: settings.desktopNotifications,
     };
     void writeConfigValue({
       keyPath: "desktop.appearance",
