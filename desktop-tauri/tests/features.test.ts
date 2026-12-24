@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
   computeWindowSizeForSegment,
@@ -912,5 +915,77 @@ test("shouldShowPendingActivity covers idle, dispatch pending, TTFT, streaming, 
     }),
     true,
   );
+});
+
+test("PdfPreview uses pdfjs-dist legacy build and loads PDFs without native Map.prototype.getOrInsertComputed", async () => {
+  const source = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/preview/PdfPreview.tsx"),
+    "utf8",
+  );
+  assert.ok(source.includes("pdfjs-dist/legacy/build/pdf.mjs"));
+  assert.ok(source.includes("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url"));
+  assert.equal(/from\s+["']pdfjs-dist["']/.test(source), false);
+  assert.equal(source.includes("pdfjs-dist/build/pdf.worker.min.mjs"), false);
+
+  const workerPath = path.resolve(
+    process.cwd(),
+    "node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs",
+  );
+  const workerSource = fs.readFileSync(workerPath, "utf8");
+  assert.ok(workerSource.includes("getOrInsertComputed:function"));
+
+  const legacyPdfUrl = pathToFileURL(
+    path.resolve(process.cwd(), "node_modules/pdfjs-dist/legacy/build/pdf.mjs"),
+  ).href;
+  const legacyWorkerUrl = pathToFileURL(workerPath).href;
+  const pdfjs = (await import(legacyPdfUrl)) as typeof import("pdfjs-dist/legacy/build/pdf.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc = legacyWorkerUrl;
+
+  assert.equal(
+    typeof (Map.prototype as unknown as Record<string, unknown>).getOrInsertComputed,
+    "function",
+  );
+  assert.equal(
+    typeof (WeakMap.prototype as unknown as Record<string, unknown>).getOrInsertComputed,
+    "function",
+  );
+
+  const objs = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    "5 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 20 50 Td (Hello PDF) Tj ET\nendstream\nendobj\n",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  for (const obj of objs) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) {
+    pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+
+  const loadingTask = pdfjs.getDocument({
+    data: new TextEncoder().encode(pdf),
+    verbosity: 0,
+  });
+  try {
+    const doc = await loadingTask.promise;
+    assert.equal(doc.numPages, 1);
+    const page = await doc.getPage(1);
+    const occ = await doc.getOptionalContentConfig();
+    assert.equal(Boolean(occ), true);
+    const text = await page.getTextContent();
+    const joined = text.items.map((item) => ("str" in item ? item.str : "")).join("");
+    assert.ok(joined.includes("Hello PDF"));
+    page.cleanup();
+  } finally {
+    await loadingTask.destroy();
+  }
 });
 
