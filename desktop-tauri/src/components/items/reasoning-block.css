@@ -30,18 +30,6 @@
   color: var(--text-secondary);
 }
 
-.reasoning-block__icon {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
-}
-
-.reasoning-block__icon svg {
-  display: block;
-}
-
 .reasoning-block__label {
   flex: 1 1 auto;
   min-width: 0;

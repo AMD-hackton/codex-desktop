@@ -48,9 +48,6 @@ export function ReasoningBlock({
         aria-controls={panelId}
         onClick={() => setOpen((current) => !current)}
       >
-        <span className="reasoning-block__icon">
-          <Icon name="agent" size={15} />
-        </span>
         <span
           className={`reasoning-block__label${
             streaming ? " reasoning-block__label--streaming" : ""
