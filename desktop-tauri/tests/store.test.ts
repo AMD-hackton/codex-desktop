@@ -470,3 +470,70 @@ test("SideChatRegistry isolates concurrent sessions, routes deltas independently
     }
   });
 });
+
+test("AppStore tracks turnDispatchStartedAt, preserves it into turn/started, and clears on cancel/markStarting", () => {
+  const prevNow = Date.now;
+  let nowMs = 1_000_000;
+  Date.now = () => nowMs;
+  try {
+    withMockRaf(({ flush }) => {
+      resetStoreToThread("thr-dispatch", flush);
+
+      assert.equal(store.isTurnDispatchPending("thr-dispatch"), false);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), null);
+
+      store.setTurnDispatchPending("thr-dispatch", true);
+      assert.equal(store.isTurnDispatchPending("thr-dispatch"), true);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), 1_000_000);
+
+      // Repeated set(true) preserves the original dispatch timestamp.
+      nowMs = 1_000_400;
+      store.setTurnDispatchPending("thr-dispatch", true);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), 1_000_000);
+
+      // turn/started reuses recent dispatch timestamp and clears pending state.
+      nowMs = 1_001_200;
+      store.handleMessage(
+        rpc("turn/started", {
+          threadId: "thr-dispatch",
+          turn: { id: "turn-1" },
+        }),
+      );
+      flush();
+      assert.equal(store.isTurnDispatchPending("thr-dispatch"), false);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), null);
+      assert.equal(store.turnStartedAt, 1_000_000);
+
+      // Stale dispatch timestamp (>= 30s) falls back to Date.now().
+      nowMs = 2_000_000;
+      store.setTurnDispatchPending("thr-dispatch", true);
+      nowMs = 2_035_000;
+      store.handleMessage(
+        rpc("turn/started", {
+          threadId: "thr-dispatch",
+          turn: { id: "turn-2" },
+        }),
+      );
+      flush();
+      assert.equal(store.turnStartedAt, 2_035_000);
+
+      // setTurnDispatchPending(false) clears timestamp cleanly.
+      nowMs = 3_000_000;
+      store.setTurnDispatchPending("thr-dispatch", true);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), 3_000_000);
+      store.setTurnDispatchPending("thr-dispatch", false);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), null);
+
+      // markStarting() clears timestamp cleanly.
+      nowMs = 4_000_000;
+      store.setTurnDispatchPending("thr-dispatch", true);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), 4_000_000);
+      store.markStarting();
+      assert.equal(store.isTurnDispatchPending("thr-dispatch"), false);
+      assert.equal(store.getTurnDispatchStartedAt("thr-dispatch"), null);
+    });
+  } finally {
+    Date.now = prevNow;
+  }
+});
+

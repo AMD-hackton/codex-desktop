@@ -8,6 +8,7 @@ import {
   findTranscriptMatches,
   type SearchableTranscriptSegment,
 } from "../src/components/transcript/transcriptSearch";
+import { shouldShowPendingActivity } from "../src/components/transcript/pendingActivity";
 import {
   formatApprovalNotification,
   formatTurnCompletedNotification,
@@ -705,3 +706,211 @@ test("sideChatHelpers covers firstLine, threadOptionLabel, stopKey, and clearSto
   clearStoppedTurnsForThread(stopped, "thr-1");
   assert.deepEqual([...stopped].sort(), ["thr-10:turn-c", "thr-2:turn-d"]);
 });
+
+test("shouldShowPendingActivity covers idle, dispatch pending, TTFT, streaming, and steer gaps", () => {
+  const mkItem = (overrides: Parameters<typeof makeUiItem>[0]) => makeUiItem(overrides);
+
+  // 1. Idle & no dispatch pending -> false
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [],
+      running: false,
+      turnDispatchPending: false,
+      activeTurnId: null,
+    }),
+    false,
+  );
+
+  // 2. Post-Send dispatch pending before turn/started -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "opt-1",
+          item: mkItem({ id: "opt-1", type: "userMessage", turnId: null, raw: { type: "userMessage", content: [{ type: "text", text: "halo" }] } }),
+        },
+      ],
+      running: false,
+      turnDispatchPending: true,
+      activeTurnId: null,
+    }),
+    true,
+  );
+
+  // 3. turn/started received, waiting for first token (TTFT) -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "u-1",
+          item: mkItem({ id: "u-1", type: "userMessage", turnId: "t-1", raw: { type: "userMessage", content: [{ type: "text", text: "halo" }] } }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-1",
+    }),
+    true,
+  );
+
+  // 4. Empty reasoning/plan was filtered out by segmentItems -> still only userMessage -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "u-2",
+          item: mkItem({ id: "u-2", type: "userMessage", turnId: "t-2", raw: { type: "userMessage", content: [{ type: "text", text: "cek" }] } }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-2",
+    }),
+    true,
+  );
+
+  // 5. Active ActivityGroup at tail for activeTurnId -> false (avoid duplicate row)
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "activity",
+          key: "activity:r-1",
+          turnId: "t-3",
+          items: [mkItem({ id: "r-1", type: "reasoning", turnId: "t-3", reasoningText: "Thinking..." })],
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-3",
+    }),
+    false,
+  );
+
+  // 6. Previous turn's ActivityGroup at tail while new turn is starting -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "activity",
+          key: "activity:r-old",
+          turnId: "t-old",
+          items: [mkItem({ id: "r-old", type: "reasoning", turnId: "t-old", reasoningText: "Old" })],
+        },
+      ],
+      running: false,
+      turnDispatchPending: true,
+      activeTurnId: null,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "activity",
+          key: "activity:r-old",
+          turnId: "t-old",
+          items: [mkItem({ id: "r-old", type: "reasoning", turnId: "t-old", reasoningText: "Old" })],
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-new",
+    }),
+    true,
+  );
+
+  // 7. Streaming non-empty agentMessage -> false
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "a-1",
+          item: mkItem({
+            id: "a-1",
+            type: "agentMessage",
+            turnId: "t-4",
+            completed: false,
+            agentText: "Sedang menulis jawaban",
+          }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-4",
+    }),
+    false,
+  );
+
+  // 8. Empty streaming or completed mid-turn commentary agentMessage while running -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "a-empty",
+          item: mkItem({
+            id: "a-empty",
+            type: "agentMessage",
+            turnId: "t-5",
+            completed: false,
+            agentText: "   ",
+          }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-5",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "a-done",
+          item: mkItem({
+            id: "a-done",
+            type: "agentMessage",
+            turnId: "t-5",
+            completed: true,
+            agentText: "Saya akan cek dulu.",
+          }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-5",
+    }),
+    true,
+  );
+
+  // 9. Mid-turn Steer userMessage -> true
+  assert.equal(
+    shouldShowPendingActivity({
+      segments: [
+        {
+          kind: "item",
+          key: "u-steer",
+          item: mkItem({
+            id: "u-steer",
+            type: "userMessage",
+            turnId: "t-6",
+            raw: { type: "userMessage", content: [{ type: "text", text: "ubah fokus" }] },
+          }),
+        },
+      ],
+      running: true,
+      turnDispatchPending: false,
+      activeTurnId: "t-6",
+    }),
+    true,
+  );
+});
+

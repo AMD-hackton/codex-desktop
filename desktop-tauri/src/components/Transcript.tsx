@@ -9,12 +9,15 @@ import {
   useSyncExternalStore,
 } from "react";
 import { getAppearanceSnapshot, subscribeAppearance } from "../lib/appearance";
+import { formatDuration } from "../lib/format/duration";
 import { stripControlChars } from "../lib/format/safeText";
 import { stopSpeakingForThread } from "../lib/api/tts";
 import { store } from "../store/appStore";
 import type { UiItem } from "../store/appStore";
 import { ThreadItemView } from "./items/registry";
 import { ActivityGroup } from "./transcript/ActivityGroup";
+import { shouldShowPendingActivity } from "./transcript/pendingActivity";
+import "./transcript/activity-group.css";
 import {
   computeWindowSizeForSegment,
   findTranscriptMatches,
@@ -318,6 +321,39 @@ const TranscriptItemRow = memo(
   },
 );
 
+const PendingActivityRow = memo(function PendingActivityRow({
+  startedAt,
+}: {
+  startedAt: number | null;
+}) {
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (startedAt === null) return;
+    const id = window.setInterval(() => setTick((value) => value + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  const formatted =
+    startedAt !== null ? formatDuration(Math.max(0, Date.now() - startedAt)) : "";
+  const label = formatted ? `Working for ${formatted}` : "Working";
+
+  return (
+    <div
+      className="activity-group"
+      role="status"
+      aria-live="off"
+      data-testid="pending-activity-indicator"
+    >
+      <div className="activity-group-header activity-group-header--pending">
+        <span className="activity-group-label">{label}</span>
+        <span className="activity-group-summary"> · Thinking</span>
+        <span className="activity-group-dot" aria-hidden="true" />
+      </div>
+    </div>
+  );
+});
+
 export interface TranscriptViewProps extends TranscriptActionProps {
   threadId: string | null;
   items: UiItem[];
@@ -325,6 +361,8 @@ export interface TranscriptViewProps extends TranscriptActionProps {
   activeTurnId: string | null;
   turnStartedAt: number | null;
   turnDurations: Record<string, number>;
+  turnDispatchPending?: boolean;
+  turnDispatchStartedAt?: number | null;
   ready: boolean;
   revision?: number;
   workspaceName?: string | null;
@@ -345,6 +383,8 @@ export function TranscriptView({
   activeTurnId,
   turnStartedAt,
   turnDurations,
+  turnDispatchPending = false,
+  turnDispatchStartedAt = null,
   ready,
   revision,
   workspaceName = null,
@@ -729,6 +769,15 @@ export function TranscriptView({
     }
   }, [segments.length, scrolledUpDelta, effectiveExtraVisible]);
 
+  const running = turnStatus === "inProgress";
+  const showPendingActivity = shouldShowPendingActivity({
+    segments,
+    running,
+    turnDispatchPending,
+    activeTurnId,
+  });
+  const pendingStartedAt = turnStartedAt ?? turnDispatchStartedAt ?? null;
+
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -742,7 +791,7 @@ export function TranscriptView({
       el.scrollTop = el.scrollHeight;
       lastScrollTopRef.current = el.scrollTop;
     }
-  }, [revision, threadId, items.length, segments.length, extraVisible, limit]);
+  }, [revision, threadId, items.length, segments.length, extraVisible, limit, showPendingActivity]);
 
   const handleJumpToBottom = () => {
     const el = containerRef.current;
@@ -758,8 +807,7 @@ export function TranscriptView({
     }
   };
 
-  const running = turnStatus === "inProgress";
-  const isEmpty = items.length === 0 && ready;
+  const isEmpty = items.length === 0 && !running && !turnDispatchPending && ready;
   const projectLabel = workspaceName?.trim() || null;
   const customEmptyHeading = emptyHeading && emptyHeading.trim().length > 0 ? emptyHeading : null;
   const showPromptActions = !compact || Boolean(onRollbackTurn || onReusePrompt);
@@ -998,6 +1046,7 @@ export function TranscriptView({
               </div>
             );
           })}
+          {showPendingActivity ? <PendingActivityRow startedAt={pendingStartedAt} /> : null}
         </div>
       </div>
 
@@ -1093,6 +1142,8 @@ export function Transcript({
       turnStatus={store.turnStatus}
       activeTurnId={store.activeTurnId}
       turnStartedAt={store.turnStartedAt}
+      turnDispatchPending={store.isTurnDispatchPending(store.threadId)}
+      turnDispatchStartedAt={store.getTurnDispatchStartedAt(store.threadId)}
       turnDurations={store.turnDurations}
       ready={store.connection === "ready"}
       revision={revision}

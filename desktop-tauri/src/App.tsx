@@ -3687,7 +3687,7 @@ export default function App() {
           ) {
             store.setTurnDispatchPending(effectiveThreadId, false);
           }
-        }, 600);
+        }, 2500);
       }
 
       if (gen === bootGeneration && switchSeq === switchSeqRef.current) {

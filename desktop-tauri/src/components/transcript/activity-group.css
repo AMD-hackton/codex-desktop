@@ -45,6 +45,17 @@
   background: var(--bg-active);
 }
 
+.activity-group-header--pending {
+  cursor: default;
+}
+
+.activity-group-header--pending:hover,
+.activity-group-header--pending:focus-visible,
+.activity-group-header--pending:active {
+  background: transparent;
+  color: var(--text-muted);
+}
+
 .activity-group-label {
   flex: 0 0 auto;
   min-width: 0;
@@ -104,6 +115,15 @@
     opacity: 1;
     transform: scale(1);
   }
+}
+
+:root[data-motion="reduced"] .activity-group-chevron {
+  transition: none;
+}
+
+:root[data-motion="reduced"] .activity-group-dot {
+  animation: none;
+  opacity: 0.8;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -446,6 +446,8 @@ class AppStore {
   lastTurnDiffByThread: Record<string, { turnId: string; diff: string }> = {};
   /** Threads with an in-flight `turn/start` awaiting `turn/started` or terminal failure. */
   turnDispatchPendingByThread: Record<string, boolean> = {};
+  /** Wall clock when `turn/start` dispatch began for each pending thread. */
+  turnDispatchStartedAtByThread: Record<string, number> = {};
   /** Threads with an active `thread/rollback` RPC in flight. */
   rollbackInFlightByThread: Record<string, boolean> = {};
   /** Monotonic completion sequence keyed by thread id (for active and background threads). */
@@ -1742,10 +1744,19 @@ class AppStore {
   }
 
   private clearTurnDispatchPending(threadId: string | null | undefined): boolean {
-    if (!threadId || !Object.hasOwn(this.turnDispatchPendingByThread, threadId)) return false;
-    const { [threadId]: _removed, ...rest } = this.turnDispatchPendingByThread;
-    this.turnDispatchPendingByThread = rest;
-    return true;
+    if (!threadId) return false;
+    let cleared = false;
+    if (Object.hasOwn(this.turnDispatchPendingByThread, threadId)) {
+      const { [threadId]: _removed, ...rest } = this.turnDispatchPendingByThread;
+      this.turnDispatchPendingByThread = rest;
+      cleared = true;
+    }
+    if (Object.hasOwn(this.turnDispatchStartedAtByThread, threadId)) {
+      const { [threadId]: _removedStarted, ...restStarted } = this.turnDispatchStartedAtByThread;
+      this.turnDispatchStartedAtByThread = restStarted;
+      cleared = true;
+    }
+    return cleared;
   }
 
   setTurnDispatchPending(threadId: string, pending: boolean): void {
@@ -1756,6 +1767,10 @@ class AppStore {
         ...this.turnDispatchPendingByThread,
         [threadId]: true,
       };
+      this.turnDispatchStartedAtByThread = {
+        ...this.turnDispatchStartedAtByThread,
+        [threadId]: Date.now(),
+      };
       this.bump();
       return;
     }
@@ -1765,6 +1780,12 @@ class AppStore {
 
   isTurnDispatchPending(threadId: string | null): boolean {
     return Boolean(threadId && this.turnDispatchPendingByThread[threadId]);
+  }
+
+  getTurnDispatchStartedAt(threadId: string | null): number | null {
+    if (!threadId || !Object.hasOwn(this.turnDispatchStartedAtByThread, threadId)) return null;
+    const value = this.turnDispatchStartedAtByThread[threadId];
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
   }
 
   private clearRollbackInFlight(threadId: string | null | undefined): boolean {
@@ -2074,6 +2095,7 @@ class AppStore {
     this.fileChangesByItem.clear();
     this.lastTurnDiffByThread = {};
     this.turnDispatchPendingByThread = {};
+    this.turnDispatchStartedAtByThread = {};
     this.rollbackInFlightByThread = {};
     this.lastCompletedSeqByThread = {};
     this.runningThreadIds.clear();
@@ -2109,6 +2131,7 @@ class AppStore {
     this.lastCompletedTurn = null;
     this.lastTurnDiffByThread = {};
     this.turnDispatchPendingByThread = {};
+    this.turnDispatchStartedAtByThread = {};
     this.rollbackInFlightByThread = {};
     this.lastCompletedSeqByThread = {};
     this.runningThreadIds.clear();
@@ -3015,6 +3038,8 @@ class AppStore {
         const turnId = params.turn?.id;
         const resolvedNewTurnId = typeof turnId === "string" && turnId ? turnId : null;
         const targetThreadId = eventThreadId ?? this.threadId;
+        const dispatchStartedAt =
+          targetThreadId !== null ? this.getTurnDispatchStartedAt(targetThreadId) : null;
         if (targetThreadId !== null) {
           this.runningThreadIds.add(targetThreadId);
           this.clearTurnDispatchPending(targetThreadId);
@@ -3038,7 +3063,13 @@ class AppStore {
           }
         }
         if (typeof turnId === "string") this.activeTurnId = turnId;
-        this.turnStartedAt = Date.now();
+        const now = Date.now();
+        this.turnStartedAt =
+          dispatchStartedAt !== null &&
+          now - dispatchStartedAt >= 0 &&
+          now - dispatchStartedAt < 30_000
+            ? dispatchStartedAt
+            : now;
         break;
       }
       case "turn/completed": {

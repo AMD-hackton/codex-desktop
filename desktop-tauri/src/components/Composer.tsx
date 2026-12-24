@@ -97,7 +97,7 @@ const WORK_MODE_HIDDEN_SLASH_COMMANDS = new Set([
   "fork",
 ]);
 
-const AWAITING_TURN_START_TIMEOUT_MS = 600;
+const AWAITING_TURN_START_TIMEOUT_MS = 2500;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

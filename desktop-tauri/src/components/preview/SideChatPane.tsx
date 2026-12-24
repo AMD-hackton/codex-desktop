@@ -101,7 +101,7 @@ const EMPTY_ITEMS: UiItem[] = [];
 const EMPTY_DURATIONS: Record<string, number> = {};
 const ROUTER_REASONING_EFFORTS = ["low", "medium", "high"];
 const EMPTY_QUEUED_MESSAGES: QueuedTurnMessage[] = [];
-const AWAITING_TURN_START_TIMEOUT_MS = 600;
+const AWAITING_TURN_START_TIMEOUT_MS = 2500;
 
 function buildCollaborationMode(
   mode: ModeKind,
@@ -3003,6 +3003,8 @@ export function SideChatPane({
           activeTurnId={activeTurnId}
           turnStartedAt={turnStartedAt}
           turnDurations={turnDurations}
+          turnDispatchPending={effectiveAwaitingTurnStart || effectiveDispatchPending}
+          turnDispatchStartedAt={store.getTurnDispatchStartedAt(threadId)}
           ready={connected && !loading}
           revision={sideRevision}
           workspaceName={workspaceLabel || null}
