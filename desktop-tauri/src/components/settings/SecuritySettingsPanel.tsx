@@ -40,10 +40,96 @@ export type SecuritySettingsPanelProps = {
   onSandboxSetupFailed?: (errorMessage: string | null) => void;
   connected?: boolean;
   cwd?: string | null;
+  platformOs?: string | null;
 };
 
 const PRODUCTION_CSP_SUMMARY =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; connect-src ipc: http://ipc.localhost; font-src 'self' data:; worker-src 'self' blob:; frame-src http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self' data:; worker-src 'self' blob:; frame-src http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+const DEV_CSP_SUMMARY =
+  "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; connect-src 'self' ipc: http://ipc.localhost http://localhost:5173 ws://localhost:5173; worker-src 'self' blob:; frame-src http: https:";
+
+function detectIsWindowsHost(platformOs?: string | null): boolean {
+  const normalized = typeof platformOs === "string" ? platformOs.trim().toLowerCase() : "";
+  if (normalized && normalized !== "unknown") {
+    return normalized === "windows" || normalized.startsWith("win");
+  }
+  if (typeof navigator !== "undefined") {
+    const ua = typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+    if (/\bwindows\b|\bwin(32|64|nt)\b/i.test(ua)) return true;
+    const plat = typeof navigator.platform === "string" ? navigator.platform : "";
+    if (!ua && /\bwin(32|64|nt)?\b/i.test(plat)) return true;
+  }
+  return false;
+}
+
+type CspRuntimeInfo = {
+  badgeLabel: string;
+  badgeClass: string;
+  description: string;
+  defaultSrc: string;
+  scriptSrc: string;
+  connectSrc: string;
+  objectSrc: string;
+  frameAncestors: string;
+  frameSrc: string;
+  detailsSummary: string;
+  policyText: string;
+};
+
+function getCspRuntimeInfo(): CspRuntimeInfo {
+  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const isDev = Boolean(import.meta.env?.DEV);
+
+  if (!isTauri) {
+    return {
+      badgeLabel: "Browser mode (host CSP)",
+      badgeClass: "settings-badge",
+      description:
+        "Running outside the Tauri desktop shell. Window-level CSP is governed by the hosting browser or dev server; preview URL hardening still applies.",
+      defaultSrc: "Host / browser policy",
+      scriptSrc: "Host / browser policy",
+      connectSrc: "Host / browser policy",
+      objectSrc: "Host / browser policy",
+      frameAncestors: "Host / browser policy",
+      frameSrc: "Host / browser policy",
+      detailsSummary: "Inspect Tauri production CSP template",
+      policyText: PRODUCTION_CSP_SUMMARY,
+    };
+  }
+
+  if (isDev) {
+    return {
+      badgeLabel: "Dev CSP active",
+      badgeClass: "settings-badge settings-badge--warning",
+      description:
+        "Running in a Tauri development build. Tauri applies devCsp (allowing inline/eval scripts and localhost dev-server connections); production builds enforce the stricter csp header.",
+      defaultSrc: "default-src 'self'",
+      scriptSrc: "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+      connectSrc: "connect-src 'self' ipc: http://ipc.localhost http://localhost:5173 ws://localhost:5173",
+      objectSrc: "Not set in devCsp (inherits default-src 'self')",
+      frameAncestors: "Not set in devCsp",
+      frameSrc: "frame-src http: https:",
+      detailsSummary: "Inspect active dev CSP header",
+      policyText: DEV_CSP_SUMMARY,
+    };
+  }
+
+  return {
+    badgeLabel: "Enforced (production)",
+    badgeClass: "settings-badge settings-badge--success",
+    description:
+      "Read-only desktop security boundaries enforced by Tauri production window CSP and the browser preview sandbox.",
+    defaultSrc: "default-src 'self'",
+    scriptSrc: "script-src 'self'",
+    connectSrc: "connect-src 'self' ipc: http://ipc.localhost",
+    objectSrc: "object-src 'none'",
+    frameAncestors: "frame-ancestors 'none'",
+    frameSrc: "frame-src http: https:",
+    detailsSummary: "Inspect production CSP header",
+    policyText: PRODUCTION_CSP_SUMMARY,
+  };
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error && err.message) return stripControlChars(err.message);
@@ -155,8 +241,11 @@ export function SecuritySettingsPanel({
   onSandboxSetupFailed,
   connected = true,
   cwd = null,
+  platformOs = null,
 }: SecuritySettingsPanelProps): ReactElement {
   const modeSelectId = useId();
+  const isWindows = detectIsWindowsHost(platformOs);
+  const cspInfo = useMemo(() => getCspRuntimeInfo(), []);
 
   const [readiness, setReadiness] = useState<WindowsSandboxReadiness | null>(null);
   const [readinessLoading, setReadinessLoading] = useState(false);
@@ -173,6 +262,8 @@ export function SecuritySettingsPanel({
   const setupSeqRef = useRef(0);
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
+  const isWindowsRef = useRef(isWindows);
+  isWindowsRef.current = isWindows;
   const onSandboxStatusUpdateRef = useRef(onSandboxStatusUpdate);
   onSandboxStatusUpdateRef.current = onSandboxStatusUpdate;
   const sandboxSetupStateRef = useRef(sandboxSetupState);
@@ -192,7 +283,7 @@ export function SecuritySettingsPanel({
   }, []);
 
   const refreshReadiness = useCallback(async () => {
-    if (!connectedRef.current) return;
+    if (!connectedRef.current || !isWindowsRef.current) return;
     const seq = ++readinessSeqRef.current;
     setReadinessLoading(true);
     setReadinessError(null);
@@ -225,7 +316,7 @@ export function SecuritySettingsPanel({
   }, []);
 
   useEffect(() => {
-    if (!connected) {
+    if (!connected || !isWindows) {
       readinessSeqRef.current += 1;
       setReadiness(null);
       setReadinessLoading(false);
@@ -237,7 +328,7 @@ export function SecuritySettingsPanel({
     return () => {
       readinessSeqRef.current += 1;
     };
-  }, [connected, refreshReadiness]);
+  }, [connected, isWindows, refreshReadiness]);
 
   const hasSandboxSetupState = sandboxSetupState != null;
   useEffect(() => {
@@ -283,7 +374,7 @@ export function SecuritySettingsPanel({
       nextSuccess === true &&
       (seqAdvanced || prevInProgress || prevSuccess !== true);
 
-    if (completedSuccessfully && connected) {
+    if (completedSuccessfully && connected && isWindows) {
       void refreshReadiness();
     }
   }, [
@@ -293,12 +384,13 @@ export function SecuritySettingsPanel({
     sandboxSetupState?.error,
     sandboxSetupState?.completedSeq,
     connected,
+    isWindows,
     refreshReadiness,
   ]);
 
   const handleRunSandboxSetup = async () => {
     const externalInProgress = Boolean(sandboxSetupState?.inProgress && !localStartAborted);
-    if (!connected || localSetupInFlight || externalInProgress) return;
+    if (!connected || !isWindows || localSetupInFlight || externalInProgress) return;
 
     const seq = ++setupSeqRef.current;
     const setupMode = selectedMode;
@@ -385,6 +477,7 @@ export function SecuritySettingsPanel({
   return (
     <div className="security-settings">
       {/* 1. Windows Sandbox Readiness & Setup */}
+      {isWindows ? (
       <section className="settings-section settings-section--divided" aria-label="Windows Sandbox Readiness and Setup">
         <div className="settings-section-header">
           <div>
@@ -525,45 +618,48 @@ export function SecuritySettingsPanel({
           </div>
         ) : null}
       </section>
+      ) : null}
 
       {/* 2. Webview CSP & Preview Isolation */}
       <section className="settings-section settings-section--divided" aria-label="Webview CSP and Preview Isolation">
         <div className="settings-section-header">
           <div>
             <h3 className="settings-section-title">Webview CSP &amp; Preview Isolation</h3>
-            <p className="muted">
-              Read-only desktop security boundaries enforced by Tauri window CSP and the browser
-              preview sandbox.
-            </p>
+            <p className="muted">{cspInfo.description}</p>
           </div>
-          <span className="settings-badge settings-badge--success">Enforced</span>
+          <span className={cspInfo.badgeClass}>{cspInfo.badgeLabel}</span>
         </div>
 
         <div className="security-card">
           <dl className="security-csp-grid">
             <dt>Default source</dt>
             <dd>
-              <code>default-src 'self'</code>
+              <code>{cspInfo.defaultSrc}</code>
             </dd>
 
             <dt>Script source</dt>
             <dd>
-              <code>script-src 'self'</code>
+              <code>{cspInfo.scriptSrc}</code>
+            </dd>
+
+            <dt>Connect source</dt>
+            <dd>
+              <code>{cspInfo.connectSrc}</code>
             </dd>
 
             <dt>Plugin / object policy</dt>
             <dd>
-              <code>object-src 'none'</code>
+              <code>{cspInfo.objectSrc}</code>
             </dd>
 
             <dt>Ancestor framing</dt>
             <dd>
-              <code>frame-ancestors 'none'</code>
+              <code>{cspInfo.frameAncestors}</code>
             </dd>
 
             <dt>Preview frame sources</dt>
             <dd>
-              <code>frame-src http: https:</code>
+              <code>{cspInfo.frameSrc}</code>
             </dd>
 
             <dt>Preview URL hardening</dt>
@@ -574,8 +670,8 @@ export function SecuritySettingsPanel({
           </dl>
 
           <details className="security-details">
-            <summary>Inspect production CSP header</summary>
-            <pre className="security-details__pre">{PRODUCTION_CSP_SUMMARY}</pre>
+            <summary>{cspInfo.detailsSummary}</summary>
+            <pre className="security-details__pre">{cspInfo.policyText}</pre>
           </details>
         </div>
       </section>

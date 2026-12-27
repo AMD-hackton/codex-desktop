@@ -64,5 +64,5 @@ export function formatDurationAlways(ms: number): string {
   if (rounded < SECOND_MS) {
     return `${rounded}ms`;
   }
-  return formatElapsed(safe);
+  return formatElapsed(rounded);
 }

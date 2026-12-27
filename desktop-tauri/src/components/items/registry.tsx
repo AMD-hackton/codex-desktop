@@ -63,14 +63,14 @@ export const ThreadItemView = memo(
       case "imageView":
         return <ImageView item={item} cwd={cwd} />;
       case "imageGeneration":
-        return <ImageGenerationCard item={item} />;
+        return <ImageGenerationCard item={item} cwd={cwd} />;
       case "sleep":
-        return <SleepRow item={item} />;
+        return <SleepRow item={item} streaming={streaming} />;
       case "hookPrompt":
         return <HookPrompt item={item} />;
       case "enteredReviewMode":
       case "exitedReviewMode":
-        return <ReviewBanner item={item} />;
+        return <ReviewBanner item={item} cwd={cwd} />;
       case "contextCompaction":
         return <CompactionDivider item={item} />;
       case "functionCallOutput":

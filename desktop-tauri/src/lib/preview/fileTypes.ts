@@ -13,12 +13,28 @@ export type FileClassification = {
   badge: string;
   language: string | null;
   isHtml: boolean;
+  isSvg?: boolean;
   isDelimitedTable: boolean;
   delimiter: "," | "\t" | null;
   mimeType: string;
 };
 
 const BINARY_SAMPLE_BYTES = 8192;
+
+function binaryEntry(
+  badge: string,
+  mimeType = "application/octet-stream",
+): FileClassification {
+  return {
+    kind: "binary",
+    badge,
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType,
+  };
+}
 
 const EXTENSION_MAP: Record<string, FileClassification> = {
   docx: {
@@ -29,6 +45,24 @@ const EXTENSION_MAP: Record<string, FileClassification> = {
     isDelimitedTable: false,
     delimiter: null,
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  },
+  docm: {
+    kind: "docx",
+    badge: "DOCM",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.ms-word.document.macroEnabled.12",
+  },
+  dotx: {
+    kind: "docx",
+    badge: "DOTX",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
   },
   pdf: {
     kind: "pdf",
@@ -48,6 +82,33 @@ const EXTENSION_MAP: Record<string, FileClassification> = {
     delimiter: null,
     mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   },
+  pptm: {
+    kind: "pptx",
+    badge: "PPTM",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+  },
+  potx: {
+    kind: "pptx",
+    badge: "POTX",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.template",
+  },
+  ppsx: {
+    kind: "pptx",
+    badge: "PPSX",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+  },
   xlsx: {
     kind: "xlsx",
     badge: "XLSX",
@@ -56,6 +117,24 @@ const EXTENSION_MAP: Record<string, FileClassification> = {
     isDelimitedTable: false,
     delimiter: null,
     mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  },
+  xlsm: {
+    kind: "xlsx",
+    badge: "XLSM",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.ms-excel.sheet.macroEnabled.12",
+  },
+  xltx: {
+    kind: "xlsx",
+    badge: "XLTX",
+    language: null,
+    isHtml: false,
+    isDelimitedTable: false,
+    delimiter: null,
+    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
   },
   csv: {
     kind: "xlsx",
@@ -368,6 +447,7 @@ const EXTENSION_MAP: Record<string, FileClassification> = {
     badge: "SVG",
     language: "xml",
     isHtml: false,
+    isSvg: true,
     isDelimitedTable: false,
     delimiter: null,
     mimeType: "image/svg+xml",
@@ -471,6 +551,35 @@ const EXTENSION_MAP: Record<string, FileClassification> = {
     delimiter: null,
     mimeType: "text/plain",
   },
+  zip: binaryEntry("ZIP", "application/zip"),
+  gz: binaryEntry("GZ", "application/gzip"),
+  tar: binaryEntry("TAR", "application/x-tar"),
+  "7z": binaryEntry("7Z", "application/x-7z-compressed"),
+  rar: binaryEntry("RAR", "application/vnd.rar"),
+  mp3: binaryEntry("MP3", "audio/mpeg"),
+  wav: binaryEntry("WAV", "audio/wav"),
+  flac: binaryEntry("FLAC", "audio/flac"),
+  mp4: binaryEntry("MP4", "video/mp4"),
+  mov: binaryEntry("MOV", "video/quicktime"),
+  mkv: binaryEntry("MKV", "video/x-matroska"),
+  webm: binaryEntry("WEBM", "video/webm"),
+  woff: binaryEntry("WOFF", "font/woff"),
+  woff2: binaryEntry("WOFF2", "font/woff2"),
+  ttf: binaryEntry("TTF", "font/ttf"),
+  otf: binaryEntry("OTF", "font/otf"),
+  sqlite: binaryEntry("SQLITE", "application/vnd.sqlite3"),
+  db: binaryEntry("DB"),
+  wasm: binaryEntry("WASM", "application/wasm"),
+  bin: binaryEntry("BIN"),
+  exe: binaryEntry("EXE", "application/vnd.microsoft.portable-executable"),
+  dll: binaryEntry("DLL"),
+  dylib: binaryEntry("DYLIB"),
+  so: binaryEntry("SO"),
+  dmg: binaryEntry("DMG", "application/x-apple-diskimage"),
+  deb: binaryEntry("DEB", "application/vnd.debian.binary-package"),
+  rpm: binaryEntry("RPM", "application/x-rpm"),
+  msi: binaryEntry("MSI", "application/x-msdownload"),
+  appimage: binaryEntry("APPIMAGE"),
 };
 
 function hasNulByte(sampleBytes?: Uint8Array): boolean {

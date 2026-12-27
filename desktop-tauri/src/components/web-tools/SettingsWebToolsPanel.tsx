@@ -266,8 +266,10 @@ export function SettingsWebToolsPanel({
   const refreshBlocked = !canInteract || refreshing || anyBusy;
   const searchBusy = busyKinds.has("search");
   const fetchBusy = busyKinds.has("fetch");
-  const searchSwitchBlocked = !canInteract || searchBusy || refreshing;
-  const fetchSwitchBlocked = !canInteract || fetchBusy || refreshing;
+  const searchSwitchBlocked =
+    !canInteract || (!hasProvider && !state.searchEnabled) || searchBusy || refreshing;
+  const fetchSwitchBlocked =
+    !canInteract || (!hasProvider && !state.fetchEnabled) || fetchBusy || refreshing;
 
   return (
     <div className="web-tools">
@@ -302,8 +304,7 @@ export function SettingsWebToolsPanel({
 
       {!hasProvider && (
         <p className="web-tools__notice web-tools__notice--info" role="status">
-          Sign in with a router provider to discover and use router-backed Web search
-          and Web fetch tools.
+          Sign in with a router provider to enable and use Web search and Web fetch tools.
         </p>
       )}
 
@@ -381,6 +382,12 @@ export function SettingsWebToolsPanel({
                 aria-label="Enable Web search"
                 aria-busy={searchBusy || undefined}
                 aria-disabled={searchSwitchBlocked || undefined}
+                disabled={!hasProvider}
+                title={
+                  !hasProvider
+                    ? "Sign in with a router provider to enable Web search."
+                    : undefined
+                }
                 onClick={() => {
                   if (searchSwitchBlocked) return;
                   void handleToggle("search", !state.searchEnabled);
@@ -438,6 +445,12 @@ export function SettingsWebToolsPanel({
                 aria-label="Enable Web fetch"
                 aria-busy={fetchBusy || undefined}
                 aria-disabled={fetchSwitchBlocked || undefined}
+                disabled={!hasProvider}
+                title={
+                  !hasProvider
+                    ? "Sign in with a router provider to enable Web fetch."
+                    : undefined
+                }
                 onClick={() => {
                   if (fetchSwitchBlocked) return;
                   void handleToggle("fetch", !state.fetchEnabled);

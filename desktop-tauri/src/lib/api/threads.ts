@@ -1,4 +1,4 @@
-import { rpcRequest } from "../rpc";
+import { onConnectionReset, rpcRequest } from "../rpc";
 import { isUnsupportedMethodError } from "./tasks";
 import type { SortDirection } from "../protocol/v2/SortDirection";
 import type { Thread } from "../protocol/v2/Thread";
@@ -46,8 +46,28 @@ export type RollbackThreadOptions = ThreadRollbackParams & {
   beforeTurnId?: string | null;
 };
 
+export type ForkThreadParams = ThreadForkParams & {
+  lastTurnId?: string | null;
+  beforeTurnId?: string | null;
+};
+
 const LEGACY_OR_UNSUPPORTED_HISTORY_RE =
   /not supported yet|only supports paginated threads|do not support thread\/revert|no rollout found/i;
+
+let rollbackRpcSupported: boolean | null = null;
+let legacyTurnsItemsRpcSupported: boolean | null = null;
+
+export function resetThreadRpcCaches(): void {
+  rollbackRpcSupported = null;
+  legacyTurnsItemsRpcSupported = null;
+}
+
+onConnectionReset(resetThreadRpcCaches);
+
+function isMethodNotFoundError(err: unknown): boolean {
+  const msg = extractErrorMessage(err).toLowerCase();
+  return msg.includes("-32601") || msg.includes("method not found");
+}
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -158,7 +178,7 @@ export function unarchiveThread(
 }
 
 /** Fork an existing thread into a new thread. */
-export function forkThread(params: ThreadForkParams): Promise<ThreadForkResponse> {
+export function forkThread(params: ForkThreadParams): Promise<ThreadForkResponse> {
   return rpcRequest<ThreadForkResponse>("thread/fork", params);
 }
 
@@ -201,12 +221,19 @@ export async function listItems(
     }
   }
 
-  if (typeof params.turnId === "string" && params.turnId) {
+  if (
+    typeof params.turnId === "string" &&
+    params.turnId &&
+    legacyTurnsItemsRpcSupported !== false
+  ) {
     try {
       const legacyRes = await rpcRequest<unknown>("thread/turns/items/list", wireParams);
+      legacyTurnsItemsRpcSupported = true;
       return normalizeItemsPageResponse(legacyRes);
     } catch (err) {
-      if (!isLegacyOrUnsupportedHistoryError(err)) {
+      if (isMethodNotFoundError(err)) {
+        legacyTurnsItemsRpcSupported = false;
+      } else if (!isLegacyOrUnsupportedHistoryError(err)) {
         throw err;
       }
     }
@@ -335,14 +362,19 @@ export async function cleanupReplacedRollbackThread(
 export async function rollbackThread(
   params: RollbackThreadOptions,
 ): Promise<ThreadRollbackResponse> {
-  try {
-    return await rpcRequest<ThreadRollbackResponse>("thread/rollback", {
-      threadId: params.threadId,
-      numTurns: params.numTurns,
-    });
-  } catch (err) {
-    if (!isUnsupportedMethodError(err)) {
-      throw err;
+  if (rollbackRpcSupported !== false) {
+    try {
+      const res = await rpcRequest<ThreadRollbackResponse>("thread/rollback", {
+        threadId: params.threadId,
+        numTurns: params.numTurns,
+      });
+      rollbackRpcSupported = true;
+      return res;
+    } catch (err) {
+      if (!isMethodNotFoundError(err)) {
+        throw err;
+      }
+      rollbackRpcSupported = false;
     }
   }
 

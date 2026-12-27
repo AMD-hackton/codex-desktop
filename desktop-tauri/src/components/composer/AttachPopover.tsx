@@ -50,12 +50,15 @@ export function AttachPopover({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const computerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tokenId = useId();
+  const listId = `${tokenId}-list`;
   const cancellationToken = `attach-popover-${tokenId}`;
 
   const [query, setQuery] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
 
   // Reset search state and autofocus when opened.
   useEffect(() => {
@@ -63,8 +66,10 @@ export function AttachPopover({
       setQuery("");
       setFiles([]);
       setLoading(false);
+      setActiveIndex(0);
       return;
     }
+    setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => {
       if (workspaceRoot) {
         searchInputRef.current?.focus();
@@ -74,6 +79,22 @@ export function AttachPopover({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [open, workspaceRoot]);
+
+  // Reset selection when search query changes.
+  useEffect(() => {
+    if (open) setActiveIndex(0);
+  }, [open, query]);
+
+  // Clamp selection when filtered list shrinks.
+  useEffect(() => {
+    setActiveIndex((prev) => (files.length === 0 ? 0 : Math.min(prev, files.length - 1)));
+  }, [files.length]);
+
+  // Keep the active option scrolled into view during keyboard navigation.
+  useEffect(() => {
+    if (!open || files.length === 0) return;
+    optionRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIndex, files.length]);
 
   // Dismiss on outside click or Escape, returning focus to the `+` trigger on Escape.
   useEffect(() => {
@@ -134,6 +155,7 @@ export function AttachPopover({
       };
     }
 
+    setFiles([]);
     setLoading(true);
     const timer = window.setTimeout(() => {
       void fuzzyFileSearch({
@@ -161,12 +183,53 @@ export function AttachPopover({
 
   if (!open) return null;
 
+  const optionId = (index: number) => `${tokenId}-option-${index}`;
+  const activeOptionId = files.length > 0 && files[activeIndex] ? optionId(activeIndex) : undefined;
+
   return (
     <div
       ref={popoverRef}
       role="dialog"
       aria-label="Attach files"
       className="composer-attach-popover"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (document.querySelector("dialog[open], [aria-modal='true']") !== null) return;
+        if (!workspaceRoot) return;
+
+        if (event.key === "ArrowDown" && event.target === computerBtnRef.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          searchInputRef.current?.focus();
+          setActiveIndex(0);
+          return;
+        }
+        if (event.target !== searchInputRef.current || loading || files.length === 0) return;
+
+        switch (event.key) {
+          case "ArrowDown":
+            event.preventDefault();
+            event.stopPropagation();
+            setActiveIndex((prev) => (prev + 1) % files.length);
+            break;
+          case "ArrowUp":
+            event.preventDefault();
+            event.stopPropagation();
+            setActiveIndex((prev) => (prev - 1 + files.length) % files.length);
+            break;
+          case "Enter": {
+            const chosen = files[activeIndex];
+            if (!chosen) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onPickWorkspaceFile(chosen);
+            onClose();
+            break;
+          }
+          default:
+            break;
+        }
+      }}
     >
       <button
         ref={computerBtnRef}
@@ -187,6 +250,11 @@ export function AttachPopover({
             <input
               ref={searchInputRef}
               type="search"
+              role="combobox"
+              aria-expanded={true}
+              aria-controls={listId}
+              aria-activedescendant={activeOptionId}
+              aria-autocomplete="list"
               className="composer-attach-popover__search"
               placeholder="Search workspace files…"
               aria-label="Search workspace files"
@@ -194,7 +262,12 @@ export function AttachPopover({
               onChange={(event) => setQuery(event.target.value)}
             />
           </div>
-          <div className="composer-attach-popover__list" role="listbox" aria-label="Workspace files">
+          <div
+            id={listId}
+            className="composer-attach-popover__list"
+            role="listbox"
+            aria-label="Workspace files"
+          >
             {loading && files.length === 0 ? (
               <div className="composer-attach-popover__empty">Loading…</div>
             ) : files.length === 0 ? (
@@ -202,17 +275,24 @@ export function AttachPopover({
                 {query.trim() ? "No matching files" : "No files in workspace root"}
               </div>
             ) : (
-              files.map((fullPath) => {
+              files.map((fullPath, index) => {
+                const selected = index === activeIndex;
                 const rel = displayRelativePath(fullPath, workspaceRoot);
                 const { name, dir } = splitNameAndDir(rel);
                 return (
                   <button
                     key={fullPath}
+                    id={optionId(index)}
+                    ref={(node) => {
+                      optionRefs.current[index] = node;
+                    }}
                     type="button"
                     role="option"
-                    aria-selected={false}
+                    aria-selected={selected}
                     className="composer-attach-popover__item"
+                    style={selected ? { background: "var(--bg-hover)" } : undefined}
                     title={rel}
+                    onMouseEnter={() => setActiveIndex(index)}
                     onClick={() => {
                       onPickWorkspaceFile(fullPath);
                       onClose();

@@ -24,7 +24,7 @@
 use crate::router::{
     auto_compact_limit_for_window, ensure_multi_agent_v2_default_in_toml, mask_key,
     normalize_auto_compact_percent, positive_context_window, resolve_model_context_window,
-    RouterModel, DEFAULT_BASE_URL,
+    validate_base_url, RouterError, RouterModel, DEFAULT_BASE_URL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -137,7 +137,14 @@ impl ProviderConfig {
                 != Some(env_url.trim_end_matches('/'))
         });
 
-        let base_url = env_base_url.or_else(|| file.base_url.and_then(trim_non_empty))?;
+        let env_api_key = env.api_key.and_then(trim_non_empty);
+        let env_api_key_env = env.api_key_env.and_then(trim_non_empty);
+        let has_env_auth = env_api_key.as_deref().is_some_and(is_valid_api_key)
+            || env_api_key_env.as_deref().is_some_and(is_valid_env_key);
+
+        let base_url = env_base_url
+            .or_else(|| file.base_url.and_then(trim_non_empty))
+            .or_else(|| has_env_auth.then(|| DEFAULT_BASE_URL.to_string()))?;
         if !is_valid_http_base_url(&base_url) {
             eprintln!("[provider] ignoring invalid http(s) base URL: {base_url:?}");
             return None;
@@ -173,14 +180,14 @@ impl ProviderConfig {
             !(base_url_overridden || model_overridden),
         );
 
-        let env_key = pick_value(env.api_key_env, file_env_key).filter(|value| {
+        let env_key = pick_value(env_api_key_env, file_env_key).filter(|value| {
             let valid = is_valid_env_key(value);
             if !valid {
                 eprintln!("[provider] ignoring invalid env_key: {value:?}");
             }
             valid
         });
-        let api_key = pick_value(env.api_key, file_api_key).filter(|value| {
+        let api_key = pick_value(env_api_key, file_api_key).filter(|value| {
             let valid = is_valid_api_key(value);
             if !valid {
                 eprintln!("[provider] ignoring invalid api_key containing a NUL byte");
@@ -424,9 +431,9 @@ pub fn status() -> ProviderStatus {
 }
 
 /// Key to use when the webview asks for models without sending one: the
-/// stored/env key, never one that only exists as a named env variable.
+/// stored/env key, falling back to the named `env_key` environment variable.
 pub fn stored_api_key() -> Option<String> {
-    ProviderConfig::load().and_then(|c| c.api_key)
+    ProviderConfig::load().and_then(|c| c.resolved_api_key())
 }
 
 /// Persists a successful login to `<CODEX_HOME>/desktop-provider.json` (or an
@@ -449,6 +456,42 @@ pub fn save_login(
         context_length,
     )
     .map(|_| ())
+}
+
+/// Validates `base_url` (falling back to `default_base_url()`), persists the
+/// login credentials and default model from `models`, syncs the router catalog,
+/// and returns the updated `ProviderStatus`.
+pub fn save_login_with_base_url(
+    api_key: &str,
+    base_url: Option<&str>,
+    models: &[RouterModel],
+) -> Result<ProviderStatus, RouterError> {
+    let key = api_key.trim();
+    if !is_valid_api_key(key) {
+        return Err(RouterError::new(
+            "invalid_input",
+            if key.is_empty() {
+                "API key is empty"
+            } else {
+                "API key contains a NUL byte"
+            },
+        ));
+    }
+    let raw_base = base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(default_base_url);
+    let validated_base = validate_base_url(&raw_base)?;
+    let (default_model, default_context_length) = models
+        .first()
+        .map(|first| (first.id.trim(), first.context_length))
+        .filter(|(id, _)| !id.is_empty() && !id.contains('\0'))
+        .ok_or_else(|| RouterError::new("bad_response", "the router lists no models"))?;
+    save_login(&validated_base, key, default_model, default_context_length)
+        .map_err(|message| RouterError::new("storage", message))?;
+    let _ = sync_router_catalog(models);
+    Ok(status())
 }
 
 fn save_login_in(
@@ -716,6 +759,7 @@ fn clear_login_in(candidates: &[PathBuf], explicit_override: bool) -> Result<(),
     if primary_had_active_key && primary_clear_failed && !fallback_cleared {
         let mut marker = primary_file.unwrap_or_default();
         marker.api_key = None;
+        marker.env_key = None;
         marker.model = None;
         marker.context_length = None;
         for dir in candidates.iter().skip(1) {
@@ -750,6 +794,7 @@ fn clear_login_at_unlocked(path: &std::path::Path) -> Result<(), String> {
     }
     let mut file = read_file_at(path).unwrap_or_default();
     file.api_key = None;
+    file.env_key = None;
     file.model = None;
     file.context_length = None;
     write_private(path, &file)
@@ -1572,7 +1617,21 @@ fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
     probe_dir_writable(dir)
 }
 
-fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn clear_readonly_windows(path: &Path) {
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+pub(crate) fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let mut backoffs = [15_u64, 30, 60].into_iter();
@@ -1711,6 +1770,30 @@ fn restrict_private_file_windows(path: &Path) {
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
     let _ = cmd.status();
+}
+
+/// Restricts an existing file to owner-only permissions (`0o600` on Unix;
+/// best-effort owner-only ACL via `icacls` on Windows).
+pub(crate) fn restrict_private_path(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        restrict_private_file_windows(path);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
 }
 
 /// Atomically writes the file with owner-only permissions (0600 on unix; on
@@ -1980,24 +2063,8 @@ pub(crate) fn candidate_homes() -> Vec<PathBuf> {
 }
 
 fn is_valid_http_base_url(url: &str) -> bool {
-    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return false;
-    }
-    let rest = if url
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        &url[8..]
-    } else if url
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-    {
-        &url[7..]
-    } else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty()
+    !url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && validate_base_url(url).is_ok()
 }
 
 fn is_valid_env_key(value: &str) -> bool {
@@ -2335,10 +2402,19 @@ mod tests {
     fn validates_http_base_urls() {
         assert!(is_valid_http_base_url("https://router.example/v1"));
         assert!(is_valid_http_base_url("http://localhost:8080"));
-        assert!(is_valid_http_base_url("http://127.0.0.1:4000/v1?x=1#frag"));
+        assert!(is_valid_http_base_url("http://127.0.0.1:4000/v1"));
+        assert!(is_valid_http_base_url("http://[::1]:4000/v1"));
         assert!(is_valid_http_base_url("HTTPS://router.example/v1"));
         assert!(is_valid_http_base_url("HTTP://localhost:8080"));
         assert!(is_valid_http_base_url("HtTpS://router.example"));
+
+        assert!(!is_valid_http_base_url("http://127.0.0.1:4000/v1?x=1#frag"));
+        assert!(!is_valid_http_base_url("https://router.example/v1?x=1"));
+        assert!(!is_valid_http_base_url("https://router.example/v1#frag"));
+        assert!(!is_valid_http_base_url("https://user:pw@router.example/v1"));
+        assert!(!is_valid_http_base_url("https://user@router.example/v1"));
+        assert!(!is_valid_http_base_url("http://router.example/v1"));
+        assert!(!is_valid_http_base_url("http://localhost.evil.example/v1"));
 
         assert!(!is_valid_http_base_url("https://router.example /v1"));
         assert!(!is_valid_http_base_url(" https://router.example/v1"));
@@ -3478,7 +3554,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let catalog_path = router_catalog_path_in(&[dir.clone()], true).unwrap();
+        let catalog_path = router_catalog_path_in(std::slice::from_ref(&dir), true).unwrap();
         assert_eq!(catalog_path, dir.join(ROUTER_CATALOG_FILENAME));
 
         assert!(!router_catalog_contains_model_at(&catalog_path, "auto"));
@@ -3916,5 +3992,178 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(ROUTER_PYTHON_RUNTIME_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn load_from_falls_back_to_default_base_url_for_env_credentials() {
+        let with_api_key = ProviderConfig::load_from(
+            ProviderFile::default(),
+            ProviderEnv {
+                api_key: Some("  sk-env-only  ".to_string()),
+                ..ProviderEnv::default()
+            },
+        )
+        .expect("env api_key should fall back to DEFAULT_BASE_URL");
+        assert_eq!(with_api_key.base_url, DEFAULT_BASE_URL);
+        assert_eq!(with_api_key.api_key.as_deref(), Some("sk-env-only"));
+        assert_eq!(with_api_key.env_key, None);
+
+        let with_env_key_name = ProviderConfig::load_from(
+            ProviderFile::default(),
+            ProviderEnv {
+                api_key_env: Some("MY_ROUTER_API_KEY".to_string()),
+                ..ProviderEnv::default()
+            },
+        )
+        .expect("env api_key_env should fall back to DEFAULT_BASE_URL");
+        assert_eq!(with_env_key_name.base_url, DEFAULT_BASE_URL);
+        assert_eq!(with_env_key_name.env_key.as_deref(), Some("MY_ROUTER_API_KEY"));
+        assert_eq!(with_env_key_name.api_key, None);
+
+        assert_eq!(
+            ProviderConfig::load_from(ProviderFile::default(), ProviderEnv::default()),
+            None
+        );
+        assert_eq!(
+            ProviderConfig::load_from(
+                ProviderFile::default(),
+                ProviderEnv {
+                    api_key: Some("   ".to_string()),
+                    api_key_env: Some("\t".to_string()),
+                    ..ProviderEnv::default()
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            ProviderConfig::load_from(
+                ProviderFile::default(),
+                ProviderEnv {
+                    api_key: Some("sk-\0bad".to_string()),
+                    api_key_env: Some("BAD=KEY".to_string()),
+                    ..ProviderEnv::default()
+                },
+            ),
+            None
+        );
+        let invalid_file_url = ProviderFile {
+            base_url: Some("http://router.example/v1".to_string()),
+            ..ProviderFile::default()
+        };
+        assert_eq!(
+            ProviderConfig::load_from(
+                invalid_file_url,
+                ProviderEnv {
+                    api_key: Some("sk-env-only".to_string()),
+                    ..ProviderEnv::default()
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_login_at_clears_env_key_and_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-clear-env-key-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(PROVIDER_FILENAME);
+
+        write_private(
+            &path,
+            &ProviderFile {
+                provider: Some("router".to_string()),
+                name: Some("Mesosfer Router".to_string()),
+                base_url: Some("https://router.example/v1".to_string()),
+                model: Some("auto".to_string()),
+                context_length: Some(200_000),
+                auto_compact_percent: None,
+                env_key: Some("CUSTOM_ROUTER_KEY".to_string()),
+                api_key: Some("sk-stored".to_string()),
+            },
+        )
+        .unwrap();
+
+        clear_login_at(&path).unwrap();
+        let cleared = read_file_at(&path).unwrap();
+        assert_eq!(cleared.api_key, None);
+        assert_eq!(cleared.env_key, None);
+        assert_eq!(cleared.model, None);
+        assert_eq!(cleared.context_length, None);
+        assert_eq!(cleared.base_url.as_deref(), Some("https://router.example/v1"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_login_with_base_url_validates_inputs_before_saving() {
+        let models = vec![RouterModel {
+            id: "auto".to_string(),
+            owned_by: None,
+            context_length: Some(200_000),
+        }];
+        assert_eq!(
+            save_login_with_base_url("   ", Some("https://router.example/v1"), &models)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            save_login_with_base_url("sk-\0bad", Some("https://router.example/v1"), &models)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            save_login_with_base_url("sk-valid", Some("http://router.example/v1"), &models)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            save_login_with_base_url("sk-valid", Some("https://router.example/v1?q=1"), &models)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            save_login_with_base_url("sk-valid", Some("https://user@router.example/v1"), &models)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(
+            save_login_with_base_url("sk-valid", Some("https://router.example/v1"), &[])
+                .unwrap_err()
+                .code,
+            "bad_response"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_private_path_sets_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "codex-provider-restrict-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.bin");
+        std::fs::write(&path, b"secret").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        restrict_private_path(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

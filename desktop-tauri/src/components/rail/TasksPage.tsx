@@ -19,7 +19,7 @@ import {
 import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { formatDuration } from "../../lib/format/duration";
 import { stripControlChars } from "../../lib/format/safeText";
-import { relativeTime } from "../../lib/format/relativeTime";
+import { absoluteTime, relativeTime } from "../../lib/format/relativeTime";
 import { formatTokens } from "../../lib/format/tokens";
 import { truncateForDisplay } from "../../lib/format/truncate";
 import type { Thread } from "../../lib/protocol/v2/Thread";
@@ -32,8 +32,17 @@ import {
   type ScheduledTask,
 } from "../../lib/scheduledTasks";
 import { mergeWorkspaces, workspaceName } from "../../lib/workspaces";
+import { store } from "../../store/appStore";
 import { Icon } from "../icons";
 import "./rail-pages.css";
+
+interface AutomationInput {
+  name: string;
+  prompt: string;
+  workspace: string | null;
+  schedule: ScheduleInterval;
+  enabled: boolean;
+}
 
 export interface TasksPageProps {
   connected: boolean;
@@ -43,13 +52,8 @@ export interface TasksPageProps {
   workspaces: ReadonlyArray<string>;
   automations: ReadonlyArray<ScheduledTask>;
   runningTaskIds: ReadonlySet<string>;
-  onCreateAutomation(input: {
-    name: string;
-    prompt: string;
-    workspace: string | null;
-    schedule: ScheduleInterval;
-    enabled: boolean;
-  }): void;
+  onCreateAutomation(input: AutomationInput): void;
+  onUpdateAutomation?(id: string, patch: AutomationInput): void;
   onToggleAutomation(id: string, enabled: boolean): void;
   onRunAutomation(id: string): void;
   onDeleteAutomation(id: string): void;
@@ -164,6 +168,21 @@ function formatRssKb(rssKb: bigint | number | null | undefined): string {
   return `${Math.round(numeric)} KB`;
 }
 
+function formatNextRun(timestampMs: number, nowMs: number = Date.now()): string {
+  const diffMs = timestampMs - nowMs;
+  if (diffMs <= 0) return "due now";
+  if (diffMs < 60_000) return "in <1m";
+  if (diffMs < 60 * 60_000) return `in ${Math.max(1, Math.floor(diffMs / 60_000))}m`;
+  if (diffMs < 24 * 60 * 60_000) {
+    return `in ${Math.max(1, Math.floor(diffMs / (60 * 60_000)))}h`;
+  }
+  return `in ${Math.max(1, Math.floor(diffMs / (24 * 60 * 60_000)))}d`;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 function automationStatusMeta(
   task: ScheduledTask,
   running: boolean,
@@ -189,6 +208,7 @@ export function TasksPage({
   automations,
   runningTaskIds,
   onCreateAutomation,
+  onUpdateAutomation,
   onToggleAutomation,
   onRunAutomation,
   onDeleteAutomation,
@@ -216,8 +236,9 @@ export function TasksPage({
     }
   }, [isWorkMode, tab]);
 
-  // New automation dialog state
+  // Create / edit automation dialog state
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftPrompt, setDraftPrompt] = useState("");
   const [draftWorkspace, setDraftWorkspace] = useState("");
@@ -226,6 +247,14 @@ export function TasksPage({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const pointerDownOnBackdropRef = useRef(false);
+
+  const shellRevision = useSyncExternalStore(
+    store.subscribeShell,
+    store.getShellSnapshot,
+    store.getShellSnapshot,
+  );
+  const storeGoals = store.goalsByThread;
+  const prevStoreGoalsRef = useRef<Record<string, ThreadGoal>>({});
 
   // Thread goals state
   const [goals, setGoals] = useState<ThreadGoal[]>([]);
@@ -298,11 +327,6 @@ export function TasksPage({
     if (!dialog) return;
 
     if (createOpen) {
-      setDraftName("");
-      setDraftPrompt("");
-      setDraftWorkspace("");
-      setDraftSchedule("manual");
-      setDraftEnabled(true);
       if (!dialog.open) {
         if (typeof dialog.showModal === "function") {
           dialog.showModal();
@@ -311,14 +335,58 @@ export function TasksPage({
         }
       }
       requestAnimationFrame(() => nameInputRef.current?.focus());
-    } else if (dialog.open || dialog.hasAttribute("open")) {
-      if (typeof dialog.close === "function") {
-        dialog.close();
-      } else {
-        dialog.removeAttribute("open");
+    } else {
+      setEditingTask(null);
+      if (dialog.open || dialog.hasAttribute("open")) {
+        if (typeof dialog.close === "function") {
+          dialog.close();
+        } else {
+          dialog.removeAttribute("open");
+        }
       }
     }
   }, [createOpen]);
+
+  // Mirror live `store.goalsByThread` updates into the Goals tab without
+  // dropping goals loaded from historical threads that aren't in the store.
+  useEffect(() => {
+    if (!connected) return;
+    const prev = prevStoreGoalsRef.current;
+    if (prev === storeGoals) return;
+    prevStoreGoalsRef.current = storeGoals;
+
+    const changedGoals: ThreadGoal[] = [];
+    const removedIds = new Set<string>();
+    for (const [threadId, goal] of Object.entries(storeGoals)) {
+      if (!Object.hasOwn(prev, threadId) || prev[threadId] !== goal) {
+        changedGoals.push(goal);
+      }
+    }
+    for (const threadId of Object.keys(prev)) {
+      if (!Object.hasOwn(storeGoals, threadId)) {
+        removedIds.add(threadId);
+      }
+    }
+    if (changedGoals.length === 0 && removedIds.size === 0) return;
+
+    setGoals((current) => {
+      const byThread = new Map<string, ThreadGoal>();
+      for (const item of current) {
+        if (!removedIds.has(item.threadId)) {
+          byThread.set(item.threadId, item);
+        }
+      }
+      for (const goal of changedGoals) {
+        byThread.set(goal.threadId, goal);
+      }
+      const next = [...byThread.values()];
+      next.sort(
+        (a, b) =>
+          normalizeTimestampMs(b.updatedAt) - normalizeTimestampMs(a.updatedAt),
+      );
+      return next;
+    });
+  }, [connected, shellRevision, storeGoals]);
 
   const workspaceOptions = useMemo(
     () => mergeWorkspaces([cwd, ...workspaces]),
@@ -359,6 +427,25 @@ export function TasksPage({
   const candidateThreadIdsKey = candidateThreadIds.join("\0");
   const candidateThreadIdsRef = useRef(candidateThreadIds);
   candidateThreadIdsRef.current = candidateThreadIds;
+
+  const loadedProcessThreadIds = useMemo(
+    () =>
+      candidateThreadIds.filter((id) => {
+        const thread = threadById.get(id);
+        return thread?.status?.type !== "notLoaded";
+      }),
+    [candidateThreadIds, threadById],
+  );
+  const loadedProcessThreadIdsKey = loadedProcessThreadIds.join("\0");
+  const loadedProcessThreadIdsRef = useRef(loadedProcessThreadIds);
+  loadedProcessThreadIdsRef.current = loadedProcessThreadIds;
+
+  const dialogWorkspaceOptions = useMemo(() => {
+    if (editingTask?.workspace && !workspaceOptions.includes(editingTask.workspace)) {
+      return [editingTask.workspace, ...workspaceOptions];
+    }
+    return workspaceOptions;
+  }, [editingTask, workspaceOptions]);
 
   const targetThreadOptions = useMemo(() => {
     const options: Array<{ id: string; label: string }> = [];
@@ -449,7 +536,7 @@ export function TasksPage({
 
   const loadProcesses = useCallback(async () => {
     const seq = ++processesSeqRef.current;
-    const ids = candidateThreadIdsRef.current;
+    const ids = loadedProcessThreadIdsRef.current;
     if (!connected || ids.length === 0) {
       setProcesses([]);
       setProcessesLoading(false);
@@ -502,7 +589,7 @@ export function TasksPage({
         setProcessesLoading(false);
       }
     }
-  }, [connected, candidateThreadIdsKey]);
+  }, [connected, loadedProcessThreadIdsKey]);
 
   useEffect(() => {
     if (activeTab === "goals") {
@@ -558,7 +645,7 @@ export function TasksPage({
       const haystack = [
         terminal.command,
         terminal.cwd,
-        terminal.osPid !== null ? String(terminal.osPid) : "",
+        isFiniteNumber(terminal.osPid) ? String(terminal.osPid) : "",
         title,
       ]
         .join("\n")
@@ -567,18 +654,61 @@ export function TasksPage({
     });
   }, [processes, normalizedQuery, threadById]);
 
-  const submitCreateAutomation = () => {
+  const hasAnyProcessTelemetry = useMemo(
+    () =>
+      processes.some(
+        ({ terminal }) =>
+          isFiniteNumber(terminal.osPid) ||
+          isFiniteNumber(terminal.cpuPercent) ||
+          Boolean(formatRssKb(terminal.rssKb)),
+      ),
+    [processes],
+  );
+
+  const openCreateDialog = () => {
+    setEditingTask(null);
+    setDraftName("");
+    setDraftPrompt("");
+    setDraftWorkspace("");
+    setDraftSchedule("manual");
+    setDraftEnabled(true);
+    setCreateOpen(true);
+  };
+
+  const openEditDialog = (task: ScheduledTask) => {
+    setEditingTask(task);
+    setDraftName(task.name);
+    setDraftPrompt(task.prompt);
+    setDraftWorkspace(task.workspace ?? "");
+    setDraftSchedule(task.schedule);
+    setDraftEnabled(task.enabled);
+    setCreateOpen(true);
+  };
+
+  const submitAutomationDialog = () => {
     const name = draftName.trim();
     const prompt = draftPrompt.trim();
     if (!name || !prompt) return;
-    onCreateAutomation({
+    const payload: AutomationInput = {
       name,
       prompt,
       workspace: draftWorkspace || null,
       schedule: draftSchedule,
       enabled: draftEnabled,
-    });
+    };
+    if (editingTask) {
+      if (onUpdateAutomation) {
+        onUpdateAutomation(editingTask.id, payload);
+      } else {
+        // Fallback until the host shell wires `onUpdateAutomation`.
+        onCreateAutomation(payload);
+        onDeleteAutomation(editingTask.id);
+      }
+    } else {
+      onCreateAutomation(payload);
+    }
     setCreateOpen(false);
+    setEditingTask(null);
   };
 
   const setGoalBusy = (threadId: string, busy: boolean) => {
@@ -688,11 +818,17 @@ export function TasksPage({
     setProcessBusy(key, true);
     setProcessesError("");
     try {
-      await terminateThreadBackgroundTerminal({
+      const res = await terminateThreadBackgroundTerminal({
         threadId,
         processId: terminal.processId,
       });
       if (!mountedRef.current) return;
+      if (!res?.terminated) {
+        setProcessesError(
+          `Process ${terminal.processId} was not terminated by the engine (it may have already exited or could not be stopped).`,
+        );
+        return;
+      }
       setProcesses((prev) =>
         prev.filter(
           (entry) =>
@@ -711,22 +847,45 @@ export function TasksPage({
   };
 
   const handleCleanProcesses = async () => {
-    if (!connected || cleaningProcesses || candidateThreadIds.length === 0) return;
+    if (!connected || cleaningProcesses) return;
+    const activeThreadLoaded =
+      activeThreadId && threadById.get(activeThreadId)?.status?.type !== "notLoaded"
+        ? [activeThreadId]
+        : [];
+    const targetIds = [
+      ...new Set([
+        ...processes.map((entry) => entry.threadId),
+        ...activeThreadLoaded,
+        ...(processes.length === 0 && activeThreadLoaded.length === 0
+          ? loadedProcessThreadIds
+          : []),
+      ]),
+    ].filter((id) => threadById.get(id)?.status?.type !== "notLoaded");
+    if (targetIds.length === 0) return;
+
     setCleaningProcesses(true);
     setProcessesError("");
     try {
-      const targetIds = [
-        ...new Set([
-          ...processes.map((entry) => entry.threadId),
-          ...(activeThreadId ? [activeThreadId] : []),
-          ...(processes.length === 0 && !activeThreadId ? candidateThreadIds : []),
-        ]),
-      ];
-      await Promise.allSettled(
+      const settled = await Promise.allSettled(
         targetIds.map((threadId) => cleanThreadBackgroundTerminals(threadId)),
       );
       if (!mountedRef.current) return;
+      const errors: string[] = [];
+      for (const entry of settled) {
+        if (entry.status === "rejected") {
+          const msg = errorMessage(entry.reason);
+          if (msg) errors.push(msg);
+        }
+      }
       await loadProcesses();
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setProcessesError(
+          errors.length === 1
+            ? `Failed to clean finished processes: ${errors[0]}`
+            : `Failed to clean finished processes on ${errors.length} threads: ${errors[0]}`,
+        );
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setProcessesError(errorMessage(err));
@@ -770,7 +929,8 @@ export function TasksPage({
             <p className="rail-subtitle">
               {isWorkMode
                 ? "Automations and active thread goals."
-                : "Automations, active thread goals, and background terminal processes."}
+                : "Automations, active thread goals, and background terminal processes."}{" "}
+              Runs while Codex Desktop is open or kept in the menu bar.
             </p>
           </div>
           <div className="rail-header__controls">
@@ -789,7 +949,7 @@ export function TasksPage({
             <button
               type="button"
               className="rail-button rail-button--primary"
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateDialog}
             >
               <Icon name="plus" size={14} />
               <span>New automation</span>
@@ -854,7 +1014,7 @@ export function TasksPage({
                   <button
                     type="button"
                     className="rail-button rail-button--primary"
-                    onClick={() => setCreateOpen(true)}
+                    onClick={openCreateDialog}
                   >
                     <Icon name="plus" size={14} />
                     <span>New automation</span>
@@ -881,6 +1041,12 @@ export function TasksPage({
                       280,
                     );
                     const lastRunMs = normalizeTimestampMs(task.lastRunAt);
+                    const lastRunAbs = lastRunMs > 0 ? absoluteTime(lastRunMs) : "";
+                    const nextRunMs =
+                      task.enabled && task.schedule !== "manual"
+                        ? normalizeTimestampMs(task.nextRunAt)
+                        : 0;
+                    const nextRunAbs = nextRunMs > 0 ? absoluteTime(nextRunMs) : "";
 
                     return (
                       <li key={task.id} className="rail-card">
@@ -901,9 +1067,19 @@ export function TasksPage({
                               </span>
                               <span className={status.className}>{status.label}</span>
                             </div>
-                            {lastRunMs > 0 && (
+                            {(lastRunMs > 0 || nextRunMs > 0) && (
                               <div className="rail-card__meta">
-                                <span>Last run {relativeTime(lastRunMs)}</span>
+                                {lastRunMs > 0 && (
+                                  <span title={lastRunAbs || undefined}>
+                                    Last run {relativeTime(lastRunMs)}
+                                  </span>
+                                )}
+                                {nextRunMs > 0 && (
+                                  <span title={nextRunAbs || undefined}>
+                                    Next run {formatNextRun(nextRunMs)}
+                                    {nextRunAbs ? ` (${nextRunAbs})` : ""}
+                                  </span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -927,6 +1103,15 @@ export function TasksPage({
                               onClick={() => onRunAutomation(task.id)}
                             >
                               {isRunning || task.lastStatus === "running" ? "Running…" : "Run now"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rail-button rail-button--sm"
+                              aria-label={`Edit ${task.name}`}
+                              disabled={isRunning || task.lastStatus === "running"}
+                              onClick={() => openEditDialog(task)}
+                            >
+                              Edit
                             </button>
                             {task.lastThreadId && (
                               <button
@@ -1139,7 +1324,11 @@ export function TasksPage({
                               disabled={!connected || busy}
                               onClick={() => void handleToggleGoalStatus(goal)}
                             >
-                              {goal.status === "active" ? "Pause" : "Resume"}
+                              {goal.status === "active"
+                                ? "Pause"
+                                : goal.status === "complete"
+                                  ? "Reopen"
+                                  : "Resume"}
                             </button>
                             <button
                               type="button"
@@ -1192,7 +1381,7 @@ export function TasksPage({
                     disabled={
                       !connected ||
                       cleaningProcesses ||
-                      candidateThreadIds.length === 0
+                      (processes.length === 0 && loadedProcessThreadIds.length === 0)
                     }
                     onClick={() => void handleCleanProcesses()}
                   >
@@ -1234,73 +1423,80 @@ export function TasksPage({
                   </p>
                 </div>
               ) : (
-                <ul className="rail-stack" aria-label="Background processes">
-                  {filteredProcesses.map(({ threadId, terminal }) => {
-                    const key = `${threadId}:${terminal.processId}`;
-                    const busy = processBusyKeys.has(key);
-                    const thread = threadById.get(threadId);
-                    const title = threadTitle(thread, threadId);
-                    const cleanCommand = stripControlChars(terminal.command);
-                    const cleanCwd = stripControlChars(terminal.cwd);
-                    const rssLabel = formatRssKb(terminal.rssKb);
+                <>
+                  {!hasAnyProcessTelemetry && (
+                    <p className="rail-muted">
+                      Process telemetry (PID, CPU, memory) is not reported by this engine.
+                    </p>
+                  )}
+                  <ul className="rail-stack" aria-label="Background processes">
+                    {filteredProcesses.map(({ threadId, terminal }) => {
+                      const key = `${threadId}:${terminal.processId}`;
+                      const busy = processBusyKeys.has(key);
+                      const thread = threadById.get(threadId);
+                      const title = threadTitle(thread, threadId);
+                      const cleanCommand = stripControlChars(terminal.command);
+                      const cleanCwd = stripControlChars(terminal.cwd);
+                      const rssLabel = formatRssKb(terminal.rssKb);
 
-                    return (
-                      <li key={key} className="rail-card">
-                        <div className="rail-card__head">
-                          <div className="rail-card__main">
-                            <div className="rail-card__title-row">
-                              <code className="rail-card__title rail-mono">
-                                {cleanCommand}
-                              </code>
-                              {terminal.osPid !== null && (
-                                <span className="rail-badge rail-badge--neutral">
-                                  PID {terminal.osPid}
+                      return (
+                        <li key={key} className="rail-card">
+                          <div className="rail-card__head">
+                            <div className="rail-card__main">
+                              <div className="rail-card__title-row">
+                                <code className="rail-card__title rail-mono">
+                                  {cleanCommand}
+                                </code>
+                                {isFiniteNumber(terminal.osPid) && (
+                                  <span className="rail-badge rail-badge--neutral">
+                                    PID {terminal.osPid}
+                                  </span>
+                                )}
+                                {isFiniteNumber(terminal.cpuPercent) && (
+                                  <span className="rail-badge rail-badge--neutral">
+                                    {terminal.cpuPercent.toFixed(1)}% CPU
+                                  </span>
+                                )}
+                                {rssLabel && (
+                                  <span className="rail-badge rail-badge--neutral">
+                                    {rssLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="rail-card__meta">
+                                <span className="rail-chip" title={cleanCwd}>
+                                  <Icon name="folder" size={12} />
+                                  <span>{cleanCwd}</span>
                                 </span>
-                              )}
-                              {terminal.cpuPercent !== null && (
-                                <span className="rail-badge rail-badge--neutral">
-                                  {terminal.cpuPercent.toFixed(1)}% CPU
-                                </span>
-                              )}
-                              {rssLabel && (
-                                <span className="rail-badge rail-badge--neutral">
-                                  {rssLabel}
-                                </span>
-                              )}
+                                <span>Thread: {title}</span>
+                              </div>
                             </div>
-                            <div className="rail-card__meta">
-                              <span className="rail-chip" title={cleanCwd}>
-                                <Icon name="folder" size={12} />
-                                <span>{cleanCwd}</span>
-                              </span>
-                              <span>Thread: {title}</span>
+
+                            <div className="rail-card__actions">
+                              <button
+                                type="button"
+                                className="rail-button rail-button--sm"
+                                onClick={() => onOpenThread(threadId)}
+                              >
+                                Open chat
+                              </button>
+                              <button
+                                type="button"
+                                className="rail-button rail-button--sm rail-button--danger"
+                                title={`Terminate process ${terminal.processId}`}
+                                disabled={!connected || busy}
+                                onClick={() => void handleTerminateProcess(threadId, terminal)}
+                              >
+                                <Icon name="stop" size={12} />
+                                <span>{busy ? "Terminating…" : "Terminate"}</span>
+                              </button>
                             </div>
                           </div>
-
-                          <div className="rail-card__actions">
-                            <button
-                              type="button"
-                              className="rail-button rail-button--sm"
-                              onClick={() => onOpenThread(threadId)}
-                            >
-                              Open chat
-                            </button>
-                            <button
-                              type="button"
-                              className="rail-button rail-button--sm rail-button--danger"
-                              title={`Terminate process ${terminal.processId}`}
-                              disabled={!connected || busy}
-                              onClick={() => void handleTerminateProcess(threadId, terminal)}
-                            >
-                              <Icon name="stop" size={12} />
-                              <span>{busy ? "Terminating…" : "Terminate"}</span>
-                            </button>
-                          </div>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
               )}
             </>
           )}
@@ -1311,7 +1507,7 @@ export function TasksPage({
         ref={dialogRef}
         className="rail-dialog"
         aria-modal="true"
-        aria-label="New automation"
+        aria-label={editingTask ? "Edit automation" : "New automation"}
         onCancel={(event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -1349,11 +1545,13 @@ export function TasksPage({
           method="dialog"
           onSubmit={(event) => {
             event.preventDefault();
-            submitCreateAutomation();
+            submitAutomationDialog();
           }}
         >
           <div className="rail-dialog__head">
-            <h2 className="rail-dialog__title">New automation</h2>
+            <h2 className="rail-dialog__title">
+              {editingTask ? "Edit automation" : "New automation"}
+            </h2>
             <button
               type="button"
               className="rail-icon-button"
@@ -1404,7 +1602,7 @@ export function TasksPage({
                 onChange={(event) => setDraftWorkspace(event.target.value)}
               >
                 <option value="">Default workspace</option>
-                {workspaceOptions.map((path) => (
+                {dialogWorkspaceOptions.map((path) => (
                   <option key={path} value={path}>
                     {workspaceName(path) || path}
                   </option>
@@ -1453,7 +1651,7 @@ export function TasksPage({
               className="rail-button rail-button--primary"
               disabled={!draftName.trim() || !draftPrompt.trim()}
             >
-              Create automation
+              {editingTask ? "Save changes" : "Create automation"}
             </button>
           </div>
         </form>

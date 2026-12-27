@@ -65,6 +65,7 @@ export interface ComposerInputProps {
   attachments?: readonly ComposerAttachment[];
   onRemoveAttachment?(id: string): void;
   onAttachFiles?(files: File[]): void;
+  externalDragOver?: boolean;
   attachButtonRef?: RefObject<HTMLButtonElement | null>;
   attachMenuOpen?: boolean;
   onToggleAttachMenu?(): void;
@@ -111,6 +112,7 @@ export function ComposerInput({
   attachments,
   onRemoveAttachment,
   onAttachFiles,
+  externalDragOver = false,
   attachButtonRef,
   attachMenuOpen = false,
   onToggleAttachMenu,
@@ -250,7 +252,7 @@ export function ComposerInput({
 
   return (
     <div
-      className={`composer${dragOver && !disabled && !busy && !readOnly ? " composer--dragover" : ""}`}
+      className={`composer${(dragOver || externalDragOver) && !disabled && !busy && !readOnly ? " composer--dragover" : ""}`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}

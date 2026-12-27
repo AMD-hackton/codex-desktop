@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore, type ReactElement } from "react";
+import { useMemo, useState, useSyncExternalStore, type ReactElement } from "react";
 import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import { parseUnifiedDiff, type DiffLineKind } from "../../lib/preview/diffParser";
 import type { FileUpdateChange } from "../../lib/protocol/v2/FileUpdateChange";
@@ -138,9 +138,13 @@ function openChangedFile(path: string, edit: boolean, cwd?: string | null): void
 function DiffDetail({
   path,
   diffs,
+  open,
+  onToggle,
 }: {
   path: string;
   diffs: ReadonlyArray<string>;
+  open: boolean;
+  onToggle: (nextOpen: boolean) => void;
 }): ReactElement {
   const parsedEntries = useMemo(
     () => diffs.map((raw) => ({ raw, parsed: parseUnifiedDiff(raw, path) })),
@@ -160,7 +164,11 @@ function DiffDetail({
   }
 
   return (
-    <details className="file-change__diff">
+    <details
+      className="file-change__diff"
+      open={open}
+      onToggle={(event) => onToggle(event.currentTarget.open)}
+    >
       <summary className="file-change__summary">
         <span className="file-change__summary-label">diff · {path}</span>
         {hasStructured ? (
@@ -269,13 +277,37 @@ export function FileChangeCard({
     getAppearanceSnapshot,
   );
   const isWorkMode = appearance.interfaceMode === "work";
+  const [expandedDiffs, setExpandedDiffs] = useState<Set<string>>(() => new Set());
+  const [workShowDiffs, setWorkShowDiffs] = useState(false);
+
   const changes = Array.isArray(item.changes) ? item.changes.filter(isChange) : [];
   const byPath = collect(changes);
   const paths = [...byPath.keys()].sort((a, b) => a.localeCompare(b));
+  const diffPaths = paths.filter((path) => (byPath.get(path)?.diffs.length ?? 0) > 0);
   const view = statusView(item.status);
 
   const label =
     paths.length === 0 ? "No file changes" : `${countLabel(paths.length)} ${paths.join(", ")}`;
+
+  const handleToggleDiffPath = (path: string, nextOpen: boolean) => {
+    setExpandedDiffs((prev) => {
+      if (prev.has(path) === nextOpen) return prev;
+      const next = new Set(prev);
+      if (nextOpen) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+  };
+
+  const handleToggleWorkDiffs = () => {
+    if (workShowDiffs) {
+      setWorkShowDiffs(false);
+      setExpandedDiffs(new Set());
+      return;
+    }
+    setWorkShowDiffs(true);
+    setExpandedDiffs(new Set(diffPaths));
+  };
 
   const detail =
     paths.length === 0 ? undefined : (
@@ -284,6 +316,8 @@ export function FileChangeCard({
           {paths.map((path) => {
             const entry = byPath.get(path);
             const isDeleted = entry?.kind?.type === "delete";
+            const hasDiff = (entry?.diffs.length ?? 0) > 0;
+            const isDiffOpen = expandedDiffs.has(path);
             const movedTo =
               entry?.kind?.type === "update" ? entry.kind.move_path?.trim() : "";
             const openTargetPath = movedTo || path;
@@ -330,18 +364,46 @@ export function FileChangeCard({
                   >
                     {actionLabel}
                   </button>
+                ) : hasDiff ? (
+                  <button
+                    type="button"
+                    className="file-change__open-btn"
+                    aria-expanded={isDiffOpen}
+                    aria-label={isDiffOpen ? `Hide diff for ${path}` : `View diff for ${path}`}
+                    onClick={() => handleToggleDiffPath(path, !isDiffOpen)}
+                  >
+                    {isDiffOpen ? "Hide diff" : "View diff"}
+                  </button>
                 ) : null}
               </div>
             );
           })}
         </div>
-        {!isWorkMode
-          ? paths.map((path) => {
-              const entry = byPath.get(path);
-              if (!entry || entry.diffs.length === 0) return null;
-              return <DiffDetail key={path} path={path} diffs={entry.diffs} />;
-            })
-          : null}
+        {isWorkMode && diffPaths.length > 0 ? (
+          <button
+            type="button"
+            className="file-change__open-btn file-change__diff-toggle"
+            aria-expanded={workShowDiffs}
+            onClick={handleToggleWorkDiffs}
+          >
+            {workShowDiffs ? "Hide diff" : "Show diff"}
+          </button>
+        ) : null}
+        {paths.map((path) => {
+          const entry = byPath.get(path);
+          if (!entry || entry.diffs.length === 0) return null;
+          const isOpen = expandedDiffs.has(path);
+          if (isWorkMode && !workShowDiffs && !isOpen) return null;
+          return (
+            <DiffDetail
+              key={path}
+              path={path}
+              diffs={entry.diffs}
+              open={isOpen}
+              onToggle={(nextOpen) => handleToggleDiffPath(path, nextOpen)}
+            />
+          );
+        })}
       </div>
     );
 

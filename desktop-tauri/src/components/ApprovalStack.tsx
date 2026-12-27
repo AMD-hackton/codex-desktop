@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   rejectUnsupported,
   respondCommand,
@@ -9,12 +10,15 @@ import {
   respondUserInput,
 } from "../lib/api/approvals";
 import type { JsonValue } from "../lib/protocol/serde_json/JsonValue";
+import type { CommandExecutionApprovalDecision } from "../lib/protocol/v2/CommandExecutionApprovalDecision";
+import type { ExecPolicyAmendment } from "../lib/protocol/v2/ExecPolicyAmendment";
 import type { FileSystemAccessMode } from "../lib/protocol/v2/FileSystemAccessMode";
 import type { FileSystemPath } from "../lib/protocol/v2/FileSystemPath";
 import type { FileSystemSandboxEntry } from "../lib/protocol/v2/FileSystemSandboxEntry";
 import type { FileSystemSpecialPath } from "../lib/protocol/v2/FileSystemSpecialPath";
 import type { GrantedPermissionProfile } from "../lib/protocol/v2/GrantedPermissionProfile";
 import type { McpServerElicitationRequestResponse } from "../lib/protocol/v2/McpServerElicitationRequestResponse";
+import type { NetworkPolicyAmendment } from "../lib/protocol/v2/NetworkPolicyAmendment";
 import type { PermissionGrantScope } from "../lib/protocol/v2/PermissionGrantScope";
 import type { ToolRequestUserInputAnswer } from "../lib/protocol/v2/ToolRequestUserInputAnswer";
 import { clampText, stripControlChars } from "../lib/format/safeText";
@@ -55,6 +59,22 @@ type PermissionsView = {
   hasNetwork: boolean;
   hasFs: boolean;
   blind: boolean;
+};
+
+type NetworkApprovalContextView = {
+  host: string;
+  protocol: string;
+};
+
+type CommandApprovalView = {
+  networkContext: NetworkApprovalContextView | null;
+  additionalPermissions: PermissionsView | null;
+  canAccept: boolean;
+  canAcceptForSession: boolean;
+  canDecline: boolean;
+  canCancel: boolean;
+  execpolicyAmendments: ExecPolicyAmendment[];
+  networkPolicyAmendments: NetworkPolicyAmendment[];
 };
 
 type UserInputOptionView = {
@@ -157,6 +177,13 @@ type McpElicitationView =
       requestedSchema: unknown;
     }
   | {
+      mode: "userVerification";
+      serverName: string;
+      title: string;
+      message: string;
+      challenge: string;
+    }
+  | {
       mode: "unsupported";
       serverName: string;
       message: string;
@@ -254,18 +281,33 @@ function iconFor(method: string): IconName {
   return "alert";
 }
 
-function titleFor(method: string, mcpServerName = ""): string {
-  if (method === COMMAND_APPROVAL) return "Approve command";
+function titleFor(
+  method: string,
+  mcpServerName = "",
+  isNetworkAccess = false,
+  mcpMode = "",
+): string {
+  if (method === COMMAND_APPROVAL) {
+    return isNetworkAccess ? "Approve network access" : "Approve command";
+  }
   if (method === FILE_APPROVAL) return "Approve file changes";
   if (method === PERMISSIONS_APPROVAL) return "Approve additional permissions";
   if (method === USER_INPUT_REQUEST) return "Input requested";
   if (method === MCP_ELICITATION) {
+    if (mcpMode === "userVerification") {
+      return mcpServerName ? `MCP verification: ${mcpServerName}` : "MCP server verification";
+    }
     return mcpServerName ? `MCP input: ${mcpServerName}` : "MCP server input";
   }
   return "Engine needs input";
 }
 
-function descriptionFor(method: string, reason: string, mcpMessage = ""): string {
+function descriptionFor(
+  method: string,
+  reason: string,
+  mcpMessage = "",
+  isNetworkAccess = false,
+): string {
   if (method === USER_INPUT_REQUEST) {
     return "Codex needs your input to continue this turn.";
   }
@@ -273,12 +315,28 @@ function descriptionFor(method: string, reason: string, mcpMessage = ""): string
     return mcpMessage || "An MCP server requested input to continue.";
   }
   if (reason) return reason;
-  if (method === COMMAND_APPROVAL) return "Codex wants to run a command in your workspace.";
+  if (method === COMMAND_APPROVAL) {
+    return isNetworkAccess
+      ? "Codex wants network access for this request."
+      : "Codex wants to run a command in your workspace.";
+  }
   if (method === FILE_APPROVAL) return "Codex wants to apply file changes in your workspace.";
   if (method === PERMISSIONS_APPROVAL) {
     return "Codex wants additional sandbox permissions to continue.";
   }
   return "This request kind has no UI yet, so the only safe action is to decline and let the turn stop.";
+}
+
+async function openExternalUrlSafe(url: string): Promise<void> {
+  const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  try {
+    await invoke<void>("open_external_url", { url });
+  } catch (err) {
+    if (inTauri) throw err;
+    if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
 }
 
 function isDecisionMethod(method: string): boolean {
@@ -438,8 +496,8 @@ function normalizePermissionPaths(raw: unknown[] | null): string[] | null {
   return out;
 }
 
-function parsePermissionsView(params: unknown): PermissionsView {
-  const perms = isRecord(params) && isRecord(params.permissions) ? params.permissions : null;
+function parsePermissionProfile(rawPerms: unknown): PermissionsView {
+  const perms = isRecord(rawPerms) ? rawPerms : null;
   const network = perms && isRecord(perms.network) ? perms.network : null;
   const networkEnabled = network?.enabled === true;
 
@@ -528,6 +586,134 @@ function parsePermissionsView(params: unknown): PermissionsView {
     hasFs,
     blind,
   };
+}
+
+function parsePermissionsView(params: unknown): PermissionsView {
+  return parsePermissionProfile(isRecord(params) ? params.permissions : null);
+}
+
+function parseNetworkApprovalContext(params: unknown): NetworkApprovalContextView | null {
+  if (!isRecord(params) || !isRecord(params.networkApprovalContext)) return null;
+  const ctx = params.networkApprovalContext;
+  const host = typeof ctx.host === "string" ? stripControlChars(ctx.host).trim() : "";
+  const protocol = typeof ctx.protocol === "string" ? stripControlChars(ctx.protocol).trim() : "";
+  if (!host && !protocol) return null;
+  return { host, protocol };
+}
+
+function parseExecPolicyAmendment(raw: unknown): ExecPolicyAmendment | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const parts: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return null;
+    parts.push(item);
+  }
+  return parts.some((part) => stripControlChars(part).trim().length > 0) ? parts : null;
+}
+
+function parseNetworkPolicyAmendment(raw: unknown): NetworkPolicyAmendment | null {
+  if (!isRecord(raw) || typeof raw.host !== "string") return null;
+  if (raw.action !== "allow" && raw.action !== "deny") return null;
+  if (stripControlChars(raw.host).trim().length === 0) return null;
+  return { host: raw.host, action: raw.action };
+}
+
+function parseCommandApprovalView(params: unknown): CommandApprovalView {
+  const networkContext = parseNetworkApprovalContext(params);
+  const additionalPermissions =
+    isRecord(params) && isRecord(params.additionalPermissions)
+      ? parsePermissionProfile(params.additionalPermissions)
+      : null;
+
+  const available =
+    isRecord(params) && Array.isArray(params.availableDecisions) && params.availableDecisions.length > 0
+      ? params.availableDecisions
+      : null;
+
+  const execpolicyAmendments: ExecPolicyAmendment[] = [];
+  const seenExecRules = new Set<string>();
+  const pushExecAmendment = (candidate: unknown) => {
+    const parsed = parseExecPolicyAmendment(candidate);
+    if (!parsed) return;
+    const key = JSON.stringify(parsed);
+    if (seenExecRules.has(key)) return;
+    seenExecRules.add(key);
+    execpolicyAmendments.push(parsed);
+  };
+
+  const networkPolicyAmendments: NetworkPolicyAmendment[] = [];
+  const seenNetworkRules = new Set<string>();
+  const pushNetworkAmendment = (candidate: unknown) => {
+    const parsed = parseNetworkPolicyAmendment(candidate);
+    if (!parsed) return;
+    const key = `${parsed.action}\0${parsed.host}`;
+    if (seenNetworkRules.has(key)) return;
+    seenNetworkRules.add(key);
+    networkPolicyAmendments.push(parsed);
+  };
+
+  if (available) {
+    const canDecline = available.includes("decline");
+    const canCancel = !canDecline && available.includes("cancel");
+    const canAccept = available.includes("accept");
+    const canAcceptForSession = available.includes("acceptForSession");
+
+    for (const entry of available) {
+      if (!isRecord(entry)) continue;
+      if (isRecord(entry.acceptWithExecpolicyAmendment)) {
+        pushExecAmendment(entry.acceptWithExecpolicyAmendment.execpolicy_amendment);
+      }
+      if (isRecord(entry.applyNetworkPolicyAmendment)) {
+        pushNetworkAmendment(entry.applyNetworkPolicyAmendment.network_policy_amendment);
+      }
+    }
+
+    return {
+      networkContext,
+      additionalPermissions,
+      canAccept,
+      canAcceptForSession,
+      canDecline,
+      canCancel,
+      execpolicyAmendments,
+      networkPolicyAmendments,
+    };
+  }
+
+  if (isRecord(params)) {
+    pushExecAmendment(params.proposedExecpolicyAmendment);
+    if (Array.isArray(params.proposedNetworkPolicyAmendments)) {
+      for (const item of params.proposedNetworkPolicyAmendments) {
+        pushNetworkAmendment(item);
+      }
+    }
+  }
+
+  return {
+    networkContext,
+    additionalPermissions,
+    canAccept: true,
+    canAcceptForSession: true,
+    canDecline: true,
+    canCancel: false,
+    execpolicyAmendments,
+    networkPolicyAmendments,
+  };
+}
+
+function parseAutoResolutionMs(params: unknown): number | null {
+  if (!isRecord(params)) return null;
+  const raw = params.autoResolutionMs;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  return raw;
+}
+
+function formatCountdown(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
 function parseUserInputQuestions(params: unknown): UserInputQuestionView[] {
@@ -826,13 +1012,23 @@ function parseMcpElicitationView(params: unknown): McpElicitationView {
   const mode = paramString(params, "mode");
 
   if (mode === "url") {
-    const rawUrl = stripControlChars(paramString(params, "url")).trim();
+    const rawUnstripped = paramString(params, "url").trim();
+    const rawUrl = stripControlChars(rawUnstripped).trim();
     const elicitationId = stripControlChars(paramString(params, "elicitationId")).trim();
     let safeHttpHref: string | null = null;
-    if (rawUrl) {
+    if (rawUnstripped && !/[\u0000-\u001f\u007f-\u009f\s]/.test(rawUnstripped)) {
       try {
-        const parsed = new URL(rawUrl);
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const parsed = new URL(rawUnstripped);
+        const schemeRest = rawUnstripped.replace(/^https?:\/\//i, "");
+        const authority = schemeRest.split(/[/?#]/, 1)[0] ?? "";
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          !parsed.username &&
+          !parsed.password &&
+          authority &&
+          !authority.includes("@") &&
+          !authority.includes("\\")
+        ) {
           safeHttpHref = parsed.href;
         }
       } catch {
@@ -849,7 +1045,7 @@ function parseMcpElicitationView(params: unknown): McpElicitationView {
     };
   }
 
-  if (mode === "form" || mode === "openai/form") {
+  if (mode === "form" || mode === "openai/form" || mode === "openaiForm") {
     const requestedSchema = isRecord(params) ? params.requestedSchema : undefined;
     const parsed = parseMcpFormFields(requestedSchema);
     if (parsed.supported) {
@@ -869,6 +1065,19 @@ function parseMcpElicitationView(params: unknown): McpElicitationView {
       fields: [],
       useJsonFallback: true,
       requestedSchema,
+    };
+  }
+
+  if (mode === "openai/userVerification") {
+    const title = stripControlChars(paramString(params, "title")).trim();
+    const description = stripControlChars(paramString(params, "description")).trim();
+    const challenge = stripControlChars(paramString(params, "challenge")).trim();
+    return {
+      mode: "userVerification",
+      serverName,
+      title,
+      message: description || message || "User verification requested by this MCP server.",
+      challenge,
     };
   }
 
@@ -1025,8 +1234,10 @@ export function ApprovalStack() {
     Record<string, Record<string, McpFormFieldValue>>
   >({});
   const [mcpJsonDrafts, setMcpJsonDrafts] = useState<Record<string, string>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
   // One answer per request: a second click must not race the first.
   const inFlightRef = useRef<Set<string>>(new Set());
+  const seenAtRef = useRef<Record<string, number>>({});
   const firstActionRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   // Escape must work even when a click on the backdrop left focus on <body>,
@@ -1041,6 +1252,12 @@ export function ApprovalStack() {
   const head = requests[0];
   const headKey = head ? requestKey(head.id) : "";
   headKeyRef.current = headKey;
+
+  const autoResolutionKeys = JSON.stringify(
+    requests
+      .filter((req) => req.method === USER_INPUT_REQUEST && parseAutoResolutionMs(req.params) !== null)
+      .map((req) => requestKey(req.id)),
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -1079,12 +1296,32 @@ export function ApprovalStack() {
       }
       return next;
     };
+    const seen = seenAtRef.current;
+    for (const key of Object.keys(seen)) {
+      if (!active.has(key)) delete seen[key];
+    }
     setFailures(prune);
     setDeciding(prune);
     setUserInputDrafts(prune);
     setMcpFormDrafts(prune);
     setMcpJsonDrafts(prune);
   }, [requests]);
+
+  useEffect(() => {
+    const keys = JSON.parse(autoResolutionKeys) as string[];
+    if (keys.length === 0) return undefined;
+    const now = Date.now();
+    for (const key of keys) {
+      if (key && ownRecordGet(seenAtRef.current, key) === undefined) {
+        defineOwnProperty(seenAtRef.current, key, now);
+      }
+    }
+    setNowMs(now);
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [autoResolutionKeys]);
 
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -1173,6 +1410,11 @@ export function ApprovalStack() {
         : respondFileChange(request.id, decision),
     );
 
+  const decideCommand = (
+    request: PendingServerRequest,
+    decision: CommandExecutionApprovalDecision,
+  ) => runRequestAction(request, () => respondCommand(request.id, decision));
+
   const decidePermissions = (
     request: PendingServerRequest,
     decision: PermissionDecision,
@@ -1253,7 +1495,10 @@ export function ApprovalStack() {
 
   escapeRef.current = () => {
     // Escape always answers the request at the top of the stack.
-    if (isDecisionMethod(head.method)) void decide(head, "decline");
+    if (head.method === COMMAND_APPROVAL) {
+      const cmdView = parseCommandApprovalView(head.params);
+      void decideCommand(head, !cmdView.canDecline && cmdView.canCancel ? "cancel" : "decline");
+    } else if (isDecisionMethod(head.method)) void decide(head, "decline");
     else if (head.method === PERMISSIONS_APPROVAL) void decidePermissions(head, "decline");
     else if (head.method === USER_INPUT_REQUEST) void cancelUserInput(head);
     else if (head.method === MCP_ELICITATION) {
@@ -1314,6 +1559,41 @@ export function ApprovalStack() {
     );
   };
 
+  const renderPermissionRows = (view: PermissionsView) => (
+    <div className="approval-permissions">
+      {view.networkEnabled && (
+        <div className="approval-permission-row">
+          <span className="approval-badge approval-badge--network">network</span>
+          <span className="approval-permission-label">Network access</span>
+        </div>
+      )}
+      {view.fsEntries.map((entry, entryIdx) => (
+        <div
+          key={`${entry.access}-${entry.kindLabel ?? ""}-${entry.label}-${entryIdx}`}
+          className="approval-permission-row"
+        >
+          <span className={`approval-badge approval-badge--${entry.access}`}>
+            {entry.access}
+          </span>
+          {entry.kindLabel && (
+            <span className="approval-badge approval-badge--neutral">
+              {entry.kindLabel}
+            </span>
+          )}
+          <code className="approval-permission-path">{entry.label}</code>
+        </div>
+      ))}
+      {view.globScanMaxDepth !== null && (
+        <div className="approval-permission-row">
+          <span className="approval-badge approval-badge--neutral">depth</span>
+          <span className="approval-permission-label">
+            Glob scan max depth: {view.globScanMaxDepth}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+
   const cards = requests.map((request, index) => {
     const key = requestKey(request.id);
     const busy = ownRecordGet(deciding, key) === true;
@@ -1322,17 +1602,21 @@ export function ApprovalStack() {
     const isPermissions = request.method === PERMISSIONS_APPROVAL;
     const isUserInput = request.method === USER_INPUT_REQUEST;
     const isMcpElicitation = request.method === MCP_ELICITATION;
-    const isDecision = isCommand || isFile;
-    const isSupported = isDecision || isPermissions || isUserInput || isMcpElicitation;
+    const isSupported = isCommand || isFile || isPermissions || isUserInput || isMcpElicitation;
 
     const reason = paramString(request.params, "reason");
     const cwd = isCommand || isPermissions ? paramString(request.params, "cwd") : "";
     const grantRoot = isFile ? paramString(request.params, "grantRoot") : "";
     const command = isCommand ? commandText(request.params) : "";
+    const commandView = isCommand ? parseCommandApprovalView(request.params) : null;
+    const isNetworkAccessOnly = Boolean(
+      isCommand && !command && commandView?.networkContext,
+    );
     const changes = isFile ? fileChangesFor(request.params, request.threadId) : [];
     const changeText = changes.length > 0 ? fileChangeText(changes) : "";
     const permissionsView = isPermissions ? parsePermissionsView(request.params) : null;
     const userQuestions = isUserInput ? parseUserInputQuestions(request.params) : [];
+    const autoResolutionMs = isUserInput ? parseAutoResolutionMs(request.params) : null;
     const mcpView = isMcpElicitation ? parseMcpElicitationView(request.params) : null;
 
     // Never let the user approve a file patch or empty permission profile they cannot see.
@@ -1368,15 +1652,17 @@ export function ApprovalStack() {
       isPermissions,
       isUserInput,
       isMcpElicitation,
-      isDecision,
       isSupported,
       reason,
       cwd,
       grantRoot,
       command,
+      commandView,
+      isNetworkAccessOnly,
       changeText,
       permissionsView,
       userQuestions,
+      autoResolutionMs,
       mcpView,
       elicitationId,
       blind,
@@ -1417,15 +1703,17 @@ export function ApprovalStack() {
             isPermissions,
             isUserInput,
             isMcpElicitation,
-            isDecision,
             isSupported,
             reason,
             cwd,
             grantRoot,
             command,
+            commandView,
+            isNetworkAccessOnly,
             changeText,
             permissionsView,
             userQuestions,
+            autoResolutionMs,
             mcpView,
             elicitationId,
             blind,
@@ -1442,11 +1730,19 @@ export function ApprovalStack() {
 
           const userCardDraft = ownRecordGet(userInputDrafts, key) ?? {};
           const userInputReady =
-            userQuestions.length === 0 ||
+            userQuestions.length > 0 &&
             userQuestions.every((q) => {
               const raw = userInputAnswerValue(q, ownRecordGet(userCardDraft, q.id));
               return typeof raw === "string" && raw.trim().length > 0;
             });
+          const autoResolutionRemainingMs =
+            autoResolutionMs !== null
+              ? Math.max(
+                  0,
+                  autoResolutionMs -
+                    (nowMs - (ownRecordGet(seenAtRef.current, key) ?? nowMs)),
+                )
+              : null;
           const mcpCardDraft = ownRecordGet(mcpFormDrafts, key) ?? {};
           const mcpJsonValue = ownRecordGet(mcpJsonDrafts, key) ?? "{}";
           const failureMessage = ownRecordGet(failures, key);
@@ -1470,12 +1766,22 @@ export function ApprovalStack() {
                   <Icon name={iconFor(request.method)} size={16} />
                 </span>
                 <h2 className="approval-card-title" id={titleId}>
-                  {titleFor(request.method, mcpView?.serverName ?? "")}
+                  {titleFor(
+                    request.method,
+                    mcpView?.serverName ?? "",
+                    isNetworkAccessOnly,
+                    mcpView?.mode ?? "",
+                  )}
                 </h2>
               </header>
 
               <p className="approval-card-desc" id={descId}>
-                {descriptionFor(request.method, reason, mcpView?.message ?? "")}
+                {descriptionFor(
+                  request.method,
+                  reason,
+                  mcpView?.message ?? "",
+                  isNetworkAccessOnly,
+                )}
               </p>
 
               {otherThreadLabel && (
@@ -1487,49 +1793,72 @@ export function ApprovalStack() {
                 </p>
               )}
 
-              {isCommand && (
+              {isCommand && (command || !commandView?.networkContext) && (
                 <pre className="approval-card-code">
                   {command ? `$ ${command}` : "(command unavailable)"}
                 </pre>
               )}
 
+              {isCommand && commandView?.networkContext && (
+                <div className="approval-permissions">
+                  <div className="approval-permission-row">
+                    <span className="approval-badge approval-badge--network">network</span>
+                    {commandView.networkContext.protocol && (
+                      <span className="approval-badge approval-badge--neutral">
+                        {commandView.networkContext.protocol}
+                      </span>
+                    )}
+                    <code className="approval-permission-path">
+                      {commandView.networkContext.host || "(host unavailable)"}
+                    </code>
+                  </div>
+                </div>
+              )}
+
+              {isCommand &&
+                commandView?.additionalPermissions &&
+                !commandView.additionalPermissions.blind && (
+                  <>
+                    <p className="approval-card-meta">
+                      <span>additional permissions</span>
+                    </p>
+                    {renderPermissionRows(commandView.additionalPermissions)}
+                  </>
+                )}
+
+              {isCommand &&
+                commandView &&
+                commandView.execpolicyAmendments.map((rule, ruleIdx) => {
+                  const displayRule = stripControlChars(rule.join(" ")).trim();
+                  return (
+                    <p key={`execrule-${ruleIdx}-${displayRule}`} className="approval-card-meta">
+                      <span>
+                        {commandView.execpolicyAmendments.length > 1
+                          ? `proposed rule ${ruleIdx + 1}`
+                          : "proposed rule"}
+                      </span>
+                      <code>{displayRule}</code>
+                    </p>
+                  );
+                })}
+
               {isFile && changeText && (
                 <pre className="approval-card-code approval-card-diff">{changeText}</pre>
               )}
 
-              {isPermissions && permissionsView && !permissionsView.blind && (
-                <div className="approval-permissions">
-                  {permissionsView.networkEnabled && (
-                    <div className="approval-permission-row">
-                      <span className="approval-badge approval-badge--network">network</span>
-                      <span className="approval-permission-label">Network access</span>
-                    </div>
-                  )}
-                  {permissionsView.fsEntries.map((entry, entryIdx) => (
-                    <div
-                      key={`${entry.access}-${entry.kindLabel ?? ""}-${entry.label}-${entryIdx}`}
-                      className="approval-permission-row"
-                    >
-                      <span className={`approval-badge approval-badge--${entry.access}`}>
-                        {entry.access}
-                      </span>
-                      {entry.kindLabel && (
-                        <span className="approval-badge approval-badge--neutral">
-                          {entry.kindLabel}
-                        </span>
-                      )}
-                      <code className="approval-permission-path">{entry.label}</code>
-                    </div>
-                  ))}
-                  {permissionsView.globScanMaxDepth !== null && (
-                    <div className="approval-permission-row">
-                      <span className="approval-badge approval-badge--neutral">depth</span>
-                      <span className="approval-permission-label">
-                        Glob scan max depth: {permissionsView.globScanMaxDepth}
-                      </span>
-                    </div>
-                  )}
-                </div>
+              {isPermissions &&
+                permissionsView &&
+                !permissionsView.blind &&
+                renderPermissionRows(permissionsView)}
+
+              {isUserInput && autoResolutionRemainingMs !== null && (
+                <p className="approval-card-meta">
+                  <span>
+                    {autoResolutionRemainingMs > 0
+                      ? `Auto-resolves in ${formatCountdown(autoResolutionRemainingMs)}`
+                      : "Auto-resolution pending…"}
+                  </span>
+                </p>
               )}
 
               {isUserInput && (
@@ -1728,6 +2057,12 @@ export function ApprovalStack() {
                             href={mcpView.safeHttpHref}
                             target="_blank"
                             rel="noopener noreferrer"
+                            onClick={(e) => {
+                              const href = mcpView.safeHttpHref;
+                              if (!href) return;
+                              e.preventDefault();
+                              void openExternalUrlSafe(href).catch((err) => fail(key, err));
+                            }}
                           >
                             {mcpView.url}
                           </a>
@@ -1745,6 +2080,25 @@ export function ApprovalStack() {
                           </span>
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {mcpView.mode === "userVerification" && (
+                    <div className="approval-url-container">
+                      <div className="approval-url-box">
+                        {mcpView.title && (
+                          <p className="approval-field-label">{mcpView.title}</p>
+                        )}
+                        <p className="approval-field-desc">{mcpView.message}</p>
+                      </div>
+                      <div className="approval-url-warning">
+                        <span className="approval-badge approval-badge--warning">
+                          Verification proof unavailable
+                        </span>
+                        <span className="approval-url-warning-text">
+                          This request requires a device-authenticated challenge response, which is not supported in this client. Decline or cancel to continue safely.
+                        </span>
+                      </div>
                     </div>
                   )}
 
@@ -2055,7 +2409,98 @@ export function ApprovalStack() {
               )}
 
               <div className="approval-card-actions">
-                {isDecision && (
+                {isCommand && commandView && (
+                  <>
+                    {commandView.canDecline && (
+                      <button
+                        ref={index === 0 ? firstActionRef : undefined}
+                        type="button"
+                        className="approval-card-deny"
+                        disabled={busy}
+                        onClick={() => void decideCommand(request, "decline")}
+                      >
+                        Deny
+                      </button>
+                    )}
+                    {commandView.canCancel && (
+                      <button
+                        ref={index === 0 ? firstActionRef : undefined}
+                        type="button"
+                        className="approval-card-deny"
+                        disabled={busy}
+                        onClick={() => void decideCommand(request, "cancel")}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    {commandView.execpolicyAmendments.map((rule, ruleIdx) => {
+                      const displayRule = stripControlChars(rule.join(" ")).trim();
+                      return (
+                        <button
+                          key={`exec-amend-${ruleIdx}-${displayRule}`}
+                          type="button"
+                          className="approval-card-session"
+                          disabled={busy || blind}
+                          title={displayRule}
+                          onClick={() =>
+                            void decideCommand(request, {
+                              acceptWithExecpolicyAmendment: { execpolicy_amendment: rule },
+                            })
+                          }
+                        >
+                          {commandView.execpolicyAmendments.length > 1
+                            ? `Allow rule ${ruleIdx + 1}`
+                            : "Allow & save rule"}
+                        </button>
+                      );
+                    })}
+                    {commandView.networkPolicyAmendments.map((amendment, amendIdx) => {
+                      const cleanHost = stripControlChars(amendment.host).trim();
+                      const hostPreview = firstLine(cleanHost, 32);
+                      const isAllow = amendment.action === "allow";
+                      return (
+                        <button
+                          key={`net-amend-${amendment.action}-${cleanHost}-${amendIdx}`}
+                          type="button"
+                          className={isAllow ? "approval-card-session" : "approval-card-deny"}
+                          disabled={busy || (isAllow && blind)}
+                          title={`${amendment.action} ${cleanHost}`}
+                          onClick={() =>
+                            void decideCommand(request, {
+                              applyNetworkPolicyAmendment: {
+                                network_policy_amendment: amendment,
+                              },
+                            })
+                          }
+                        >
+                          {isAllow ? `Always allow ${hostPreview}` : `Always deny ${hostPreview}`}
+                        </button>
+                      );
+                    })}
+                    {commandView.canAcceptForSession && (
+                      <button
+                        type="button"
+                        className="approval-card-session"
+                        disabled={busy || blind}
+                        onClick={() => void decideCommand(request, "acceptForSession")}
+                      >
+                        Allow for session
+                      </button>
+                    )}
+                    {commandView.canAccept && (
+                      <button
+                        type="button"
+                        className="approval-card-allow"
+                        disabled={busy || blind}
+                        onClick={() => void decideCommand(request, "accept")}
+                      >
+                        Allow once
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {isFile && (
                   <>
                     <button
                       ref={index === 0 ? firstActionRef : undefined}
@@ -2180,7 +2625,7 @@ export function ApprovalStack() {
                       <button
                         type="button"
                         className="approval-card-allow"
-                        disabled={busy}
+                        disabled={busy || !mcpView.safeHttpHref}
                         onClick={() =>
                           void decideMcpElicitation(request, {
                             action: "accept",
@@ -2190,6 +2635,23 @@ export function ApprovalStack() {
                         }
                       >
                         Approve &amp; continue
+                      </button>
+                    )}
+                    {mcpView.mode === "userVerification" && (
+                      <button
+                        type="button"
+                        className="approval-card-allow"
+                        disabled={true}
+                        title="Device-authenticated verification proof is unavailable in this client"
+                        onClick={() =>
+                          void decideMcpElicitation(request, {
+                            action: "accept",
+                            content: null,
+                            _meta: null,
+                          })
+                        }
+                      >
+                        Accept
                       </button>
                     )}
                     {mcpView.mode === "form" && (

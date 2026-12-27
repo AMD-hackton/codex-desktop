@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import type { ReactElement } from "react";
+import { openExternalUrl } from "../../lib/api/browserWebview";
 import { classifyDocumentKind } from "../../lib/format/documentFiles";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
@@ -11,6 +12,8 @@ export type PanelEntry = {
   detail?: string;
   /** Absolute path, when the entry points at a file on disk. */
   path?: string;
+  /** External `http://` or `https://` URL, when the entry points at a web source. */
+  url?: string;
   kind?: "file" | "web" | "image";
 };
 
@@ -20,6 +23,7 @@ export type RightPanelProps = {
   onClose(): void;
   onOpen?(entry: PanelEntry): void;
   onPreview?(entry: PanelEntry): void;
+  onOpenUrl?(url: string): void;
 };
 
 /** Rows shown before a list offers "View all". */
@@ -42,6 +46,34 @@ function detailOf(entry: PanelEntry): string {
   return typeof entry.detail === "string" ? entry.detail.trim() : "";
 }
 
+function validateHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function openValidatedUrl(url: string, onOpenUrl?: (url: string) => void): void {
+  if (onOpenUrl) {
+    onOpenUrl(url);
+    return;
+  }
+  const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  void openExternalUrl(url).catch(() => {
+    if (!inTauri && typeof window !== "undefined" && typeof window.open === "function") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
+}
+
 function iconFor(entry: PanelEntry, fallback: "file" | "globe"): IconName {
   switch (entry.kind) {
     case "file":
@@ -60,13 +92,26 @@ type PanelRowProps = {
   fallbackIcon: "file" | "globe";
   onOpen?: (entry: PanelEntry) => void;
   onPreview?: (entry: PanelEntry) => void;
+  onOpenUrl?: (url: string) => void;
 };
 
-function PanelRow({ entry, fallbackIcon, onOpen, onPreview }: PanelRowProps): ReactElement {
+function PanelRow({
+  entry,
+  fallbackIcon,
+  onOpen,
+  onPreview,
+  onOpenUrl,
+}: PanelRowProps): ReactElement {
   const title = titleOf(entry);
   const detail = detailOf(entry);
+  const safePath =
+    typeof entry.path === "string" && entry.path.trim().length > 0
+      ? entry.path.trim()
+      : null;
+  const safeUrl = validateHttpUrl(entry.url);
   const tooltip =
-    (typeof entry.path === "string" && entry.path.trim()) ||
+    safePath ||
+    safeUrl ||
     (detail && detail !== title ? `${title} — ${detail}` : title);
   const docKind =
     entry.kind !== "web" && entry.kind !== "image"
@@ -85,36 +130,49 @@ function PanelRow({ entry, fallbackIcon, onOpen, onPreview }: PanelRowProps): Re
     </>
   );
 
-  const canOpen = Boolean(onOpen && typeof entry.path === "string" && entry.path.trim().length > 0);
-  if (!canOpen || !onOpen) {
+  const canOpenFile = Boolean(onOpen && safePath);
+  if (canOpenFile && onOpen) {
     return (
-      <div className="right-panel-row" title={tooltip}>
-        {body}
+      <div className="right-panel-row-group">
+        <button
+          type="button"
+          className="right-panel-row right-panel-row-button"
+          title={tooltip}
+          onClick={() => onOpen(entry)}
+        >
+          {body}
+        </button>
+        {onPreview ? (
+          <button
+            type="button"
+            className="right-panel-row-preview"
+            aria-label={`Preview ${title}`}
+            title={`Preview ${title}`}
+            onClick={() => onPreview(entry)}
+          >
+            <Icon name="eye" size={14} />
+          </button>
+        ) : null}
       </div>
     );
   }
 
-  return (
-    <div className="right-panel-row-group">
+  if (safeUrl) {
+    return (
       <button
         type="button"
         className="right-panel-row right-panel-row-button"
         title={tooltip}
-        onClick={() => onOpen(entry)}
+        onClick={() => openValidatedUrl(safeUrl, onOpenUrl)}
       >
         {body}
       </button>
-      {onPreview ? (
-        <button
-          type="button"
-          className="right-panel-row-preview"
-          aria-label={`Preview ${title}`}
-          title={`Preview ${title}`}
-          onClick={() => onPreview(entry)}
-        >
-          <Icon name="eye" size={14} />
-        </button>
-      ) : null}
+    );
+  }
+
+  return (
+    <div className="right-panel-row" title={tooltip}>
+      {body}
     </div>
   );
 }
@@ -126,6 +184,7 @@ type PanelListProps = {
   fallbackIcon: "file" | "globe";
   onOpen?: (entry: PanelEntry) => void;
   onPreview?: (entry: PanelEntry) => void;
+  onOpenUrl?: (url: string) => void;
 };
 
 function PanelList({
@@ -135,6 +194,7 @@ function PanelList({
   fallbackIcon,
   onOpen,
   onPreview,
+  onOpenUrl,
 }: PanelListProps): ReactElement {
   const visible = expanded ? entries : entries.slice(0, PREVIEW_LIMIT);
 
@@ -147,6 +207,7 @@ function PanelList({
           fallbackIcon={fallbackIcon}
           onOpen={onOpen}
           onPreview={onPreview}
+          onOpenUrl={onOpenUrl}
         />
       ))}
     </div>
@@ -159,6 +220,7 @@ export function RightPanel({
   onClose,
   onOpen,
   onPreview,
+  onOpenUrl,
 }: RightPanelProps): ReactElement {
   const outputList = safeList(outputs);
   const sourceList = safeList(sources);
@@ -199,6 +261,7 @@ export function RightPanel({
               fallbackIcon="file"
               onOpen={onOpen}
               onPreview={onPreview}
+              onOpenUrl={onOpenUrl}
             />
             {outputList.length > PREVIEW_LIMIT ? (
               <button
@@ -249,6 +312,7 @@ export function RightPanel({
                     fallbackIcon="globe"
                     onOpen={onOpen}
                     onPreview={onPreview}
+                    onOpenUrl={onOpenUrl}
                   />
                   {sourceList.length > PREVIEW_LIMIT ? (
                     <button

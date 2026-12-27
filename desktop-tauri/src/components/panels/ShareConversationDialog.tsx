@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   useCallback,
   useEffect,
@@ -22,7 +23,6 @@ import {
 import { validateSingleEntryName } from "../../lib/api/files";
 import { readThread } from "../../lib/api/threads";
 import { desktopUpdaterInfo, normalizeDesktopVersion } from "../../lib/api/updater";
-import { getAppearanceSnapshot, subscribeAppearance } from "../../lib/appearance";
 import type { ConversationSummary } from "../../lib/protocol/ConversationSummary";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import { store } from "../../store/appStore";
@@ -125,21 +125,6 @@ export function ShareConversationDialog({
     [open],
   );
   useSyncExternalStore(subscribeStore, getStoreSnapshot);
-  const appearance = useSyncExternalStore(
-    subscribeAppearance,
-    getAppearanceSnapshot,
-  );
-  const isWorkMode = appearance.interfaceMode === "work";
-  const visibleFormatOptions = useMemo(
-    () =>
-      isWorkMode
-        ? FORMAT_OPTIONS.filter(
-            (option) => option.id !== "json" && option.id !== "html",
-          )
-        : FORMAT_OPTIONS,
-    [isWorkMode],
-  );
-
   const [format, setFormat] = useState<DialogExportFormat>("markdown");
   const [redact, setRedact] = useState(true);
   const [summary, setSummary] = useState<ConversationSummary | null>(null);
@@ -152,6 +137,8 @@ export function ShareConversationDialog({
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
 
+  const downloadingRef = useRef(false);
+  const [downloading, setDownloading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pendingOverwritePath, setPendingOverwritePath] = useState<string | null>(null);
   const [saveSuccessPath, setSaveSuccessPath] = useState<string | null>(null);
@@ -215,6 +202,8 @@ export function ShareConversationDialog({
       copyTimerRef.current = null;
     }
 
+    downloadingRef.current = false;
+    setDownloading(false);
     setCopied(false);
     setCopyError(null);
     setSaving(false);
@@ -276,20 +265,7 @@ export function ShareConversationDialog({
     }
   }, [open]);
 
-  const activeFormat: DialogExportFormat = visibleFormatOptions.some(
-    (option) => option.id === format,
-  )
-    ? format
-    : "markdown";
-
-  useEffect(() => {
-    if (!visibleFormatOptions.some((option) => option.id === format)) {
-      setFormat("markdown");
-      if (filenameEdited) {
-        setFilename((prev) => replaceExportExtension(prev, "markdown"));
-      }
-    }
-  }, [visibleFormatOptions, format, filenameEdited]);
+  const activeFormat: DialogExportFormat = format;
 
   const effectiveThread = hydratedThread ?? thread;
   const liveItems =
@@ -368,9 +344,8 @@ export function ShareConversationDialog({
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
     event.preventDefault();
     const delta = event.key === "ArrowRight" ? 1 : -1;
-    const nextIndex =
-      (index + delta + visibleFormatOptions.length) % visibleFormatOptions.length;
-    const nextOption = visibleFormatOptions[nextIndex];
+    const nextIndex = (index + delta + FORMAT_OPTIONS.length) % FORMAT_OPTIONS.length;
+    const nextOption = FORMAT_OPTIONS[nextIndex];
     if (nextOption) {
       handleFormatChange(nextOption.id);
     }
@@ -403,11 +378,10 @@ export function ShareConversationDialog({
     }
   };
 
-  const handleDownload = () => {
-    if (!exportResult) return;
+  const handleDownload = async () => {
+    if (!exportResult || downloadingRef.current) return;
     const option =
-      visibleFormatOptions.find((item) => item.id === activeFormat) ??
-      visibleFormatOptions[0];
+      FORMAT_OPTIONS.find((item) => item.id === activeFormat) ?? FORMAT_OPTIONS[0];
     let targetName = exportResult.suggestedFilename;
     try {
       targetName = validateSingleEntryName(filename);
@@ -415,18 +389,60 @@ export function ShareConversationDialog({
       targetName = exportResult.suggestedFilename;
     }
 
-    const blob = new Blob([exportResult.content], { type: option.mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = targetName;
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => {
-      URL.revokeObjectURL(url);
-    }, 1000);
+    const session = sessionRef.current;
+    downloadingRef.current = true;
+    setDownloading(true);
+    setSaveError(null);
+    setSaveSuccessPath(null);
+
+    try {
+      const isTauri =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (isTauri) {
+        try {
+          const savedPath = await invoke<string | null>("save_export_file", {
+            defaultName: targetName,
+            content: exportResult.content,
+          });
+          if (!mountedRef.current || sessionRef.current !== session) return;
+          if (
+            savedPath === null ||
+            savedPath === undefined ||
+            (typeof savedPath === "string" && !savedPath.trim())
+          ) {
+            return;
+          }
+          setSaveSuccessPath(savedPath);
+          return;
+        } catch (err) {
+          if (!mountedRef.current || sessionRef.current !== session) return;
+          setSaveError(errorMessage(err) || "Failed to save export file.");
+          return;
+        }
+      }
+
+      if (!mountedRef.current || sessionRef.current !== session) return;
+      const blob = new Blob([exportResult.content], { type: option.mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = targetName;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        window.setTimeout(() => {
+          URL.revokeObjectURL(url);
+        }, 1000);
+      }
+    } finally {
+      if (mountedRef.current && sessionRef.current === session) {
+        downloadingRef.current = false;
+        setDownloading(false);
+      }
+    }
   };
 
   const trimmedWorkspaceRoot =
@@ -514,7 +530,7 @@ export function ShareConversationDialog({
             </span>
             <div className="share-dialog__title-group">
               <h2 id={titleId} className="share-dialog__title">
-                Share &amp; Export Conversation
+                Export Conversation
               </h2>
               <p className="share-dialog__subtitle" title={threadTitle}>
                 {effectiveThread ? threadTitle : "No conversation selected"}
@@ -526,7 +542,7 @@ export function ShareConversationDialog({
             type="button"
             className="share-dialog__close"
             onClick={onClose}
-            aria-label="Close share dialog"
+            aria-label="Close export dialog"
             title="Close"
           >
             <Icon name="x" size={16} />
@@ -547,7 +563,7 @@ export function ShareConversationDialog({
                   role="tablist"
                   aria-label="Export format"
                 >
-                  {visibleFormatOptions.map((option, index) => {
+                  {FORMAT_OPTIONS.map((option, index) => {
                     const selected = activeFormat === option.id;
                     return (
                       <button
@@ -794,11 +810,11 @@ export function ShareConversationDialog({
             <button
               type="button"
               className="share-dialog__btn share-dialog__btn--primary"
-              disabled={!exportResult}
-              onClick={handleDownload}
+              disabled={!exportResult || downloading}
+              onClick={() => void handleDownload()}
             >
               <Icon name="documents" size={14} />
-              <span>Download</span>
+              <span>{downloading ? "Saving…" : "Download"}</span>
             </button>
           </div>
         </footer>

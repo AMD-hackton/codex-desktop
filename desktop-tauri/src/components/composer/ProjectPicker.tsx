@@ -6,6 +6,11 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { Icon } from "../icons";
+import {
+  findUserProjectForWorkspace,
+  loadProjects,
+  type UserProject,
+} from "../../lib/projects";
 import { sameWorkspace, workspaceDetail, workspaceName } from "../../lib/workspaces";
 import "./project-bar.css";
 
@@ -14,6 +19,8 @@ export interface ProjectPickerProps {
   workspaces: string[];
   /** Folder new chats go to; checked in the list. */
   activePath: string | null;
+  /** Optional user-created projects; falls back to `loadProjects()` when omitted. */
+  userProjects?: ReadonlyArray<UserProject>;
   /** The chip that opened the picker; presses on it must not dismiss. */
   trigger?: HTMLElement | null;
   onPick(path: string): void;
@@ -32,6 +39,7 @@ export interface ProjectPickerProps {
 export function ProjectPicker({
   workspaces,
   activePath,
+  userProjects,
   trigger = null,
   onPick,
   onBrowse,
@@ -42,6 +50,7 @@ export function ProjectPicker({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
+  const resolvedProjects = userProjects ?? loadProjects();
 
   // The dismiss callback changes identity on every composer render; keep it in
   // a ref so the listeners install exactly once.
@@ -93,10 +102,20 @@ export function ProjectPicker({
   }, [trigger]);
 
   const needle = query.trim().toLowerCase();
+  const projectNameByPath = new Map<string, string | null>();
+  for (const path of workspaces) {
+    projectNameByPath.set(
+      path,
+      findUserProjectForWorkspace(path, resolvedProjects)?.name ?? null,
+    );
+  }
   const rows = needle
-    ? workspaces.filter((path) =>
-        `${workspaceName(path)} ${path}`.toLowerCase().includes(needle),
-      )
+    ? workspaces.filter((path) => {
+        const projectName = projectNameByPath.get(path) ?? "";
+        return `${projectName} ${workspaceName(path)} ${path}`
+          .toLowerCase()
+          .includes(needle);
+      })
     : workspaces;
 
   const checkedIndex = rows.findIndex((path) => sameWorkspace(path, activePath));
@@ -171,8 +190,13 @@ export function ProjectPicker({
         <div className="project-picker__list" role="radiogroup" aria-label="Projects">
           {rows.map((path, index) => {
             const active = sameWorkspace(path, activePath);
-            const name = workspaceName(path) || path;
-            const detail = workspaceDetail(path);
+            const folderLabel = workspaceName(path) || path;
+            const projectName = projectNameByPath.get(path) ?? null;
+            const name = projectName || folderLabel;
+            const detail =
+              projectName && projectName !== folderLabel
+                ? path
+                : workspaceDetail(path) || path;
             return (
               <button
                 key={path}
@@ -190,7 +214,7 @@ export function ProjectPicker({
                 <Icon name="folder" size={14} className="project-picker__row-icon" />
                 <span className="project-picker__text">
                   <span className="project-picker__label">{name}</span>
-                  <span className="project-picker__detail">{detail || path}</span>
+                  <span className="project-picker__detail">{detail}</span>
                 </span>
                 {active && <Icon name="check" size={13} className="project-picker__check" />}
               </button>

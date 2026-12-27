@@ -11,6 +11,7 @@ export type Attachment = {
   name: string;
   kind: AttachmentKind;
   subtitle?: string;
+  path?: string;
 };
 
 export type AttachmentCardProps = {

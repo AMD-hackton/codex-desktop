@@ -280,16 +280,20 @@
   padding-top: 6px;
 }
 
+.web-tools__switch:disabled,
+.web-tools__switch:disabled:hover,
 .web-tools__switch[aria-disabled="true"],
 .web-tools__switch[aria-disabled="true"]:hover {
   cursor: default;
   opacity: 0.55;
 }
 
+.plugins-switch.web-tools__switch[aria-checked="true"]:disabled:hover,
 .plugins-switch.web-tools__switch[aria-checked="true"][aria-disabled="true"]:hover {
   background: var(--accent);
 }
 
+.plugins-switch--warm.web-tools__switch[aria-checked="true"]:disabled:hover,
 .plugins-switch--warm.web-tools__switch[aria-checked="true"][aria-disabled="true"]:hover {
   background: var(--send);
 }

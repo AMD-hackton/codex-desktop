@@ -119,7 +119,12 @@ export function MarkdownPreview({ text, fileName }: MarkdownPreviewProps): React
       </div>
 
       {mode === "source" ? (
-        <CodePreview code={source} language="markdown" fileName={fileName} />
+        <CodePreview
+          code={source}
+          language="markdown"
+          fileName={fileName}
+          hideToolbar
+        />
       ) : (
         <div className="preview-scroll preview-md__body">
           {source.trim().length === 0 ? (

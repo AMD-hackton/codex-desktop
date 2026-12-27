@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, ReactElement } from "react";
+import type { CSSProperties, KeyboardEvent, ReactElement } from "react";
 
 import type { FileClassification } from "../../lib/preview/fileTypes";
 import {
@@ -23,6 +23,7 @@ type ParseState =
   | { status: "ready"; workbook: ParsedWorkbook };
 
 const COPY_FEEDBACK_MS = 1_800;
+const MAX_RENDERED_COLS = 50;
 
 function columnHeaderLabel(index: number): string {
   let n = index + 1;
@@ -120,7 +121,9 @@ export function XlsxPreview({
     for (const row of rows) {
       if (row.length > maxCols) maxCols = row.length;
     }
-    return Math.max(maxCols, activeSheet?.colCount ?? 0);
+    return activeSheet
+      ? Math.min(maxCols, activeSheet.colCount, MAX_RENDERED_COLS)
+      : Math.min(maxCols, MAX_RENDERED_COLS);
   }, [rows, activeSheet]);
 
   const trimmedFilter = filterQuery.trim().toLowerCase();
@@ -265,8 +268,8 @@ export function XlsxPreview({
             <div className="preview-banner preview-banner--warning" role="status">
               <Icon name="alert" size={15} />
               <span>
-                Showing first {rows.length} of {activeSheet.rowCount} rows (capped at 500 rows × 50
-                columns).
+                Showing first {rows.length} of {activeSheet.rowCount} rows, {columnCount} of{" "}
+                {activeSheet.colCount} columns (capped at 500 rows × 50 columns).
               </span>
             </div>
           ) : null}
@@ -298,16 +301,15 @@ export function XlsxPreview({
                       <th className="preview-xlsx__row-header" scope="row">
                         {row.rowNumber}
                       </th>
-                      {row.cells.map((cell, cellIdx) => {
-                        const isHiddenByMerge =
-                          cell.mergedInto !== undefined ||
-                          (cell as { hiddenByMerge?: boolean }).hiddenByMerge === true;
-                        if (isHiddenByMerge) {
+                      {row.cells.slice(0, columnCount).map((cell, cellIdx) => {
+                        if (cell.mergedInto !== undefined) {
                           if (!trimmedFilter) return null;
                           return <td key={cellIdx} className="preview-xlsx__cell" />;
                         }
                         const colSpan =
-                          typeof cell.colSpan === "number" && cell.colSpan > 1
+                          !trimmedFilter &&
+                          typeof cell.colSpan === "number" &&
+                          cell.colSpan > 1
                             ? cell.colSpan
                             : undefined;
                         const rowSpan =
@@ -321,13 +323,32 @@ export function XlsxPreview({
                             ? cell.formula
                             : `=${cell.formula}`
                           : undefined;
+                        const cellStyle: CSSProperties | undefined =
+                          cell.type === "number"
+                            ? { textAlign: "right", fontVariantNumeric: "tabular-nums" }
+                            : cell.type === "date"
+                              ? {
+                                  textAlign: "right",
+                                  fontVariantNumeric: "tabular-nums",
+                                  whiteSpace: "nowrap",
+                                }
+                              : cell.type === "error"
+                                ? {
+                                    color: "var(--banner-error-text)",
+                                    background: "var(--banner-error-bg)",
+                                    fontFamily: "var(--font-mono)",
+                                    fontWeight: 600,
+                                  }
+                                : undefined;
                         return (
                           <td
                             key={cellIdx}
                             className="preview-xlsx__cell"
+                            style={cellStyle}
                             colSpan={colSpan}
                             rowSpan={rowSpan}
                             title={formulaTitle}
+                            data-cell-type={cell.type !== "empty" ? cell.type : undefined}
                             data-formula={cell.formula ? "true" : undefined}
                           >
                             {cell.value}

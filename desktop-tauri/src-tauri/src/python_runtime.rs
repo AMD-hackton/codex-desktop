@@ -780,8 +780,12 @@ fn sanitize_macos_extracted_runtime(root: &Path, found_python: &Path) {
     let mut libs = Vec::new();
     let mut bins = Vec::new();
     collect_macos_sign_targets(root, 0, &mut libs, &mut bins);
-    if let Ok(canon) = fs::canonicalize(found_python) {
-        if canon.is_file() && !bins.contains(&canon) && !libs.contains(&canon) {
+    if let (Ok(canon_root), Ok(canon)) = (fs::canonicalize(root), fs::canonicalize(found_python)) {
+        if canon.starts_with(&canon_root)
+            && canon.is_file()
+            && !bins.contains(&canon)
+            && !libs.contains(&canon)
+        {
             bins.push(canon);
         }
     }
@@ -1118,6 +1122,8 @@ pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Resu
         return Ok(py);
     }
 
+    validate_python_archive_entries(archive)?;
+
     let parent = target_dir
         .parent()
         .ok_or_else(|| format!("invalid extraction target {}", target_dir.display()))?;
@@ -1130,8 +1136,8 @@ pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Resu
     let temp_dir_arg = strip_windows_verbatim_prefix(&temp_dir);
     let mut command = new_tar_command();
     command
-        .arg("-xzf")
-        .arg(&archive_arg)
+        .arg("-xz")
+        .arg(tar_file_arg(&archive_arg))
         .arg("-C")
         .arg(&temp_dir_arg)
         .stdout(StdStdio::null());
@@ -1158,6 +1164,14 @@ pub fn extract_bundled_python_archive(archive: &Path, target_dir: &Path) -> Resu
         } else {
             format!("tar failed extracting {}: {stderr}", archive.display())
         });
+    }
+
+    if let Err(err) = validate_extracted_python_tree(&temp_dir) {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "extracted Python runtime archive {} failed safety check: {err}",
+            archive.display()
+        ));
     }
 
     let Some(found_py) = find_python_in_dir(&temp_dir) else {
@@ -1273,7 +1287,12 @@ fn tar_file_arg(archive_arg: &Path) -> OsString {
     arg
 }
 
-fn run_tar_listing(archive: &Path, archive_arg: &Path, flag: &str) -> Result<String, String> {
+fn run_tar_listing(
+    archive: &Path,
+    archive_arg: &Path,
+    flag: &str,
+    label: &str,
+) -> Result<String, String> {
     let mut cmd = new_tar_command();
     cmd.arg(flag)
         .arg(tar_file_arg(archive_arg))
@@ -1298,31 +1317,187 @@ fn run_tar_listing(archive: &Path, archive_arg: &Path, flag: &str) -> Result<Str
     }
     String::from_utf8(output.stdout).map_err(|err| {
         format!(
-            "wheelhouse archive {} contains non-UTF-8 listing output: {err}",
+            "{label} {} contains non-UTF-8 listing output: {err}",
             archive.display()
         )
     })
 }
 
-fn validate_wheelhouse_archive_entries(archive: &Path) -> Result<(), String> {
-    let archive_arg = strip_windows_verbatim_prefix(archive);
-    let paths_listing = run_tar_listing(archive, &archive_arg, "-tz")?;
+fn validate_archive_entry_paths(
+    archive: &Path,
+    archive_arg: &Path,
+    label: &str,
+) -> Result<usize, String> {
+    let paths_listing = run_tar_listing(archive, archive_arg, "-tz", label)?;
     let mut entry_count = 0usize;
     for raw_line in paths_listing.lines() {
         let line = raw_line.trim_end_matches('\r');
         entry_count += 1;
         if !is_safe_archive_entry_path(line) {
             return Err(format!(
-                "wheelhouse archive {} contains unsafe path entry: {line:?}",
+                "{label} {} contains unsafe path entry: {line:?}",
                 archive.display()
             ));
         }
     }
     if entry_count == 0 {
-        return Err(format!("wheelhouse archive {} is empty", archive.display()));
+        return Err(format!("{label} {} is empty", archive.display()));
     }
+    Ok(entry_count)
+}
 
-    let verbose_listing = run_tar_listing(archive, &archive_arg, "-tvz")?;
+fn is_safe_archive_link_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        return false;
+    }
+    !trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+}
+
+fn validate_python_archive_entries(archive: &Path) -> Result<(), String> {
+    let archive_arg = strip_windows_verbatim_prefix(archive);
+    let entry_count =
+        validate_archive_entry_paths(archive, &archive_arg, "Python runtime archive")?;
+
+    let verbose_listing = run_tar_listing(archive, &archive_arg, "-tvz", "Python runtime archive")?;
+    let mut verbose_count = 0usize;
+    for raw_line in verbose_listing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        verbose_count += 1;
+        let first_char = line.chars().next();
+        match first_char {
+            Some('-') | Some('d') => {}
+            Some('h') => {
+                let target = line
+                    .rsplit_once(" link to ")
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or("");
+                if !is_safe_archive_link_target(target) {
+                    return Err(format!(
+                        "Python runtime archive {} contains unsafe hardlink entry: {line}",
+                        archive.display()
+                    ));
+                }
+            }
+            Some('l') => {
+                let target = line
+                    .rsplit_once(" -> ")
+                    .map(|(_, rhs)| rhs)
+                    .unwrap_or("");
+                if !is_safe_archive_link_target(target) {
+                    return Err(format!(
+                        "Python runtime archive {} contains unsafe symlink entry: {line}",
+                        archive.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Python runtime archive {} contains disallowed entry: {line}",
+                    archive.display()
+                ));
+            }
+        }
+    }
+    if verbose_count == 0 {
+        return Err(format!("Python runtime archive {} is empty", archive.display()));
+    }
+    if entry_count != verbose_count {
+        return Err(format!(
+            "Python runtime archive {} listing entry count mismatch ({entry_count} vs {verbose_count})",
+            archive.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_extracted_python_tree_inner(dir: &Path, canon_root: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("cannot read extracted Python dir {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "cannot inspect extracted Python entry in {}: {err}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            format!(
+                "cannot stat extracted Python entry {}: {err}",
+                path.display()
+            )
+        })?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let link_target = fs::read_link(&path).map_err(|err| {
+                format!(
+                    "cannot read symlink target {}: {err}",
+                    path.display()
+                )
+            })?;
+            let target_str = link_target.to_string_lossy();
+            if link_target.is_absolute() || !is_safe_archive_link_target(&target_str) {
+                return Err(format!(
+                    "symlink {} escapes extraction root via {:?}",
+                    path.display(),
+                    target_str
+                ));
+            }
+            if let Ok(canon_target) = fs::canonicalize(&path) {
+                if !canon_target.starts_with(canon_root) {
+                    return Err(format!(
+                        "symlink {} resolves outside extraction root",
+                        path.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        let canon_path = fs::canonicalize(&path).map_err(|err| {
+            format!(
+                "cannot canonicalize extracted Python entry {}: {err}",
+                path.display()
+            )
+        })?;
+        if !canon_path.starts_with(canon_root) {
+            return Err(format!(
+                "Python entry {} escaped extraction root",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            validate_extracted_python_tree_inner(&path, canon_root)?;
+        } else if !file_type.is_file() {
+            return Err(format!(
+                "Python archive contained unsupported special file {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_extracted_python_tree(root: &Path) -> Result<(), String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|err| format!("cannot canonicalize {}: {err}", root.display()))?;
+    validate_extracted_python_tree_inner(root, &canon_root)
+}
+
+fn validate_wheelhouse_archive_entries(archive: &Path) -> Result<(), String> {
+    let archive_arg = strip_windows_verbatim_prefix(archive);
+    let entry_count =
+        validate_archive_entry_paths(archive, &archive_arg, "wheelhouse archive")?;
+
+    let verbose_listing = run_tar_listing(archive, &archive_arg, "-tvz", "wheelhouse archive")?;
     let mut verbose_count = 0usize;
     for raw_line in verbose_listing.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -2399,10 +2574,34 @@ fn prepare_stage1_sync_with(
 }
 
 #[cfg(not(python_runtime_standalone))]
+const PYTHON_RUNTIME_STATUS_EVENT: &str = "desktop://python-runtime-status";
+
+#[cfg(not(python_runtime_standalone))]
+fn emit_status_with_handle(handle: Option<&tauri::AppHandle>, status: &PythonRuntimeStatus) {
+    if let Some(app_handle) = handle {
+        use tauri::Emitter;
+        let _ = app_handle.emit(PYTHON_RUNTIME_STATUS_EVENT, status.clone());
+    }
+}
+
+#[cfg(not(python_runtime_standalone))]
+fn emit_latest_status_with_handle(
+    handle: Option<&tauri::AppHandle>,
+    status_arc: &Mutex<PythonRuntimeStatus>,
+    emit_lock: &Mutex<()>,
+) {
+    let _emit_guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = status_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    emit_status_with_handle(handle, &latest);
+}
+
+#[cfg(not(python_runtime_standalone))]
 pub struct PythonRuntimeManager {
     status: Arc<Mutex<PythonRuntimeStatus>>,
+    emit_lock: Arc<Mutex<()>>,
     resource_dir: Mutex<Option<PathBuf>>,
     codex_home: Mutex<Option<PathBuf>>,
+    app_handle: Mutex<Option<tauri::AppHandle>>,
     op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -2418,10 +2617,29 @@ impl PythonRuntimeManager {
     pub fn new() -> Self {
         Self {
             status: Arc::new(Mutex::new(PythonRuntimeStatus::initial_unavailable())),
+            emit_lock: Arc::new(Mutex::new(())),
             resource_dir: Mutex::new(None),
             codex_home: Mutex::new(None),
+            app_handle: Mutex::new(None),
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        let mut guard = self.app_handle.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(handle);
+    }
+
+    fn app_handle_snapshot(&self) -> Option<tauri::AppHandle> {
+        self.app_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn emit_status(&self, _status: &PythonRuntimeStatus) {
+        let handle = self.app_handle_snapshot();
+        emit_latest_status_with_handle(handle.as_ref(), &self.status, &self.emit_lock);
     }
 
     pub fn set_resource_dir(&self, dir: Option<PathBuf>) {
@@ -2452,6 +2670,8 @@ impl PythonRuntimeManager {
 
     fn spawn_background_setup_with_guard(
         status_arc: Arc<Mutex<PythonRuntimeStatus>>,
+        emit_lock: Arc<Mutex<()>>,
+        app_handle: Option<tauri::AppHandle>,
         op_guard: tokio::sync::OwnedMutexGuard<()>,
         paths: RuntimePaths,
         uv_bin: Option<PathBuf>,
@@ -2488,6 +2708,7 @@ impl PythonRuntimeManager {
                 });
             }
         }
+        emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
 
         tokio::spawn(async move {
             let _op_guard = op_guard;
@@ -2495,14 +2716,18 @@ impl PythonRuntimeManager {
 
             if let Err(err) = ensure_runtime_base_dirs(&paths) {
                 let venv_ready = paths.venv_python.is_file();
-                let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                guard.ready = venv_ready;
-                guard.state = if venv_ready {
-                    "ready".to_string()
-                } else {
-                    "error".to_string()
+                let snapshot = {
+                    let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.ready = venv_ready;
+                    guard.state = if venv_ready {
+                        "ready".to_string()
+                    } else {
+                        "error".to_string()
+                    };
+                    guard.message = Some(err);
+                    guard.clone()
                 };
-                guard.message = Some(err);
+                emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
                 return;
             }
 
@@ -2522,14 +2747,17 @@ impl PythonRuntimeManager {
                     ];
                     if let Err(err) = run_uv_command(&uv_path, &args, &paths, setup_timeout).await {
                         let venv_ready = paths.venv_python.is_file();
-                        let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.ready = venv_ready;
-                        guard.state = if venv_ready {
-                            "ready".to_string()
-                        } else {
-                            "error".to_string()
+                        {
+                            let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.ready = venv_ready;
+                            guard.state = if venv_ready {
+                                "ready".to_string()
+                            } else {
+                                "error".to_string()
+                            };
+                            guard.message = Some(format!("Python installation failed: {err}"));
                         };
-                        guard.message = Some(format!("Python installation failed: {err}"));
+                        emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
                         return;
                     }
                     find_python_in_dir(&paths.bundled_python_dir)
@@ -2550,14 +2778,17 @@ impl PythonRuntimeManager {
                 if let Err(err) = run_uv_command(&uv_path, &venv_args, &paths, setup_timeout).await
                 {
                     let venv_ready = paths.venv_python.is_file();
-                    let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.ready = venv_ready;
-                    guard.state = if venv_ready {
-                        "ready".to_string()
-                    } else {
-                        "error".to_string()
+                    {
+                        let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.ready = venv_ready;
+                        guard.state = if venv_ready {
+                            "ready".to_string()
+                        } else {
+                            "error".to_string()
+                        };
+                        guard.message = Some(format!("Virtualenv setup failed: {err}"));
                     };
-                    guard.message = Some(format!("Virtualenv setup failed: {err}"));
+                    emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
                     return;
                 }
 
@@ -2572,13 +2803,16 @@ impl PythonRuntimeManager {
 
             let venv_ready = paths.venv_python.is_file();
             if !venv_ready {
-                let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                guard.ready = false;
-                guard.state = "error".to_string();
-                guard.message = Some(format!(
-                    "Python interpreter not found at {}",
-                    paths.venv_python.display()
-                ));
+                {
+                    let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.ready = false;
+                    guard.state = "error".to_string();
+                    guard.message = Some(format!(
+                        "Python interpreter not found at {}",
+                        paths.venv_python.display()
+                    ));
+                };
+                emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
                 return;
             }
 
@@ -2601,7 +2835,8 @@ impl PythonRuntimeManager {
                 guard.uv_version = uv_ver.clone();
                 guard.message =
                     Some("Installing Python document packages in background...".to_string());
-            }
+            };
+            emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
 
             let mut wheel_dir = find_wheelhouse_dir(&paths.wheelhouse_dir);
             let mut wheelhouse_extract_err: Option<String> = None;
@@ -2719,7 +2954,8 @@ impl PythonRuntimeManager {
                         "Python runtime is ready; document package installation deferred: {detail}"
                     ));
                 }
-            }
+            };
+            emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
         });
     }
 
@@ -2785,8 +3021,10 @@ impl PythonRuntimeManager {
     {
         let codex_home_owned = codex_home.map(Path::to_path_buf);
         let resource_dir = self.resource_dir_snapshot();
+        let app_handle = self.app_handle_snapshot();
         let stage1_home = codex_home_owned.clone();
         let driver_status_arc = self.status.clone();
+        let driver_emit_lock = self.emit_lock.clone();
         let driver_home = codex_home_owned.clone();
         let stage1_completed = Arc::new(AtomicBool::new(false));
         let driver_completed = stage1_completed.clone();
@@ -2812,10 +3050,15 @@ impl PythonRuntimeManager {
                         driver_completed.store(true, Ordering::SeqCst);
                         *status_guard = output.status.clone();
                     }
+                    let stage2_will_emit = output.needs_stage2
+                        && output.paths.is_some()
+                        && output.effective_uv.is_some();
                     if output.needs_stage2 {
                         if let Some(paths) = output.paths {
                             Self::spawn_background_setup_with_guard(
                                 driver_status_arc.clone(),
+                                driver_emit_lock.clone(),
+                                app_handle.clone(),
                                 guard,
                                 paths,
                                 output.effective_uv,
@@ -2834,26 +3077,47 @@ impl PythonRuntimeManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
+                    if !stage2_will_emit {
+                        emit_latest_status_with_handle(
+                            app_handle.as_ref(),
+                            &driver_status_arc,
+                            &driver_emit_lock,
+                        );
+                    }
                     Ok((output.env, final_status))
                 }
                 Ok((Err(err), guard)) => {
                     drop(guard);
                     let (_, status) =
                         fallback_after_stage1_failure(driver_home.as_deref(), err.clone());
-                    let mut status_guard =
-                        driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    driver_completed.store(true, Ordering::SeqCst);
-                    *status_guard = status;
+                    {
+                        let mut status_guard =
+                            driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        driver_completed.store(true, Ordering::SeqCst);
+                        *status_guard = status;
+                    }
+                    emit_latest_status_with_handle(
+                        app_handle.as_ref(),
+                        &driver_status_arc,
+                        &driver_emit_lock,
+                    );
                     Err(err)
                 }
                 Err(join_err) => {
                     let err = format!("Python runtime preparation task panicked: {join_err}");
                     let (_, status) =
                         fallback_after_stage1_failure(driver_home.as_deref(), err.clone());
-                    let mut status_guard =
-                        driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    driver_completed.store(true, Ordering::SeqCst);
-                    *status_guard = status;
+                    {
+                        let mut status_guard =
+                            driver_status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        driver_completed.store(true, Ordering::SeqCst);
+                        *status_guard = status;
+                    }
+                    emit_latest_status_with_handle(
+                        app_handle.as_ref(),
+                        &driver_status_arc,
+                        &driver_emit_lock,
+                    );
                     Err(err)
                 }
             };
@@ -2867,17 +3131,23 @@ impl PythonRuntimeManager {
                 let err = "Python runtime preparation channel closed unexpectedly.".to_string();
                 let (_, status) =
                     fallback_after_stage1_failure(codex_home_owned.as_deref(), err.clone());
-                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = status;
+                {
+                    let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = status.clone();
+                }
+                self.emit_status(&status);
                 Err(err)
             }
             Err(_) => {
                 let (env, installing_status) = installing_status_for_boot_timeout(codex_home);
-                let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                if stage1_completed.load(Ordering::SeqCst) {
-                    return Ok((env, guard.clone()));
+                {
+                    let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if stage1_completed.load(Ordering::SeqCst) {
+                        return Ok((env, guard.clone()));
+                    }
+                    *guard = installing_status.clone();
                 }
-                *guard = installing_status.clone();
+                self.emit_status(&installing_status);
                 Ok((env, installing_status))
             }
         }
@@ -2955,7 +3225,7 @@ impl PythonRuntimeManager {
             *guard = Some(home.to_path_buf());
         }
 
-        {
+        let reset_status = {
             let mut status_guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
             let prev_uv_bin = status_guard.uv_bin.clone();
             let prev_uv_version = status_guard.uv_version.clone();
@@ -2976,7 +3246,9 @@ impl PythonRuntimeManager {
                 doc_packages: PythonRuntimeStatus::default_doc_packages(),
                 message: Some("Resetting portable Python runtime...".to_string()),
             };
-        }
+            status_guard.clone()
+        };
+        self.emit_status(&reset_status);
 
         // Remove runtime artifacts and run Stage 1 under the same `op_guard`,
         // handing the guard straight into Stage 2 with zero unlock gap.
@@ -4035,6 +4307,106 @@ mod tests {
         }
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn extract_bundled_python_archive_rejects_path_traversal_entries() {
+        assert!(is_safe_archive_entry_path("python/bin/python3"));
+        assert!(is_safe_archive_entry_path("./python/bin/python3"));
+        assert!(!is_safe_archive_entry_path(""));
+        assert!(!is_safe_archive_entry_path("/etc/passwd"));
+        assert!(!is_safe_archive_entry_path("\\windows\\system32\\cmd.exe"));
+        assert!(!is_safe_archive_entry_path("../escape/python3"));
+        assert!(!is_safe_archive_entry_path("python/../../escape"));
+        assert!(!is_safe_archive_entry_path("python\\..\\escape"));
+        assert!(!is_safe_archive_entry_path("C:\\python\\python.exe"));
+        assert!(!is_safe_archive_entry_path("C:/python/python.exe"));
+        assert!(!is_safe_archive_entry_path("d:relative/python.exe"));
+
+        #[cfg(unix)]
+        {
+            let root = scratch_dir("extract-archive-traversal");
+            let staging = root.join("staging");
+            let py_rel = staging.join("python").join("bin").join("python3");
+            fs::create_dir_all(py_rel.parent().unwrap()).unwrap();
+            fs::write(&py_rel, b"fake-python").unwrap();
+
+            let runtime_parent = root.join("runtime").join("python");
+            fs::create_dir_all(&runtime_parent).unwrap();
+
+            let cases = [
+                (
+                    "trav-dotdot.tar.gz",
+                    "--transform=s|^python/bin/python3$|../escape-python3|",
+                    "dotdot-target",
+                ),
+                (
+                    "trav-win-drive.tar.gz",
+                    "--transform=s|^python/bin/python3$|C:/escape/python3|",
+                    "win-drive-target",
+                ),
+                (
+                    "trav-abs.tar.gz",
+                    "--transform=s|^python/bin/python3$|/tmp/escape-python3|",
+                    "abs-target",
+                ),
+            ];
+            let mut ran_transform_case = false;
+            for (archive_name, transform, target_name) in cases {
+                let archive = root.join(archive_name);
+                let mut cmd = StdCommand::new(resolve_tar_bin());
+                if archive_name == "trav-abs.tar.gz" {
+                    cmd.arg("-P");
+                }
+                let ok = cmd
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&staging)
+                    .arg(transform)
+                    .arg("python/bin/python3")
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    continue;
+                }
+                ran_transform_case = true;
+                let target = runtime_parent.join(target_name);
+                let err = extract_bundled_python_archive(&archive, &target).unwrap_err();
+                assert!(
+                    err.contains("unsafe path"),
+                    "expected unsafe path error for {archive_name}, got: {err}"
+                );
+                assert!(!target.exists());
+            }
+            // Also verify filenames starting with '-' are handled safely via --file=.
+            let dash_archive = root.join("-dash-name.tar.gz");
+            let dash_ok = StdCommand::new(resolve_tar_bin())
+                .arg("-cz")
+                .arg(tar_file_arg(&dash_archive))
+                .arg("-C")
+                .arg(&staging)
+                .arg("--transform=s|^python/bin/python3$|../dash-escape|")
+                .arg("python/bin/python3")
+                .status()
+                .is_ok_and(|s| s.success());
+            if dash_ok {
+                ran_transform_case = true;
+                let target = runtime_parent.join("dash-target");
+                let err = extract_bundled_python_archive(&dash_archive, &target).unwrap_err();
+                assert!(err.contains("unsafe path"), "unexpected error: {err}");
+                assert!(!target.exists());
+            }
+
+            if ran_transform_case {
+                for entry in fs::read_dir(&runtime_parent).unwrap() {
+                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    assert!(!name.starts_with(".extract-"), "leftover extract dir: {name}");
+                }
+            }
+
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]

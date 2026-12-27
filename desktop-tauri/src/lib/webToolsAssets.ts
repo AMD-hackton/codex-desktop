@@ -10,9 +10,10 @@ export const WEB_FETCH_SKILL_NAME = "codex-web-fetch";
  * provider discovery (`/v1/models/web`).
  *
  * Security invariants:
- * - Uses only Python 3 stdlib + system `curl -q -sS -m 25 -K -`.
- * - API key is passed ONLY via curl stdin config (`-K -`), NEVER in argv,
- *   and is scrubbed from any error output.
+ * - Uses only Python 3 stdlib + system `curl -q -sS -m 25 -K -` (falling back to
+ *   stdlib `urllib.request` if `curl` is not installed).
+ * - API key is passed ONLY via curl stdin config (`-K -`) or in-process HTTP
+ *   request header, NEVER in argv, and is scrubbed from any error output.
  */
 export function buildWebToolsHelperPy(): string {
   return String.raw`#!/usr/bin/env python3
@@ -24,9 +25,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -107,7 +112,7 @@ def _validate_target_url(raw: str) -> str:
     return url
 
 
-def _load_provider_json() -> dict[str, Any]:
+def _codex_home_candidates() -> list[Path]:
     candidates: list[Path] = []
 
     def _add_candidate(cand: Path) -> None:
@@ -116,12 +121,12 @@ def _load_provider_json() -> dict[str, Any]:
 
     codex_home = (os.environ.get("CODEX_HOME") or "").strip()
     if codex_home:
-        _add_candidate(Path(codex_home) / "desktop-provider.json")
+        _add_candidate(Path(codex_home))
 
     try:
         resolved_self = Path(__file__).resolve()
         if len(resolved_self.parents) > 2:
-            _add_candidate(resolved_self.parents[2] / "desktop-provider.json")
+            _add_candidate(resolved_self.parents[2])
     except OSError:
         pass
 
@@ -131,22 +136,15 @@ def _load_provider_json() -> dict[str, Any]:
         home_dir = None
 
     if home_dir is not None:
-        _add_candidate(home_dir / ".codex" / "desktop-provider.json")
+        _add_candidate(home_dir / ".codex")
 
     appdata = (os.environ.get("APPDATA") or "").strip()
     if appdata:
-        _add_candidate(
-            Path(appdata) / "com.codex.desktop" / "codex-home" / "desktop-provider.json"
-        )
+        _add_candidate(Path(appdata) / "com.codex.desktop" / "codex-home")
 
     localappdata = (os.environ.get("LOCALAPPDATA") or "").strip()
     if localappdata:
-        _add_candidate(
-            Path(localappdata)
-            / "com.codex.desktop"
-            / "codex-home"
-            / "desktop-provider.json"
-        )
+        _add_candidate(Path(localappdata) / "com.codex.desktop" / "codex-home")
 
     if sys.platform == "darwin":
         if home_dir is not None:
@@ -156,7 +154,6 @@ def _load_provider_json() -> dict[str, Any]:
                 / "Application Support"
                 / "com.codex.desktop"
                 / "codex-home"
-                / "desktop-provider.json"
             )
     elif os.name != "nt":
         xdg_config = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
@@ -166,12 +163,7 @@ def _load_provider_json() -> dict[str, Any]:
             else (home_dir / ".config" if home_dir is not None else None)
         )
         if config_base is not None:
-            _add_candidate(
-                config_base
-                / "com.codex.desktop"
-                / "codex-home"
-                / "desktop-provider.json"
-            )
+            _add_candidate(config_base / "com.codex.desktop" / "codex-home")
         xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
         data_base = (
             Path(xdg_data)
@@ -179,14 +171,95 @@ def _load_provider_json() -> dict[str, Any]:
             else (home_dir / ".local" / "share" if home_dir is not None else None)
         )
         if data_base is not None:
-            _add_candidate(
-                data_base
-                / "com.codex.desktop"
-                / "codex-home"
-                / "desktop-provider.json"
-            )
+            _add_candidate(data_base / "com.codex.desktop" / "codex-home")
+
+    return candidates
+
+
+def _policy_home_candidates() -> list[Path]:
+    candidates: list[Path] = []
+
+    def _add_candidate(cand: Path) -> None:
+        if cand not in candidates:
+            candidates.append(cand)
+
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    if codex_home:
+        _add_candidate(Path(codex_home))
+
+    try:
+        resolved_self = Path(__file__).resolve()
+        if len(resolved_self.parents) > 2:
+            _add_candidate(resolved_self.parents[2])
+    except OSError:
+        pass
+
+    return candidates
+
+
+def _load_policy_json() -> dict[str, Any]:
+    candidates: list[Path] = []
+    for home in _policy_home_candidates():
+        cand = home / "skills" / "web-tools" / "policy.json"
+        if cand not in candidates:
+            candidates.append(cand)
+    try:
+        local_policy = Path(__file__).resolve().parent / "policy.json"
+        if local_policy not in candidates:
+            candidates.append(local_policy)
+    except OSError:
+        pass
 
     for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Failed to parse web-tools policy.json: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("web-tools policy.json must be a JSON object.")
+        return data
+
+    raise ValueError(
+        "Web tools policy.json not found. Configure Web search and Web fetch in "
+        "Codex Settings > Integrations > Web tools."
+    )
+
+
+def _enforce_policy(command: str, kind: str | None = None) -> None:
+    policy = _load_policy_json()
+    search_enabled = policy.get("searchEnabled") is True
+    fetch_enabled = policy.get("fetchEnabled") is True
+    if command == "search" and not search_enabled:
+        raise ValueError(
+            "Web search is disabled in Codex Settings > Integrations > Web tools."
+        )
+    if command == "fetch" and not fetch_enabled:
+        raise ValueError(
+            "Web fetch is disabled in Codex Settings > Integrations > Web tools."
+        )
+    if command == "models":
+        if kind == "webSearch" and not search_enabled:
+            raise ValueError(
+                "Web search is disabled in Codex Settings > Integrations > Web tools."
+            )
+        if kind == "webFetch" and not fetch_enabled:
+            raise ValueError(
+                "Web fetch is disabled in Codex Settings > Integrations > Web tools."
+            )
+        if kind is None and not (search_enabled or fetch_enabled):
+            raise ValueError(
+                "Web tools are disabled in Codex Settings > Integrations > Web tools."
+            )
+
+
+def _load_provider_json() -> dict[str, Any]:
+    for home in _codex_home_candidates():
+        path = home / "desktop-provider.json"
         try:
             if path.is_file():
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -264,12 +337,80 @@ def _escape_curl_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_lower = newurl.lower()
+        orig_lower = req.full_url.lower()
+        if not (new_lower.startswith("https://") or new_lower.startswith("http://")):
+            raise urllib.error.URLError(f"Refusing redirect to unsupported scheme: {newurl}")
+        if orig_lower.startswith("https://") and new_lower.startswith("http://"):
+            raise urllib.error.URLError("Refusing insecure HTTPS-to-HTTP redirect.")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        orig_origin = urllib.parse.urlsplit(req.full_url)[:2]
+        new_origin = urllib.parse.urlsplit(redirected.full_url)[:2]
+        if orig_origin != new_origin:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def _parse_json_response(body_text: str, api_key: str) -> tuple[Any, str]:
+    parsed: Any = None
+    body_stripped = body_text.strip()
+    if body_stripped:
+        try:
+            parsed = json.loads(body_stripped)
+        except json.JSONDecodeError:
+            parsed = None
+    return parsed, _redact(body_stripped, api_key)
+
+
+def _urllib_json(
+    method: str,
+    url: str,
+    api_key: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, Any, str]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    try:
+        with opener.open(req, timeout=25) as resp:
+            status_code = int(resp.getcode())
+            body_text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status_code = int(exc.code)
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body_text = ""
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Request failed: {_redact(str(exc.reason), api_key)}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Request failed: {_redact(str(exc), api_key)}") from exc
+
+    parsed, redacted_body = _parse_json_response(body_text, api_key)
+    return status_code, parsed, redacted_body
+
+
 def _curl_json(
     method: str,
     url: str,
     api_key: str,
     body: dict[str, Any] | None = None,
 ) -> tuple[int, Any, str]:
+    if shutil.which("curl") is None:
+        return _urllib_json(method, url, api_key, body)
+
     proto = "=https" if url.lower().startswith("https://") else "=http"
     config_lines = [
         f'request = "{_escape_curl_value(method)}"',
@@ -302,8 +443,8 @@ def _curl_json(
                 stderr=subprocess.PIPE,
                 check=False,
             )
-        except FileNotFoundError as exc:
-            raise RuntimeError("curl is not installed or not on PATH.") from exc
+        except FileNotFoundError:
+            return _urllib_json(method, url, api_key, body)
     finally:
         if tmp_path:
             try:
@@ -328,15 +469,8 @@ def _curl_json(
     except ValueError as exc:
         raise RuntimeError("Router returned an unreadable HTTP status.") from exc
 
-    parsed: Any = None
-    body_stripped = body_text.strip()
-    if body_stripped:
-        try:
-            parsed = json.loads(body_stripped)
-        except json.JSONDecodeError:
-            parsed = None
-
-    return status_code, parsed, _redact(body_stripped, api_key)
+    parsed, redacted_body = _parse_json_response(body_text, api_key)
+    return status_code, parsed, redacted_body
 
 
 def _extract_error_message(
@@ -630,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        _enforce_policy(args.command, getattr(args, "kind", None))
         return int(args.func(args))
     except ValueError as exc:
         return _emit({"ok": False, "error": str(exc)}, 2)
@@ -787,7 +922,7 @@ function Get-EnvVar {
     return $val.Trim()
 }
 
-function Get-ProviderJson {
+function Get-CodexHomeCandidates {
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -802,7 +937,7 @@ function Get-ProviderJson {
 
     $codexHome = Get-EnvVar "CODEX_HOME"
     if (-not [string]::IsNullOrEmpty($codexHome)) {
-        & $addCandidate (Join-Path $codexHome "desktop-provider.json")
+        & $addCandidate $codexHome
     }
 
     if (-not [string]::IsNullOrEmpty($PSCommandPath)) {
@@ -811,7 +946,7 @@ function Get-ProviderJson {
             $webToolsDir = Split-Path -Parent $binDir
             $homeFromScript = Split-Path -Parent $webToolsDir
             if (-not [string]::IsNullOrEmpty($homeFromScript)) {
-                & $addCandidate (Join-Path $homeFromScript "desktop-provider.json")
+                & $addCandidate $homeFromScript
             }
         } catch {
         }
@@ -822,20 +957,127 @@ function Get-ProviderJson {
         $userHome = $HOME
     }
     if (-not [string]::IsNullOrEmpty($userHome)) {
-        & $addCandidate (Join-Path (Join-Path $userHome ".codex") "desktop-provider.json")
+        & $addCandidate (Join-Path $userHome ".codex")
     }
 
     $appData = Get-EnvVar "APPDATA"
     if (-not [string]::IsNullOrEmpty($appData)) {
-        & $addCandidate (Join-Path (Join-Path (Join-Path $appData "com.codex.desktop") "codex-home") "desktop-provider.json")
+        & $addCandidate (Join-Path (Join-Path $appData "com.codex.desktop") "codex-home")
     }
 
     $localAppData = Get-EnvVar "LOCALAPPDATA"
     if (-not [string]::IsNullOrEmpty($localAppData)) {
-        & $addCandidate (Join-Path (Join-Path (Join-Path $localAppData "com.codex.desktop") "codex-home") "desktop-provider.json")
+        & $addCandidate (Join-Path (Join-Path $localAppData "com.codex.desktop") "codex-home")
+    }
+
+    return $candidates
+}
+
+function Get-PolicyHomeCandidates {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCandidate = {
+        param([string]$Candidate)
+        if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
+            if ($seen.Add($Candidate)) {
+                $candidates.Add($Candidate)
+            }
+        }
+    }
+
+    $codexHome = Get-EnvVar "CODEX_HOME"
+    if (-not [string]::IsNullOrEmpty($codexHome)) {
+        & $addCandidate $codexHome
+    }
+
+    if (-not [string]::IsNullOrEmpty($PSCommandPath)) {
+        try {
+            $binDir = Split-Path -Parent $PSCommandPath
+            $webToolsDir = Split-Path -Parent $binDir
+            $homeFromScript = Split-Path -Parent $webToolsDir
+            if (-not [string]::IsNullOrEmpty($homeFromScript)) {
+                & $addCandidate $homeFromScript
+            }
+        } catch {
+        }
+    }
+
+    return $candidates
+}
+
+function Get-WebToolsPolicy {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($homeCand in (Get-PolicyHomeCandidates)) {
+        $cand = Join-Path (Join-Path (Join-Path $homeCand "skills") "web-tools") "policy.json"
+        if ($seen.Add($cand)) {
+            $candidates.Add($cand)
+        }
+    }
+    if (-not [string]::IsNullOrEmpty($PSCommandPath)) {
+        try {
+            $localPolicy = Join-Path (Split-Path -Parent $PSCommandPath) "policy.json"
+            if ($seen.Add($localPolicy)) {
+                $candidates.Add($localPolicy)
+            }
+        } catch {
+        }
     }
 
     foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            continue
+        }
+        try {
+            $raw = [System.IO.File]::ReadAllText($cand, $utf8NoBom)
+            $parsed = $raw | ConvertFrom-Json
+        } catch {
+            Emit-Json ([ordered]@{ ok = $false; error = "Failed to parse web-tools policy.json: $($_.Exception.Message)" }) 2
+        }
+        if ($null -eq $parsed -or $parsed -is [System.Array] -or $parsed -is [string] -or $parsed -is [ValueType]) {
+            Emit-Json ([ordered]@{ ok = $false; error = "web-tools policy.json must be a JSON object." }) 2
+        }
+        return $parsed
+    }
+
+    Emit-Json ([ordered]@{ ok = $false; error = "Web tools policy.json not found. Configure Web search and Web fetch in Codex Settings > Integrations > Web tools." }) 2
+}
+
+function Assert-WebToolsPolicy {
+    param(
+        [string]$Subcommand,
+        [string]$Kind = ""
+    )
+    $policy = Get-WebToolsPolicy
+    $searchProp = $policy.PSObject.Properties["searchEnabled"]
+    $fetchProp = $policy.PSObject.Properties["fetchEnabled"]
+    $searchEnabled = ($null -ne $searchProp -and $searchProp.Value -is [bool] -and $searchProp.Value -eq $true)
+    $fetchEnabled = ($null -ne $fetchProp -and $fetchProp.Value -is [bool] -and $fetchProp.Value -eq $true)
+
+    if ($Subcommand -eq "search" -and -not $searchEnabled) {
+        Emit-Json ([ordered]@{ ok = $false; error = "Web search is disabled in Codex Settings > Integrations > Web tools." }) 2
+    }
+    if ($Subcommand -eq "fetch" -and -not $fetchEnabled) {
+        Emit-Json ([ordered]@{ ok = $false; error = "Web fetch is disabled in Codex Settings > Integrations > Web tools." }) 2
+    }
+    if ($Subcommand -eq "models") {
+        if ($Kind -eq "webSearch" -and -not $searchEnabled) {
+            Emit-Json ([ordered]@{ ok = $false; error = "Web search is disabled in Codex Settings > Integrations > Web tools." }) 2
+        }
+        if ($Kind -eq "webFetch" -and -not $fetchEnabled) {
+            Emit-Json ([ordered]@{ ok = $false; error = "Web fetch is disabled in Codex Settings > Integrations > Web tools." }) 2
+        }
+        if ([string]::IsNullOrEmpty($Kind) -and -not ($searchEnabled -or $fetchEnabled)) {
+            Emit-Json ([ordered]@{ ok = $false; error = "Web tools are disabled in Codex Settings > Integrations > Web tools." }) 2
+        }
+    }
+}
+
+function Get-ProviderJson {
+    foreach ($homeCand in (Get-CodexHomeCandidates)) {
+        $cand = Join-Path $homeCand "desktop-provider.json"
         try {
             if (Test-Path -LiteralPath $cand -PathType Leaf) {
                 $raw = [System.IO.File]::ReadAllText($cand, $utf8NoBom)
@@ -1042,6 +1284,7 @@ function Invoke-RouterJson {
 
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Method = $Method
+    $req.AllowAutoRedirect = $false
     $req.Timeout = 25000
     $req.ReadWriteTimeout = 25000
     $req.Accept = "application/json"
@@ -1283,8 +1526,17 @@ try {
         throw "Subcommand is required (models | search | fetch)."
     }
     $subcmd = [string]$args[0]
+    if ($subcmd -notin @("models", "search", "fetch")) {
+        throw "Unknown subcommand '$subcmd' (expected models | search | fetch)."
+    }
     $tail = if ($args.Count -gt 1) { [string[]]$args[1..($args.Count - 1)] } else { [string[]]@() }
     $flags = Parse-Flags $tail
+
+    $requestedKind = if ($subcmd -eq "models" -and $flags.ContainsKey("kind")) { [string]$flags["kind"] } else { "" }
+    if ($subcmd -eq "models" -and $requestedKind -and $requestedKind -notin @("webSearch", "webFetch")) {
+        throw "Invalid --kind value: $requestedKind (expected webSearch or webFetch)."
+    }
+    Assert-WebToolsPolicy -Subcommand $subcmd -Kind $requestedKind
 
     $creds = Resolve-RouterCredentials
     $v1Base = $creds.BaseUrl

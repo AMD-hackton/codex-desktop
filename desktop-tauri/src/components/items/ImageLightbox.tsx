@@ -70,17 +70,19 @@ function nextZoomStep(current: number, direction: 1 | -1): number {
     for (const step of ZOOM_STEPS) {
       if (step > current + 0.001) return step;
     }
-    return ZOOM_STEPS[ZOOM_STEPS.length - 1];
+    return Math.max(current, ZOOM_STEPS[ZOOM_STEPS.length - 1]);
   }
   for (let i = ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
     if (ZOOM_STEPS[i] < current - 0.001) return ZOOM_STEPS[i];
   }
-  return ZOOM_STEPS[0];
+  return Math.min(current, ZOOM_STEPS[0]);
 }
 
 function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): ReactElement {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const pointerDownOnBackdropRef = useRef(false);
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -135,15 +137,53 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
 
   const src = blobUrl ?? payload.directSrc ?? null;
 
+  const measureFitScale = useCallback((): number => {
+    const img = imgRef.current;
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      const rect = img.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const ratio = Math.min(
+          rect.width / img.naturalWidth,
+          rect.height / img.naturalHeight,
+        );
+        if (Number.isFinite(ratio) && ratio > 0) {
+          return Math.min(1, ratio);
+        }
+      }
+      const stage = stageRef.current;
+      if (stage) {
+        const styles = window.getComputedStyle(stage);
+        const padX =
+          (Number.parseFloat(styles.paddingLeft) || 0) +
+          (Number.parseFloat(styles.paddingRight) || 0);
+        const padY =
+          (Number.parseFloat(styles.paddingTop) || 0) +
+          (Number.parseFloat(styles.paddingBottom) || 0);
+        const availW = stage.clientWidth - padX;
+        const availH = stage.clientHeight - padY;
+        if (availW > 0 && availH > 0) {
+          return Math.min(1, availW / img.naturalWidth, availH / img.naturalHeight);
+        }
+      }
+    }
+    return 1;
+  }, []);
+
   const handleZoomOut = useCallback(() => {
+    const base = zoomMode === "fit" ? measureFitScale() : zoomScale;
+    const next = nextZoomStep(base, -1);
+    if (next >= base - 0.001) return;
     setZoomMode("manual");
-    setZoomScale((prev) => nextZoomStep(zoomMode === "fit" ? 1 : prev, -1));
-  }, [zoomMode]);
+    setZoomScale(next);
+  }, [zoomMode, zoomScale, measureFitScale]);
 
   const handleZoomIn = useCallback(() => {
+    const base = zoomMode === "fit" ? measureFitScale() : zoomScale;
+    const next = nextZoomStep(base, 1);
+    if (next <= base + 0.001) return;
     setZoomMode("manual");
-    setZoomScale((prev) => nextZoomStep(zoomMode === "fit" ? 1 : prev, 1));
-  }, [zoomMode]);
+    setZoomScale(next);
+  }, [zoomMode, zoomScale, measureFitScale]);
 
   const handleToggleFitOrReset = useCallback(() => {
     if (zoomMode === "fit") {
@@ -334,6 +374,7 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
         </header>
 
         <div
+          ref={stageRef}
           className="image-lightbox__stage"
           onClick={(event) => {
             if (event.target === event.currentTarget) {
@@ -343,6 +384,7 @@ function ImageLightboxModal({ payload }: { payload: ImageLightboxPayload }): Rea
         >
           {src && !imgError ? (
             <img
+              ref={imgRef}
               className={
                 zoomMode === "fit"
                   ? "image-lightbox__img image-lightbox__img--fit"

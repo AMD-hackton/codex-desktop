@@ -11,6 +11,7 @@ export type WindowBarProps = {
   rightPanelOpen: boolean;
   splitOpen: boolean;
   darkMode?: boolean;
+  isWorkMode?: boolean;
   onToggleSidebar(): void;
   onGoBack(): void;
   onGoForward(): void;
@@ -166,6 +167,7 @@ export function WindowBar({
   rightPanelOpen,
   splitOpen,
   darkMode = false,
+  isWorkMode = false,
   onToggleSidebar,
   onGoBack,
   onGoForward,
@@ -450,11 +452,63 @@ export function WindowBar({
       } catch {
         cutOk = false;
       }
-      if (!cutOk && textBefore) {
-        try {
-          void navigator.clipboard?.writeText(textBefore).catch(() => undefined);
-        } catch {
-          // Ignore clipboard errors.
+      if (!cutOk && editable && textBefore) {
+        const clipboard = navigator.clipboard;
+        if (clipboard && typeof clipboard.writeText === "function") {
+          const capturedStart = isTextInput(editable) ? editable.selectionStart : null;
+          const capturedEnd = isTextInput(editable) ? editable.selectionEnd : null;
+          const capturedRange =
+            !isTextInput(editable) && editable.isContentEditable
+              ? (() => {
+                  const sel = window.getSelection?.();
+                  if (!sel || sel.rangeCount === 0) return null;
+                  const r = sel.getRangeAt(0);
+                  return editable.contains(r.commonAncestorContainer) ? r.cloneRange() : null;
+                })()
+              : null;
+          try {
+            void clipboard
+              .writeText(textBefore)
+              .then(() => {
+                if (!isEditableElement(editable)) return;
+                if (isTextInput(editable)) {
+                  const start = editable.selectionStart ?? 0;
+                  const end = editable.selectionEnd ?? 0;
+                  if (
+                    capturedStart !== null &&
+                    capturedEnd !== null &&
+                    start === capturedStart &&
+                    end === capturedEnd &&
+                    end > start
+                  ) {
+                    editable.setRangeText("", start, end, "end");
+                    editable.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                } else if (editable.isContentEditable && capturedRange && !capturedRange.collapsed) {
+                  const sel = window.getSelection?.();
+                  if (
+                    sel &&
+                    sel.rangeCount > 0 &&
+                    editable.contains(sel.getRangeAt(0).commonAncestorContainer) &&
+                    sel.toString() === textBefore
+                  ) {
+                    try {
+                      if (!document.execCommand("delete")) {
+                        capturedRange.deleteContents();
+                        sel.removeAllRanges();
+                        sel.addRange(capturedRange);
+                      }
+                    } catch {
+                      capturedRange.deleteContents();
+                    }
+                    editable.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                }
+              })
+              .catch(() => undefined);
+          } catch {
+            // Ignore clipboard errors; do not delete uncopied text.
+          }
         }
       }
       return;
@@ -474,12 +528,53 @@ export function WindowBar({
             void clipboard
               .readText()
               .then((text) => {
-                if (!text || !editable.isConnected) return;
+                if (!text || !isEditableElement(editable)) return;
+                const activeEl = document.activeElement;
+                if (
+                  activeEl &&
+                  activeEl !== document.body &&
+                  activeEl !== editable &&
+                  !editable.contains(activeEl)
+                ) {
+                  return;
+                }
                 if (isTextInput(editable)) {
                   const start = editable.selectionStart ?? editable.value.length;
                   const end = editable.selectionEnd ?? editable.value.length;
                   editable.setRangeText(text, start, end, "end");
                   editable.dispatchEvent(new Event("input", { bubbles: true }));
+                } else if (editable.isContentEditable) {
+                  const selection = window.getSelection?.();
+                  const hasSelectionInside =
+                    selection &&
+                    selection.rangeCount > 0 &&
+                    editable.contains(selection.getRangeAt(0).commonAncestorContainer);
+                  if (!hasSelectionInside && activeEl !== editable && !editable.contains(activeEl)) {
+                    return;
+                  }
+                  let inserted = false;
+                  try {
+                    if (hasSelectionInside) {
+                      inserted = document.execCommand("insertText", false, text);
+                    }
+                  } catch {
+                    inserted = false;
+                  }
+                  if (!inserted) {
+                    const node = document.createTextNode(text);
+                    if (selection && hasSelectionInside) {
+                      const range = selection.getRangeAt(0);
+                      range.deleteContents();
+                      range.insertNode(node);
+                      range.setStartAfter(node);
+                      range.collapse(true);
+                      selection.removeAllRanges();
+                      selection.addRange(range);
+                    } else {
+                      editable.appendChild(node);
+                    }
+                    editable.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
                 }
               })
               .catch(() => undefined);
@@ -498,9 +593,19 @@ export function WindowBar({
       } catch {
         selected = false;
       }
-      if (!selected && editable && isTextInput(editable)) {
+      if (!selected && editable) {
         try {
-          editable.select();
+          if (isTextInput(editable)) {
+            editable.select();
+          } else if (editable.isContentEditable) {
+            const selection = window.getSelection?.();
+            if (selection) {
+              const range = document.createRange();
+              range.selectNodeContents(editable);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+          }
         } catch {
           // Ignore selection failures.
         }
@@ -553,12 +658,16 @@ export function WindowBar({
           keyShortcut: `${modAria}+,`,
           onSelect: () => runAction("file", onOpenSettings),
         },
-        {
-          type: "item",
-          id: "restart",
-          label: "Restart Engine",
-          onSelect: () => runAction("file", onRestart),
-        },
+        ...(!isWorkMode
+          ? [
+              {
+                type: "item" as const,
+                id: "restart",
+                label: "Restart Engine",
+                onSelect: () => runAction("file", onRestart),
+              },
+            ]
+          : []),
         { type: "separator", id: "file-sep" },
         {
           type: "item",

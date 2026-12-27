@@ -402,6 +402,21 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Returns `true` when `candidate` should be offered as an update for
+/// `current`. Stable builds (versions without a `-` prerelease suffix) ignore
+/// releases flagged `prerelease == true`.
+#[cfg_attr(not(any(test, not(updater_standalone))), allow(dead_code))]
+pub fn is_update_available(current: &str, candidate: &str, prerelease: bool) -> bool {
+    let cur = normalize_version_tag(current);
+    let cur_without_build = cur.split('+').next().unwrap_or("");
+    let cand_is_prerelease =
+        prerelease || parse_semver(candidate).is_some_and(|v| !v.prerelease.is_empty());
+    if cand_is_prerelease && !cur_without_build.contains('-') {
+        return false;
+    }
+    is_newer_version(&cur, candidate)
+}
+
 // ---------------------------------------------------------------------------
 // URL, Asset Filename, & Platform Helpers
 // ---------------------------------------------------------------------------
@@ -633,6 +648,20 @@ fn classify_windows_linux_arch(lower: &str, os_label: &str) -> (&'static str, &'
             _ => "Linux x64",
         };
         ("x86_64", label)
+    } else if lower.contains("armv7")
+        || lower.contains("armhf")
+        || lower.contains("i686")
+        || lower.contains("i386")
+        || lower.contains("x86")
+        || lower.contains("riscv64")
+        || lower.contains("s390x")
+        || lower.contains("ppc64")
+    {
+        let label = match os_label {
+            "Windows" => "Windows (other arch)",
+            _ => "Linux (other arch)",
+        };
+        ("unknown", label)
     } else {
         let label = match os_label {
             "Windows" => "Windows x64",
@@ -1038,12 +1067,11 @@ fn parse_release_manifest_json(
     let tag = raw_tag.to_string();
     let latest_version = normalize_version_tag(&tag);
     let current_version = normalize_version_tag(env!("CARGO_PKG_VERSION"));
-    let update_available = is_newer_version(&current_version, &latest_version);
-
     let prerelease = obj
         .get("prerelease")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let update_available = is_update_available(&current_version, &latest_version, prerelease);
     let published_at = obj
         .get("generated_at")
         .or_else(|| obj.get("published_at"))
@@ -1166,12 +1194,11 @@ fn parse_github_release_json(body: &str) -> Result<UpdateCheckResult, UpdaterErr
         .to_string();
     let latest_version = normalize_version_tag(&tag);
     let current_version = normalize_version_tag(env!("CARGO_PKG_VERSION"));
-    let update_available = is_newer_version(&current_version, &latest_version);
-
     let prerelease = obj
         .get("prerelease")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let update_available = is_update_available(&current_version, &latest_version, prerelease);
     let published_at = obj
         .get("published_at")
         .and_then(Value::as_str)
@@ -1670,6 +1697,21 @@ mod tests {
     }
 
     #[test]
+    fn update_availability_skips_prerelease_for_stable_versions() {
+        // Stable current versions skip releases flagged prerelease == true.
+        assert!(!is_update_available("0.2.10", "0.2.11-rc.1", true));
+        assert!(!is_update_available("v0.2.10", "v0.3.0", true));
+        assert!(!is_update_available("0.2.10+build-1", "0.2.11-rc.1", true));
+        // Stable current versions accept newer non-prerelease releases.
+        assert!(is_update_available("0.2.10", "v0.2.11", false));
+        assert!(!is_update_available("0.2.10", "0.2.10", false));
+        // Prerelease current versions accept newer prerelease and stable releases.
+        assert!(is_update_available("0.2.10-rc.1", "0.2.10-rc.2", true));
+        assert!(is_update_available("0.2.10-rc.1", "0.2.10", false));
+        assert!(!is_update_available("0.2.10-rc.2", "0.2.10-rc.1", true));
+    }
+
+    #[test]
     fn update_url_and_filename_validation_enforces_safety() {
         assert!(validate_update_url_with(DEFAULT_MANIFEST_URL, None).is_ok());
         assert!(validate_update_url_with(DEFAULT_GITHUB_API_LATEST_URL, None).is_ok());
@@ -1936,6 +1978,40 @@ mod tests {
         assert_eq!(
             untrusted_asset.download_url,
             format!("{DEFAULT_RELEASES_PAGE_URL}/download/v0.2.8/{}", untrusted_asset.name)
+        );
+
+        let cur_is_stable = !normalize_version_tag(env!("CARGO_PKG_VERSION"))
+            .split('+')
+            .next()
+            .unwrap_or("")
+            .contains('-');
+        if cur_is_stable {
+            let prerelease_manifest = r#"{
+                "tag": "v99.0.0-rc.1",
+                "prerelease": true,
+                "artifacts": []
+            }"#;
+            let pre_res = parse_release_manifest_json(prerelease_manifest, None).unwrap();
+            assert!(pre_res.prerelease);
+            assert!(!pre_res.update_available);
+
+            let prerelease_gh = r#"{
+                "tag_name": "v99.0.0-rc.1",
+                "prerelease": true,
+                "assets": []
+            }"#;
+            let pre_gh_res = parse_github_release_json(prerelease_gh).unwrap();
+            assert!(pre_gh_res.prerelease);
+            assert!(!pre_gh_res.update_available);
+        }
+    }
+
+    #[test]
+    fn rejects_prerelease_tag_and_unknown_arch_assets() {
+        assert!(!is_update_available("0.2.10", "0.2.11-rc.1", false));
+        assert_eq!(
+            classify_asset("Codex-Desktop_0.2.10_armv7l.deb").map(|(os, arch, _, _)| (os, arch)),
+            Some(("linux", "unknown"))
         );
     }
 }

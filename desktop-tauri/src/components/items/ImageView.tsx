@@ -15,7 +15,7 @@ import "./image-view.css";
 type ImageViewItem = Extract<ThreadItem, { type: "imageView" }>;
 
 const MAX_CAPTION_SEGMENTS = 2;
-const MAX_IMAGE_VIEW_BYTES = 24 * 1024 * 1024;
+export const MAX_IMAGE_VIEW_BYTES = 24 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 36;
 const MAX_CACHE_TOTAL_BYTES = 48 * 1024 * 1024;
 // eslint-disable-next-line no-control-regex
@@ -24,7 +24,7 @@ const DIRECT_IMAGE_SCHEME_RE = /^(?:data:image\/|blob:|https?:\/\/)/i;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 
-type CachedImageEntry = {
+export type CachedImageEntry = {
   bytes: Uint8Array;
   mimeType: string;
 };
@@ -32,7 +32,7 @@ type CachedImageEntry = {
 const imageCache = new Map<string, CachedImageEntry>();
 let imageCacheBytes = 0;
 
-function readCachedImage(key: string): CachedImageEntry | undefined {
+export function readCachedImage(key: string): CachedImageEntry | undefined {
   const entry = imageCache.get(key);
   if (!entry) return undefined;
   // Refresh LRU order.
@@ -41,7 +41,7 @@ function readCachedImage(key: string): CachedImageEntry | undefined {
   return entry;
 }
 
-function writeCachedImage(key: string, entry: CachedImageEntry): void {
+export function writeCachedImage(key: string, entry: CachedImageEntry): void {
   const existing = imageCache.get(key);
   if (existing) {
     imageCacheBytes -= existing.bytes.byteLength;
@@ -66,14 +66,14 @@ function writeCachedImage(key: string, entry: CachedImageEntry): void {
   }
 }
 
-function fileNameOf(path: string): string {
+export function fileNameOf(path: string): string {
   const withoutTrailing = path.replace(/[\\/]+$/, "");
   const parts = withoutTrailing.split(/[\\/]/);
   const name = parts[parts.length - 1];
   return name && name.length > 0 ? name : path;
 }
 
-function shortPath(path: string): string {
+export function shortPath(path: string): string {
   const normalized = path.replace(/[\\/]+$/, "");
   const separator = normalized.includes("\\") ? "\\" : "/";
   const segments = normalized.split(/[\\/]+/).filter(Boolean);
@@ -98,34 +98,34 @@ function parseFileUri(raw: string): string | null {
     const parsed = new URL(raw);
     if (parsed.protocol.toLowerCase() !== "file:") return null;
     if (parsed.host && parsed.host.toLowerCase() !== "localhost") {
-      // UNC share: file://server/share/file.png -> \\server\share\file.png
-      const decodedPath = safeDecodeFileUriPath(parsed.pathname).replace(/\//g, "\\");
-      return `\\\\${parsed.host}${decodedPath}`;
+      return null;
     }
     let decoded = safeDecodeFileUriPath(parsed.pathname);
     if (/^\/[A-Za-z]:\//.test(decoded)) {
       decoded = decoded.slice(1);
     }
-    return decoded || null;
+    if (!decoded || decoded.startsWith("//") || decoded.startsWith("/\\") || decoded.startsWith("\\\\")) {
+      return null;
+    }
+    return decoded;
   } catch {
     return null;
   }
 }
 
 function isAbsoluteFsPath(path: string): boolean {
-  return (
-    path.startsWith("/") ||
-    path.startsWith("\\\\") ||
-    WINDOWS_DRIVE_RE.test(path)
-  );
+  if (path.startsWith("//") || path.startsWith("/\\") || path.startsWith("\\\\")) {
+    return false;
+  }
+  return path.startsWith("/") || WINDOWS_DRIVE_RE.test(path);
 }
 
-type ResolvedTarget =
+export type ResolvedImageTarget =
   | { kind: "direct"; url: string; displayPath: string }
   | { kind: "fs"; fsPath: string; displayPath: string }
   | { kind: "invalid"; displayPath: string };
 
-function resolveImageTarget(rawPath: string, cwd?: string | null): ResolvedTarget {
+export function resolveImageTarget(rawPath: string, cwd?: string | null): ResolvedImageTarget {
   const trimmed = rawPath.trim();
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) {
     return { kind: "invalid", displayPath: trimmed };
@@ -186,7 +186,7 @@ function asciiSlice(bytes: Uint8Array, start: number, end: number): string {
   return out;
 }
 
-function detectImageMimeType(path: string, bytes: Uint8Array): string {
+export function detectImageMimeType(path: string, bytes: Uint8Array): string {
   // Check magic bytes first.
   if (
     bytes.byteLength >= 8 &&
@@ -249,6 +249,25 @@ function detectImageMimeType(path: string, bytes: Uint8Array): string {
   return "image/png";
 }
 
+export async function fetchAndCacheImage(fsPath: string): Promise<CachedImageEntry> {
+  const res = await readFile({ path: fsPath });
+  const rawBase64 = typeof res?.dataBase64 === "string" ? res.dataBase64 : "";
+  const maxEncodedLen = Math.ceil((MAX_IMAGE_VIEW_BYTES * 4) / 3) + 64;
+  if (rawBase64.length > maxEncodedLen) {
+    throw new Error("Image exceeds 24 MB preview limit");
+  }
+  const bytes = base64ToBytes(rawBase64);
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_VIEW_BYTES) {
+    throw new Error(
+      bytes.byteLength === 0 ? "Empty image file" : "Image exceeds 24 MB preview limit",
+    );
+  }
+  const mimeType = detectImageMimeType(fsPath, bytes);
+  const entry: CachedImageEntry = { bytes, mimeType };
+  writeCachedImage(fsPath, entry);
+  return entry;
+}
+
 type LoadState =
   | { status: "idle" }
   | { status: "loading" }
@@ -272,7 +291,7 @@ export function ImageView({
   const target = resolveImageTarget(rawPath, cwd);
   const connected = useSyncExternalStore(
     store.subscribeShell,
-    () => store.connection === "ready",
+    () => store.isConnected,
     () => false,
   );
 
@@ -311,26 +330,10 @@ export function ImageView({
     let cancelled = false;
     setLoadState({ status: "loading" });
 
-    readFile({ path: fsPath })
-      .then((res) => {
+    fetchAndCacheImage(fsPath)
+      .then((entry) => {
         if (cancelled) return;
-        const rawBase64 = typeof res?.dataBase64 === "string" ? res.dataBase64 : "";
-        const maxEncodedLen = Math.ceil((MAX_IMAGE_VIEW_BYTES * 4) / 3) + 64;
-        if (rawBase64.length > maxEncodedLen) {
-          setLoadState({ status: "error", message: "Image exceeds 24 MB preview limit" });
-          return;
-        }
-        const bytes = base64ToBytes(rawBase64);
-        if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_VIEW_BYTES) {
-          setLoadState({
-            status: "error",
-            message: bytes.byteLength === 0 ? "Empty image file" : "Image exceeds 24 MB preview limit",
-          });
-          return;
-        }
-        const mimeType = detectImageMimeType(fsPath, bytes);
-        writeCachedImage(cacheKey, { bytes, mimeType });
-        setLoadState({ status: "ready", bytes, mimeType });
+        setLoadState({ status: "ready", bytes: entry.bytes, mimeType: entry.mimeType });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -394,6 +397,14 @@ export function ImageView({
         : imgError
           ? `Could not decode image: ${displayPath}`
           : "";
+  const shortErrorText =
+    target.kind === "invalid"
+      ? "Unsupported image path"
+      : loadState.status === "error"
+        ? loadState.message
+        : imgError
+          ? "Could not decode image"
+          : "";
 
   const handleOpenLightbox = () => {
     if (!activeSrc || imgError) return;
@@ -450,10 +461,17 @@ export function ImageView({
             </span>
           </div>
         ) : (
-          <div className="image-view__frame" title={errorMessage || displayPath}>
+          <div
+            className="image-view__frame image-view__frame--error"
+            role="status"
+            title={errorMessage || displayPath}
+          >
             <span className="image-view__placeholder" aria-hidden="true">
               <Icon name="image" size={18} />
             </span>
+            {shortErrorText ? (
+              <span className="image-view__error-text">{shortErrorText}</span>
+            ) : null}
           </div>
         )}
         <figcaption className="image-view__caption" dir="ltr" title={displayPath}>

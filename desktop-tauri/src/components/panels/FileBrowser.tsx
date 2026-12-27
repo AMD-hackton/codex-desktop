@@ -15,6 +15,7 @@ import {
   joinWorkspaceSubpath,
   readDirectory,
   removePath,
+  revealPath,
   unwatchPath,
   validateRelativeWorkspaceSubpath,
   validateSingleEntryName,
@@ -65,7 +66,6 @@ type SearchStatus = "idle" | "searching" | "ready" | "error";
 type DirStatus = "loading" | "ready" | "error";
 type CreateKind = "file" | "folder";
 type FsChangedEventDetail = {
-  path?: unknown;
   changedPaths?: unknown;
 };
 
@@ -191,6 +191,7 @@ async function ensureTargetPathAvailable(targetPath: string): Promise<void> {
 function sortDirectoryEntries(
   entries: FsReadDirectoryEntry[],
   isRoot: boolean,
+  showHiddenDirs: boolean,
 ): FsReadDirectoryEntry[] {
   const filtered = entries.filter((entry) => {
     if (!entry || typeof entry.fileName !== "string" || entry.fileName.length === 0) {
@@ -199,7 +200,12 @@ function sortDirectoryEntries(
     if (!entry.isDirectory && !entry.isFile) {
       return false;
     }
-    if (isRoot && entry.isDirectory && ROOT_HIDDEN_DIRS.has(entry.fileName)) {
+    if (
+      !showHiddenDirs &&
+      isRoot &&
+      entry.isDirectory &&
+      ROOT_HIDDEN_DIRS.has(entry.fileName)
+    ) {
       return false;
     }
     return true;
@@ -357,7 +363,9 @@ export function FileBrowser({
   const [dirEntries, setDirEntries] = useState<Record<string, FsReadDirectoryEntry[]>>({});
   const [dirStatus, setDirStatus] = useState<Record<string, DirStatus>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [showHiddenDirs, setShowHiddenDirs] = useState(false);
   const [refreshingTree, setRefreshingTree] = useState(false);
+  const [revealError, setRevealError] = useState<string | null>(null);
 
   const [creatingKind, setCreatingKind] = useState<CreateKind | null>(null);
   const [createInput, setCreateInput] = useState("");
@@ -373,11 +381,14 @@ export function FileBrowser({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
 
+  const showHiddenDirsRef = useRef(showHiddenDirs);
+
   expandedDirsRef.current = expandedDirs;
   dirEntriesRef.current = dirEntries;
   dirStatusRef.current = dirStatus;
   queryRef.current = query;
   connectedRef.current = connected;
+  showHiddenDirsRef.current = showHiddenDirs;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -451,6 +462,7 @@ export function FileBrowser({
 
     setExpandedDirs({});
     setDirEntries({});
+    setRevealError(null);
     setCreatingKind(null);
     setCreateInput("");
     setCreateError(null);
@@ -473,7 +485,11 @@ export function FileBrowser({
     readDirectory({ path: normalizedRoot })
       .then((response) => {
         if (!aliveRef.current || treeSeqRef.current !== seq) return;
-        const entries = sortDirectoryEntries(response?.entries ?? [], true);
+        const entries = sortDirectoryEntries(
+          response?.entries ?? [],
+          true,
+          showHiddenDirsRef.current,
+        );
         setDirEntries({ [normalizedRoot]: entries });
         setDirStatus({ [normalizedRoot]: "ready" });
       })
@@ -522,7 +538,11 @@ export function FileBrowser({
             dirPath,
             ok: true as const,
             missing: false,
-            entries: sortDirectoryEntries(response?.entries ?? [], isRoot),
+            entries: sortDirectoryEntries(
+              response?.entries ?? [],
+              isRoot,
+              showHiddenDirsRef.current,
+            ),
           };
         } catch (err) {
           const missing = !isRoot && NOT_FOUND_ERROR_RE.test(errorMessage(err));
@@ -672,9 +692,6 @@ export function FileBrowser({
       if (!detail || typeof detail !== "object") return;
 
       const candidatePaths: string[] = [];
-      if (typeof detail.path === "string" && detail.path.trim().length > 0) {
-        candidatePaths.push(detail.path);
-      }
       if (Array.isArray(detail.changedPaths)) {
         for (const item of detail.changedPaths) {
           if (typeof item === "string" && item.trim().length > 0) {
@@ -827,7 +844,11 @@ export function FileBrowser({
     readDirectory({ path: dirPath })
       .then((response) => {
         if (!aliveRef.current || treeSeqRef.current !== seq) return;
-        const entries = sortDirectoryEntries(response?.entries ?? [], false);
+        const entries = sortDirectoryEntries(
+          response?.entries ?? [],
+          false,
+          showHiddenDirsRef.current,
+        );
         setDirEntries((prev) => ({ ...prev, [dirPath]: entries }));
         setDirStatus((prev) => ({ ...prev, [dirPath]: "ready" }));
       })
@@ -835,6 +856,23 @@ export function FileBrowser({
         if (!aliveRef.current || treeSeqRef.current !== seq) return;
         setDirStatus((prev) => ({ ...prev, [dirPath]: "error" }));
       });
+  };
+
+  const toggleShowHiddenDirs = () => {
+    const next = !showHiddenDirsRef.current;
+    showHiddenDirsRef.current = next;
+    setShowHiddenDirs(next);
+    if (normalizedRoot) {
+      void refreshDirectories([normalizedRoot]);
+    }
+  };
+
+  const handleRevealPath = (targetPath: string) => {
+    setRevealError(null);
+    void revealPath(targetPath, normalizedRoot).catch((err: unknown) => {
+      if (!aliveRef.current) return;
+      setRevealError(errorMessage(err));
+    });
   };
 
   const openCreateBar = (kind: CreateKind) => {
@@ -956,23 +994,119 @@ export function FileBrowser({
       }
 
       const destPath = joinChildPath(parentDirPath, nextName);
-      await ensureTargetPathAvailable(destPath);
+      const isCaseOnlyRename =
+        entryFullPath.toLowerCase() === destPath.toLowerCase() &&
+        entryFullPath !== destPath;
 
-      await copyPath({
-        sourcePath: entryFullPath,
-        destinationPath: destPath,
-        recursive: entry.isDirectory,
-      });
+      if (isCaseOnlyRename) {
+        let tempPath = "";
+        const baseTimestamp = Date.now();
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const suffix =
+            attempt === 0 ? `${baseTimestamp}` : `${baseTimestamp}-${attempt}`;
+          const candidateName = `${entry.fileName}.codex-tmp-${suffix}`;
+          const candidatePath = joinChildPath(parentDirPath, candidateName);
+          try {
+            await ensureTargetPathAvailable(candidatePath);
+            tempPath = candidatePath;
+            break;
+          } catch (err) {
+            if (attempt === 4 || !/already exists/i.test(errorMessage(err))) {
+              throw err;
+            }
+          }
+        }
+        if (!tempPath) {
+          throw new Error("Could not allocate a temporary name for rename.");
+        }
 
-      try {
-        await removePath({
-          path: entryFullPath,
+        // Step 1: copy original -> temp sibling, then remove original.
+        await copyPath({
+          sourcePath: entryFullPath,
+          destinationPath: tempPath,
           recursive: entry.isDirectory,
-          force: false,
         });
-      } catch (removeErr) {
-        await refreshDirectories([parentDirPath]);
-        throw removeErr;
+        try {
+          await removePath({
+            path: entryFullPath,
+            recursive: entry.isDirectory,
+            force: false,
+          });
+        } catch (removeErr) {
+          await removePath({
+            path: tempPath,
+            recursive: entry.isDirectory,
+            force: true,
+          }).catch(() => {});
+          await refreshDirectories([parentDirPath]);
+          throw removeErr;
+        }
+
+        // Step 2: verify destPath is free (protects case-sensitive FS) and copy temp -> destPath.
+        try {
+          await ensureTargetPathAvailable(destPath);
+          await copyPath({
+            sourcePath: tempPath,
+            destinationPath: destPath,
+            recursive: entry.isDirectory,
+          });
+        } catch (copyDestErr) {
+          let restored = false;
+          try {
+            await copyPath({
+              sourcePath: tempPath,
+              destinationPath: entryFullPath,
+              recursive: entry.isDirectory,
+            });
+            restored = true;
+          } catch {
+            restored = false;
+          }
+          if (restored) {
+            await removePath({
+              path: tempPath,
+              recursive: entry.isDirectory,
+              force: true,
+            }).catch(() => {});
+          }
+          await refreshDirectories([parentDirPath]);
+          throw copyDestErr;
+        }
+
+        let tempCleanupErr: unknown = null;
+        try {
+          await removePath({
+            path: tempPath,
+            recursive: entry.isDirectory,
+            force: false,
+          });
+        } catch (removeTempErr) {
+          tempCleanupErr = removeTempErr;
+        }
+        if (tempCleanupErr !== null) {
+          setRenameError(
+            `Renamed to ${nextName}, but could not remove temporary copy: ${errorMessage(tempCleanupErr)}`,
+          );
+        }
+      } else {
+        await ensureTargetPathAvailable(destPath);
+
+        await copyPath({
+          sourcePath: entryFullPath,
+          destinationPath: destPath,
+          recursive: entry.isDirectory,
+        });
+
+        try {
+          await removePath({
+            path: entryFullPath,
+            recursive: entry.isDirectory,
+            force: false,
+          });
+        } catch (removeErr) {
+          await refreshDirectories([parentDirPath]);
+          throw removeErr;
+        }
       }
 
       if (!aliveRef.current) return;
@@ -1016,7 +1150,13 @@ export function FileBrowser({
 
       setRenamingPath(null);
       setRenameInput("");
-      setRenameError(null);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("codex:path-renamed", {
+            detail: { oldPath: entryFullPath, newPath: destPath },
+          }),
+        );
+      }
       onPathRenamed?.(entryFullPath, destPath);
     } catch (err) {
       if (!aliveRef.current) return;
@@ -1167,6 +1307,15 @@ export function FileBrowser({
 
           const rowActions = (
             <div className="file-browser__row-actions">
+              <button
+                type="button"
+                className="file-browser__row-action-btn"
+                aria-label={`Reveal ${relative} in folder`}
+                title={`Reveal ${relative} in folder`}
+                onClick={() => handleRevealPath(entryFullPath)}
+              >
+                <Icon name="folder" size={13} />
+              </button>
               <button
                 type="button"
                 className="file-browser__row-action-btn"
@@ -1552,6 +1701,29 @@ export function FileBrowser({
               <button
                 type="button"
                 className="file-browser__toolbar-btn"
+                aria-label={showHiddenDirs ? "Hide hidden folders" : "Show hidden folders"}
+                title={
+                  showHiddenDirs
+                    ? "Hide .git, node_modules, target, dist, __pycache__"
+                    : "Show .git, node_modules, target, dist, __pycache__"
+                }
+                aria-pressed={showHiddenDirs}
+                style={
+                  showHiddenDirs
+                    ? {
+                        background: "var(--bg-selected)",
+                        borderColor: "var(--border-input)",
+                        color: "var(--text)",
+                      }
+                    : undefined
+                }
+                onClick={toggleShowHiddenDirs}
+              >
+                <Icon name="eye" size={14} />
+              </button>
+              <button
+                type="button"
+                className="file-browser__toolbar-btn"
                 aria-label="New file"
                 title="New file"
                 disabled={createSubmitting}
@@ -1581,6 +1753,18 @@ export function FileBrowser({
               </button>
             </div>
           </div>
+
+          {revealError ? (
+            <p className="file-browser__inline-error" role="alert">
+              Could not reveal in folder: {revealError}
+            </p>
+          ) : null}
+
+          {renameError && !renamingPath ? (
+            <p className="file-browser__inline-error" role="alert">
+              {renameError}
+            </p>
+          ) : null}
 
           {creatingKind !== null ? (
             <form

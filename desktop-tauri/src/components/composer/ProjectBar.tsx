@@ -1,5 +1,10 @@
 import { useRef, useState } from "react";
 import { Icon } from "../icons";
+import {
+  findUserProjectForWorkspace,
+  loadProjects,
+  type UserProject,
+} from "../../lib/projects";
 import { workspaceName } from "../../lib/workspaces";
 import { ProjectPicker } from "./ProjectPicker";
 import "./project-bar.css";
@@ -9,6 +14,8 @@ export interface ProjectBarProps {
   workspace: string | null;
   /** Folders offered by the picker. */
   workspaces: string[];
+  /** Optional user-created projects; falls back to `loadProjects()` when omitted. */
+  userProjects?: ReadonlyArray<UserProject>;
   /** Makes a folder the destination for new chats. */
   onActivate(path: string): void;
   /** Drops the project so new chats fall back to the engine folder. */
@@ -27,6 +34,7 @@ export interface ProjectBarProps {
 export function ProjectBar({
   workspace,
   workspaces,
+  userProjects,
   onActivate,
   onClear,
   onBrowseFolder,
@@ -35,7 +43,12 @@ export function ProjectBar({
   const [open, setOpen] = useState(false);
   const [triggerEl, setTriggerEl] = useState<HTMLButtonElement | null>(null);
   const mainRef = useRef<HTMLButtonElement | null>(null);
-  const label = workspace ? workspaceName(workspace) || workspace : "";
+  const resolvedProjects = userProjects ?? loadProjects();
+  const folderLabel = workspace ? workspaceName(workspace) || workspace : "";
+  const assignedProject = workspace
+    ? findUserProjectForWorkspace(workspace, resolvedProjects)
+    : null;
+  const label = assignedProject?.name || folderLabel;
 
   /** Only Escape returns focus to the chip; outside dismissals leave focus where it went. */
   const dismiss = (restoreFocus: boolean) => {
@@ -95,6 +108,7 @@ export function ProjectBar({
           <ProjectPicker
             workspaces={workspaces}
             activePath={workspace}
+            userProjects={resolvedProjects}
             trigger={triggerEl}
             onPick={(path) => {
               setOpen(false);

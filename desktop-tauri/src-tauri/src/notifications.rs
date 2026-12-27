@@ -205,6 +205,12 @@ pub fn macos_osascript_args(title: &str, body: &str) -> Vec<String> {
     ]
 }
 
+/// Builds `notify-send` arguments for Linux desktop notifications.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub fn linux_notify_send_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 4] {
+    ["--app-name=Codex Desktop", "--", title, body]
+}
+
 #[cfg(any(unix, target_os = "windows"))]
 #[cfg_attr(notifications_standalone, allow(dead_code))]
 fn spawn_and_reap(command: &mut std::process::Command) -> std::io::Result<()> {
@@ -232,7 +238,11 @@ const WINDOWS_TOAST_SCRIPT: &str = concat!(
     "$xml = [Windows.Data.Xml.Dom.XmlDocument]::new(); ",
     "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">' + $title + '</text><text id=\"2\">' + $body + '</text></binding></visual></toast>'); ",
     "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); ",
-    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Codex Desktop').Show($toast);"
+    "try { ",
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.codex.desktop').Show($toast); ",
+    "} catch { ",
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast); ",
+    "}"
 );
 
 /// Dispatches an OS-native notification asynchronously without blocking on UI
@@ -265,7 +275,7 @@ pub fn dispatch_os_notification(title: &str, body: &str) -> DesktopNotificationR
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut command = std::process::Command::new("notify-send");
-        command.args(["--app-name", "Codex Desktop", "--", title, body]);
+        command.args(linux_notify_send_args(title, body));
         return match spawn_and_reap(&mut command) {
             Ok(()) => DesktopNotificationResult {
                 delivered: true,
@@ -494,6 +504,21 @@ mod tests {
             backend: "none".to_string(),
         };
         assert!(!res.delivered);
+    }
+
+    #[test]
+    fn windows_toast_and_linux_notify_send_use_expected_app_ids() {
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateToastNotifier('com.codex.desktop')"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains(
+            r"CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe')"
+        ));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("try {"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("} catch {"));
+
+        assert_eq!(
+            linux_notify_send_args("Title", "Body"),
+            ["--app-name=Codex Desktop", "--", "Title", "Body"]
+        );
     }
 }
 

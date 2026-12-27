@@ -85,8 +85,11 @@ pub fn validate_base_url(raw: &str) -> Result<String, RouterError> {
             "base URL must use https://",
         ));
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err(RouterError::new(
             "invalid_input",
             "base URL needs a host and must not embed credentials",
@@ -94,15 +97,47 @@ pub fn validate_base_url(raw: &str) -> Result<String, RouterError> {
     }
     // `host:port`, or `[v6]:port`.
     let host = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => &authority[..=end],
-            None => authority,
+        let Some(end) = authority.find(']') else {
+            return Err(RouterError::new(
+                "invalid_input",
+                "base URL has malformed IPv6 host",
+            ));
+        };
+        let after = &authority[end + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(RouterError::new(
+                    "invalid_input",
+                    "base URL has malformed authority after IPv6 host",
+                ));
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(RouterError::new(
+                    "invalid_input",
+                    "base URL has invalid port",
+                ));
+            }
         }
+        &authority[..=end]
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RouterError::new(
+                "invalid_input",
+                "base URL has invalid port",
+            ));
+        }
+        h
     } else {
-        authority.split(':').next().unwrap_or("")
+        authority
     };
     if host.is_empty() {
         return Err(RouterError::new("invalid_input", "base URL needs a host"));
+    }
+    if base_path.split('/').any(|seg| seg == "..") {
+        return Err(RouterError::new(
+            "invalid_input",
+            "base URL must not contain path traversal segments",
+        ));
     }
     if !secure && !is_loopback_host(host) {
         return Err(RouterError::new(
@@ -1397,5 +1432,13 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn validate_base_url_rejects_malformed_and_traversal_inputs() {
+        assert!(validate_base_url("https://example.com:abc").is_err());
+        assert!(validate_base_url("https://[::1]garbage/v1").is_err());
+        assert!(validate_base_url("https://evil.com\\@good.com").is_err());
+        assert!(validate_base_url("https://example.com/a/../v1").is_err());
     }
 }

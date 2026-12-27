@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { writeConfigValue } from "../../lib/api/config";
-import { installPlugin, listPlugins, readPlugin, uninstallPlugin } from "../../lib/api/plugins";
+import { batchWriteConfig } from "../../lib/api/config";
+import {
+  installPlugin,
+  listPlugins,
+  readPlugin,
+  reloadMcpServers,
+  uninstallPlugin,
+} from "../../lib/api/plugins";
 import {
   errorMessage,
   flattenMarketplaces,
@@ -45,7 +51,7 @@ export interface PluginsData {
   install(entry: PluginEntry): Promise<boolean>;
   uninstall(entry: PluginEntry): Promise<boolean>;
   setEnabled(entry: PluginEntry, enabled: boolean): Promise<boolean>;
-  ensureDetail(entry: PluginEntry): Promise<DetailState>;
+  ensureDetail(entry: PluginEntry, options?: { force?: boolean }): Promise<DetailState>;
 }
 
 export function usePlugins(cwd: string, options?: { enabled?: boolean }): PluginsData {
@@ -264,10 +270,18 @@ export function usePlugins(cwd: string, options?: { enabled?: boolean }): Plugin
     (entry: PluginEntry, nextEnabled: boolean) => {
       if (!enabledRef.current) return Promise.resolve(false);
       return withBusy(entry.key, async () => {
-        await writeConfigValue({
-          keyPath: pluginEnabledKeyPath(entry.summary.id),
-          value: nextEnabled,
-          mergeStrategy: "replace",
+        await batchWriteConfig({
+          edits: [
+            {
+              keyPath: pluginEnabledKeyPath(entry.summary.id),
+              value: nextEnabled,
+              mergeStrategy: "replace",
+            },
+          ],
+          reloadUserConfig: true,
+        });
+        await reloadMcpServers().catch((err: unknown) => {
+          store.pushError(err instanceof Error ? err.message : String(err));
         });
         await reloadList();
       });
@@ -275,25 +289,30 @@ export function usePlugins(cwd: string, options?: { enabled?: boolean }): Plugin
     [reloadList, withBusy],
   );
 
-  const ensureDetail = useCallback(async (entry: PluginEntry): Promise<DetailState> => {
-    const cached = detailCache.get(entry.key);
-    if (cached) return cached;
-    const gen = generation.current;
-    try {
-      const read = await readPlugin(readParamsFor(entry));
-      if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+  const ensureDetail = useCallback(
+    async (entry: PluginEntry, options?: { force?: boolean }): Promise<DetailState> => {
+      const cached = detailCache.get(entry.key);
+      if (cached && !options?.force) return cached;
+      const gen = generation.current;
+      try {
+        const read = await readPlugin(readParamsFor(entry));
+        if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+          return read.plugin;
+        }
+        detailCache.set(entry.key, read.plugin);
+        setDetails(new Map(detailCache));
         return read.plugin;
-      }
-      detailCache.set(entry.key, read.plugin);
-      return read.plugin;
-    } catch {
-      if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+      } catch {
+        if (!mounted.current || gen !== generation.current || !enabledRef.current) {
+          return "failed";
+        }
+        detailCache.set(entry.key, "failed");
+        setDetails(new Map(detailCache));
         return "failed";
       }
-      detailCache.set(entry.key, "failed");
-      return "failed";
-    }
-  }, []);
+    },
+    [],
+  );
 
   return {
     loading,

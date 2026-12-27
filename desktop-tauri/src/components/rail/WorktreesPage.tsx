@@ -8,12 +8,15 @@ import {
   type ReactElement,
 } from "react";
 import {
+  branchToWorktreeSlug,
   createGitWorktree,
   inspectGitRepo,
   normalizePathForEquality,
   pruneGitWorktrees,
   removeGitWorktree,
+  resolveRelativeToRoot,
   suggestWorktreePath,
+  unlockGitWorktree,
   validateBranchName,
   validateWorktreeTargetPath,
   type GitRepoInspection,
@@ -69,6 +72,20 @@ function worktreeStatusBadge(wt: GitWorktreeInfo): {
     return { label: `${wt.changedCount} changed`, tone: "warning" };
   }
   return { label: "Clean", tone: "success" };
+}
+
+function appendChildFolder(dirPath: string, childName: string): string {
+  const trimmed = dirPath.trim();
+  const usesBackslash =
+    trimmed.startsWith("\\\\") ||
+    (trimmed.includes("\\") && !trimmed.startsWith("/"));
+  const sep = usesBackslash ? "\\" : "/";
+  const base =
+    trimmed === "/" || trimmed === "\\" || /^[a-zA-Z]:[\\/]$/.test(trimmed)
+      ? trimmed
+      : trimmed.replace(/[\\/]+$/, "");
+  const hasTrailing = base.endsWith("/") || base.endsWith("\\");
+  return hasTrailing ? `${base}${childName}` : `${base}${sep}${childName}`;
 }
 
 export function WorktreesPage({
@@ -131,6 +148,7 @@ export function WorktreesPage({
   const [query, setQuery] = useState("");
   const [pruning, setPruning] = useState(false);
   const [removingPath, setRemovingPath] = useState<string | null>(null);
+  const [unlockingPath, setUnlockingPath] = useState<string | null>(null);
 
   // Create worktree modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -138,6 +156,7 @@ export function WorktreesPage({
   const [newBranch, setNewBranch] = useState("");
   const [selectedExistingBranch, setSelectedExistingBranch] = useState("");
   const [targetPath, setTargetPath] = useState("");
+  const [browsedParentDir, setBrowsedParentDir] = useState<string | null>(null);
   const [folderManuallyEdited, setFolderManuallyEdited] = useState(false);
   const [baseRef, setBaseRef] = useState("");
   const [startNewChat, setStartNewChat] = useState(true);
@@ -149,6 +168,7 @@ export function WorktreesPage({
   const [confirmRemove, setConfirmRemove] = useState<{
     wt: GitWorktreeInfo;
     reason: string;
+    locked: boolean;
   } | null>(null);
   const [forceRemoving, setForceRemoving] = useState(false);
   const [forceRemoveError, setForceRemoveError] = useState<string | null>(null);
@@ -304,9 +324,14 @@ export function WorktreesPage({
   const activeBranchValue = branchMode === "new" ? newBranch : selectedExistingBranch;
 
   useEffect(() => {
-    if (!createOpen || !repoRoot || folderManuallyEdited) return;
+    if (!createOpen || !repoRoot) return;
+    if (browsedParentDir) {
+      setTargetPath(appendChildFolder(browsedParentDir, branchToWorktreeSlug(activeBranchValue)));
+      return;
+    }
+    if (folderManuallyEdited) return;
     setTargetPath(suggestWorktreePath(repoRoot, activeBranchValue));
-  }, [activeBranchValue, createOpen, folderManuallyEdited, repoRoot]);
+  }, [activeBranchValue, browsedParentDir, createOpen, folderManuallyEdited, repoRoot]);
 
   const openCreateModal = () => {
     if (!repoRoot) return;
@@ -319,6 +344,7 @@ export function WorktreesPage({
     setBranchMode("new");
     setNewBranch("");
     setSelectedExistingBranch(availableExistingBranches[0] ?? "");
+    setBrowsedParentDir(null);
     setFolderManuallyEdited(false);
     setTargetPath(suggestWorktreePath(repoRoot, ""));
     setBaseRef("");
@@ -353,8 +379,10 @@ export function WorktreesPage({
       if (!mountedRef.current || session !== modalSessionRef.current) return;
       const trimmed = picked?.trim() ?? "";
       if (trimmed) {
+        const slug = branchToWorktreeSlug(activeBranchValue);
+        setBrowsedParentDir(trimmed);
         setFolderManuallyEdited(true);
-        setTargetPath(trimmed);
+        setTargetPath(appendChildFolder(trimmed, slug));
       }
     } catch (err) {
       if (mountedRef.current && session === modalSessionRef.current) {
@@ -385,6 +413,7 @@ export function WorktreesPage({
       return;
     }
 
+    const resolvedTarget = resolveRelativeToRoot(repoRoot, validTarget);
     const trimmedBase = branchMode === "new" ? baseRef.trim() : "";
 
     creatingRef.current = true;
@@ -406,12 +435,12 @@ export function WorktreesPage({
       creatingRef.current = false;
       setCreating(false);
       setCreateOpen(false);
-      setStatusNotice(`Created worktree at ${validTarget}`);
+      setStatusNotice(`Created worktree at ${resolvedTarget}`);
 
-      onActivateWorkspace(validTarget);
+      onActivateWorkspace(resolvedTarget);
       await refreshInspection();
       if (startNewChat) {
-        onNewChatIn(validTarget);
+        onNewChatIn(resolvedTarget);
       }
     } catch (err) {
       if (mountedRef.current && session === modalSessionRef.current) {
@@ -446,6 +475,27 @@ export function WorktreesPage({
     }
   };
 
+  const handleUnlock = async (wt: GitWorktreeInfo) => {
+    if (!repoRoot || !wt.lockedReason || unlockingPath || removingPath) return;
+    setUnlockingPath(wt.path);
+    setActionError(null);
+    setStatusNotice(null);
+    try {
+      await unlockGitWorktree(repoRoot, wt.path);
+      if (!mountedRef.current) return;
+      setStatusNotice(`Unlocked worktree ${workspaceName(wt.path) || wt.path}.`);
+      await refreshInspection();
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError(errorMessage(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUnlockingPath(null);
+      }
+    }
+  };
+
   const isSelectedWorkspaceRemoved = (removedPath: string): boolean => {
     const current = selectedWorkspaceRef.current.trim();
     if (!current) return false;
@@ -471,6 +521,7 @@ export function WorktreesPage({
         reason: `This worktree has ${wt.changedCount} uncommitted ${
           wt.changedCount === 1 ? "change" : "changes"
         }. Force removing will discard uncommitted modifications.`,
+        locked: Boolean(wt.lockedReason),
       });
       return;
     }
@@ -480,6 +531,7 @@ export function WorktreesPage({
       setConfirmRemove({
         wt,
         reason: `This worktree is locked (${wt.lockedReason}). Force removing will delete it anyway.`,
+        locked: true,
       });
       return;
     }
@@ -503,11 +555,13 @@ export function WorktreesPage({
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = errorMessage(err);
-      if (/--force|modified|untracked|locked/i.test(msg)) {
+      const isLockedErr = /cannot remove a locked working tree|locked working tree/i.test(msg);
+      if (/--force|modified|untracked/i.test(msg) || isLockedErr) {
         setForceRemoveError(null);
         setConfirmRemove({
           wt,
           reason: msg,
+          locked: Boolean(wt.lockedReason) || isLockedErr,
         });
       } else {
         setActionError(msg);
@@ -522,6 +576,7 @@ export function WorktreesPage({
   const handleForceRemove = async () => {
     if (!repoRoot || !confirmRemove || forceRemovingRef.current) return;
     const target = confirmRemove.wt;
+    const isLocked = confirmRemove.locked;
     forceRemovingRef.current = true;
     setForceRemoving(true);
     setForceRemoveError(null);
@@ -530,6 +585,7 @@ export function WorktreesPage({
         repoRoot,
         worktreePath: target.path,
         force: true,
+        forceLocked: isLocked,
       });
       if (!mountedRef.current) return;
       forceRemovingRef.current = false;
@@ -549,7 +605,11 @@ export function WorktreesPage({
       await refreshInspection(removedSelected ? (resolvedFallback ?? undefined) : undefined);
     } catch (err) {
       if (mountedRef.current) {
-        setForceRemoveError(errorMessage(err));
+        const msg = errorMessage(err);
+        if (/cannot remove a locked working tree|locked working tree/i.test(msg)) {
+          setConfirmRemove((prev) => (prev ? { ...prev, locked: true } : prev));
+        }
+        setForceRemoveError(msg);
       }
     } finally {
       forceRemovingRef.current = false;
@@ -879,12 +939,31 @@ export function WorktreesPage({
                             >
                               Open terminal
                             </button>
+                            {wt.lockedReason && (
+                              <button
+                                type="button"
+                                className="rail-button rail-button--sm"
+                                aria-label={`Unlock worktree ${folderName}`}
+                                disabled={
+                                  unlockingPath === wt.path ||
+                                  Boolean(unlockingPath) ||
+                                  isRemoving
+                                }
+                                onClick={() => void handleUnlock(wt)}
+                              >
+                                {unlockingPath === wt.path ? "Unlocking…" : "Unlock"}
+                              </button>
+                            )}
                             {!wt.isMain && (
                               <button
                                 type="button"
                                 className="rail-button rail-button--sm rail-button--danger"
                                 aria-label={`Remove worktree ${folderName}`}
-                                disabled={isRemoving || Boolean(removingPath)}
+                                disabled={
+                                  isRemoving ||
+                                  Boolean(removingPath) ||
+                                  unlockingPath === wt.path
+                                }
                                 onClick={() => void handleRequestRemove(wt)}
                               >
                                 {isRemoving ? "Removing…" : "Remove"}
@@ -1044,6 +1123,7 @@ export function WorktreesPage({
                 disabled={creating}
                 onChange={(event) => {
                   setCreateError(null);
+                  setBrowsedParentDir(null);
                   setFolderManuallyEdited(true);
                   setTargetPath(event.target.value);
                 }}

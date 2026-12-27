@@ -15,6 +15,8 @@ export interface SlashCommandPaletteProps {
   onClose(): void;
   /** DOM id of the listbox, so the textarea can point `aria-controls` at it. */
   listId?: string;
+  /** Called with the DOM id of the active option (or undefined when closed/empty). */
+  onActiveOptionChange?(id: string | undefined): void;
 }
 
 const IME_ENTER_GRACE_MS = 60;
@@ -46,6 +48,7 @@ export function SlashCommandPalette({
   onPick,
   onClose,
   listId = "slash-command-list",
+  onActiveOptionChange,
 }: SlashCommandPaletteProps) {
   const idPrefix = useId();
   const [active, setActive] = useState(0);
@@ -79,6 +82,21 @@ export function SlashCommandPalette({
       filtered.length === 0 ? 0 : Math.min(previous, filtered.length - 1),
     );
   }, [filtered.length]);
+
+  const activeOptionId =
+    open && filtered.length > 0 && filtered[active]
+      ? `${idPrefix}-option-${active}`
+      : undefined;
+
+  useEffect(() => {
+    onActiveOptionChange?.(activeOptionId);
+  }, [activeOptionId, onActiveOptionChange]);
+
+  useEffect(() => {
+    return () => {
+      onActiveOptionChange?.(undefined);
+    };
+  }, [onActiveOptionChange]);
 
   // The list is capped at ~9 rows, so the arrow keys must scroll the active
   // option into view instead of selecting something off-screen.
@@ -174,12 +192,9 @@ export function SlashCommandPalette({
             event.preventDefault();
             event.stopPropagation();
             onPick(command);
-          } else {
-            // Nothing to pick: close instead of letting the raw `/text` submit.
-            event.preventDefault();
-            event.stopPropagation();
-            onClose();
           }
+          // Unknown bare slash command (e.g. `/foo`): let Enter fall through to
+          // submit as plain chat text, matching the Send button.
           break;
         }
         case "Escape":

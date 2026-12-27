@@ -101,9 +101,6 @@ function renderHeading(level: number, content: ReactNode, key: string): ReactEle
 
 function renderParagraph(block: DocxParagraphBlock, key: string): ReactElement {
   const content = renderRuns(block, key);
-  if (block.headingLevel) {
-    return renderHeading(block.headingLevel, content, key);
-  }
   if (block.isTitle) {
     return <h1 key={key}>{content}</h1>;
   }
@@ -114,7 +111,35 @@ function renderParagraph(block: DocxParagraphBlock, key: string): ReactElement {
       </p>
     );
   }
+  if (block.headingLevel) {
+    return renderHeading(block.headingLevel, content, key);
+  }
   return <p key={key}>{content}</p>;
+}
+
+function renderListGroup(
+  group: Extract<RenderGroup, { kind: "list" }>,
+  key: string,
+): ReactElement {
+  const ListTag = group.ordered ? "ol" : "ul";
+  return (
+    <ListTag key={key}>
+      {group.items.map((item, itemIdx) => {
+        const level =
+          typeof item.listLevel === "number"
+            ? Math.max(0, Math.min(3, Math.trunc(item.listLevel)))
+            : 0;
+        return (
+          <li
+            key={`${key}-i-${itemIdx}`}
+            data-level={level > 0 ? level : undefined}
+          >
+            {renderRuns(item, `${key}-i-${itemIdx}`)}
+          </li>
+        );
+      })}
+    </ListTag>
+  );
 }
 
 function renderBlock(block: DocxBlock, key: string): ReactNode {
@@ -130,13 +155,28 @@ function renderBlock(block: DocxBlock, key: string): ReactNode {
                 <tr key={`${key}-row-${rowIdx}`}>
                   {row.map((cell, cellIdx) => {
                     const colSpan = cell.colSpan > 1 ? cell.colSpan : undefined;
+                    const cellKey = `${key}-c-${rowIdx}-${cellIdx}`;
+                    const cellGroups = groupBlocks(cell.paragraphs);
+                    const cellImages = (cell.images ?? []).filter((img) =>
+                      isSafeImageSrc(img.url),
+                    );
+                    const hasContent = cellGroups.length > 0 || cellImages.length > 0;
                     return (
-                      <td key={`${key}-c-${rowIdx}-${cellIdx}`} colSpan={colSpan}>
-                        {cell.paragraphs.length > 0
-                          ? cell.paragraphs.map((p, pIdx) =>
-                              renderParagraph(p, `${key}-c-${rowIdx}-${cellIdx}-p-${pIdx}`),
-                            )
-                          : "\u00a0"}
+                      <td key={cellKey} colSpan={colSpan}>
+                        {hasContent ? (
+                          <>
+                            {cellGroups.map((group, gIdx) =>
+                              group.kind === "list"
+                                ? renderListGroup(group, `${cellKey}-g-${gIdx}`)
+                                : renderBlock(group.block, `${cellKey}-g-${gIdx}`),
+                            )}
+                            {cellImages.map((img, imgIdx) =>
+                              renderBlock(img, `${cellKey}-img-${imgIdx}`),
+                            )}
+                          </>
+                        ) : (
+                          "\u00a0"
+                        )}
                       </td>
                     );
                   })}
@@ -195,10 +235,7 @@ export function DocxPreview({ bytes, fileName }: DocxPreviewProps): ReactElement
   const blocks = state.status === "ready" ? state.doc.blocks : [];
   const warnings = useMemo(() => {
     if (state.status !== "ready") return [];
-    const candidate = (state.doc as { warnings?: unknown }).warnings;
-    return Array.isArray(candidate)
-      ? candidate.filter((w): w is string => typeof w === "string" && w.trim().length > 0)
-      : [];
+    return state.doc.warnings.filter((w) => w.trim().length > 0);
   }, [state]);
 
   const groups = useMemo(() => groupBlocks(blocks), [blocks]);
@@ -246,25 +283,7 @@ export function DocxPreview({ bytes, fileName }: DocxPreviewProps): ReactElement
                 {groups.map((group, idx) => {
                   const key = `docx-g-${idx}`;
                   if (group.kind === "list") {
-                    const ListTag = group.ordered ? "ol" : "ul";
-                    return (
-                      <ListTag key={key}>
-                        {group.items.map((item, itemIdx) => {
-                          const level =
-                            typeof item.listLevel === "number"
-                              ? Math.max(0, Math.min(3, Math.trunc(item.listLevel)))
-                              : 0;
-                          return (
-                            <li
-                              key={`${key}-i-${itemIdx}`}
-                              data-level={level > 0 ? level : undefined}
-                            >
-                              {renderRuns(item, `${key}-i-${itemIdx}`)}
-                            </li>
-                          );
-                        })}
-                      </ListTag>
-                    );
+                    return renderListGroup(group, key);
                   }
                   return renderBlock(group.block, key);
                 })}

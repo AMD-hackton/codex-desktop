@@ -17,13 +17,19 @@ const SORT_KEY = "codex.desktop.sort-oldest-first";
 const LEGACY_FILTER_KEY = "codex.desktop.workspace-filter";
 
 /**
- * Comparison key. Windows paths are case-insensitive and accept both
- * separators, so `C:\Repo` and `c:/repo/` must collapse into one workspace.
+ * Comparison key. Windows drive and UNC paths are case-insensitive and accept
+ * both separators, so `C:\Repo` and `c:/repo/` collapse into one workspace,
+ * while POSIX Linux/macOS paths preserve case sensitivity.
  */
 export function workspaceKey(path: string): string {
-  const collapsed = path.trim().replace(/[\\/]+/g, "/").toLowerCase();
-  if (!collapsed) return "";
-  return collapsed === "/" ? "/" : collapsed.replace(/\/+$/, "");
+  const trimmed = path.trim();
+  if (!trimmed) return "";
+  const isWindows =
+    /^[a-zA-Z]:(?:[/\\]|$)/.test(trimmed) ||
+    /^(?:\\\\|\/\/[^/\\]+[/\\][^/\\]+)/.test(trimmed);
+  const normalized = trimmed.replace(/[\\/]+/g, "/");
+  const cased = isWindows ? normalized.toLowerCase() : normalized;
+  return cased === "/" ? "/" : cased.replace(/\/+$/, "");
 }
 
 export function sameWorkspace(

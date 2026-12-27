@@ -1,4 +1,8 @@
+import { writeConfigValue } from "./api/config";
+import type { JsonValue } from "./protocol/serde_json/JsonValue";
+
 const STORAGE_KEY = "codex.desktop.automations.v1";
+const CONFIG_KEY_PATH = "desktop.automations";
 
 export type ScheduleInterval = "manual" | "15m" | "hourly" | "daily";
 export type ScheduledTaskRunStatus = "idle" | "running" | "succeeded" | "failed";
@@ -155,6 +159,48 @@ function sanitizeLoadedTask(raw: unknown): ScheduledTask | null {
   };
 }
 
+function sanitizeLoadedTasks(raw: unknown): ScheduledTask[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const tasks: ScheduledTask[] = [];
+  for (const entry of raw) {
+    const task = sanitizeLoadedTask(entry);
+    if (!task || seen.has(task.id)) continue;
+    seen.add(task.id);
+    tasks.push(task);
+  }
+  return tasks;
+}
+
+function toConfigJsonTask(task: ScheduledTask): JsonValue {
+  // TOML has no null value; omit nullable fields so config/value/write succeeds.
+  const entry: Record<string, JsonValue> = {
+    id: task.id,
+    name: task.name,
+    prompt: task.prompt,
+    schedule: task.schedule,
+    enabled: task.enabled,
+    createdAt: finiteNumberOrNull(task.createdAt) ?? Date.now(),
+    lastStatus: task.lastStatus,
+  };
+  if (task.workspace !== null) entry.workspace = task.workspace;
+  const lastRunAt = finiteNumberOrNull(task.lastRunAt);
+  if (lastRunAt !== null) entry.lastRunAt = lastRunAt;
+  const nextRunAt = finiteNumberOrNull(task.nextRunAt);
+  if (nextRunAt !== null) entry.nextRunAt = nextRunAt;
+  if (task.lastThreadId !== null) entry.lastThreadId = task.lastThreadId;
+  if (task.lastError !== null) entry.lastError = task.lastError;
+  return entry;
+}
+
+export function hasSavedScheduledTasksInStorage(): boolean {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function loadScheduledTasks(): ScheduledTask[] {
   let raw: string | null = null;
   try {
@@ -166,16 +212,7 @@ export function loadScheduledTasks(): ScheduledTask[] {
 
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const tasks: ScheduledTask[] = [];
-    for (const entry of parsed) {
-      const task = sanitizeLoadedTask(entry);
-      if (!task || seen.has(task.id)) continue;
-      seen.add(task.id);
-      tasks.push(task);
-    }
-    return tasks;
+    return sanitizeLoadedTasks(parsed);
   } catch {
     return [];
   }
@@ -187,6 +224,80 @@ export function saveScheduledTasks(tasks: ReadonlyArray<ScheduledTask>): void {
   } catch {
     // Storage can be unavailable (privacy mode, sandboxed webview, quota).
   }
+}
+
+/**
+ * Read and sanitize automations stored under `desktop.automations` in
+ * `config.toml`. Returns `null` when that key is absent or malformed so
+ * callers can distinguish an empty saved list from an unconfigured file.
+ * Mirrors the loaded tasks into `localStorage` only when local storage has no
+ * saved entry yet (for example after a WebView storage clear/rebuild).
+ */
+export function syncScheduledTasksFromConfig(
+  configRecord: Record<string, unknown> | null | undefined,
+): ScheduledTask[] | null {
+  if (
+    typeof configRecord !== "object" ||
+    configRecord === null ||
+    Array.isArray(configRecord)
+  ) {
+    return null;
+  }
+  const desktop = configRecord.desktop;
+  if (typeof desktop !== "object" || desktop === null || Array.isArray(desktop)) {
+    return null;
+  }
+  const rawAutomations = (desktop as Record<string, unknown>).automations;
+  if (!Array.isArray(rawAutomations)) {
+    return null;
+  }
+  const tasks = sanitizeLoadedTasks(rawAutomations);
+  try {
+    if (window.localStorage.getItem(STORAGE_KEY) === null) {
+      saveScheduledTasks(tasks);
+    }
+  } catch {
+    // Ignore unavailable storage (privacy mode, non-browser environments).
+  }
+  return tasks;
+}
+
+let pendingConfigPersistTasks: ScheduledTask[] | null = null;
+let configPersistPromise: Promise<void> | null = null;
+
+/**
+ * Mirror automations into `config.toml` at `desktop.automations`, ignoring
+ * offline or unsupported engine errors so `localStorage` remains non-blocking.
+ * Serializes concurrent writes and coalesces queued snapshots to the latest one.
+ */
+export function persistScheduledTasksToConfig(
+  tasks: ScheduledTask[],
+): Promise<void> {
+  pendingConfigPersistTasks = tasks.slice();
+  if (configPersistPromise !== null) {
+    return configPersistPromise;
+  }
+  configPersistPromise = (async () => {
+    try {
+      while (pendingConfigPersistTasks !== null) {
+        const snapshot = pendingConfigPersistTasks;
+        pendingConfigPersistTasks = null;
+        try {
+          const value: JsonValue = snapshot.map(toConfigJsonTask);
+          await writeConfigValue({
+            keyPath: CONFIG_KEY_PATH,
+            value,
+            mergeStrategy: "replace",
+          });
+        } catch {
+          // Disconnected / unsupported engines ignore remote config persistence.
+        }
+      }
+    } finally {
+      configPersistPromise = null;
+    }
+  })();
+  return configPersistPromise;
 }
 
 export function createScheduledTask(input: {

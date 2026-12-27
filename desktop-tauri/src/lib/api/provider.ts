@@ -32,9 +32,15 @@ export type RouterWebModel = {
   ownedBy: string | null;
 };
 
+export type ProviderLoginResult = {
+  status: ProviderStatus;
+  models: RouterModel[];
+};
+
 export type ProviderErrorCode =
   | "invalid_input"
   | "invalid_key"
+  | "forbidden"
   | "network"
   | "bad_response"
   | "storage"
@@ -105,8 +111,13 @@ export function providerListWebModels(args?: {
 /** Validates the key against the router, stores it and returns the model list. */
 export function providerLogin(
   apiKey: string,
-): Promise<{ status: ProviderStatus; models: RouterModel[] }> {
-  return call("provider_login", { apiKey });
+  baseUrl?: string,
+): Promise<ProviderLoginResult> {
+  const trimmedBaseUrl = baseUrl?.trim();
+  return call<ProviderLoginResult>("provider_login", {
+    apiKey,
+    ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+  });
 }
 
 export function providerSelectModel(
@@ -136,6 +147,8 @@ export function describeProviderError(err: ProviderError): string {
   switch (err.code) {
     case "invalid_key":
       return "The router rejected this API key. Check it and try again.";
+    case "forbidden":
+      return err.message || "This provider action is not allowed from this window.";
     case "network":
       return `Could not reach the router: ${err.message}`;
     case "bad_response":
@@ -144,5 +157,18 @@ export function describeProviderError(err: ProviderError): string {
       return `The key was valid but could not be saved: ${err.message}`;
     default:
       return err.message;
+  }
+}
+
+/** Human text for a failed logout command, without login-specific phrasing. */
+export function describeLogoutError(err: unknown): string {
+  const providerErr = toProviderError(err);
+  switch (providerErr.code) {
+    case "forbidden":
+      return providerErr.message || "Logging out is not allowed from this window.";
+    case "storage":
+      return `Could not remove the stored API key: ${providerErr.message}`;
+    default:
+      return providerErr.message || "Could not log out.";
   }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from "react";
+import { readAccount } from "../../lib/api/account";
 import {
   disableRemoteControl,
   enableRemoteControl,
@@ -15,6 +16,10 @@ import type { RemoteControlPairingStartResponse } from "../../lib/protocol/v2/Re
 import type { RemoteControlStatusReadResponse } from "../../lib/protocol/v2/RemoteControlStatusReadResponse";
 import { Icon } from "../icons";
 import "./advanced-dialogs.css";
+
+const CHATGPT_AUTH_REQUIRED_NOTICE =
+  "Remote Control requires ChatGPT OAuth authentication via OpenAI's cloud relay (API-key / router authentication is not supported).";
+const PAIRING_POLL_INTERVAL_MS = 3000;
 
 export interface RemoteControlDialogProps {
   open: boolean;
@@ -57,6 +62,25 @@ function maskPairingCode(code: string): string {
   return code.replace(/[^\s-]/g, "•");
 }
 
+function toTimestampMs(raw: bigint | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const num = typeof raw === "bigint" ? Number(raw) : raw;
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.abs(num) < 1_000_000_000_000 ? num * 1000 : num;
+}
+
+function formatCountdown(remainingMs: number): string {
+  if (remainingMs <= 0) return "Expired";
+  const totalSeconds = Math.ceil(remainingMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
 export function RemoteControlDialog({
   open,
   onClose,
@@ -87,11 +111,15 @@ export function RemoteControlDialog({
   const programmaticCloseRef = useRef(false);
   const escapeResetTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const accountSeqRef = useRef(0);
+  const activeEnvIdRef = useRef("");
 
   const [status, setStatus] = useState<RemoteControlStatusReadResponse | null>(
     statusOverride ?? null,
   );
   const [loadingStatus, setLoadingStatus] = useState(false);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [ephemeral, setEphemeral] = useState(false);
   const [confirmEnable, setConfirmEnable] = useState(false);
   const [togglingStatus, setTogglingStatus] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -103,6 +131,7 @@ export function RemoteControlDialog({
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"pairing" | "manual" | null>(null);
   const [showCodes, setShowCodes] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [clients, setClients] = useState<RemoteControlClient[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -116,6 +145,7 @@ export function RemoteControlDialog({
   const statusSectionId = useId();
   const pairingSectionId = useId();
   const clientsSectionId = useId();
+  const ephemeralCheckboxId = useId();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -126,6 +156,7 @@ export function RemoteControlDialog({
       clientsSeqRef.current += 1;
       pairingSeqRef.current += 1;
       actionSeqRef.current += 1;
+      accountSeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -232,6 +263,7 @@ export function RemoteControlDialog({
     clientsSeqRef.current += 1;
     pairingSeqRef.current += 1;
     actionSeqRef.current += 1;
+    accountSeqRef.current += 1;
     pointerDownOnBackdropRef.current = false;
     escapeClosingRef.current = false;
 
@@ -250,6 +282,7 @@ export function RemoteControlDialog({
       }
       return () => {
         sessionRef.current += 1;
+        accountSeqRef.current += 1;
       };
     }
 
@@ -265,6 +298,8 @@ export function RemoteControlDialog({
     const initial = prevStatusOverrideRef.current ?? null;
     setStatus(initial);
     setLoadingStatus(false);
+    setAuthBlocked(false);
+    setEphemeral(false);
     setConfirmEnable(false);
     setTogglingStatus(false);
     setStatusError(null);
@@ -275,6 +310,7 @@ export function RemoteControlDialog({
     setPairingError(null);
     setCopiedKey(null);
     setShowCodes(false);
+    setNowMs(Date.now());
     setClients([]);
     setNextCursor(null);
     setLoadingClients(false);
@@ -283,6 +319,25 @@ export function RemoteControlDialog({
     setConfirmingClientId(null);
     setRevokingClientId(null);
     lastClientsEnvIdRef.current = null;
+
+    {
+      const session = sessionRef.current;
+      const acctSeq = ++accountSeqRef.current;
+      void readAccount({ refreshToken: false })
+        .catch(() => null)
+        .then((res) => {
+          if (!mountedRef.current || session !== sessionRef.current || acctSeq !== accountSeqRef.current) {
+            return;
+          }
+          const isChatgpt = res?.account?.type === "chatgpt";
+          if (!isChatgpt) {
+            setAuthBlocked(true);
+            setConfirmEnable(false);
+          } else {
+            setAuthBlocked(false);
+          }
+        });
+    }
 
     void refreshAll(initial);
     closeButtonRef.current?.focus();
@@ -293,6 +348,7 @@ export function RemoteControlDialog({
       clientsSeqRef.current += 1;
       pairingSeqRef.current += 1;
       actionSeqRef.current += 1;
+      accountSeqRef.current += 1;
       if (dialog) {
         if (typeof dialog.close === "function") {
           if (dialog.open) {
@@ -333,6 +389,70 @@ export function RemoteControlDialog({
     }
   }, [open, statusOverride, fetchClients]);
 
+  // Automatically poll pairing status every 3s while an unclaimed pairing code is displayed.
+  useEffect(() => {
+    if (!open || !pairing || pairingClaimed === true) return;
+    const pairingCode = pairing.pairingCode;
+    const expiresAtMs = toTimestampMs(pairing.expiresAt);
+    if (expiresAtMs !== null && Date.now() >= expiresAtMs) return;
+
+    const session = sessionRef.current;
+    let cancelled = false;
+    let inFlight = false;
+
+    const timer = window.setInterval(() => {
+      if (cancelled || !mountedRef.current || session !== sessionRef.current) return;
+      if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+        window.clearInterval(timer);
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+      void readRemoteControlPairingStatus({ pairingCode })
+        .then((res) => {
+          if (cancelled || !mountedRef.current || session !== sessionRef.current) return;
+          setPairingError(null);
+          setPairingClaimed(res.claimed);
+          if (res.claimed && activeEnvIdRef.current) {
+            void fetchClients(activeEnvIdRef.current);
+          }
+        })
+        .catch((err) => {
+          if (cancelled || !mountedRef.current || session !== sessionRef.current) return;
+          setPairingError(errorMessage(err) || "Failed to check pairing status.");
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, PAIRING_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, pairing, pairingClaimed, fetchClients]);
+
+  // Keep expiry countdown fresh every second while a pairing code is active and unclaimed.
+  useEffect(() => {
+    if (!open || !pairing || pairingClaimed === true) return;
+    const expiresAtMs = toTimestampMs(pairing.expiresAt);
+    if (expiresAtMs === null) return;
+    setNowMs(Date.now());
+    if (Date.now() >= expiresAtMs) return;
+
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= expiresAtMs) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [open, pairing, pairingClaimed]);
+
   // Reliable Escape handling across both native <dialog> browsers and jsdom.
   useEffect(() => {
     if (!open) return;
@@ -361,14 +481,20 @@ export function RemoteControlDialog({
   }
 
   const policyBlocked = allowRemoteControl === false;
+  const enableBlocked = policyBlocked || authBlocked;
   const activeEnvId = status?.environmentId?.trim() || pairing?.environmentId?.trim() || "";
+  activeEnvIdRef.current = activeEnvId;
   const currentState = status?.status ?? "disabled";
   const isDisabledState = currentState === "disabled";
   const isErroredState = currentState === "errored";
   const canPair = Boolean(status) && !isDisabledState && !policyBlocked;
+  const pairingExpiresAtMs = pairing ? toTimestampMs(pairing.expiresAt) : null;
+  const pairingRemainingMs =
+    pairingExpiresAtMs !== null ? Math.max(0, pairingExpiresAtMs - nowMs) : null;
+  const pairingExpired = pairingRemainingMs !== null && pairingRemainingMs <= 0;
 
   const handleToggleRemoteControl = async (enable: boolean) => {
-    if (togglingStatus || (enable && policyBlocked)) return;
+    if (togglingStatus || (enable && enableBlocked)) return;
     const session = sessionRef.current;
     const seq = ++actionSeqRef.current;
     setTogglingStatus(true);
@@ -376,7 +502,7 @@ export function RemoteControlDialog({
 
     try {
       const nextStatus = enable
-        ? await enableRemoteControl({})
+        ? await enableRemoteControl({ ephemeral })
         : await disableRemoteControl();
       if (!mountedRef.current || session !== sessionRef.current || seq !== actionSeqRef.current) {
         return;
@@ -605,6 +731,18 @@ export function RemoteControlDialog({
             </div>
           )}
 
+          {authBlocked && (
+            <div
+              className="advanced-dialog__alert advanced-dialog__alert--warning"
+              role="status"
+            >
+              <Icon name="info" size={14} />
+              <div className="advanced-dialog__alert-content">
+                {CHATGPT_AUTH_REQUIRED_NOTICE}
+              </div>
+            </div>
+          )}
+
           <section className="advanced-dialog__section" aria-labelledby={statusSectionId}>
             <div className="advanced-dialog__section-header">
               <div className="advanced-dialog__section-title-group">
@@ -618,11 +756,13 @@ export function RemoteControlDialog({
                     <button
                       type="button"
                       className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
-                      disabled={togglingStatus || policyBlocked}
+                      disabled={togglingStatus || enableBlocked}
                       title={
                         policyBlocked
                           ? "Remote control is disabled by managed organization policy."
-                          : undefined
+                          : authBlocked
+                            ? CHATGPT_AUTH_REQUIRED_NOTICE
+                            : undefined
                       }
                       onClick={() => {
                         setConfirmEnable(true);
@@ -638,11 +778,13 @@ export function RemoteControlDialog({
                       <button
                         type="button"
                         className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
-                        disabled={togglingStatus || policyBlocked}
+                        disabled={togglingStatus || enableBlocked}
                         title={
                           policyBlocked
                             ? "Remote control is disabled by managed organization policy."
-                            : undefined
+                            : authBlocked
+                              ? CHATGPT_AUTH_REQUIRED_NOTICE
+                              : undefined
                         }
                         onClick={() => {
                           setConfirmEnable(true);
@@ -665,7 +807,33 @@ export function RemoteControlDialog({
               </div>
             </div>
 
-            {confirmEnable && !policyBlocked && (isDisabledState || isErroredState) && (
+            {(isDisabledState || isErroredState) && (
+              <label
+                htmlFor={ephemeralCheckboxId}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  alignSelf: "flex-start",
+                  fontSize: "12.5px",
+                  color: "var(--text-secondary)",
+                  cursor: enableBlocked || togglingStatus ? "default" : "pointer",
+                  userSelect: "none",
+                }}
+              >
+                <input
+                  id={ephemeralCheckboxId}
+                  type="checkbox"
+                  checked={ephemeral}
+                  disabled={togglingStatus || enableBlocked}
+                  onChange={(event) => setEphemeral(event.target.checked)}
+                  style={{ accentColor: "var(--accent)", cursor: "inherit" }}
+                />
+                <span>Ephemeral session (do not persist across restarts)</span>
+              </label>
+            )}
+
+            {confirmEnable && !enableBlocked && (isDisabledState || isErroredState) && (
               <div
                 className="advanced-dialog__alert advanced-dialog__alert--warning"
                 role="region"
@@ -689,7 +857,7 @@ export function RemoteControlDialog({
                     <button
                       type="button"
                       className="advanced-dialog__btn advanced-dialog__btn--primary advanced-dialog__btn--compact"
-                      disabled={togglingStatus || policyBlocked}
+                      disabled={togglingStatus || enableBlocked}
                       onClick={() => void handleToggleRemoteControl(true)}
                     >
                       {togglingStatus ? "Enabling…" : "Confirm enable"}
@@ -774,6 +942,21 @@ export function RemoteControlDialog({
                 <div className="advanced-dialog__card-header">
                   <h4 className="advanced-dialog__card-title">Active Pairing Session</h4>
                   <div className="advanced-dialog__section-actions">
+                    {pairingRemainingMs !== null && pairingClaimed !== true && (
+                      <span
+                        className={`advanced-dialog__badge ${
+                          pairingExpired
+                            ? "advanced-dialog__badge--danger"
+                            : pairingRemainingMs <= 60_000
+                              ? "advanced-dialog__badge--warning"
+                              : "advanced-dialog__badge--neutral"
+                        }`}
+                      >
+                        {pairingExpired
+                          ? "Expired"
+                          : `Expires in ${formatCountdown(pairingRemainingMs)}`}
+                      </span>
+                    )}
                     {pairingClaimed !== null && (
                       <span
                         className={`advanced-dialog__badge ${
@@ -808,12 +991,72 @@ export function RemoteControlDialog({
                   </div>
                 </div>
 
-                <dl className="advanced-dialog__kv">
-                  <dt>Pairing code</dt>
-                  <dd>
-                    <code className="advanced-dialog__pairing-code">
-                      {showCodes ? pairing.pairingCode : maskPairingCode(pairing.pairingCode)}
-                    </code>
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                    padding: "12px",
+                    border: "1px solid var(--border-strong)",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-elevated)",
+                  }}
+                >
+                  {pairing.manualPairingCode && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                      }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                        <span className="advanced-dialog__label">Manual pairing code</span>
+                        <code
+                          className="advanced-dialog__pairing-code"
+                          style={{
+                            fontSize: "16px",
+                            letterSpacing: "0.12em",
+                            padding: "6px 12px",
+                          }}
+                        >
+                          {showCodes
+                            ? pairing.manualPairingCode
+                            : maskPairingCode(pairing.manualPairingCode)}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
+                        aria-label="Copy manual pairing code"
+                        title="Copy manual pairing code"
+                        onClick={() =>
+                          void handleCopyCode("manual", pairing.manualPairingCode ?? "")
+                        }
+                      >
+                        <Icon name={copiedKey === "manual" ? "check" : "copy"} size={12} />
+                        <span>{copiedKey === "manual" ? "Copied" : "Copy"}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: "8px",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: "3px", minWidth: 0 }}>
+                      <span className="advanced-dialog__label">Pairing code</span>
+                      <code className="advanced-dialog__pairing-code">
+                        {showCodes ? pairing.pairingCode : maskPairingCode(pairing.pairingCode)}
+                      </code>
+                    </div>
                     <button
                       type="button"
                       className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
@@ -824,41 +1067,31 @@ export function RemoteControlDialog({
                       <Icon name={copiedKey === "pairing" ? "check" : "copy"} size={12} />
                       <span>{copiedKey === "pairing" ? "Copied" : "Copy"}</span>
                     </button>
-                  </dd>
+                  </div>
+                </div>
 
-                  {pairing.manualPairingCode && (
-                    <>
-                      <dt>Manual code</dt>
-                      <dd>
-                        <code className="advanced-dialog__pairing-code">
-                          {showCodes
-                            ? pairing.manualPairingCode
-                            : maskPairingCode(pairing.manualPairingCode)}
-                        </code>
-                        <button
-                          type="button"
-                          className="advanced-dialog__btn advanced-dialog__btn--secondary advanced-dialog__btn--compact"
-                          aria-label="Copy manual pairing code"
-                          title="Copy manual pairing code"
-                          onClick={() =>
-                            void handleCopyCode("manual", pairing.manualPairingCode ?? "")
-                          }
-                        >
-                          <Icon name={copiedKey === "manual" ? "check" : "copy"} size={12} />
-                          <span>{copiedKey === "manual" ? "Copied" : "Copy"}</span>
-                        </button>
-                      </dd>
-                    </>
-                  )}
-
+                <dl className="advanced-dialog__kv">
                   <dt>Environment ID</dt>
                   <dd>
                     <code className="advanced-dialog__code">{pairing.environmentId}</code>
                   </dd>
 
                   <dt>Expires at</dt>
-                  <dd>{formatTimestampMsOrSec(pairing.expiresAt)}</dd>
+                  <dd>
+                    <span>{formatTimestampMsOrSec(pairing.expiresAt)}</span>
+                    {pairingRemainingMs !== null && pairingClaimed !== true && (
+                      <span className="advanced-dialog__muted">
+                        ({pairingExpired ? "Expired" : `${formatCountdown(pairingRemainingMs)} remaining`})
+                      </span>
+                    )}
+                  </dd>
                 </dl>
+
+                {pairingClaimed !== true && !pairingExpired && (
+                  <p className="advanced-dialog__muted">
+                    Checking pairing status automatically every 3 seconds…
+                  </p>
+                )}
               </div>
             )}
           </section>

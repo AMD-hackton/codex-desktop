@@ -4,10 +4,10 @@ import { ToolRow } from "./ToolRow";
 import "./web-search-card.css";
 
 type WebSearchItem = Extract<ThreadItem, { type: "webSearch" }>;
-type SearchResult = { title: string; url: string };
+type DetailLine = { prefix?: string; text: string; url?: string };
 
 const MAX_LABEL_CHARS = 160;
-const MAX_RESULT_CHARS = 500;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 /** Protocol payloads arrive as `any`; read them through this guard only. */
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -31,6 +31,18 @@ function oneLine(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+function safeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 function queryOf(item: WebSearchItem): string {
   const direct = text(item?.query);
   if (direct.trim().length > 0) return direct;
@@ -52,15 +64,15 @@ function queryOf(item: WebSearchItem): string {
 }
 
 /**
- * Extra lines for the text fallback. Result rows are not part of the checked-in
- * protocol yet, so most payloads only carry the action the model requested;
- * render that verbatim instead of inventing rows.
+ * Extra lines for the action the model requested. Valid http(s) URLs from
+ * `openPage` and `findInPage` become external links; everything else renders
+ * as plain text.
  */
-function actionLines(action: unknown, query: string): string[] {
+function actionLines(action: unknown, query: string): DetailLine[] {
   const record = asRecord(action);
   if (!record) return [];
 
-  const lines: string[] = [];
+  const lines: DetailLine[] = [];
   const type = text(record.type);
   const url = text(record.url);
   const pattern = text(record.pattern);
@@ -68,12 +80,18 @@ function actionLines(action: unknown, query: string): string[] {
   switch (type) {
     case "search": {
       const actionQuery = text(record.query);
-      if (actionQuery && actionQuery !== query) lines.push(`query: ${actionQuery}`);
+      if (actionQuery && actionQuery !== query) {
+        lines.push({ prefix: "query: ", text: actionQuery });
+      }
       if (Array.isArray(record.queries)) {
         for (const entry of record.queries) {
           const value = text(entry);
-          if (value && value !== query && !lines.includes(`query: ${value}`)) {
-            lines.push(`query: ${value}`);
+          if (
+            value &&
+            value !== query &&
+            !lines.some((line) => line.prefix === "query: " && line.text === value)
+          ) {
+            lines.push({ prefix: "query: ", text: value });
           }
         }
       }
@@ -81,12 +99,18 @@ function actionLines(action: unknown, query: string): string[] {
     }
     case "openPage":
     case "open_page":
-      if (url) lines.push(`page: ${url}`);
+      if (url) {
+        const href = safeHttpUrl(url);
+        lines.push({ prefix: "page: ", text: url, ...(href ? { url: href } : {}) });
+      }
       break;
     case "findInPage":
     case "find_in_page":
-      if (url) lines.push(`page: ${url}`);
-      if (pattern) lines.push(`pattern: ${pattern}`);
+      if (url) {
+        const href = safeHttpUrl(url);
+        lines.push({ prefix: "page: ", text: url, ...(href ? { url: href } : {}) });
+      }
+      if (pattern) lines.push({ prefix: "pattern: ", text: pattern });
       break;
     default:
       break;
@@ -95,49 +119,46 @@ function actionLines(action: unknown, query: string): string[] {
   return lines;
 }
 
-/**
- * Newer payloads may attach a `results` array. Read it defensively: unknown
- * shapes are skipped rather than rendered, and nothing here is treated as HTML.
- */
-function resultsOf(item: WebSearchItem): SearchResult[] {
-  const raw = asRecord(item)?.results;
-  if (!Array.isArray(raw)) return [];
-
-  const rows: SearchResult[] = [];
-  for (const entry of raw) {
-    const record = asRecord(entry);
-    if (!record) continue;
-    const title = text(record.title) || text(record.name);
-    const url = text(record.url) || text(record.href) || text(record.link);
-    if (!title && !url) continue;
-    rows.push({
-      title: clip(title || url, MAX_RESULT_CHARS),
-      url: url && url !== title ? clip(url, MAX_RESULT_CHARS) : "",
-    });
-  }
-  return rows;
-}
-
 export function WebSearchCard({ item }: { item: WebSearchItem }): ReactElement {
   const query = queryOf(item);
+  const trimmedQuery = query.trim();
   const label = query ? clip(oneLine(query), MAX_LABEL_CHARS) : "web search";
-  const results = resultsOf(item);
-  const rawText = [query.trim(), ...actionLines(item?.action, query.trim())]
-    .filter((line) => line.length > 0)
-    .join("\n");
+  const extraLines = actionLines(item?.action, trimmedQuery);
+  const queryDuplicatesPage =
+    trimmedQuery.length > 0 &&
+    extraLines.some((line) => line.prefix === "page: " && line.text.trim() === trimmedQuery);
+
+  const lines: DetailLine[] = [];
+  if (trimmedQuery && !queryDuplicatesPage) {
+    const queryHref = safeHttpUrl(trimmedQuery);
+    lines.push({
+      text: trimmedQuery,
+      ...(queryHref ? { url: queryHref } : {}),
+    });
+  }
+  lines.push(...extraLines);
 
   const detail =
-    results.length > 0 ? (
-      <div className="web-search__list">
-        {results.map((row, index) => (
-          <div key={`${row.url}-${index}`} className="web-search__result">
-            <span className="web-search__title">{row.title}</span>
-            {row.url ? <span className="web-search__url">{row.url}</span> : null}
+    lines.length > 0 ? (
+      <div className="web-search__detail">
+        {lines.map((line, index) => (
+          <div key={index} className="web-search__line">
+            {line.prefix ? <span>{line.prefix}</span> : null}
+            {line.url ? (
+              <a
+                className="web-search__link"
+                href={line.url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {line.text}
+              </a>
+            ) : (
+              line.text
+            )}
           </div>
         ))}
       </div>
-    ) : rawText ? (
-      <pre>{rawText}</pre>
     ) : undefined;
 
   return <ToolRow icon="globe" verb="Searched" label={label} detail={detail} />;

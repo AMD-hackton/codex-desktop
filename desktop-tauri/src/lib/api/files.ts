@@ -260,6 +260,18 @@ export function openPath(path: string, root?: string | null): Promise<void> {
 }
 
 /**
+ * Reveals a workspace file or directory in the OS file manager without opening
+ * or executing it.
+ */
+export function revealPath(path: string, root?: string | null): Promise<void> {
+  const trimmed = typeof root === "string" ? root.trim() : "";
+  if (!trimmed) {
+    return Promise.reject(new Error("workspace root cannot be empty"));
+  }
+  return invoke("reveal_path", { path, root: trimmed });
+}
+
+/**
  * Run a one-shot fuzzy file search across the given roots.
  *
  * Pass a `cancellationToken` to cancel a previous search that used the same

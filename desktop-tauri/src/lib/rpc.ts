@@ -35,29 +35,49 @@ export type EngineBoot = {
 };
 
 let connectPromise: Promise<EngineBoot> | null = null;
+let activeMessageHandler: ((msg: JsonRpcMessage) => void) | null = null;
+let activeChannel: Channel<string> | null = null;
+const resetListeners = new Set<() => void>();
+
+/** Register a callback invoked whenever `resetConnection()` clears the engine boot. */
+export function onConnectionReset(listener: () => void): () => void {
+  resetListeners.add(listener);
+  return () => {
+    resetListeners.delete(listener);
+  };
+}
+
 /**
  * Spawns the sidecar once and wires its output stream into `onMessage`.
  * Memoized because React StrictMode runs effects twice in dev.
  */
 export function connect(onMessage: (msg: JsonRpcMessage) => void): Promise<EngineBoot> {
+  activeMessageHandler = onMessage;
   if (connectPromise) return connectPromise;
 
-  connectPromise = (async () => {
-    const channel = new Channel<string>();
+  const channel = new Channel<string>();
+  activeChannel = channel;
+  const promise = (async () => {
     channel.onmessage = (line) => {
+      if (channel !== activeChannel) return;
       try {
-        onMessage(JSON.parse(line) as JsonRpcMessage);
+        activeMessageHandler?.(JSON.parse(line) as JsonRpcMessage);
       } catch (err) {
         console.warn("dropping unparseable engine line", err);
       }
     };
     return await invoke<EngineBoot>("app_start", { channel });
   })().catch((err) => {
-    connectPromise = null;
+    if (connectPromise === promise) connectPromise = null;
+    if (activeChannel === channel) {
+      activeChannel = null;
+      activeMessageHandler = null;
+    }
     throw err;
   });
+  connectPromise = promise;
 
-  return connectPromise;
+  return promise;
 }
 
 /**
@@ -88,4 +108,13 @@ export function rpcRespondError(id: number | string, code: number, message: stri
  */
 export function resetConnection(): void {
   connectPromise = null;
+  activeMessageHandler = null;
+  activeChannel = null;
+  for (const listener of resetListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors during teardown
+    }
+  }
 }

@@ -39,11 +39,10 @@ export type IconRailUpdateStatus =
   | "error";
 
 export type IconRailProps = {
-  active?: RailSectionId | "agent" | "projects" | null;
+  active?: RailSectionId | null;
   splitOpen?: boolean;
   tasksBadgeCount?: number;
   moreMenuActions?: RailMoreActions | null;
-  moreActions?: RailMoreActions | null;
   onNewChat?(): void;
   onSelect?(id: RailSectionId): void;
   onToggleSplit?(): void;
@@ -66,7 +65,7 @@ function normaliseCount(value: number | undefined): number {
 
 function normaliseInitials(value: string | undefined): string {
   const text = typeof value === "string" ? value.trim().slice(0, 2).toUpperCase() : "";
-  return text.length > 0 ? text : "AS";
+  return text.length > 0 ? text : "CD";
 }
 
 export function IconRail({
@@ -74,7 +73,6 @@ export function IconRail({
   splitOpen = false,
   tasksBadgeCount = 0,
   moreMenuActions = null,
-  moreActions = null,
   onNewChat,
   onSelect,
   onToggleSplit,
@@ -84,7 +82,7 @@ export function IconRail({
   updateStatus = "idle",
   updateVersion = null,
   badgeCount = 0,
-  initials = "AS",
+  initials = "CD",
   interfaceMode,
 }: IconRailProps): ReactElement {
   const appearance = useSyncExternalStore(
@@ -101,7 +99,6 @@ export function IconRail({
   const avatarText = normaliseInitials(initials);
   const chatSelected = active === "chat";
 
-  const resolvedMoreActions = moreMenuActions ?? moreActions ?? null;
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const [moreState, setMoreState] = useState<{
     anchor: RailMoreMenuAnchor;
@@ -109,15 +106,15 @@ export function IconRail({
   } | null>(null);
 
   useEffect(() => {
-    if (!resolvedMoreActions && moreState !== null) {
+    if (!moreMenuActions && moreState !== null) {
       setMoreState(null);
     }
-  }, [resolvedMoreActions, moreState]);
+  }, [moreMenuActions, moreState]);
 
-  const moreOpen = moreState !== null && resolvedMoreActions !== null;
+  const moreOpen = moreState !== null && moreMenuActions !== null;
 
   const openMoreMenu = (initialFocus: "first" | "last" = "first") => {
-    if (!resolvedMoreActions) return;
+    if (!moreMenuActions) return;
     const rect = moreButtonRef.current?.getBoundingClientRect();
     if (!rect) return;
     setMoreState({
@@ -215,7 +212,7 @@ export function IconRail({
           aria-haspopup="menu"
           aria-expanded={moreOpen}
           aria-controls={moreOpen ? MORE_MENU_ID : undefined}
-          disabled={!resolvedMoreActions}
+          disabled={!moreMenuActions}
           onClick={() => {
             if (moreOpen) {
               setMoreState(null);
@@ -224,7 +221,7 @@ export function IconRail({
             }
           }}
           onKeyDown={(event) => {
-            if (!resolvedMoreActions) return;
+            if (!moreMenuActions) return;
             if (event.key === "ArrowDown") {
               event.preventDefault();
               if (!moreOpen) openMoreMenu("first");
@@ -316,12 +313,13 @@ export function IconRail({
         </button>
       </div>
 
-      {moreOpen && moreState && resolvedMoreActions ? (
+      {moreOpen && moreState && moreMenuActions ? (
         <RailMoreMenu
           id={MORE_MENU_ID}
           anchor={moreState.anchor}
-          actions={resolvedMoreActions}
+          actions={moreMenuActions}
           interfaceMode={resolvedInterfaceMode}
+          isWorkMode={isWorkMode}
           trigger={moreButtonRef.current}
           initialFocus={moreState.initialFocus}
           onDismiss={(restoreFocus) => {

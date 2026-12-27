@@ -35,17 +35,3 @@ export function clampText(
 
   return { text: input.slice(0, end), truncated: true };
 }
-
-/**
- * Serializes `value` with two-space indentation. Circular references, BigInt
- * values, and other non-representable inputs degrade to a fixed sentinel so
- * rendering never throws.
- */
-export function safeJson(value: unknown): string {
-  try {
-    const serialized = JSON.stringify(value, null, 2);
-    return serialized === undefined ? "[unserializable]" : serialized;
-  } catch {
-    return "[unserializable]";
-  }
-}

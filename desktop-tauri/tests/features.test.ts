@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { zipSync } from "fflate";
 
 import {
   computeWindowSizeForSegment,
@@ -43,6 +44,25 @@ import {
   stopKey,
   threadOptionLabel,
 } from "../src/components/preview/sideChatHelpers";
+import { sameWorkspace, workspaceKey } from "../src/lib/workspaces";
+import { classifyPreviewFile } from "../src/lib/preview/fileTypes";
+import { parseUnifiedDiff } from "../src/lib/preview/diffParser";
+import { parseDocx } from "../src/lib/preview/docxParser";
+import { parseXlsx } from "../src/lib/preview/xlsxParser";
+import { parsePptx } from "../src/lib/preview/pptxParser";
+import {
+  TURN_QUEUE_STORAGE_KEY,
+  loadTurnQueue,
+  saveTurnQueue,
+  shiftQueuedForThread,
+  type QueuedTurnMessage,
+} from "../src/lib/turnQueue";
+import {
+  loadScheduledTasks,
+  persistScheduledTasksToConfig,
+  syncScheduledTasksFromConfig,
+} from "../src/lib/scheduledTasks";
+import { formatDurationAlways } from "../src/lib/format/duration";
 import type { Thread } from "../src/lib/protocol/v2/Thread";
 import type { UiItem } from "../src/store/appStore";
 
@@ -989,3 +1009,600 @@ test("PdfPreview uses pdfjs-dist legacy build and loads PDFs without native Map.
   }
 });
 
+// ---------------------------------------------------------------------------
+// workspaces.ts
+// ---------------------------------------------------------------------------
+
+test("workspaceKey preserves POSIX case sensitivity while lowercasing Windows paths", () => {
+  assert.equal(workspaceKey("/home/Alice/Repo/"), "/home/Alice/Repo");
+  assert.equal(workspaceKey("/home/alice/repo"), "/home/alice/repo");
+  assert.notEqual(workspaceKey("/home/Alice/Repo"), workspaceKey("/home/alice/repo"));
+  assert.equal(sameWorkspace("/home/Alice/Repo", "/home/alice/repo"), false);
+  assert.equal(sameWorkspace("/home/Alice/Repo/", "/home/Alice/Repo"), true);
+  assert.equal(workspaceKey("/"), "/");
+
+  assert.equal(workspaceKey("C:\\Users\\Alice\\Repo\\"), "c:/users/alice/repo");
+  assert.equal(sameWorkspace("C:\\Users\\Alice\\Repo", "c:/users/alice/repo/"), true);
+  assert.equal(sameWorkspace("\\\\Server\\Share\\Repo\\", "\\\\server\\share\\repo"), true);
+  assert.equal(workspaceKey("   "), "");
+});
+
+// ---------------------------------------------------------------------------
+// fileTypes.ts
+// ---------------------------------------------------------------------------
+
+test("classifyPreviewFile handles macro-enabled Office docs, SVG, ZIP, and MP4", () => {
+  const docm = classifyPreviewFile("/repo/report.docm");
+  assert.equal(docm.kind, "docx");
+  assert.equal(docm.badge, "DOCM");
+  assert.equal(docm.mimeType, "application/vnd.ms-word.document.macroEnabled.12");
+
+  const xlsm = classifyPreviewFile("/repo/budget.xlsm");
+  assert.equal(xlsm.kind, "xlsx");
+  assert.equal(xlsm.badge, "XLSM");
+  assert.equal(xlsm.mimeType, "application/vnd.ms-excel.sheet.macroEnabled.12");
+
+  const pptm = classifyPreviewFile("/repo/deck.pptm");
+  assert.equal(pptm.kind, "pptx");
+  assert.equal(pptm.badge, "PPTM");
+  assert.equal(pptm.mimeType, "application/vnd.ms-powerpoint.presentation.macroEnabled.12");
+
+  const svg = classifyPreviewFile("/repo/diagram.svg");
+  assert.equal(svg.kind, "code");
+  assert.equal(svg.badge, "SVG");
+  assert.equal(svg.language, "xml");
+  assert.equal(svg.isSvg, true);
+  assert.equal(svg.mimeType, "image/svg+xml");
+
+  const zip = classifyPreviewFile("/repo/archive.zip");
+  assert.equal(zip.kind, "binary");
+  assert.equal(zip.badge, "ZIP");
+  assert.equal(zip.mimeType, "application/zip");
+
+  const mp4 = classifyPreviewFile("/repo/demo.mp4");
+  assert.equal(mp4.kind, "binary");
+  assert.equal(mp4.badge, "MP4");
+  assert.equal(mp4.mimeType, "video/mp4");
+});
+
+// ---------------------------------------------------------------------------
+// diffParser.ts (combined conflict hunks)
+// ---------------------------------------------------------------------------
+
+test("parseUnifiedDiff parses diff --cc combined conflict hunks", () => {
+  const rawDiff = [
+    "diff --cc src/conflict.ts",
+    "index 1111111,2222222..3333333",
+    "--- a/src/conflict.ts",
+    "+++ b/src/conflict.ts",
+    "@@@ -1,3 -1,3 +1,3 @@@",
+    "  const a = 1;",
+    "- const b = 2;",
+    "++const merged = 2;",
+    "  export { a };",
+  ].join("\n");
+
+  const parsed = parseUnifiedDiff(rawDiff);
+  assert.equal(parsed.files.length, 1);
+  assert.equal(parsed.totalAdditions, 1);
+  assert.equal(parsed.totalDeletions, 1);
+
+  const file = parsed.files[0];
+  assert.equal(file.newPath, "src/conflict.ts");
+  assert.equal(file.additions, 1);
+  assert.equal(file.deletions, 1);
+  assert.equal(file.hunks.length, 1);
+  assert.deepEqual(
+    file.hunks[0].lines.map((line) => ({
+      kind: line.kind,
+      content: line.content,
+      oldLine: line.oldLine,
+      newLine: line.newLine,
+    })),
+    [
+      { kind: "context", content: "const a = 1;", oldLine: 1, newLine: 1 },
+      { kind: "del", content: "const b = 2;", oldLine: 2, newLine: null },
+      { kind: "add", content: "const merged = 2;", oldLine: null, newLine: 2 },
+      { kind: "context", content: "export { a };", oldLine: 3, newLine: 3 },
+    ],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// docxParser.ts, xlsxParser.ts, pptxParser.ts
+// ---------------------------------------------------------------------------
+
+interface MockXmlAttr {
+  name: string;
+  localName: string;
+  value: string;
+}
+
+interface MockXmlNode {
+  nodeType: number;
+  textContent: string;
+}
+
+interface MockXmlElement extends MockXmlNode {
+  tagName: string;
+  localName: string;
+  namespaceURI: string;
+  attributes: MockXmlAttr[];
+  childNodes: MockXmlNode[];
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function parseMockXmlElement(xml: string): MockXmlElement {
+  const root: MockXmlElement = {
+    nodeType: 1,
+    tagName: "#root",
+    localName: "#root",
+    namespaceURI: "",
+    attributes: [],
+    childNodes: [],
+    get textContent() {
+      return this.childNodes.map((child) => child.textContent).join("");
+    },
+  };
+  const stack: MockXmlElement[] = [root];
+  const tokenRe = /<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<\/[^>]+>|<[^>]+\/>|<[^>]+>|[^<]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(xml)) !== null) {
+    const token = match[0];
+    if (token.startsWith("<?") || token.startsWith("<!--")) {
+      continue;
+    }
+    if (token.startsWith("</")) {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    if (token.startsWith("<")) {
+      const selfClosing = token.endsWith("/>");
+      const inner = token.slice(1, selfClosing ? -2 : -1).trim();
+      const nameMatch = /^([^\s/>]+)/.exec(inner);
+      if (!nameMatch) continue;
+      const tagName = nameMatch[1];
+      const colonIdx = tagName.indexOf(":");
+      const localName = colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
+      const attrSource = inner.slice(tagName.length);
+      const attributes: MockXmlAttr[] = [];
+      const attrRe = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let attrMatch: RegExpExecArray | null;
+      while ((attrMatch = attrRe.exec(attrSource)) !== null) {
+        const attrName = attrMatch[1];
+        const attrColon = attrName.indexOf(":");
+        attributes.push({
+          name: attrName,
+          localName: attrColon >= 0 ? attrName.slice(attrColon + 1) : attrName,
+          value: decodeXmlEntities(attrMatch[2] ?? attrMatch[3] ?? ""),
+        });
+      }
+      const el: MockXmlElement = {
+        nodeType: 1,
+        tagName,
+        localName,
+        namespaceURI: "",
+        attributes,
+        childNodes: [],
+        get textContent() {
+          return this.childNodes.map((child) => child.textContent).join("");
+        },
+      };
+      stack[stack.length - 1].childNodes.push(el);
+      if (!selfClosing) {
+        stack.push(el);
+      }
+      continue;
+    }
+    const text = decodeXmlEntities(token);
+    if (text.length > 0) {
+      stack[stack.length - 1].childNodes.push({
+        nodeType: 3,
+        textContent: text,
+      });
+    }
+  }
+  const docEl = root.childNodes.find((node): node is MockXmlElement => node.nodeType === 1);
+  if (!docEl) {
+    return {
+      nodeType: 1,
+      tagName: "parsererror",
+      localName: "parsererror",
+      namespaceURI: "",
+      attributes: [],
+      childNodes: [],
+      textContent: "Empty XML document",
+    };
+  }
+  return docEl;
+}
+
+function collectElements(
+  root: MockXmlElement,
+  predicate: (el: MockXmlElement) => boolean,
+): MockXmlElement[] {
+  const out: MockXmlElement[] = [];
+  const visit = (el: MockXmlElement): void => {
+    if (predicate(el)) out.push(el);
+    for (const child of el.childNodes) {
+      if (child.nodeType === 1) {
+        visit(child as MockXmlElement);
+      }
+    }
+  };
+  visit(root);
+  return out;
+}
+
+function withMockDomParser<T>(fn: () => T): T {
+  const prev = saveGlobalDescriptor("DOMParser");
+  class MockDOMParser {
+    parseFromString(xml: string): {
+      documentElement: MockXmlElement;
+      getElementsByTagName: (name: string) => MockXmlElement[];
+      getElementsByTagNameNS: (ns: string, name: string) => MockXmlElement[];
+    } {
+      const documentElement = parseMockXmlElement(xml);
+      return {
+        documentElement,
+        getElementsByTagName: (name: string) =>
+          collectElements(documentElement, (el) => name === "*" || el.tagName === name),
+        getElementsByTagNameNS: (ns: string, name: string) =>
+          collectElements(
+            documentElement,
+            (el) =>
+              (ns === "*" || el.namespaceURI === ns) && (name === "*" || el.localName === name),
+          ),
+      };
+    }
+  }
+  setGlobalValue("DOMParser", MockDOMParser);
+  try {
+    return fn();
+  } finally {
+    restoreGlobalDescriptor("DOMParser", prev);
+  }
+}
+
+function zipXmlFiles(entries: Record<string, string>): Uint8Array {
+  const enc = new TextEncoder();
+  const mapped: Record<string, Uint8Array> = {};
+  for (const [name, content] of Object.entries(entries)) {
+    mapped[name] = enc.encode(content);
+  }
+  return zipSync(mapped);
+}
+
+test("parseDocx, parseXlsx duration [h]:mm:ss, and parsePptx warnings work on OOXML archives", () => {
+  withMockDomParser(() => {
+    const docxBytes = zipXmlFiles({
+      "word/document.xml":
+        '<w:document><w:body><w:p><w:r><w:t>Hello DOCX</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl></w:body></w:document>',
+      "word/header1.xml": "<w:hdr><w:p><w:r><w:t>Header text</w:t></w:r></w:p></w:hdr>",
+      "word/footer1.xml": "<w:ftr><w:p><w:r><w:t>Footer text</w:t></w:r></w:p></w:ftr>",
+      "word/footnotes.xml":
+        '<w:footnotes><w:footnote w:id="1"><w:p><w:r><w:t>Note 1</w:t></w:r></w:p></w:footnote></w:footnotes>',
+    });
+    const docx = parseDocx(docxBytes);
+    try {
+      assert.equal(docx.blocks[0].kind, "paragraph");
+      if (docx.blocks[0].kind === "paragraph") {
+        assert.equal(docx.blocks[0].runs.map((r) => r.text).join(""), "Hello DOCX");
+      }
+      assert.equal(docx.blocks[1].kind, "table");
+      assert.ok(docx.warnings.some((w) => w.includes("nested table")));
+      assert.ok(docx.warnings.some((w) => w.includes("headers")));
+      assert.ok(docx.warnings.some((w) => w.includes("footers")));
+      assert.ok(docx.warnings.some((w) => w.includes("footnotes")));
+    } finally {
+      docx.revokeUrls();
+    }
+
+    const xlsxBytes = zipXmlFiles({
+      "xl/workbook.xml":
+        '<workbook><sheets><sheet name="Times" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels":
+        '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+      "xl/styles.xml":
+        '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[h]:mm:ss"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>',
+      "xl/worksheets/sheet1.xml":
+        '<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>1.5</v></c></row></sheetData></worksheet>',
+    });
+    const workbook = parseXlsx(xlsxBytes);
+    assert.equal(workbook.sheets.length, 1);
+    assert.equal(workbook.sheets[0].name, "Times");
+    assert.equal(workbook.sheets[0].rows[0][0].value, "36:00:00");
+    assert.equal(workbook.sheets[0].rows[0][0].type, "number");
+
+    const pptxBytes = zipXmlFiles({
+      "ppt/presentation.xml":
+        '<p:presentation><p:sldSz cx="9144000" cy="5143500"/><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels":
+        '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
+      "ppt/slides/slide1.xml":
+        "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide Title</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><c:chart/></a:graphicData></a:graphic></p:graphicFrame><p:graphicFrame><a:graphic><a:graphicData><dgm:relIds/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>",
+    });
+    const pptx = parsePptx(pptxBytes);
+    try {
+      assert.equal(pptx.slides.length, 1);
+      assert.ok(
+        pptx.slides[0].title === "Slide Title" ||
+          pptx.slides[0].lines.some((line) => line.text === "Slide Title"),
+      );
+      assert.ok(pptx.warnings.some((w) => w.includes("Embedded charts")));
+      assert.ok(pptx.warnings.some((w) => w.includes("SmartArt")));
+    } finally {
+      pptx.revokeUrls();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// turnQueue.ts
+// ---------------------------------------------------------------------------
+
+function createMockStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...map.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+  };
+}
+
+test("turnQueue saveTurnQueue, loadTurnQueue, and shiftQueuedForThread round-trip and sanitize entries", () => {
+  const storage = createMockStorage();
+  const msg1: QueuedTurnMessage = {
+    id: "q-1",
+    text: "First follow-up",
+    attachments: [],
+    createdAt: 1_700_000_001,
+  };
+  const msg2: QueuedTurnMessage = {
+    id: "q-2",
+    text: "Second follow-up",
+    attachments: [
+      {
+        id: "att-1",
+        name: "notes.txt",
+        kind: "doc",
+        source: { type: "inlineText", name: "notes.txt", text: "body" },
+      },
+    ],
+    createdAt: 1_700_000_002,
+  };
+
+  saveTurnQueue({ "thr-q": [msg1, msg2] }, storage);
+  assert.ok(storage.getItem(TURN_QUEUE_STORAGE_KEY));
+  const loaded = loadTurnQueue(storage);
+  assert.deepEqual(loaded, { "thr-q": [msg1, msg2] });
+
+  const firstShift = shiftQueuedForThread(loaded, "thr-q");
+  assert.deepEqual(firstShift.item, msg1);
+  assert.deepEqual(firstShift.next, { "thr-q": [msg2] });
+
+  const secondShift = shiftQueuedForThread(firstShift.next, "thr-q");
+  assert.deepEqual(secondShift.item, msg2);
+  assert.deepEqual(secondShift.next, {});
+
+  saveTurnQueue(secondShift.next, storage);
+  assert.equal(storage.getItem(TURN_QUEUE_STORAGE_KEY), null);
+
+  // Malformed entries and unsafe keys are skipped on load.
+  storage.setItem(
+    TURN_QUEUE_STORAGE_KEY,
+    `{"__proto__":${JSON.stringify([msg1])},"thr-clean":${JSON.stringify([
+      { id: "bad-empty", text: "   ", attachments: [], createdAt: 1 },
+      {
+        id: "bad-att",
+        text: "has bad att",
+        attachments: [{ id: "x", name: "x", kind: "unknown", source: { type: "bogus" } }],
+        createdAt: 1,
+      },
+      msg1,
+    ])}}`,
+  );
+  assert.deepEqual(loadTurnQueue(storage), { "thr-clean": [msg1] });
+});
+
+// ---------------------------------------------------------------------------
+// scheduledTasks.ts
+// ---------------------------------------------------------------------------
+
+test("syncScheduledTasksFromConfig sanitizes tasks and mirrors into localStorage only when empty", () => {
+  const prevWindow = saveGlobalDescriptor("window");
+  const prevLocalStorage = saveGlobalDescriptor("localStorage");
+  const mockLocalStorage = createMockStorage();
+  setGlobalValue("localStorage", mockLocalStorage);
+  setGlobalValue("window", { localStorage: mockLocalStorage });
+
+  try {
+    assert.equal(syncScheduledTasksFromConfig(null), null);
+    assert.equal(syncScheduledTasksFromConfig({ desktop: {} }), null);
+    assert.equal(syncScheduledTasksFromConfig({ desktop: { automations: "bad" } }), null);
+
+    const synced = syncScheduledTasksFromConfig({
+      desktop: {
+        automations: [
+          {
+            id: "task-1",
+            name: "Daily summary",
+            prompt: "Summarize changes",
+            workspace: "  /repo  ",
+            schedule: "daily",
+            enabled: true,
+            createdAt: 1_700_000_000,
+            lastRunAt: null,
+            nextRunAt: 1_700_086_400,
+            lastThreadId: null,
+            lastStatus: "running",
+            lastError: null,
+          },
+          // Duplicate id and invalid schedule must be dropped.
+          {
+            id: "task-1",
+            name: "Duplicate",
+            prompt: "Ignore",
+            schedule: "hourly",
+          },
+          {
+            id: "task-bad",
+            name: "Bad schedule",
+            prompt: "Ignore",
+            schedule: "yearly",
+          },
+        ],
+      },
+    });
+    assert.ok(synced);
+    assert.equal(synced.length, 1);
+    assert.equal(synced[0].id, "task-1");
+    assert.equal(synced[0].workspace, "/repo");
+    assert.equal(synced[0].lastStatus, "idle");
+    assert.equal(loadScheduledTasks().length, 1);
+
+    // Existing localStorage state must not be overwritten by a subsequent config sync.
+    const second = syncScheduledTasksFromConfig({
+      desktop: {
+        automations: [
+          {
+            id: "task-2",
+            name: "Hourly check",
+            prompt: "Check CI",
+            workspace: null,
+            schedule: "hourly",
+            enabled: false,
+            createdAt: 1_700_000_100,
+          },
+        ],
+      },
+    });
+    assert.ok(second);
+    assert.equal(second.length, 1);
+    assert.equal(second[0].id, "task-2");
+    assert.equal(second[0].nextRunAt, null);
+    assert.equal(loadScheduledTasks()[0].id, "task-1");
+  } finally {
+    restoreGlobalDescriptor("window", prevWindow);
+    restoreGlobalDescriptor("localStorage", prevLocalStorage);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tauri packaging configs
+// ---------------------------------------------------------------------------
+
+test("tauri.conf.json CSP allows 'self' connect-src and tauri.release.conf.json bundles codex-uv and Python archives", () => {
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "src-tauri/tauri.conf.json"), "utf8"),
+  ) as { app?: { security?: { csp?: string; devCsp?: string } } };
+  const csp = tauriConf.app?.security?.csp ?? "";
+  const devCsp = tauriConf.app?.security?.devCsp ?? "";
+  assert.ok(csp.includes("connect-src 'self'"), `expected connect-src 'self' in csp: ${csp}`);
+  assert.ok(
+    devCsp.includes("connect-src 'self'"),
+    `expected connect-src 'self' in devCsp: ${devCsp}`,
+  );
+
+  const releaseConf = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "src-tauri/tauri.release.conf.json"), "utf8"),
+  ) as { bundle?: { externalBin?: string[]; resources?: Record<string, string> } };
+  const externalBin = releaseConf.bundle?.externalBin ?? [];
+  const resources = releaseConf.bundle?.resources ?? {};
+  assert.ok(externalBin.includes("binaries/codex"));
+  assert.ok(externalBin.includes("binaries/codex-uv"));
+  assert.equal(resources["resources/python-runtime.tar.gz"], "python-runtime.tar.gz");
+  assert.equal(resources["resources/python-wheels.tar.gz"], "python-wheels.tar.gz");
+});
+
+test("Wave 3 regressions: combined diff deletion, duration rounding, TOML null omission, and Windows workspaceKey", async () => {
+  // Combined diff deletion with " -deleted" and "-0,0" hunk header.
+  const combinedDiff = [
+    "diff --cc src/example.ts",
+    "@@@ -1,1 -1,2 +1,1 @@@",
+    "  keep",
+    " -deleted-from-second-parent",
+    "--- a/src/zero.ts",
+    "+++ b/src/zero.ts",
+    "@@ -0,0 +1,1 @@",
+    "+added",
+  ].join("\n");
+  const parsed = parseUnifiedDiff(combinedDiff);
+  assert.equal(parsed.files.length, 2);
+  const firstLines = parsed.files[0].hunks[0].lines;
+  assert.ok(firstLines.some((line) => line.kind === "del" && line.content.includes("deleted-from-second-parent")));
+
+  // Rounding across 1000ms boundary must format via formatElapsed ("1.0s"), not "1000ms".
+  assert.equal(formatDurationAlways(999.6), "1.0s");
+
+  // Bare drive root and forward-slash UNC paths must lowercase as Windows paths.
+  assert.equal(workspaceKey("C:"), "c:");
+  assert.equal(workspaceKey("//Server/Share/Dir/"), "/server/share/dir");
+
+  // persistScheduledTasksToConfig must omit null fields (TOML has no null value).
+  const captured: Array<{ cmd: string; args: unknown }> = [];
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: unknown) => {
+          captured.push({ cmd, args });
+          return { status: "ok", version: "1", filePath: "/tmp/config.toml", overriddenMetadata: null };
+        },
+      },
+    },
+  });
+  try {
+    await persistScheduledTasksToConfig([
+      {
+        id: "t-null-test",
+        name: "Null check",
+        prompt: "Ping",
+        workspace: null,
+        schedule: "manual",
+        enabled: true,
+        createdAt: 1_700_000_000,
+        lastRunAt: null,
+        nextRunAt: null,
+        lastThreadId: null,
+        lastStatus: "idle",
+        lastError: null,
+      },
+    ]);
+    assert.equal(captured.length, 1);
+    const params = (captured[0].args as { params?: { value?: Array<Record<string, unknown>> } })?.params;
+    const entry = params?.value?.[0];
+    assert.ok(entry);
+    assert.equal("workspace" in entry, false);
+    assert.equal("lastRunAt" in entry, false);
+    assert.equal("nextRunAt" in entry, false);
+    assert.equal("lastThreadId" in entry, false);
+    assert.equal("lastError" in entry, false);
+  } finally {
+    restoreGlobalDescriptor("window", prevWindow);
+  }
+});

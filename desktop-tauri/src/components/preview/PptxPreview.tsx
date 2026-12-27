@@ -60,15 +60,10 @@ export function PptxPreview({ bytes, fileName }: PptxPreviewProps): ReactElement
   const idx = slides.length > 0 ? Math.max(0, Math.min(slides.length - 1, slideIndex)) : 0;
   const activeSlide = slides[idx] ?? null;
 
-  const warnings: string[] = [];
-  if (state.status === "ready") {
-    const rawWarnings = (state.deck as { warnings?: unknown }).warnings;
-    if (Array.isArray(rawWarnings)) {
-      for (const w of rawWarnings) {
-        if (typeof w === "string" && w.trim().length > 0) warnings.push(w);
-      }
-    }
-  }
+  const warnings =
+    state.status === "ready"
+      ? state.deck.warnings.filter((w) => w.trim().length > 0)
+      : [];
 
   const aspectRatio =
     state.status === "ready" &&
@@ -87,14 +82,10 @@ export function PptxPreview({ bytes, fileName }: PptxPreviewProps): ReactElement
   const subtitleLines = activeSlide
     ? activeSlide.lines.filter((line) => line.role === "subtitle" && line.text.trim().length > 0)
     : [];
-  const extraTitleLines = activeSlide
-    ? activeSlide.lines.filter(
-        (line) =>
-          line.role === "title" &&
-          line.text.trim().length > 0 &&
-          line.text.trim() !== title,
-      )
-    : [];
+  const extraTitleLines =
+    activeSlide && !title
+      ? activeSlide.lines.filter((line) => line.role === "title" && line.text.trim().length > 0)
+      : [];
   const bodyLines = activeSlide
     ? activeSlide.lines.filter((line) => line.role === "body" && line.text.trim().length > 0)
     : [];

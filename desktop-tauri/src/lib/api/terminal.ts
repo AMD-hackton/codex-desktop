@@ -86,6 +86,9 @@ function clampRows(rows: number): number {
   return Math.max(1, Math.floor(Number.isFinite(rows) ? rows : 24));
 }
 
+const POSIX_LOGIN_SHELL_SCRIPT =
+  'if [ -n "${SHELL:-}" ] && [ -f "$SHELL" ] && [ -x "$SHELL" ]; then case "$SHELL" in */zsh|*/bash|*/ksh|*/fish|*/sh|*/dash|*/ash) exec "$SHELL" -l ;; *) exec "$SHELL" ;; esac; fi; if [ -x /bin/zsh ]; then exec /bin/zsh -l; fi; if [ -x /bin/bash ]; then exec /bin/bash -l; fi; exec /bin/sh';
+
 /**
  * Launch an interactive PTY shell session via `command/exec`, falling back to a
  * secondary default shell if the primary shell fails to spawn before producing output.
@@ -96,17 +99,27 @@ export async function startTerminalSession(options: {
   platformOs?: string | null;
   cols: number;
   rows: number;
+  isCancelled?: () => boolean;
 }): Promise<CommandExecResponse> {
-  const candidates =
-    options.platformOs === "windows"
-      ? [["powershell.exe", "-NoLogo"], ["cmd.exe"]]
-      : [["/bin/bash"], ["/bin/sh"]];
+  const isWindows =
+    typeof options.platformOs === "string" &&
+    options.platformOs.trim().toLowerCase().startsWith("win");
+  const candidates = isWindows
+    ? [["powershell.exe", "-NoLogo"], ["cmd.exe"]]
+    : [
+        ["/bin/sh", "-c", POSIX_LOGIN_SHELL_SCRIPT],
+        ["/bin/bash"],
+        ["/bin/sh"],
+      ];
 
   const cols = clampCols(options.cols);
   const rows = clampRows(options.rows);
   const cwd = options.cwd && options.cwd.trim() ? options.cwd : undefined;
 
   for (let i = 0; i < candidates.length; i += 1) {
+    if (options.isCancelled?.()) {
+      throw new Error("Terminal session cancelled");
+    }
     const command = candidates[i];
     let emittedOutput = false;
     const unsubscribe = onTerminalOutputDelta(options.processId, () => {
@@ -125,9 +138,18 @@ export async function startTerminalSession(options: {
         env: { TERM: "xterm-256color", COLORTERM: "truecolor" },
         sandboxPolicy: { type: "dangerFullAccess" },
       };
-      return await rpcRequest<CommandExecResponse>("command/exec", params);
+      const res = await rpcRequest<CommandExecResponse>("command/exec", params);
+      if (
+        !options.isCancelled?.() &&
+        !emittedOutput &&
+        i < candidates.length - 1 &&
+        (res?.exitCode === 126 || res?.exitCode === 127)
+      ) {
+        continue;
+      }
+      return res;
     } catch (err) {
-      if (emittedOutput || i === candidates.length - 1) {
+      if (options.isCancelled?.() || emittedOutput || i === candidates.length - 1) {
         throw err;
       }
     } finally {

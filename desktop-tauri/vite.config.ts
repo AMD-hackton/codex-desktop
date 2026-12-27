@@ -14,7 +14,7 @@ export default defineConfig({
     },
   },
   build: {
-    target: "chrome105",
+    target: ["es2022", "chrome119", "safari17.4"],
     rollupOptions: {
       output: {
         manualChunks(id) {

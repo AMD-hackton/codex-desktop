@@ -27,6 +27,7 @@ import {
   desktopPythonRuntimeReset,
   desktopPythonRuntimeStatus,
   formatPythonRuntimeSummary,
+  listenPythonRuntimeStatus,
   type PythonRuntimeStatus,
 } from "../lib/api/pythonRuntime";
 import { store, type EngineInfo } from "../store/appStore";
@@ -426,6 +427,8 @@ export function SettingsDialog({
   const [pythonRuntime, setPythonRuntime] = useState<PythonRuntimeStatus | null>(null);
   const [pythonPreparing, setPythonPreparing] = useState(false);
   const [pythonResetting, setPythonResetting] = useState(false);
+  const [pythonResetMode, setPythonResetMode] = useState<"repair" | "full" | null>(null);
+  const [confirmFullReset, setConfirmFullReset] = useState(false);
   const [pythonPrepareError, setPythonPrepareError] = useState<string | null>(null);
   const [bundleStatus, setBundleStatus] = useState<{
     redactedCount: number;
@@ -492,10 +495,18 @@ export function SettingsDialog({
       pythonPreparingRef.current = false;
       setPythonPreparing(false);
       setPythonResetting(false);
+      setPythonResetMode(null);
+      setConfirmFullReset(false);
       setPythonRuntime(null);
       setPythonPrepareError(null);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (effectiveTab !== "about") {
+      setConfirmFullReset(false);
+    }
+  }, [effectiveTab]);
 
   useEffect(() => {
     if (!open || effectiveTab !== "about" || pythonPreparingRef.current) return;
@@ -521,6 +532,29 @@ export function SettingsDialog({
       });
     return () => {
       cancelled = true;
+    };
+  }, [open, effectiveTab]);
+
+  useEffect(() => {
+    if (!open || effectiveTab !== "about") return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void listenPythonRuntimeStatus((next) => {
+      if (cancelled || !mountedRef.current || !openRef.current) return;
+      store.setEnginePythonRuntime(next);
+      if (pythonPreparingRef.current) return;
+      setPythonRuntime(next);
+      setPythonPrepareError(null);
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
     };
   }, [open, effectiveTab]);
 
@@ -566,10 +600,17 @@ export function SettingsDialog({
     };
   }, [shouldPollPythonRuntime]);
 
+  useEffect(() => {
+    if (!effectivePythonRuntime || effectivePythonRuntime.state === "installing") {
+      setConfirmFullReset(false);
+    }
+  }, [effectivePythonRuntime]);
+
   const handlePreparePythonRuntime = async () => {
     if (pythonPreparingRef.current || effectivePythonRuntime?.state === "installing") return;
     const seq = (prepareSeqRef.current += 1);
     pythonPreparingRef.current = true;
+    setConfirmFullReset(false);
     setPythonPreparing(true);
     setPythonPrepareError(null);
     try {
@@ -579,6 +620,7 @@ export function SettingsDialog({
       store.setPythonRuntime(next);
     } catch (err) {
       if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonRuntime(null);
       setPythonPrepareError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && prepareSeqRef.current === seq) {
@@ -593,7 +635,9 @@ export function SettingsDialog({
     if (pythonPreparingRef.current || effectivePythonRuntime?.state === "installing") return;
     const seq = (prepareSeqRef.current += 1);
     pythonPreparingRef.current = true;
+    setConfirmFullReset(false);
     setPythonResetting(true);
+    setPythonResetMode(fullReset ? "full" : "repair");
     setPythonPrepareError(null);
     try {
       const next = await desktopPythonRuntimeReset(fullReset);
@@ -602,12 +646,14 @@ export function SettingsDialog({
       store.setPythonRuntime(next);
     } catch (err) {
       if (!mountedRef.current || !openRef.current || prepareSeqRef.current !== seq) return;
+      setPythonRuntime(null);
       setPythonPrepareError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && prepareSeqRef.current === seq) {
         prepareSeqRef.current += 1;
         pythonPreparingRef.current = false;
         setPythonResetting(false);
+        setPythonResetMode(null);
       }
     }
   };
@@ -847,6 +893,7 @@ export function SettingsDialog({
                     managedRequirements={resolvedManagedRequirements}
                     connected={connected}
                     cwd={cwd}
+                    platformOs={engine?.platformOs ?? null}
                   />
                 </div>
               </div>
@@ -937,17 +984,73 @@ export function SettingsDialog({
                                 </button>
                               ) : null}
                               {effectivePythonRuntime ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="settings-btn settings-btn--secondary"
+                                    disabled={isPreparingNow || pythonResetting}
+                                    title="Rebuild the isolated Python virtualenv and document packages without touching your workspace files"
+                                    onClick={() => void handleResetPythonRuntime(false)}
+                                  >
+                                    {pythonResetting && pythonResetMode === "repair"
+                                      ? "Repairing…"
+                                      : "Repair Python"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="settings-btn settings-btn--secondary"
+                                    style={{
+                                      color: "var(--danger)",
+                                      borderColor: "var(--banner-error-border)",
+                                    }}
+                                    disabled={
+                                      isPreparingNow || pythonResetting || confirmFullReset
+                                    }
+                                    title="Rebuild the isolated Python virtualenv and also delete downloaded Python archives and the uv cache without touching your workspace files"
+                                    onClick={() => setConfirmFullReset(true)}
+                                  >
+                                    {pythonResetting && pythonResetMode === "full"
+                                      ? "Resetting…"
+                                      : "Full reset"}
+                                  </button>
+                                </>
+                              ) : null}
+                            </div>
+                            {effectivePythonRuntime && confirmFullReset ? (
+                              <div
+                                className="settings-actions"
+                                role="group"
+                                aria-label="Confirm full Python reset"
+                              >
+                                <span className="muted">
+                                  Clears the virtualenv, downloaded Python archives, and uv
+                                  cache, then rebuilds.
+                                </span>
                                 <button
                                   type="button"
                                   className="settings-btn settings-btn--secondary"
+                                  style={{
+                                    color: "var(--danger)",
+                                    borderColor: "var(--banner-error-border)",
+                                  }}
                                   disabled={isPreparingNow || pythonResetting}
-                                  title="Rebuild the isolated Python virtualenv and document packages without touching your workspace files"
-                                  onClick={() => void handleResetPythonRuntime(false)}
+                                  onClick={() => {
+                                    setConfirmFullReset(false);
+                                    void handleResetPythonRuntime(true);
+                                  }}
                                 >
-                                  {pythonResetting ? "Repairing…" : "Repair Python"}
+                                  Confirm full reset
                                 </button>
-                              ) : null}
-                            </div>
+                                <button
+                                  type="button"
+                                  className="settings-btn settings-btn--secondary"
+                                  disabled={pythonResetting}
+                                  onClick={() => setConfirmFullReset(false)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : null}
                             {showRuntimeNote ? (
                               <p className="muted">{runtimeMessage}</p>
                             ) : null}

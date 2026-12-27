@@ -174,35 +174,6 @@ export function activeContextTokens(usage: ThreadTokenUsage | null | undefined):
   return tokenCount(usage?.total?.totalTokens);
 }
 
-/**
- * Short usage status, e.g. "12.3k / 128k (10%)".
- *
- * The percentage is derived from `last.totalTokens` — the engine's "latest
- * active context size" — because `total` accumulates across the whole thread
- * and would eventually exceed any context window. Falls back to the bare total
- * when no context window is reported, and returns "" when there is no usage.
- */
-export function formatUsage(
-  usage: ThreadTokenUsage | null | undefined,
-  contextWindowOverride?: number | null,
-): string {
-  if (!usage) return "";
-
-  const totalTokens = tokenCount(usage.total?.totalTokens);
-  const contextTokens = activeContextTokens(usage);
-
-  const window =
-    validContextWindow(contextWindowOverride) ?? validContextWindow(usage.modelContextWindow);
-  if (window !== null) {
-    const ratio = contextTokens / window;
-    const percent =
-      ratio > 0 && ratio < 0.005 ? "<1%" : `${Math.min(100, Math.round(ratio * 100))}%`;
-    return `${formatTokens(contextTokens)} / ${formatTokens(window)} (${percent})`;
-  }
-
-  return formatTokens(totalTokens);
-}
-
 function tokenCount(value: number | null | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
 }

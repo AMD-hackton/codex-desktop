@@ -27,24 +27,32 @@ const MAX_STATUS_WORKTREES = 20;
 
 export function normalizePathForEquality(rawPath: string): string {
   if (typeof rawPath !== "string") return "";
-  const trimmed = rawPath.trim().replace(/[\\/]+/g, "/");
+  const rawTrimmed = rawPath.trim();
+  if (!rawTrimmed) return "";
+  const hasUncPrefix = rawTrimmed.startsWith("\\\\");
+  const trimmed = rawTrimmed.replace(/[\\/]+/g, "/");
   if (!trimmed) return "";
 
   let prefix = "";
   let rest = trimmed;
+  let isWindows = false;
 
   const driveMatch = /^([a-zA-Z]:)(\/.*)?$/.exec(trimmed);
   if (driveMatch) {
+    isWindows = true;
     const drive = driveMatch[1].toLowerCase();
     const afterDrive = driveMatch[2] ?? "";
     prefix = afterDrive.startsWith("/") ? `${drive}/` : drive;
     rest = afterDrive.replace(/^\/+/, "");
-  } else if (trimmed.startsWith("//")) {
+  } else if (hasUncPrefix || trimmed.startsWith("//")) {
+    isWindows = true;
     prefix = "//";
     rest = trimmed.replace(/^\/+/, "");
   } else if (trimmed.startsWith("/")) {
     prefix = "/";
     rest = trimmed.replace(/^\/+/, "");
+  } else if (rawTrimmed.includes("\\") && !rawTrimmed.includes("/")) {
+    isWindows = true;
   }
 
   const stack: string[] = [];
@@ -62,7 +70,8 @@ export function normalizePathForEquality(rawPath: string): string {
     stack.push(segment);
   }
 
-  const joined = stack.join("/").toLowerCase();
+  const rawJoined = stack.join("/");
+  const joined = isWindows ? rawJoined.toLowerCase() : rawJoined;
   if (!prefix) return joined || ".";
   if (!joined) return prefix;
   return `${prefix}${joined}`;
@@ -72,12 +81,51 @@ function isAbsolutePath(path: string): boolean {
   return path.startsWith("/") || path.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(path);
 }
 
-function resolveRelativeToRoot(repoRoot: string, targetPath: string): string {
+export function resolveRelativeToRoot(repoRoot: string, targetPath: string): string {
   if (isAbsolutePath(targetPath) || !isAbsolutePath(repoRoot)) {
     return targetPath;
   }
-  const sep = repoRoot.includes("\\") && !repoRoot.includes("/") ? "\\" : "/";
-  return `${repoRoot.replace(/[\\/]+$/, "")}${sep}${targetPath}`;
+  const usesBackslash =
+    repoRoot.startsWith("\\\\") ||
+    (repoRoot.includes("\\") && !repoRoot.startsWith("/"));
+  const sep = usesBackslash ? "\\" : "/";
+  const trimmedRoot =
+    repoRoot === "/" || repoRoot === "\\" || /^[a-zA-Z]:[\\/]$/.test(repoRoot)
+      ? repoRoot
+      : repoRoot.replace(/[\\/]+$/, "");
+  const hasTrailing = trimmedRoot.endsWith("/") || trimmedRoot.endsWith("\\");
+  const rawCombined = hasTrailing
+    ? `${trimmedRoot}${targetPath}`
+    : `${trimmedRoot}${sep}${targetPath}`;
+
+  const normalizedSeps = rawCombined.replace(/[\\/]+/g, "/");
+  let prefix = "";
+  let rest = normalizedSeps;
+  const driveMatch = /^([a-zA-Z]:)(\/.*)?$/.exec(normalizedSeps);
+  if (driveMatch) {
+    const afterDrive = driveMatch[2] ?? "";
+    prefix = afterDrive.startsWith("/") ? `${driveMatch[1]}/` : driveMatch[1];
+    rest = afterDrive.replace(/^\/+/, "");
+  } else if (trimmedRoot.startsWith("\\\\")) {
+    prefix = "//";
+    rest = normalizedSeps.replace(/^\/+/, "");
+  } else if (normalizedSeps.startsWith("/")) {
+    prefix = "/";
+    rest = normalizedSeps.replace(/^\/+/, "");
+  }
+
+  const stack: string[] = [];
+  for (const segment of rest.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+
+  const out = `${prefix}${stack.join("/")}`;
+  return usesBackslash ? out.replace(/\//g, "\\") : out;
 }
 
 export function validateBranchName(raw: string): string {
@@ -174,6 +222,18 @@ function validateOptionalBaseRef(raw: string | undefined): string | undefined {
   return trimmed;
 }
 
+export function branchToWorktreeSlug(branch: string): string {
+  return (
+    branch
+      .trim()
+      .replace(/[\\/]+/g, "-")
+      .replace(/\.\.+/g, "-")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^[.-]+|[.-]+$/g, "") || "worktree"
+  );
+}
+
 export function suggestWorktreePath(repoRoot: string, branch: string): string {
   const raw = repoRoot.trim();
   const useBackslash =
@@ -192,14 +252,7 @@ export function suggestWorktreePath(repoRoot: string, branch: string): string {
   const repoBase =
     (lastSep >= 0 ? effectiveRoot.slice(lastSep + 1) : effectiveRoot) || "repo";
 
-  const slug =
-    branch
-      .trim()
-      .replace(/[\\/]+/g, "-")
-      .replace(/\.\.+/g, "-")
-      .replace(/[^a-zA-Z0-9._-]+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^[.-]+|[.-]+$/g, "") || "worktree";
+  const slug = branchToWorktreeSlug(branch);
 
   const dirName = `${repoBase}-${slug}`;
   if (!parent) return dirName;
@@ -288,13 +341,28 @@ export async function inspectGitRepo(cwd: string): Promise<GitRepoInspection> {
   });
 
   const topLevel = top.stdout.trim();
+  let repoCwd = topLevel;
   if (top.exitCode !== 0 || !topLevel) {
-    return { isGitRepo: false, repoRoot: null, worktrees: [], branches: [] };
+    const bareRes = await execCommand({
+      command: ["git", "rev-parse", "--is-bare-repository"],
+      cwd: trimmedCwd,
+      timeoutMs: 10000,
+    });
+    if (bareRes.exitCode !== 0 || bareRes.stdout.trim() !== "true") {
+      return { isGitRepo: false, repoRoot: null, worktrees: [], branches: [] };
+    }
+    const gitDirRes = await execCommand({
+      command: ["git", "rev-parse", "--absolute-git-dir"],
+      cwd: trimmedCwd,
+      timeoutMs: 10000,
+    });
+    const gitDir = gitDirRes.stdout.trim();
+    repoCwd = gitDirRes.exitCode === 0 && gitDir ? gitDir : trimmedCwd;
   }
 
   const wtRes = await execCommand({
     command: ["git", "worktree", "list", "--porcelain"],
-    cwd: topLevel,
+    cwd: repoCwd,
     timeoutMs: 10000,
   });
 
@@ -305,7 +373,7 @@ export async function inspectGitRepo(cwd: string): Promise<GitRepoInspection> {
   }
 
   const worktrees = parseWorktreePorcelain(wtRes.stdout);
-  const repoRoot = worktrees[0]?.path || topLevel;
+  const repoRoot = worktrees[0]?.path || repoCwd;
 
   const branchesRes = await execCommand({
     command: ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -389,6 +457,7 @@ export async function removeGitWorktree(params: {
   repoRoot: string;
   worktreePath: string;
   force?: boolean;
+  forceLocked?: boolean;
 }): Promise<void> {
   const repoRoot = validateWorktreeTargetPath(params.repoRoot);
   const worktreePath = validateWorktreeTargetPath(params.worktreePath);
@@ -407,13 +476,12 @@ export async function removeGitWorktree(params: {
     throw new Error("Cannot remove the main repository checkout.");
   }
 
-  const command = [
-    "git",
-    "worktree",
-    "remove",
-    ...(params.force ? ["--force"] : []),
-    worktreePath,
-  ];
+  const forceFlags = params.forceLocked
+    ? ["--force", "--force"]
+    : params.force
+      ? ["--force"]
+      : [];
+  const command = ["git", "worktree", "remove", ...forceFlags, worktreePath];
 
   const res = await execCommand({
     command,
@@ -425,6 +493,27 @@ export async function removeGitWorktree(params: {
   if (res.exitCode !== 0) {
     throw new Error(
       (res.stderr || res.stdout || "git worktree remove failed").trim(),
+    );
+  }
+}
+
+export async function unlockGitWorktree(
+  repoRoot: string,
+  worktreePath: string,
+): Promise<void> {
+  const validatedRoot = validateWorktreeTargetPath(repoRoot);
+  const validatedWorktree = validateWorktreeTargetPath(worktreePath);
+
+  const res = await execCommand({
+    command: ["git", "worktree", "unlock", validatedWorktree],
+    cwd: validatedRoot,
+    timeoutMs: 15000,
+    sandboxPolicy: { type: "dangerFullAccess" },
+  });
+
+  if (res.exitCode !== 0) {
+    throw new Error(
+      (res.stderr || res.stdout || "git worktree unlock failed").trim(),
     );
   }
 }

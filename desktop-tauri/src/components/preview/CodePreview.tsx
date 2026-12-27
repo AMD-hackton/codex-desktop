@@ -9,6 +9,7 @@ export type CodePreviewProps = {
   code: string;
   language?: string | null;
   fileName?: string;
+  hideToolbar?: boolean;
 };
 
 const COPY_FEEDBACK_MS = 1_800;
@@ -18,6 +19,7 @@ export function CodePreview({
   code,
   language,
   fileName,
+  hideToolbar = false,
 }: CodePreviewProps): ReactElement {
   const source = typeof code === "string" ? code : "";
   const [wrapLines, setWrapLines] = useState(false);
@@ -82,33 +84,35 @@ export function CodePreview({
       aria-label="Code preview"
       data-file-name={fileName || undefined}
     >
-      <div className="preview-toolbar">
-        <div className="preview-toolbar__group">
-          <span className="preview-toolbar__badge">{displayLanguage}</span>
-          <span className="preview-toolbar__meta">{lineCount} lines</span>
-        </div>
+      {hideToolbar ? null : (
+        <div className="preview-toolbar">
+          <div className="preview-toolbar__group">
+            <span className="preview-toolbar__badge">{displayLanguage}</span>
+            <span className="preview-toolbar__meta">{lineCount} lines</span>
+          </div>
 
-        <div className="preview-toolbar__group">
-          <button
-            type="button"
-            className="preview-toolbar__btn"
-            aria-pressed={wrapLines}
-            onClick={() => setWrapLines((current) => !current)}
-          >
-            Wrap lines
-          </button>
-          <button
-            type="button"
-            className="preview-toolbar__btn"
-            aria-label="Copy code"
-            title="Copy code"
-            onClick={handleCopy}
-          >
-            <Icon name={copied ? "check" : "copy"} size={13} />
-            <span>{copied ? "Copied" : "Copy"}</span>
-          </button>
+          <div className="preview-toolbar__group">
+            <button
+              type="button"
+              className="preview-toolbar__btn"
+              aria-pressed={wrapLines}
+              onClick={() => setWrapLines((current) => !current)}
+            >
+              Wrap lines
+            </button>
+            <button
+              type="button"
+              className="preview-toolbar__btn"
+              aria-label="Copy code"
+              title="Copy code"
+              onClick={handleCopy}
+            >
+              <Icon name={copied ? "check" : "copy"} size={13} />
+              <span>{copied ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="preview-code__body" data-wrap={wrapLines ? "true" : "false"}>
         <table className="preview-code__table">

@@ -24,6 +24,7 @@ export type DocxParagraphBlock = {
 export type DocxTableCell = {
   colSpan: number;
   paragraphs: DocxParagraphBlock[];
+  images?: DocxImageBlock[];
 };
 
 export type DocxTableBlock = {
@@ -42,6 +43,7 @@ export type DocxBlock = DocxParagraphBlock | DocxTableBlock | DocxImageBlock;
 
 export type ParsedDocx = {
   blocks: DocxBlock[];
+  warnings: string[];
   revokeUrls: () => void;
 };
 
@@ -528,11 +530,73 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
     const styles = parseStyles(files);
     const numbering = parseNumbering(files);
 
+    const warnings: string[] = [];
+    const seenWarnings = new Set<string>();
+    const addWarning = (message: string): void => {
+      if (!seenWarnings.has(message)) {
+        seenWarnings.add(message);
+        warnings.push(message);
+      }
+    };
+
+    const elementHasVisibleContent = (el: Element): boolean => {
+      if (findDescendants(el, "t").some((t) => (t.textContent ?? "").trim().length > 0)) {
+        return true;
+      }
+      return findDescendants(el, "drawing").length > 0 || findDescendants(el, "pict").length > 0;
+    };
+
+    const partHasContent = (partBytes: Uint8Array, label: string): boolean => {
+      try {
+        const partDoc = parseXml(partBytes, label);
+        return elementHasVisibleContent(partDoc.documentElement);
+      } catch {
+        return false;
+      }
+    };
+
+    const footnotesHaveContent = (partBytes: Uint8Array): boolean => {
+      try {
+        const fnDoc = parseXml(partBytes, "word/footnotes.xml");
+        for (const fn of findDescendants(fnDoc.documentElement, "footnote")) {
+          const fnType = (getAttr(fn, "type") ?? "").trim().toLowerCase();
+          const fnId = (getAttr(fn, "id") ?? "").trim();
+          if (
+            fnType === "separator" ||
+            fnType === "continuationseparator" ||
+            fnId === "-1" ||
+            fnId === "0"
+          ) {
+            continue;
+          }
+          if (elementHasVisibleContent(fn)) return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
+
     const resolveImage = (rId: string, alt?: string): DocxImageBlock | null => {
       const rel = rels.get(rId);
       if (!rel || rel.external) return null;
       const mimeType = getStrictImageMime(rel.target);
-      if (!mimeType) return null;
+      if (!mimeType) {
+        const dot = rel.target.lastIndexOf(".");
+        const lastSlash = rel.target.lastIndexOf("/");
+        const ext =
+          dot > lastSlash && dot < rel.target.length - 1
+            ? rel.target.slice(dot + 1).toLowerCase()
+            : "";
+        if (ext === "svg" || ext === "emf" || ext === "wmf" || ext === "tiff" || ext === "tif") {
+          addWarning(`Skipped unsupported media (.${ext}): preview supports raster images only.`);
+        } else if (ext) {
+          addWarning(`Skipped unsupported media (.${ext}).`);
+        } else {
+          addWarning("Skipped unsupported embedded media.");
+        }
+        return null;
+      }
       const mediaBytes = files.get(rel.target);
       if (!mediaBytes) return null;
 
@@ -588,6 +652,20 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
 
       const runs: DocxRun[] = [];
 
+      const extractTextBox = (txbx: Element, activeHref?: string): void => {
+        const innerParagraphs = childElements(txbx, "p");
+        if (innerParagraphs.length > 0) {
+          for (const innerP of innerParagraphs) {
+            if (runs.length > 0 && !runs[runs.length - 1].text.endsWith("\n")) {
+              runs.push({ text: "\n" });
+            }
+            walkInline(innerP, activeHref);
+          }
+        } else {
+          walkInline(txbx, activeHref);
+        }
+      };
+
       const collectRun = (rEl: Element, href?: string): void => {
         const directProps = parseRunStyleProps(firstChild(rEl, "rPr"));
         const bold = directProps.bold ?? styleInfo.runProps.bold;
@@ -598,31 +676,60 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
         const fontFamily = directProps.fontFamily ?? styleInfo.runProps.fontFamily;
         const code = fontFamily ? MONOSPACE_FONT_RE.test(fontFamily) : undefined;
 
-        if (emitImages) {
-          for (const drawing of findDescendants(rEl, "drawing")) {
-            const docPr = findDescendants(drawing, "docPr")[0];
-            const alt =
-              (docPr
-                ? (getAttr(docPr, "descr") ?? getAttr(docPr, "title") ?? getAttr(docPr, "name"))
-                : null)
-                ?.trim() || undefined;
-            for (const blip of findDescendants(drawing, "blip")) {
-              const rId = getRelAttr(blip, "embed") ?? getRelAttr(blip, "link");
-              if (!rId) continue;
-              const img = resolveImage(rId, alt);
-              if (img) emitImages(img);
+        const collectDrawingAndPict = (container: Element): void => {
+          for (const child of childElements(container)) {
+            if (child.localName === "AlternateContent") {
+              const choice = firstChild(child, "Choice");
+              const fallback = firstChild(child, "Fallback");
+              if (choice) collectDrawingAndPict(choice);
+              else if (fallback) collectDrawingAndPict(fallback);
+              continue;
+            }
+            if (child.localName === "drawing") {
+              if (emitImages) {
+                const docPr = findDescendants(child, "docPr")[0];
+                const alt =
+                  (docPr
+                    ? (getAttr(docPr, "descr") ?? getAttr(docPr, "title") ?? getAttr(docPr, "name"))
+                    : null)
+                    ?.trim() || undefined;
+                let resolvedDrawingImage = false;
+                for (const blip of findDescendants(child, "blip")) {
+                  const rId = getRelAttr(blip, "embed") ?? getRelAttr(blip, "link");
+                  if (!rId) continue;
+                  const img = resolveImage(rId, alt);
+                  if (img) {
+                    resolvedDrawingImage = true;
+                    emitImages(img);
+                  }
+                }
+                if (!resolvedDrawingImage) {
+                  for (const svgBlip of findDescendants(child, "svgBlip")) {
+                    const rId = getRelAttr(svgBlip, "embed") ?? getRelAttr(svgBlip, "link");
+                    if (rId) resolveImage(rId, alt);
+                  }
+                }
+              }
+              for (const txbx of findDescendants(child, "txbxContent")) {
+                extractTextBox(txbx, href);
+              }
+            } else if (child.localName === "pict") {
+              if (emitImages) {
+                for (const imgData of findDescendants(child, "imagedata")) {
+                  const rId = getRelAttr(imgData, "id");
+                  if (!rId) continue;
+                  const alt = getAttr(imgData, "title")?.trim() || undefined;
+                  const img = resolveImage(rId, alt);
+                  if (img) emitImages(img);
+                }
+              }
+              for (const txbx of findDescendants(child, "txbxContent")) {
+                extractTextBox(txbx, href);
+              }
             }
           }
-          for (const pict of findDescendants(rEl, "pict")) {
-            for (const imgData of findDescendants(pict, "imagedata")) {
-              const rId = getRelAttr(imgData, "id");
-              if (!rId) continue;
-              const alt = getAttr(imgData, "title")?.trim() || undefined;
-              const img = resolveImage(rId, alt);
-              if (img) emitImages(img);
-            }
-          }
-        }
+        };
+        collectDrawingAndPict(rEl);
 
         const text = extractRunText(rEl);
         if (!text) return;
@@ -661,7 +768,18 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
             case "smartTag":
             case "sdt":
             case "sdtContent":
+            case "fldSimple":
               walkInline(child, activeHref);
+              break;
+            case "AlternateContent": {
+              const choice = firstChild(child, "Choice");
+              const fallback = firstChild(child, "Fallback");
+              if (choice) walkInline(choice, activeHref);
+              else if (fallback) walkInline(fallback, activeHref);
+              break;
+            }
+            case "txbxContent":
+              extractTextBox(child, activeHref);
               break;
             default:
               break;
@@ -697,17 +815,29 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
           const colSpan = Number.isInteger(spanParsed) && spanParsed > 1 ? spanParsed : 1;
 
           const paragraphs: DocxParagraphBlock[] = [];
+          const cellImages: DocxImageBlock[] = [];
           const collectCellParagraphs = (container: Element): void => {
             for (const child of childElements(container)) {
               if (child.localName === "p") {
-                paragraphs.push(parseParagraph(child));
+                const pImages: DocxImageBlock[] = [];
+                const para = parseParagraph(child, (img) => pImages.push(img));
+                if (para.runs.length > 0 || pImages.length === 0) {
+                  paragraphs.push(para);
+                }
+                cellImages.push(...pImages);
+              } else if (child.localName === "tbl") {
+                addWarning("Skipped nested table inside a table cell.");
               } else if (child.localName === "sdt" || child.localName === "sdtContent") {
                 collectCellParagraphs(child);
               }
             }
           };
           collectCellParagraphs(tc);
-          rowCells.push({ colSpan, paragraphs });
+          rowCells.push({
+            colSpan,
+            paragraphs,
+            ...(cellImages.length > 0 ? { images: cellImages } : {}),
+          });
         }
         if (rowCells.length > 0) {
           rows.push(rowCells);
@@ -742,7 +872,28 @@ export function parseDocx(bytes: Uint8Array): ParsedDocx {
     };
 
     walkBody(body);
-    return { blocks, revokeUrls };
+
+    let hasHeader = false;
+    let hasFooter = false;
+    for (const [path, partBytes] of files) {
+      if (/^word\/header\d*\.xml$/.test(path) && !hasHeader) {
+        if (partHasContent(partBytes, path)) hasHeader = true;
+      } else if (/^word\/footer\d*\.xml$/.test(path) && !hasFooter) {
+        if (partHasContent(partBytes, path)) hasFooter = true;
+      }
+    }
+    if (hasHeader) {
+      addWarning("Document headers are not shown in preview.");
+    }
+    if (hasFooter) {
+      addWarning("Document footers are not shown in preview.");
+    }
+    const footnotesBytes = files.get("word/footnotes.xml");
+    if (footnotesBytes && footnotesHaveContent(footnotesBytes)) {
+      addWarning("Document footnotes are not shown in preview.");
+    }
+
+    return { blocks, warnings, revokeUrls };
   } catch (err) {
     revokeUrls();
     throw err;

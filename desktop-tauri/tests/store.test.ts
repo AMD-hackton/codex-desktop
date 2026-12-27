@@ -537,3 +537,436 @@ test("AppStore tracks turnDispatchStartedAt, preserves it into turn/started, and
   }
 });
 
+test("AppStore hydrateItems orders newest-first inProgress turn and keeps open items accepting live deltas", () => {
+  withMockRaf(({ flush }) => {
+    resetStoreToThread("thr-hydrate-1", flush);
+
+    store.hydrateItems([
+      {
+        id: "turn-live",
+        status: "inProgress",
+        startedAt: 1_700_000_020,
+        items: [
+          {
+            id: "agent-open",
+            type: "agentMessage",
+            text: "Start ",
+            phase: null,
+            memoryCitation: null,
+          },
+          {
+            id: "agent-done",
+            type: "agentMessage",
+            text: "Done.",
+            status: "completed",
+            phase: null,
+            memoryCitation: null,
+          },
+        ],
+      },
+      {
+        id: "turn-prev",
+        status: "completed",
+        items: [
+          {
+            id: "agent-prev",
+            type: "agentMessage",
+            text: "Previous",
+            phase: null,
+            memoryCitation: null,
+          },
+        ],
+      },
+    ]);
+    flush();
+
+    assert.equal(store.turnStatus, "inProgress");
+    assert.equal(store.activeTurnId, "turn-live");
+    assert.equal(store.turnStartedAt, 1_700_000_020 * 1000);
+    assert.deepEqual(
+      store.items.map((entry) => entry.id),
+      ["agent-prev", "agent-open", "agent-done"],
+    );
+    assert.equal(store.items[0].completed, true);
+    assert.equal(store.items[1].completed, false);
+    assert.equal(store.items[2].completed, true);
+
+    store.handleMessage(
+      rpc("item/agentMessage/delta", {
+        threadId: "thr-hydrate-1",
+        turnId: "turn-live",
+        itemId: "agent-open",
+        delta: "streamed",
+      }),
+    );
+    // Finished turn item must ignore late deltas.
+    store.handleMessage(
+      rpc("item/agentMessage/delta", {
+        threadId: "thr-hydrate-1",
+        turnId: "turn-prev",
+        itemId: "agent-prev",
+        delta: " ignored",
+      }),
+    );
+    // Prematurely completed item in the active turn reopens for a matching live delta.
+    store.handleMessage(
+      rpc("item/agentMessage/delta", {
+        threadId: "thr-hydrate-1",
+        turnId: "turn-live",
+        itemId: "agent-done",
+        delta: "+",
+      }),
+    );
+    flush();
+
+    assert.equal(store.items.find((entry) => entry.id === "agent-prev")?.agentText, "Previous");
+    assert.equal(
+      store.items.find((entry) => entry.id === "agent-open")?.agentText,
+      "Start streamed",
+    );
+    assert.equal(
+      store.items.find((entry) => entry.id === "agent-open")?.raw.text,
+      "Start streamed",
+    );
+    assert.equal(store.items.find((entry) => entry.id === "agent-done")?.agentText, "Done.+");
+    assert.equal(store.items.find((entry) => entry.id === "agent-done")?.completed, false);
+  });
+});
+
+test("AppStore preserves __engine/degraded state across attachThread", () => {
+  withMockRaf(({ flush }) => {
+    resetStoreToThread("thr-degraded-1", flush);
+
+    store.handleMessage(
+      rpc("__engine/degraded", {
+        message: "Sidecar pipe restarted in degraded mode",
+      }),
+    );
+    flush();
+    assert.equal(store.connection, "degraded");
+    assert.equal(store.degradedReason, "Sidecar pipe restarted in degraded mode");
+    assert.equal(store.errorText, "Sidecar pipe restarted in degraded mode");
+
+    store.attachThread(makeThread("thr-degraded-2"), "/workspace/project");
+    flush();
+    assert.equal(store.connection, "degraded");
+    assert.equal(store.degradedReason, "Sidecar pipe restarted in degraded mode");
+    assert.equal(store.errorText, "Sidecar pipe restarted in degraded mode");
+
+    // Reset back to clean starting state so subsequent tests are unaffected.
+    store.markStarting();
+    flush();
+    assert.equal(store.connection, "starting");
+    assert.equal(store.degradedReason, null);
+  });
+});
+
+test("AppStore ignores unsupported programmatic server requests such as item/tool/call", () => {
+  withMockRaf(({ flush }) => {
+    resetStoreToThread("thr-req-1", flush);
+
+    store.handleMessage({
+      jsonrpc: "2.0",
+      id: "req-tool-1",
+      method: "item/tool/call",
+      params: { threadId: "thr-req-1", tool: "custom_tool" },
+    });
+    flush();
+    assert.equal(store.serverRequests.length, 0);
+
+    // Interactive approval requests are still queued and cleared on resolution.
+    store.handleMessage({
+      jsonrpc: "2.0",
+      id: "req-approval-1",
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr-req-1", command: "echo hi" },
+    });
+    flush();
+    assert.equal(store.serverRequests.length, 1);
+    assert.equal(store.serverRequests[0].id, "req-approval-1");
+
+    store.handleMessage(rpc("serverRequest/resolved", { requestId: "req-approval-1" }));
+    flush();
+    assert.equal(store.serverRequests.length, 0);
+  });
+});
+
+test("SideChatRegistry hydrateItems restores inProgress turn state and routes new live deltas, and AppStore migrates backgroundThreadIds on rollback", () => {
+  withMockRaf(({ flush }) => {
+    const registry = new SideChatRegistry();
+    try {
+      const session = registry.ensureSession("sess-hydrate", "/repo/side");
+      session.threadId = "side-thr-hydrate";
+
+      (
+        registry as unknown as {
+          hydrateItemsInternal(id: string, target: typeof session, turns: unknown[]): void;
+        }
+      ).hydrateItemsInternal("sess-hydrate", session, [
+        {
+          id: "side-turn-live",
+          status: "inProgress",
+          startedAt: 1_700_000_050,
+          items: [
+            {
+              id: "side-msg-1",
+              type: "agentMessage",
+              text: "Seeded",
+              phase: null,
+              memoryCitation: null,
+            },
+          ],
+        },
+        {
+          id: "side-turn-old",
+          status: "completed",
+          startedAt: 1_700_000_010,
+          items: [
+            {
+              id: "side-msg-0",
+              type: "agentMessage",
+              text: "Earlier",
+              phase: null,
+              memoryCitation: null,
+            },
+          ],
+        },
+      ]);
+      flush();
+
+      const hydrated = registry.getSession("sess-hydrate");
+      if (!hydrated) throw new Error("Expected sess-hydrate to exist");
+      assert.equal(hydrated.turnStatus, "inProgress");
+      assert.equal(hydrated.activeTurnId, "side-turn-live");
+      assert.equal(hydrated.turnStartedAt, 1_700_000_050 * 1000);
+      assert.deepEqual(
+        hydrated.items.map((entry) => entry.id),
+        ["side-msg-0", "side-msg-1"],
+      );
+
+      // Live deltas for both pre-hydrated active item and a new item must arrive cleanly.
+      registry.handleMessage(
+        rpc("item/agentMessage/delta", {
+          threadId: "side-thr-hydrate",
+          turnId: "side-turn-live",
+          itemId: "side-msg-1",
+          delta: " + more",
+        }),
+      );
+      registry.handleMessage(
+        rpc("item/agentMessage/delta", {
+          threadId: "side-thr-hydrate",
+          turnId: "side-turn-live",
+          itemId: "side-msg-2",
+          delta: "Live chunk",
+        }),
+      );
+      flush();
+      assert.equal(
+        registry.getSession("sess-hydrate")?.items.find((entry) => entry.id === "side-msg-1")
+          ?.agentText,
+        "Seeded + more",
+      );
+      assert.equal(
+        registry.getSession("sess-hydrate")?.items.find((entry) => entry.id === "side-msg-2")
+          ?.agentText,
+        "Live chunk",
+      );
+    } finally {
+      registry.resetAll();
+    }
+
+    // Verify rollback migrates backgroundThreadIds so notifications on the replacement thread
+    // remain suppressed as background traffic while the replaced id is removed.
+    resetStoreToThread("thr-main-bg", flush);
+    store.registerBackgroundThread("bg-old-1");
+    store.syncThreadAfterRollback(makeThread("bg-new-1"), "bg-old-1");
+    flush();
+
+    store.handleMessage(
+      rpc("model/rerouted", {
+        threadId: "bg-new-1",
+        turnId: "t-bg",
+        fromModel: "model-a",
+        toModel: "model-b",
+      }),
+    );
+    flush();
+    assert.equal(
+      store.realtimeSignals.some((sig) => sig.threadId === "bg-new-1"),
+      false,
+    );
+
+    store.handleMessage(
+      rpc("model/rerouted", {
+        threadId: "bg-old-1",
+        turnId: "t-bg",
+        fromModel: "model-a",
+        toModel: "model-b",
+      }),
+    );
+    flush();
+    assert.equal(
+      store.realtimeSignals.some((sig) => sig.threadId === "bg-old-1"),
+      true,
+    );
+
+    store.unregisterBackgroundThread("bg-new-1");
+    store.markStarting();
+    flush();
+  });
+});
+
+test("Wave 3 regressions: isConnected, hydrateItems timestamps, empty plan clear, non-active revert, and completion status", () => {
+  withMockRaf(({ flush }) => {
+    store.markStarting();
+    flush();
+    assert.equal(store.isConnected, false);
+
+    store.attachThread(makeThread("thr-ready"), "/repo");
+    flush();
+    assert.equal(store.connection, "ready");
+    assert.equal(store.isConnected, true);
+
+    store.handleMessage(rpc("__engine/degraded", { reason: "slow" }));
+    flush();
+    assert.equal(store.connection, "degraded");
+    assert.equal(store.isConnected, true);
+
+    store.handleMessage(rpc("__engine/exited", {}));
+    flush();
+    assert.equal(store.connection, "dead");
+    assert.equal(store.isConnected, false);
+
+    // Hydrate tied descending partial timestamps + non-finite startedAt.
+    resetStoreToThread("thr-tied", flush);
+    store.hydrateItems([
+      {
+        id: "turn-live",
+        status: "inProgress",
+        startedAt: Number.POSITIVE_INFINITY as unknown as number,
+        items: [{ id: "u-live", type: "userMessage", content: [{ type: "text", text: "live" }] }],
+      },
+      {
+        id: "turn-old-1",
+        status: "completed",
+        startedAt: 100,
+        items: [{ id: "u-old-1", type: "userMessage", content: [{ type: "text", text: "old-1" }] }],
+      },
+      {
+        id: "turn-old-2",
+        status: "completed",
+        startedAt: 100,
+        items: [{ id: "u-old-2", type: "userMessage", content: [{ type: "text", text: "old-2" }] }],
+      },
+    ]);
+    flush();
+    assert.equal(store.items[store.items.length - 1]?.id, "u-live");
+    assert.equal(Number.isFinite(store.turnStartedAt ?? Number.NaN), true);
+
+    // Explicit empty plan clears turnPlanByThread and sideChat session turnPlan.
+    store.handleMessage(
+      rpc("turn/plan/updated", {
+        threadId: "thr-tied",
+        turnId: "turn-live",
+        plan: [{ step: "Step 1", status: "inProgress" }],
+      }),
+    );
+    flush();
+    assert.ok(store.turnPlanByThread["thr-tied"]);
+
+    store.handleMessage(
+      rpc("turn/plan/updated", {
+        threadId: "thr-tied",
+        turnId: "turn-live",
+        plan: [],
+      }),
+    );
+    flush();
+    assert.equal(Object.hasOwn(store.turnPlanByThread, "thr-tied"), false);
+
+    // Non-active thread/reverted clears diff and plan for that thread.
+    store.handleMessage(
+      rpc("turn/diff/updated", {
+        threadId: "thr-other",
+        turnId: "t-other",
+        diff: "diff --git a/x b/x\n",
+      }),
+    );
+    store.handleMessage(
+      rpc("turn/plan/updated", {
+        threadId: "thr-other",
+        turnId: "t-other",
+        plan: [{ step: "Other", status: "pending" }],
+      }),
+    );
+    flush();
+    assert.ok(store.lastTurnDiffByThread["thr-other"]);
+    assert.ok(store.turnPlanByThread["thr-other"]);
+
+    store.handleMessage(
+      rpc("thread/reverted", { threadId: "thr-other" }),
+    );
+    flush();
+    assert.equal(Object.hasOwn(store.lastTurnDiffByThread, "thr-other"), false);
+    assert.equal(Object.hasOwn(store.turnPlanByThread, "thr-other"), false);
+
+    // Completion status records failed / interrupted / completed.
+    store.handleMessage(
+      rpc("turn/completed", {
+        threadId: "thr-tied",
+        turn: { id: "turn-live", status: "failed", items: [], error: { message: "boom" } },
+      }),
+    );
+    flush();
+    assert.equal(store.lastCompletedStatusByThread["thr-tied"], "failed");
+
+    store.handleMessage(
+      rpc("turn/completed", {
+        threadId: "thr-tied",
+        turn: { id: "turn-2", status: "interrupted", items: [] },
+      }),
+    );
+    flush();
+    assert.equal(store.lastCompletedStatusByThread["thr-tied"], "interrupted");
+
+    store.handleMessage(
+      rpc("turn/completed", {
+        threadId: "thr-tied",
+        turn: { id: "turn-3", status: "completed", items: [] },
+      }),
+    );
+    flush();
+    assert.equal(store.lastCompletedStatusByThread["thr-tied"], "completed");
+
+    // SideChat empty plan clears session.turnPlan.
+    const registry = new SideChatRegistry();
+    try {
+      const sess = registry.ensureSession("sess-plan", "/repo");
+      sess.threadId = "side-thr-plan";
+      registry.handleMessage(
+        rpc("turn/plan/updated", {
+          threadId: "side-thr-plan",
+          turnId: "t-1",
+          plan: [{ step: "Plan A", status: "pending" }],
+        }),
+      );
+      flush();
+      assert.ok(registry.getSession("sess-plan")?.turnPlan);
+      registry.handleMessage(
+        rpc("turn/plan/updated", {
+          threadId: "side-thr-plan",
+          turnId: "t-1",
+          plan: [],
+        }),
+      );
+      flush();
+      assert.equal(registry.getSession("sess-plan")?.turnPlan, null);
+    } finally {
+      registry.resetAll();
+    }
+
+    store.markStarting();
+    flush();
+  });
+});

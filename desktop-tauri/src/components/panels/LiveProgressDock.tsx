@@ -14,10 +14,27 @@ import {
   type ThreadGoal,
   type TurnPlanState,
 } from "../../lib/api/liveProgress";
+import { shortenPath } from "../../lib/format/paths";
 import { stripControlChars } from "../../lib/format/safeText";
 import { Icon } from "../icons";
 import type { IconName } from "../icons";
 import "./live-progress.css";
+
+function formatGoalActionError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return stripControlChars(err.message).trim() || fallback;
+  }
+  if (typeof err === "string" && err.trim()) {
+    return stripControlChars(err).trim() || fallback;
+  }
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === "string" && msg.trim()) {
+      return stripControlChars(msg).trim() || fallback;
+    }
+  }
+  return fallback;
+}
 
 export type GoalTrackerStripProps = {
   goal: ThreadGoal | null;
@@ -70,6 +87,7 @@ export function GoalTrackerStrip({
   onOpenTasks,
 }: GoalTrackerStripProps): ReactElement | null {
   const [busyAction, setBusyAction] = useState<"toggle" | "clear" | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const actionSeqRef = useRef(0);
 
@@ -83,6 +101,7 @@ export function GoalTrackerStrip({
   useEffect(() => {
     actionSeqRef.current += 1;
     setBusyAction(null);
+    setActionError(null);
   }, [goal?.threadId]);
 
   if (!goal) return null;
@@ -102,8 +121,13 @@ export function GoalTrackerStrip({
     if (!onToggleStatus || busyAction !== null) return;
     const seq = ++actionSeqRef.current;
     setBusyAction("toggle");
+    setActionError(null);
     try {
       await onToggleStatus();
+    } catch (err) {
+      if (mountedRef.current && actionSeqRef.current === seq) {
+        setActionError(formatGoalActionError(err, "Failed to update goal."));
+      }
     } finally {
       if (mountedRef.current && actionSeqRef.current === seq) {
         setBusyAction(null);
@@ -115,8 +139,13 @@ export function GoalTrackerStrip({
     if (!onClear || busyAction !== null) return;
     const seq = ++actionSeqRef.current;
     setBusyAction("clear");
+    setActionError(null);
     try {
       await onClear();
+    } catch (err) {
+      if (mountedRef.current && actionSeqRef.current === seq) {
+        setActionError(formatGoalActionError(err, "Failed to clear goal."));
+      }
     } finally {
       if (mountedRef.current && actionSeqRef.current === seq) {
         setBusyAction(null);
@@ -212,6 +241,24 @@ export function GoalTrackerStrip({
           </div>
         ) : null}
       </div>
+      {actionError ? (
+        <div className="live-signal" data-tone="error" role="alert">
+          <div className="live-signal__content">
+            <span className="live-signal__icon" aria-hidden="true">
+              <Icon name="alert" size={13} />
+            </span>
+            <p className="live-signal__detail">{actionError}</p>
+          </div>
+          <button
+            type="button"
+            className="live-btn live-btn--ghost live-btn--icon"
+            aria-label={`${prefix}Dismiss goal error`}
+            onClick={() => setActionError(null)}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -356,6 +403,8 @@ export function LiveProgressDock({
           {hookRuns.map((run) => {
             const eventName = stripControlChars(run.eventName);
             const scope = stripControlChars(run.scope);
+            const sourcePath = run.sourcePath ? stripControlChars(run.sourcePath).trim() : "";
+            const shortSourcePath = sourcePath ? shortenPath(sourcePath, 42) : "";
             const statusMsg = run.statusMessage
               ? stripControlChars(run.statusMessage)
               : null;
@@ -364,6 +413,11 @@ export function LiveProgressDock({
                 <div className="live-hook-row__main">
                   <span className="live-hook-row__event">{eventName}</span>
                   <span className="live-hook-row__scope">{scope}</span>
+                  {shortSourcePath ? (
+                    <span className="live-hook-row__scope" title={sourcePath}>
+                      {shortSourcePath}
+                    </span>
+                  ) : null}
                   <span className="live-badge live-badge--hook" data-status={run.status}>
                     {hookStatusLabel(run.status)}
                   </span>
@@ -442,7 +496,7 @@ export function LiveProgressDock({
                 key={rec.name}
                 className="live-signal live-signal--mcp"
                 data-status={rec.status}
-                role={rec.status === "failed" ? "alert" : "status"}
+                role="alert"
               >
                 <div className="live-signal__content">
                   <span className="live-signal__icon" aria-hidden="true">

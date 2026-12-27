@@ -13,6 +13,7 @@ import {
   attachmentFromBrowserFile,
   attachmentFromPath,
   attachmentFromSkill,
+  attachmentsFromPaths,
   buildTurnInputs,
   pickOsFiles,
   type ComposerAttachment,
@@ -45,8 +46,11 @@ import {
   createQueuedTurnMessage,
   enqueueForThread,
   getThreadQueue,
+  loadTurnQueue,
   prependQueuedForThread,
   removeQueuedForThread,
+  saveTurnQueue,
+  shiftQueuedForThread,
   type QueuedTurnMessage,
 } from "../lib/turnQueue";
 import { store } from "../store/appStore";
@@ -141,12 +145,16 @@ function buildCollaborationMode(
   effort: string | null,
   fallbackModel: string | null = null,
   isWorkMode = false,
-): CollaborationMode {
+): CollaborationMode | undefined {
   const mask = modes.find((entry) => entry.mode === mode) ?? null;
+  const model = (activeModelId || mask?.model || fallbackModel)?.trim();
+  if (!model) {
+    return undefined;
+  }
   return {
     mode,
     settings: {
-      model: activeModelId || mask?.model || fallbackModel || "gpt-5.3-codex",
+      model,
       reasoning_effort: (effort as ReasoningEffort | null) ?? mask?.reasoning_effort ?? null,
       developer_instructions: isWorkMode ? WORK_MODE_DEVELOPER_INSTRUCTIONS : null,
     },
@@ -184,8 +192,6 @@ export interface ComposerProps {
   draftSignal?: ComposerDraftSignal | null;
   /** Called after `draftSignal` with `id` has been applied to the composer draft. */
   onDraftApplied?(id: number): void;
-  /** Notifies callers when a turn dispatch is pending start/completion. */
-  onDispatchPendingChange?(pending: boolean): void;
 }
 
 export function Composer({
@@ -201,7 +207,6 @@ export function Composer({
   onOpenSecuritySettings,
   draftSignal = null,
   onDraftApplied,
-  onDispatchPendingChange,
 }: ComposerProps) {
   useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   const appearance = useSyncExternalStore(
@@ -229,11 +234,6 @@ export function Composer({
     draftLockedRef.current = draftLocked;
   }, [draftLocked]);
 
-  const onDispatchPendingChangeRef = useRef(onDispatchPendingChange);
-  useLayoutEffect(() => {
-    onDispatchPendingChangeRef.current = onDispatchPendingChange;
-  }, [onDispatchPendingChange]);
-
   const stackRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   useLayoutEffect(() => {
@@ -244,14 +244,22 @@ export function Composer({
   });
   const [caret, setCaret] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [slashActiveDescendant, setSlashActiveDescendant] = useState<string | undefined>(undefined);
+  const [mentionActiveDescendant, setMentionActiveDescendant] = useState<string | undefined>(undefined);
   const [sending, setSending] = useState(false);
   const [awaitingTurnStart, setAwaitingTurnStart] = useState(false);
 
-  const [queueByThread, setQueueByThread] = useState<Record<string, QueuedTurnMessage[]>>({});
+  const [queueByThread, setQueueByThread] = useState<Record<string, QueuedTurnMessage[]>>(() =>
+    loadTurnQueue(),
+  );
+  useEffect(() => {
+    saveTurnQueue(queueByThread);
+  }, [queueByThread]);
 
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [nativeDragOver, setNativeDragOver] = useState(false);
   const attachButtonRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -261,6 +269,10 @@ export function Composer({
   const dictationRef = useRef<DictationController | null>(null);
   const [pendingShellCommand, setPendingShellCommand] = useState<string | null>(null);
   const [shellRunning, setShellRunning] = useState(false);
+  const shellRunningRef = useRef(shellRunning);
+  useLayoutEffect(() => {
+    shellRunningRef.current = shellRunning;
+  }, [shellRunning]);
   const [shellResult, setShellResult] = useState<{
     ok: boolean;
     command: string;
@@ -277,8 +289,11 @@ export function Composer({
   const inFlight = useRef(false);
   const sendSeqRef = useRef(0);
   const awaitingTurnStartThreadRef = useRef<string | null>(null);
-  const pendingDrainThreadRef = useRef<string | null>(null);
+  const pendingDrainThreadsRef = useRef<Set<string>>(new Set());
   const lastProcessedCompletedSeqRef = useRef<number>(store.lastCompletedTurn?.seq ?? 0);
+  const lastSeenSeqByThreadRef = useRef<Map<string, number>>(
+    new Map(Object.entries(store.lastCompletedSeqByThread)),
+  );
   const stoppedByUserTurnsRef = useRef<Set<string>>(new Set());
   const autoCompactedThreadsRef = useRef<Set<string>>(new Set());
   const compactionsAtTurnStartRef = useRef<Map<string, number>>(new Map());
@@ -361,12 +376,10 @@ export function Composer({
   useEffect(() => {
     if (!draftLocked) return;
     setAttachMenuOpen(false);
-    if (dictationRef.current?.isListening()) {
-      dictationRef.current.abort();
-      dictationRef.current = null;
-      setDictating(false);
-      setDictationInterim("");
-    }
+    dictationRef.current?.abort();
+    dictationRef.current = null;
+    setDictating(false);
+    setDictationInterim("");
   }, [draftLocked]);
 
   // Cleanup transient state when switching threads while preserving per-thread queues.
@@ -393,9 +406,7 @@ export function Composer({
     setSending(false);
     awaitingTurnStartThreadRef.current = null;
     setAwaitingTurnStart(false);
-    pendingDrainThreadRef.current = null;
     setPendingAutoCompactThreadId(null);
-    lastProcessedCompletedSeqRef.current = store.lastCompletedTurn?.seq ?? 0;
     dictationRef.current?.abort();
     dictationRef.current = null;
     setDictating(false);
@@ -407,6 +418,7 @@ export function Composer({
     attachmentsRef.current = [];
     setAttachments([]);
     setAttachMenuOpen(false);
+    setNativeDragOver(false);
     setDismissedMentionKey(null);
   }, [store.threadId]);
 
@@ -418,9 +430,8 @@ export function Composer({
       clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, removedId);
       autoCompactedThreadsRef.current.delete(removedId);
       compactionsAtTurnStartRef.current.delete(removedId);
-      if (pendingDrainThreadRef.current === removedId) {
-        pendingDrainThreadRef.current = null;
-      }
+      pendingDrainThreadsRef.current.delete(removedId);
+      lastSeenSeqByThreadRef.current.delete(removedId);
       setPendingAutoCompactThreadId((curr) => (curr === removedId ? null : curr));
       if (awaitingTurnStartThreadRef.current === removedId) {
         awaitingTurnStartThreadRef.current = null;
@@ -447,29 +458,22 @@ export function Composer({
 
   const closeAttachMenu = useCallback(() => setAttachMenuOpen(false), []);
 
-  const disabled = store.connection !== "ready" || !store.threadId;
+  const disabled = !store.isConnected || !store.threadId;
   const running = store.turnStatus === "inProgress";
   const dispatchPending = store.isTurnDispatchPending(store.threadId);
   const effectiveAwaitingTurnStart =
     awaitingTurnStart &&
     awaitingTurnStartThreadRef.current === store.threadId &&
-    store.connection === "ready" &&
+    store.isConnected &&
     !running;
   const effectiveDispatchPending =
-    dispatchPending && store.connection === "ready" && !running;
+    dispatchPending && store.isConnected && !running;
   const effectiveRunning =
     running || effectiveAwaitingTurnStart || effectiveDispatchPending;
   const blockedByApproval = store.hasPendingServerRequestForThread(store.threadId);
   const workspaceRoot = store.cwd.trim() ? store.cwd : null;
   const queuedMessages = getThreadQueue(queueByThread, store.threadId);
-
-  const anyDispatchPending = sending || awaitingTurnStart || dispatchPending;
-  const lastReportedDispatchRef = useRef<boolean | null>(null);
-  useEffect(() => {
-    if (lastReportedDispatchRef.current === anyDispatchPending) return;
-    lastReportedDispatchRef.current = anyDispatchPending;
-    onDispatchPendingChangeRef.current?.(anyDispatchPending);
-  }, [anyDispatchPending]);
+  const dictationSupported = isDictationSupported();
 
   // The slash palette owns the composer while the draft is a bare command line.
   const slashOpen = !disabled && !busy && !draftLocked && !sending && /^\/[^\s]*$/.test(text);
@@ -605,16 +609,106 @@ export function Composer({
       fileInputRef.current?.click();
       return;
     }
-    const built: ComposerAttachment[] = [];
-    for (const path of picked) {
-      try {
-        built.push(attachmentFromPath(path, workspaceRoot));
-      } catch (err) {
-        store.pushError(err instanceof Error ? err.message : String(err));
-      }
+    const { attachments: built, errors } = attachmentsFromPaths(picked, workspaceRoot);
+    for (const message of errors) {
+      store.pushError(message);
     }
     addAttachments(built);
   };
+
+  const dropBlocked = disabled || busy || draftLocked;
+  const dropBlockedRef = useRef(dropBlocked);
+  const workspaceRootRef = useRef(workspaceRoot);
+  const addAttachmentsRef = useRef(addAttachments);
+  useLayoutEffect(() => {
+    dropBlockedRef.current = dropBlocked;
+    workspaceRootRef.current = workspaceRoot;
+    addAttachmentsRef.current = addAttachments;
+  });
+
+  useEffect(() => {
+    if (dropBlocked) {
+      setNativeDragOver(false);
+    }
+  }, [dropBlocked]);
+
+  // Attach native OS file drops in Tauri WebView (supporting PDF, Office, images, code).
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void | Promise<void>) | null = null;
+
+    const subscribeNativeDrop = async () => {
+      try {
+        const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+        if (disposed) return;
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
+          if (disposed || !mountedRef.current) return;
+          const payload = event.payload;
+          if (!payload) return;
+          const modalOpen =
+            typeof document !== "undefined" &&
+            document.querySelector('dialog[open], :not(dialog)[aria-modal="true"]') !== null;
+          if (payload.type === "enter") {
+            setNativeDragOver(
+              !dropBlockedRef.current &&
+                !modalOpen &&
+                Array.isArray(payload.paths) &&
+                payload.paths.length > 0,
+            );
+            return;
+          }
+          if (payload.type === "over") {
+            if (dropBlockedRef.current || modalOpen) {
+              setNativeDragOver(false);
+            }
+            return;
+          }
+          if (payload.type === "leave") {
+            setNativeDragOver(false);
+            return;
+          }
+          if (payload.type === "drop") {
+            setNativeDragOver(false);
+            if (
+              dropBlockedRef.current ||
+              modalOpen ||
+              !Array.isArray(payload.paths) ||
+              payload.paths.length === 0
+            ) {
+              return;
+            }
+            const { attachments: built, errors } = attachmentsFromPaths(
+              payload.paths,
+              workspaceRootRef.current,
+            );
+            for (const message of errors) {
+              store.pushError(message);
+            }
+            addAttachmentsRef.current(built);
+          }
+        });
+        if (disposed) {
+          void Promise.resolve(stop()).catch(() => undefined);
+          return;
+        }
+        unlisten = stop;
+      } catch {
+        // Non-Tauri browser environments do not expose a native WebView handle.
+      }
+    };
+
+    void subscribeNativeDrop();
+
+    return () => {
+      disposed = true;
+      setNativeDragOver(false);
+      if (unlisten) {
+        const stop = unlisten;
+        unlisten = null;
+        void Promise.resolve(stop()).catch(() => undefined);
+      }
+    };
+  }, []);
 
   const handlePickWorkspaceFile = (path: string) => {
     setAttachMenuOpen(false);
@@ -701,7 +795,7 @@ export function Composer({
 
     setDictationError(null);
     if (!isDictationSupported()) {
-      setDictationError("Speech dictation is not supported in this browser.");
+      setDictationError("Voice dictation is unavailable in this desktop WebView.");
       return;
     }
 
@@ -711,10 +805,12 @@ export function Composer({
         if (!mountedRef.current || draftLockedRef.current) return;
         const trimmed = segment.trim();
         if (trimmed) {
-          setText((prev) => {
-            if (!prev) return trimmed;
-            return /\s$/.test(prev) ? `${prev}${trimmed}` : `${prev} ${trimmed}`;
-          });
+          const prev = textRef.current;
+          const next = !prev ? trimmed : /\s$/.test(prev) ? `${prev}${trimmed}` : `${prev} ${trimmed}`;
+          textRef.current = next;
+          setText(next);
+          setCaret(next.length);
+          setPendingShellCommand((curr) => (curr !== null && !shellRunningRef.current ? null : curr));
         }
         setDictationInterim("");
       },
@@ -1053,9 +1149,7 @@ export function Composer({
     setAttachMenuOpen(false);
 
     clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, targetThreadId);
-    if (pendingDrainThreadRef.current === targetThreadId) {
-      pendingDrainThreadRef.current = null;
-    }
+    pendingDrainThreadsRef.current.delete(targetThreadId);
 
     const sendingMode: ModeKind = store.collaborationMode;
     const sendingInWorkMode = isWorkMode;
@@ -1109,12 +1203,12 @@ export function Composer({
         store.threadId === targetThreadId ||
         store.threads.some((entry) => entry.id === targetThreadId)
       ) {
-        if (sendingInWorkMode) {
-          workModeSentThreadsRef.current.add(targetThreadId);
-        } else {
-          workModeSentThreadsRef.current.delete(targetThreadId);
-        }
-        if (needExplicitMode) {
+        if (collaborationModePayload) {
+          if (sendingInWorkMode) {
+            workModeSentThreadsRef.current.add(targetThreadId);
+          } else {
+            workModeSentThreadsRef.current.delete(targetThreadId);
+          }
           store.markCollaborationModeSent(targetThreadId, sendingMode);
         }
       }
@@ -1352,9 +1446,7 @@ export function Composer({
     if (input.length === 0) return;
 
     clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, targetThreadId);
-    if (pendingDrainThreadRef.current === targetThreadId) {
-      pendingDrainThreadRef.current = null;
-    }
+    pendingDrainThreadsRef.current.delete(targetThreadId);
 
     const sendingMode: ModeKind = store.collaborationMode;
     const sendingInWorkMode = isWorkMode;
@@ -1406,12 +1498,12 @@ export function Composer({
         store.threadId === targetThreadId ||
         store.threads.some((entry) => entry.id === targetThreadId)
       ) {
-        if (sendingInWorkMode) {
-          workModeSentThreadsRef.current.add(targetThreadId);
-        } else {
-          workModeSentThreadsRef.current.delete(targetThreadId);
-        }
-        if (needExplicitMode) {
+        if (collaborationModePayload) {
+          if (sendingInWorkMode) {
+            workModeSentThreadsRef.current.add(targetThreadId);
+          } else {
+            workModeSentThreadsRef.current.delete(targetThreadId);
+          }
           store.markCollaborationModeSent(targetThreadId, sendingMode);
         }
       }
@@ -1468,17 +1560,47 @@ export function Composer({
     const item = currentQueue.find((entry) => entry.id === id);
     if (!item) return;
 
+    if (item.attachments.length > 0) {
+      const seenKeys = new Set<string>();
+      for (const att of attachmentsRef.current) {
+        const key = attachmentDedupKey(att);
+        if (key) seenKeys.add(key);
+      }
+      let newUniqueCount = 0;
+      for (const att of item.attachments) {
+        const key = attachmentDedupKey(att);
+        if (key) {
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+        }
+        newUniqueCount += 1;
+      }
+      if (attachmentsRef.current.length + newUniqueCount > MAX_ATTACHMENTS) {
+        store.pushError(`You can attach up to ${MAX_ATTACHMENTS} files per message.`);
+        return;
+      }
+    }
+
     setQueueByThread((prev) => removeQueuedForThread(prev, threadId, id));
 
-    const clonedAttachments = item.attachments.map((att) => ({
-      ...att,
-      source: { ...att.source },
-    }));
-    attachmentsRef.current = clonedAttachments;
-    setAttachments(clonedAttachments);
+    if (item.attachments.length > 0) {
+      const clonedAttachments = item.attachments.map((att) => ({
+        ...att,
+        source: { ...att.source },
+      }));
+      addAttachments(clonedAttachments);
+    }
 
-    setText(item.text);
-    setCaret(item.text.length);
+    const existingText = textRef.current;
+    const nextText =
+      existingText.trim().length > 0 && item.text.trim().length > 0
+        ? `${existingText}\n\n${item.text}`
+        : existingText.trim().length > 0
+          ? existingText
+          : item.text;
+    textRef.current = nextText;
+    setText(nextText);
+    setCaret(nextText.length);
     setDismissedMentionKey(null);
     if (pendingShellCommand !== null && !shellRunning) {
       setPendingShellCommand(null);
@@ -1487,7 +1609,7 @@ export function Composer({
       const el = textareaRef.current;
       if (el) {
         el.focus();
-        el.setSelectionRange(item.text.length, item.text.length);
+        el.setSelectionRange(nextText.length, nextText.length);
       }
     });
   };
@@ -1505,9 +1627,7 @@ export function Composer({
     const seq = sendSeqRef.current;
     const key = stopKey(threadId, turnId);
     stoppedByUserTurnsRef.current.add(key);
-    if (pendingDrainThreadRef.current === threadId) {
-      pendingDrainThreadRef.current = null;
-    }
+    pendingDrainThreadsRef.current.delete(threadId);
     try {
       await interruptTurn({ threadId, turnId });
     } catch (err) {
@@ -1522,7 +1642,7 @@ export function Composer({
   useEffect(() => {
     if (!awaitingTurnStart) return;
     if (
-      store.connection !== "ready" ||
+      !store.isConnected ||
       !store.threadId ||
       awaitingTurnStartThreadRef.current !== store.threadId ||
       running
@@ -1551,96 +1671,123 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [awaitingTurnStart]);
 
-  // Watch monotonic turn completion records so <16ms rAF-coalesced turns are never
-  // missed and pending drains survive temporary blockers (e.g. an in-flight steer or approval).
+  // Watch monotonic turn completion records (active and background threads) so
+  // <16ms rAF-coalesced turns are never missed and pending drains survive both
+  // temporary blockers and switching away while a thread finishes.
   useEffect(() => {
     const completed = store.lastCompletedTurn;
-    if (!completed || completed.seq === lastProcessedCompletedSeqRef.current) {
-      return;
-    }
-    lastProcessedCompletedSeqRef.current = completed.seq;
+    if (completed && completed.seq !== lastProcessedCompletedSeqRef.current) {
+      lastProcessedCompletedSeqRef.current = completed.seq;
 
-    const completedThreadId = completed.threadId;
-    if (
-      awaitingTurnStartThreadRef.current !== null &&
-      (completedThreadId === null || awaitingTurnStartThreadRef.current === completedThreadId)
-    ) {
-      awaitingTurnStartThreadRef.current = null;
-      setAwaitingTurnStart(false);
-    }
-
-    const stoppedKey =
-      completedThreadId && completed.turnId
-        ? stopKey(completedThreadId, completed.turnId)
-        : null;
-    const stopped = stoppedKey ? stoppedByUserTurnsRef.current.has(stoppedKey) : false;
-    if (stoppedKey) {
-      stoppedByUserTurnsRef.current.delete(stoppedKey);
-    }
-    if (completedThreadId && (completed.status === "interrupted" || !stopped)) {
-      clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
-    }
-
-    const overflowFailed =
-      !stopped &&
-      !store.quotaExhausted &&
-      completed.status === "failed" &&
-      isContextOverflowErrorText(store.errorText);
-
-    const failedOrStopped =
-      stopped ||
-      completed.status === "failed" ||
-      completed.status === "interrupted" ||
-      store.quotaExhausted;
-
-    if (failedOrStopped) {
-      if (completedThreadId && pendingDrainThreadRef.current === completedThreadId) {
-        pendingDrainThreadRef.current = null;
+      const completedThreadId = completed.threadId;
+      if (completedThreadId) {
+        lastSeenSeqByThreadRef.current.set(completedThreadId, completed.seq);
       }
       if (
-        overflowFailed &&
-        completedThreadId &&
-        completedThreadId === store.threadId &&
-        getThreadQueue(queueByThread, completedThreadId).length === 0 &&
-        !compacting &&
-        !compactInFlight.current &&
-        !autoCompactedThreadsRef.current.has(completedThreadId) &&
-        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+        awaitingTurnStartThreadRef.current !== null &&
+        (completedThreadId === null || awaitingTurnStartThreadRef.current === completedThreadId)
       ) {
-        setPendingAutoCompactThreadId(completedThreadId);
-      } else if (completedThreadId) {
-        setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
+        awaitingTurnStartThreadRef.current = null;
+        setAwaitingTurnStart(false);
       }
-      return;
-    }
 
-    if (completedThreadId && completedThreadId === store.threadId) {
-      if (getThreadQueue(queueByThread, completedThreadId).length > 0) {
-        pendingDrainThreadRef.current = completedThreadId;
-      } else if (
-        completed.status === "completed" &&
-        !compacting &&
-        !compactInFlight.current &&
-        !autoCompactedThreadsRef.current.has(completedThreadId) &&
-        compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
-      ) {
-        const resolved = resolveContextWindow({
-          providerWindow,
-          usage: store.usage,
-          autoCompactPercent: appearance.autoCompactPercent,
-        });
-        const usedTokens = activeContextTokens(store.usage);
+      const stoppedKey =
+        completedThreadId && completed.turnId
+          ? stopKey(completedThreadId, completed.turnId)
+          : null;
+      const stopped = stoppedKey ? stoppedByUserTurnsRef.current.has(stoppedKey) : false;
+      if (stoppedKey) {
+        stoppedByUserTurnsRef.current.delete(stoppedKey);
+      }
+      if (completedThreadId && (completed.status === "interrupted" || !stopped)) {
+        clearStoppedTurnsForThread(stoppedByUserTurnsRef.current, completedThreadId);
+      }
+
+      const overflowFailed =
+        !stopped &&
+        !store.quotaExhausted &&
+        completed.status === "failed" &&
+        completedThreadId === store.threadId &&
+        isContextOverflowErrorText(store.errorText);
+
+      const failedOrStopped =
+        stopped ||
+        completed.status === "failed" ||
+        completed.status === "interrupted" ||
+        store.quotaExhausted;
+
+      if (failedOrStopped) {
+        if (completedThreadId) {
+          pendingDrainThreadsRef.current.delete(completedThreadId);
+        }
         if (
-          resolved &&
-          resolved.autoCompactLimit !== null &&
-          usedTokens >= resolved.autoCompactLimit
+          overflowFailed &&
+          completedThreadId &&
+          getThreadQueue(queueByThread, completedThreadId).length === 0 &&
+          !compacting &&
+          !compactInFlight.current &&
+          !autoCompactedThreadsRef.current.has(completedThreadId) &&
+          compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
         ) {
           setPendingAutoCompactThreadId(completedThreadId);
+        } else if (completedThreadId) {
+          setPendingAutoCompactThreadId((curr) => (curr === completedThreadId ? null : curr));
         }
+      } else if (completedThreadId) {
+        if (getThreadQueue(queueByThread, completedThreadId).length > 0) {
+          pendingDrainThreadsRef.current.add(completedThreadId);
+        } else if (
+          completedThreadId === store.threadId &&
+          completed.status === "completed" &&
+          !compacting &&
+          !compactInFlight.current &&
+          !autoCompactedThreadsRef.current.has(completedThreadId) &&
+          compactionCount <= (compactionsAtTurnStartRef.current.get(completedThreadId) ?? compactionCount)
+        ) {
+          const resolved = resolveContextWindow({
+            providerWindow,
+            usage: store.usage,
+            autoCompactPercent: appearance.autoCompactPercent,
+          });
+          const usedTokens = activeContextTokens(store.usage);
+          if (
+            resolved &&
+            resolved.autoCompactLimit !== null &&
+            usedTokens >= resolved.autoCompactLimit
+          ) {
+            setPendingAutoCompactThreadId(completedThreadId);
+          }
+        }
+      }
+    }
+
+    // Catch background thread completions that were overwritten in lastCompletedTurn
+    // before React flushed (e.g. multiple threads finishing in the same frame).
+    for (const [tid, seq] of Object.entries(store.lastCompletedSeqByThread)) {
+      const prevSeq = lastSeenSeqByThreadRef.current.get(tid) ?? 0;
+      if (seq <= prevSeq) continue;
+      lastSeenSeqByThreadRef.current.set(tid, seq);
+      const prefix = `${tid}:`;
+      let wasStoppedByUser = false;
+      for (const entry of stoppedByUserTurnsRef.current) {
+        if (entry.startsWith(prefix)) {
+          wasStoppedByUser = true;
+          stoppedByUserTurnsRef.current.delete(entry);
+        }
+      }
+      const terminalStatus = store.lastCompletedStatusByThread[tid] ?? "completed";
+      if (wasStoppedByUser || store.quotaExhausted || terminalStatus !== "completed") {
+        pendingDrainThreadsRef.current.delete(tid);
+        continue;
+      }
+      if (getThreadQueue(queueByThread, tid).length > 0) {
+        pendingDrainThreadsRef.current.add(tid);
       }
     }
   }, [
     store.lastCompletedTurn,
+    store.lastCompletedSeqByThread,
+    store.lastCompletedStatusByThread,
     store.threadId,
     store.quotaExhausted,
     store.errorText,
@@ -1657,13 +1804,11 @@ export function Composer({
     const targetThreadId = store.threadId;
     if (!targetThreadId) return;
     if (queuedMessages.length === 0) {
-      if (pendingDrainThreadRef.current === targetThreadId) {
-        pendingDrainThreadRef.current = null;
-      }
+      pendingDrainThreadsRef.current.delete(targetThreadId);
       return;
     }
     if (
-      pendingDrainThreadRef.current !== targetThreadId ||
+      !pendingDrainThreadsRef.current.has(targetThreadId) ||
       disabled ||
       busy ||
       draftLocked ||
@@ -1681,14 +1826,16 @@ export function Composer({
       return;
     }
 
-    const head = queuedMessages[0];
+    const { item: head, next: nextQueue } = shiftQueuedForThread(queueByThread, targetThreadId);
     if (!head) {
-      pendingDrainThreadRef.current = null;
+      pendingDrainThreadsRef.current.delete(targetThreadId);
       return;
     }
 
-    pendingDrainThreadRef.current = null;
-    setQueueByThread((prev) => removeQueuedForThread(prev, targetThreadId, head.id));
+    pendingDrainThreadsRef.current.delete(targetThreadId);
+    setQueueByThread((prev) =>
+      prev === queueByThread ? nextQueue : removeQueuedForThread(prev, targetThreadId, head.id),
+    );
 
     const input = buildTurnInputs(head.text, head.attachments);
     if (input.length === 0) return;
@@ -1743,12 +1890,12 @@ export function Composer({
           store.threadId === targetThreadId ||
           store.threads.some((entry) => entry.id === targetThreadId)
         ) {
-          if (sendingInWorkMode) {
-            workModeSentThreadsRef.current.add(targetThreadId);
-          } else {
-            workModeSentThreadsRef.current.delete(targetThreadId);
-          }
-          if (needExplicitMode) {
+          if (collaborationModePayload) {
+            if (sendingInWorkMode) {
+              workModeSentThreadsRef.current.add(targetThreadId);
+            } else {
+              workModeSentThreadsRef.current.delete(targetThreadId);
+            }
             store.markCollaborationModeSent(targetThreadId, sendingMode);
           }
         }
@@ -1812,6 +1959,7 @@ export function Composer({
     compactionCount,
     store.quotaExhausted,
     blockedByApproval,
+    queueByThread,
     queuedMessages,
     store.collaborationMode,
     store.collaborationModes,
@@ -1819,6 +1967,7 @@ export function Composer({
     store.effort,
     fallbackModelId,
     store.lastCompletedTurn,
+    store.lastCompletedSeqByThread,
     isWorkMode,
   ]);
 
@@ -1886,6 +2035,7 @@ export function Composer({
         onPickFile={handlePickMentionFile}
         onPickSkill={handlePickMentionSkill}
         onManageSkills={() => runSlashCommand("skills-settings")}
+        onActiveOptionChange={setMentionActiveDescendant}
         onClose={() => {
           if (mentionKey) setDismissedMentionKey(mentionKey);
           requestAnimationFrame(() => {
@@ -1898,6 +2048,7 @@ export function Composer({
         query={text}
         commands={slashCommands}
         onPick={handleSlashCommand}
+        onActiveOptionChange={setSlashActiveDescendant}
         onClose={() => {
           setText("");
           setCaret(0);
@@ -1984,6 +2135,7 @@ export function Composer({
         attachments={attachments}
         onRemoveAttachment={removeAttachment}
         onAttachFiles={(files) => void handleBrowserFiles(files)}
+        externalDragOver={nativeDragOver}
         attachButtonRef={attachButtonRef}
         attachMenuOpen={attachMenuOpen}
         onToggleAttachMenu={() => setAttachMenuOpen((open) => !open)}
@@ -2001,7 +2153,12 @@ export function Composer({
         dictationInterim={dictationInterim}
         dictationError={dictationError}
         onDismissDictationError={() => setDictationError(null)}
-        onToggleDictation={handleToggleDictation}
+        onToggleDictation={dictationSupported ? handleToggleDictation : undefined}
+        dictateLabel={
+          dictationSupported
+            ? undefined
+            : "Voice dictation is unavailable in this desktop WebView"
+        }
         popup={{
           role: "combobox",
           expanded: slashOpen || Boolean(mentionTrigger),
@@ -2010,9 +2167,14 @@ export function Composer({
             : mentionTrigger
               ? "inline-mention-list"
               : undefined,
+          activeDescendant: slashOpen
+            ? slashActiveDescendant
+            : mentionTrigger
+              ? mentionActiveDescendant
+              : undefined,
         }}
         placeholder={
-          store.connection !== "ready"
+          !store.isConnected
             ? "Waiting for engine…"
             : !store.threadId
               ? "Start or select a chat…"

@@ -28,6 +28,9 @@ import "./transcript/transcript-search.css";
 import { MessageActions } from "./message/MessageActions";
 import { UserPromptActions } from "./message/UserPromptActions";
 import { CodexMark, Icon } from "./icons";
+import type { ImageDetail } from "../lib/protocol/ImageDetail";
+import type { TextElement } from "../lib/protocol/v2/TextElement";
+import type { UserInput } from "../lib/protocol/v2/UserInput";
 
 /**
  * Item kinds that belong to the collapsed "Worked for …" block: the tools,
@@ -85,7 +88,10 @@ type Segment =
 type TurnMeta = {
   turnsFromEnd: number;
   userPromptText: string;
+  userPromptInputs: UserInput[];
 };
+
+const VALID_IMAGE_DETAILS = new Set<ImageDetail>(["auto", "low", "high", "original"]);
 
 function extractUserPromptText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return "";
@@ -102,10 +108,85 @@ function extractUserPromptText(raw: unknown): string {
   return texts.join("\n");
 }
 
+export function extractUserPromptInputs(item: UiItem): UserInput[] {
+  const raw = item?.raw;
+  if (!raw || typeof raw !== "object") return [];
+  const content = (raw as { content?: unknown }).content;
+  if (!Array.isArray(content)) return [];
+  const inputs: UserInput[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const typed = part as Record<string, unknown>;
+    switch (typed.type) {
+      case "text":
+        if (typeof typed.text === "string" && typed.text.length > 0) {
+          inputs.push({
+            type: "text",
+            text: typed.text,
+            text_elements: Array.isArray(typed.text_elements)
+              ? (typed.text_elements as Array<TextElement>)
+              : [],
+          });
+        }
+        break;
+      case "image":
+        if (typeof typed.url === "string" && typed.url.length > 0) {
+          const detail =
+            typeof typed.detail === "string" && VALID_IMAGE_DETAILS.has(typed.detail as ImageDetail)
+              ? (typed.detail as ImageDetail)
+              : undefined;
+          inputs.push(
+            detail !== undefined
+              ? { type: "image", url: typed.url, detail }
+              : { type: "image", url: typed.url },
+          );
+        }
+        break;
+      case "localImage":
+        if (typeof typed.path === "string" && typed.path.length > 0) {
+          const detail =
+            typeof typed.detail === "string" && VALID_IMAGE_DETAILS.has(typed.detail as ImageDetail)
+              ? (typed.detail as ImageDetail)
+              : undefined;
+          inputs.push(
+            detail !== undefined
+              ? { type: "localImage", path: typed.path, detail }
+              : { type: "localImage", path: typed.path },
+          );
+        }
+        break;
+      case "skill":
+        if (
+          typeof typed.name === "string" &&
+          typed.name.length > 0 &&
+          typeof typed.path === "string" &&
+          typed.path.length > 0
+        ) {
+          inputs.push({ type: "skill", name: typed.name, path: typed.path });
+        }
+        break;
+      case "mention":
+        if (
+          typeof typed.name === "string" &&
+          typed.name.length > 0 &&
+          typeof typed.path === "string" &&
+          typed.path.length > 0
+        ) {
+          inputs.push({ type: "mention", name: typed.name, path: typed.path });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return inputs;
+}
+
 function computeTurnMeta(items: UiItem[]): Map<string, TurnMeta> {
   const orderedTurnIds: string[] = [];
   const seenTurnIds = new Set<string>();
   const promptByTurnId = new Map<string, string>();
+  const inputsByTurnId = new Map<string, UserInput[]>();
 
   for (const item of items) {
     if (!item.turnId) continue;
@@ -119,6 +200,15 @@ function computeTurnMeta(items: UiItem[]): Map<string, TurnMeta> {
         const existing = promptByTurnId.get(item.turnId);
         promptByTurnId.set(item.turnId, existing ? `${existing}\n${prompt}` : prompt);
       }
+      const promptInputs = extractUserPromptInputs(item);
+      if (promptInputs.length > 0) {
+        const existingInputs = inputsByTurnId.get(item.turnId);
+        if (existingInputs) {
+          existingInputs.push(...promptInputs);
+        } else {
+          inputsByTurnId.set(item.turnId, [...promptInputs]);
+        }
+      }
     }
   }
 
@@ -129,6 +219,7 @@ function computeTurnMeta(items: UiItem[]): Map<string, TurnMeta> {
     meta.set(turnId, {
       turnsFromEnd: total - i,
       userPromptText: promptByTurnId.get(turnId) ?? "",
+      userPromptInputs: inputsByTurnId.get(turnId) ?? [],
     });
   }
   return meta;
@@ -200,11 +291,21 @@ function lastAgentMessageIds(items: UiItem[]): Set<string> {
 
 export interface TranscriptActionProps {
   actionBusy?: boolean;
-  onRetryTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
-  onEditTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
+  onRetryTurn?(info: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+    promptInputs?: UserInput[];
+  }): void | Promise<void>;
+  onEditTurn?(info: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+    promptInputs?: UserInput[];
+  }): void | Promise<void>;
   onRollbackTurn?(info: { turnId: string; turnsFromEnd: number }): void | Promise<void>;
   onReusePrompt?(promptText: string): void;
-  onForkThread?(): void | Promise<void>;
+  onForkThread?(beforeTurnId?: string | null): void | Promise<void>;
   onPickStarterPrompt?(text: string): void;
 }
 
@@ -217,6 +318,7 @@ type TranscriptItemRowProps = {
   threadId: string | null;
   turnsFromEnd: number | undefined;
   userPromptText: string | undefined;
+  userPromptInputs: UserInput[] | undefined;
   actionBusy: boolean;
   onRetryTurn?: TranscriptActionProps["onRetryTurn"];
   onEditTurn?: TranscriptActionProps["onEditTurn"];
@@ -235,6 +337,7 @@ const TranscriptItemRow = memo(
     threadId,
     turnsFromEnd,
     userPromptText,
+    userPromptInputs,
     actionBusy,
     onRetryTurn,
     onEditTurn,
@@ -257,6 +360,7 @@ const TranscriptItemRow = memo(
             turnId={item.turnId}
             turnsFromEnd={turnsFromEnd}
             userPromptText={userPromptText}
+            userPromptInputs={userPromptInputs}
             busy={actionBusy}
             onRetryTurn={onRetryTurn}
             onEditTurn={onEditTurn}
@@ -297,6 +401,7 @@ const TranscriptItemRow = memo(
       if (
         prev.threadId !== next.threadId ||
         prev.userPromptText !== next.userPromptText ||
+        prev.userPromptInputs !== next.userPromptInputs ||
         prev.turnsFromEnd !== next.turnsFromEnd ||
         prev.actionBusy !== next.actionBusy ||
         prev.onRetryTurn !== next.onRetryTurn ||
@@ -558,13 +663,21 @@ export function TranscriptView({
   }, [onRetryTurn, onEditTurn, onRollbackTurn, onReusePrompt, onForkThread]);
 
   const stableOnRetryTurn = useCallback(
-    (info: { turnId: string; turnsFromEnd: number; promptText: string }) =>
-      actionsRef.current.onRetryTurn?.(info),
+    (info: {
+      turnId: string;
+      turnsFromEnd: number;
+      promptText: string;
+      promptInputs?: UserInput[];
+    }) => actionsRef.current.onRetryTurn?.(info),
     [],
   );
   const stableOnEditTurn = useCallback(
-    (info: { turnId: string; turnsFromEnd: number; promptText: string }) =>
-      actionsRef.current.onEditTurn?.(info),
+    (info: {
+      turnId: string;
+      turnsFromEnd: number;
+      promptText: string;
+      promptInputs?: UserInput[];
+    }) => actionsRef.current.onEditTurn?.(info),
     [],
   );
   const stableOnRollbackTurn = useCallback(
@@ -577,7 +690,8 @@ export function TranscriptView({
     [],
   );
   const stableOnForkThread = useCallback(
-    () => actionsRef.current.onForkThread?.(),
+    (beforeTurnId?: string | null) =>
+      actionsRef.current.onForkThread?.(beforeTurnId),
     [],
   );
 
@@ -1004,6 +1118,8 @@ export function TranscriptView({
                     running={isActiveTurnTail}
                     turnStartedAt={isActiveTurnTail ? turnStartedAt : null}
                     cwd={cwd}
+                    forceOpen={matchState === "active" || matchState === "hit"}
+                    isActiveMatch={matchState === "active"}
                   />
                 </div>
               );
@@ -1015,9 +1131,15 @@ export function TranscriptView({
             if (!item.raw || typeof item.raw.type !== "string") return null;
             const isLastAgentMessage = actionTargets.has(item.id);
             const turnMeta = item.turnId ? turnMetaById.get(item.turnId) : undefined;
-            const showMessageActions = isLastAgentMessage && !running;
+            const isHistoricalCompletedTurn =
+              item.completed && (activeTurnId === null || item.turnId !== activeTurnId);
+            const showMessageActions =
+              isLastAgentMessage && (!running || isHistoricalCompletedTurn);
             const showUserPromptActions =
-              !running && !item.optimistic && item.type === "userMessage" && showPromptActions;
+              !item.optimistic &&
+              item.type === "userMessage" &&
+              showPromptActions &&
+              (!running || isHistoricalCompletedTurn);
 
             return (
               <div
@@ -1036,7 +1158,8 @@ export function TranscriptView({
                   threadId={threadId}
                   turnsFromEnd={turnMeta?.turnsFromEnd}
                   userPromptText={turnMeta?.userPromptText}
-                  actionBusy={actionBusy}
+                  userPromptInputs={turnMeta?.userPromptInputs}
+                  actionBusy={actionBusy || running}
                   onRetryTurn={memoRetryTurn}
                   onEditTurn={memoEditTurn}
                   onRollbackTurn={memoRollbackTurn}
@@ -1145,7 +1268,7 @@ export function Transcript({
       turnDispatchPending={store.isTurnDispatchPending(store.threadId)}
       turnDispatchStartedAt={store.getTurnDispatchStartedAt(store.threadId)}
       turnDurations={store.turnDurations}
-      ready={store.connection === "ready"}
+      ready={store.isConnected}
       revision={revision}
       workspaceName={workspaceName}
       cwd={store.cwd}

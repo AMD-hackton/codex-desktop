@@ -38,18 +38,60 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function formatArch(arch: string): string {
+  const lower = arch.trim().toLowerCase();
+  if (lower === "aarch64" || lower === "arm64") return "arm64";
+  if (lower === "x86_64" || lower === "x64" || lower === "amd64") return "x64";
+  return arch || "unknown";
+}
+
 function formatPlatform(info: UpdaterLocalInfo | null): string {
   if (!info) return "Desktop";
+  const archLabel = formatArch(info.arch);
   if (info.os === "macos") {
-    return info.arch === "aarch64" ? "macOS arm64" : "macOS x64";
+    return `macOS ${archLabel}`;
   }
   if (info.os === "windows") {
-    return "Windows x64";
+    return `Windows ${archLabel}`;
   }
   if (info.os === "linux") {
-    return info.runningAppImage ? "Linux x64 (AppImage)" : "Linux x64";
+    return info.runningAppImage ? `Linux ${archLabel} (AppImage)` : `Linux ${archLabel}`;
   }
-  return `${info.os} ${info.arch}`;
+  return `${info.os} ${archLabel}`;
+}
+
+function formatPublishedAt(raw: string | null | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return trimmed;
+  return parsed.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function formatInstallStepDoneLabel(result: InstallUpdateResult | null): string {
+  if (!result) return "Ready";
+  switch (result.action) {
+    case "mounted_dmg":
+      return "Mounted DMG — drag app to Applications";
+    case "opened_package":
+    case "opened_installer":
+    case "launched_installer":
+      return result.launched
+        ? "Installer opened — finish setup"
+        : "Package downloaded — finish setup manually";
+    case "replaced_appimage":
+      return "Installed & relaunching";
+    case "launched_appimage":
+      return result.launched
+        ? "AppImage launched"
+        : "AppImage downloaded — run to launch";
+    default:
+      return result.launched ? "Update opened — finish setup" : "Update ready";
+  }
 }
 
 function StepIcon({ state }: { state: StepState }): ReactElement {
@@ -106,6 +148,9 @@ export function AutoUpdateDialog({
   const checking = status === "checking" || status === "idle" || status === "available";
   const busy = status === "downloading" || status === "installing" || checking;
   const downloaded = downloadedUpdate !== null;
+  const publishedAtRaw = checkResult?.publishedAt?.trim() ?? "";
+  const publishedLabel = formatPublishedAt(publishedAtRaw);
+  const releaseNotes = checkResult?.releaseNotes?.trim() ?? "";
 
   const downloadState: StepState =
     status === "downloading"
@@ -137,7 +182,7 @@ export function AutoUpdateDialog({
   if (failed) {
     headline = "Update failed";
   } else if (finished) {
-    headline = installResult?.message || "Update installed";
+    headline = installResult?.message || "Update ready";
   } else if (upToDate) {
     headline = "You're up to date";
   } else if (status === "installing") {
@@ -250,7 +295,7 @@ export function AutoUpdateDialog({
                   {downloadState === "active"
                     ? "Downloading & verifying SHA-256…"
                     : downloadState === "done"
-                      ? "Downloaded & verified"
+                      ? "Downloaded & SHA-256 verified"
                       : "Download"}
                 </span>
               </li>
@@ -262,12 +307,66 @@ export function AutoUpdateDialog({
                   {installState === "active"
                     ? "Installing…"
                     : installState === "done"
-                      ? "Installed"
+                      ? formatInstallStepDoneLabel(installResult)
                       : "Install"}
                 </span>
               </li>
             </ol>
           ) : null}
+
+          {releaseNotes ? (
+            <details
+              style={{
+                border: "1px solid var(--border)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-inset)",
+                padding: "7px 10px",
+                fontSize: "12px",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <summary style={{ cursor: "pointer", color: "var(--text)", fontWeight: 500 }}>
+                Release notes{publishedLabel ? ` · Published ${publishedLabel}` : ""}
+              </summary>
+              <pre
+                style={{
+                  margin: "8px 0 0",
+                  maxHeight: "160px",
+                  overflowY: "auto",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  fontFamily: "var(--font-ui)",
+                  fontSize: "12px",
+                  lineHeight: 1.45,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                {releaseNotes}
+              </pre>
+            </details>
+          ) : publishedLabel ? (
+            <p
+              style={{
+                margin: 0,
+                fontSize: "11.5px",
+                lineHeight: 1.4,
+                color: "var(--text-muted)",
+              }}
+            >
+              Published <time dateTime={publishedAtRaw} title={publishedAtRaw}>{publishedLabel}</time>
+            </p>
+          ) : null}
+
+          <p
+            style={{
+              margin: 0,
+              fontSize: "11.5px",
+              lineHeight: 1.4,
+              color: "var(--text-muted)",
+            }}
+          >
+            Downloads are SHA-256 checksum-verified (no Ed25519 signature yet).
+          </p>
 
           {error ? (
             <div className="auto-update-dialog__banner auto-update-dialog__banner--error" role="alert">
@@ -319,26 +418,24 @@ export function AutoUpdateDialog({
             </div>
           ) : null}
 
-          {!busy ? (
-            <div className="auto-update-dialog__pref-row">
-              <div>
-                <div className="auto-update-dialog__pref-title">Automatically check for updates</div>
-                <div className="auto-update-dialog__pref-desc">
-                  Checks latest GitHub releases on launch and periodically in the background.
-                </div>
+          <div className="auto-update-dialog__pref-row">
+            <div>
+              <div className="auto-update-dialog__pref-title">Automatically check for updates</div>
+              <div className="auto-update-dialog__pref-desc">
+                Checks latest GitHub releases on launch and periodically in the background.
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoCheckUpdates}
-                aria-label="Automatically check for updates"
-                className="auto-update-dialog__switch"
-                onClick={() => onToggleAutoCheck(!autoCheckUpdates)}
-              >
-                <span className="auto-update-dialog__switch-thumb" aria-hidden="true" />
-              </button>
             </div>
-          ) : null}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoCheckUpdates}
+              aria-label="Automatically check for updates"
+              className="auto-update-dialog__switch"
+              onClick={() => onToggleAutoCheck(!autoCheckUpdates)}
+            >
+              <span className="auto-update-dialog__switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
     </dialog>

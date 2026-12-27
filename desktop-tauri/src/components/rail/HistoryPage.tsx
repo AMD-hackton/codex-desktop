@@ -16,6 +16,7 @@ import { stripControlChars } from "../../lib/format/safeText";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import type { ThreadSearchResult } from "../../lib/protocol/v2/ThreadSearchResult";
 import type { ThreadSourceKind } from "../../lib/protocol/v2/ThreadSourceKind";
+import { store } from "../../store/appStore";
 import {
   mergeWorkspaces,
   sameWorkspace,
@@ -65,6 +66,26 @@ const BUCKET_ORDER: ReadonlyArray<HistoryBucket> = [
   "Older",
 ];
 const SEARCH_DEBOUNCE_MS = 150;
+const SHELL_REFRESH_DEBOUNCE_MS = 100;
+
+function appendUniqueThreads(
+  prev: ReadonlyArray<Thread>,
+  incoming: ReadonlyArray<Thread>,
+): Thread[] {
+  if (incoming.length === 0) return prev as Thread[];
+  const seen = new Set(prev.map((thread) => thread.id));
+  const extra = incoming.filter((thread) => !seen.has(thread.id));
+  return extra.length > 0 ? [...prev, ...extra] : (prev as Thread[]);
+}
+
+function threadsFingerprint(threads: ReadonlyArray<Thread>): string {
+  return threads
+    .map(
+      (thread) =>
+        `${thread.id}\0${thread.name ?? ""}\0${thread.preview ?? ""}\0${thread.updatedAt ?? ""}`,
+    )
+    .join("\n");
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || String(err);
@@ -160,10 +181,19 @@ export function HistoryPage({
     getAppearanceSnapshot,
     getAppearanceSnapshot,
   );
+  const threadsSignature = useSyncExternalStore(
+    store.subscribeShell,
+    () => threadsFingerprint(store.threads),
+    () => threadsFingerprint(store.threads),
+  );
   const isWorkMode = appearance.interfaceMode === "work";
   const [activeThreads, setActiveThreads] = useState<Thread[]>([]);
   const [archivedThreads, setArchivedThreads] = useState<Thread[]>([]);
+  const [activeNextCursor, setActiveNextCursor] = useState<string | null>(null);
+  const [archivedNextCursor, setArchivedNextCursor] = useState<string | null>(null);
+  const [knownWorkspaces, setKnownWorkspaces] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
 
@@ -173,8 +203,13 @@ export function HistoryPage({
 
   const [rawSearchResults, setRawSearchResults] =
     useState<SearchResultItem[] | null>(null);
+  const [searchNextCursor, setSearchNextCursor] = useState<string | null>(null);
+  const [searchArchivedNextCursor, setSearchArchivedNextCursor] = useState<string | null>(
+    null,
+  );
   const [searchFallback, setSearchFallback] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [searchLoadingMore, setSearchLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState("");
 
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
@@ -182,6 +217,9 @@ export function HistoryPage({
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
+  const loadMoreInFlightRef = useRef(false);
+  const searchLoadingMoreRef = useRef(false);
+  const lastThreadsSignatureRef = useRef<string | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const queryRef = useRef(query);
   queryRef.current = query;
@@ -212,15 +250,42 @@ export function HistoryPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onExit]);
 
+  const recordWorkspaces = useCallback((threads: ReadonlyArray<Thread>) => {
+    setKnownWorkspaces((prev) => {
+      const merged = mergeWorkspaces([...prev, ...threads.map((thread) => thread.cwd)]);
+      return merged.length === prev.length ? prev : merged;
+    });
+  }, []);
+
+  const lastLoadedFilterRef = useRef<string>(workspaceFilter);
+
   const loadHistory = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    loadMoreInFlightRef.current = false;
     if (!connected) {
       setLoading(false);
+      setLoadingMore(false);
       return;
     }
 
     setLoading(true);
+    setLoadingMore(false);
     setLoadError("");
+    const cwd = workspaceFilter || undefined;
+    const filterChanged = lastLoadedFilterRef.current !== workspaceFilter;
+    lastLoadedFilterRef.current = workspaceFilter;
+    if (filterChanged) {
+      setActiveThreads([]);
+      setArchivedThreads([]);
+      setActiveNextCursor(null);
+      setArchivedNextCursor(null);
+    }
+    const mergePageOne = (prev: Thread[], pageOne: Thread[]): Thread[] => {
+      if (filterChanged || prev.length <= pageOne.length) return pageOne;
+      const seen = new Set(pageOne.map((t) => t.id));
+      const older = prev.filter((t) => !seen.has(t.id));
+      return [...pageOne, ...older];
+    };
     try {
       const [activeSettled, archivedSettled] = await Promise.allSettled([
         listThreads({
@@ -229,6 +294,7 @@ export function HistoryPage({
           sortKey: "updated_at",
           modelProviders: [],
           sourceKinds: SOURCE_KINDS,
+          cwd,
         }),
         listThreads({
           archived: true,
@@ -236,20 +302,39 @@ export function HistoryPage({
           sortKey: "updated_at",
           modelProviders: [],
           sourceKinds: SOURCE_KINDS,
+          cwd,
         }),
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       const errors: string[] = [];
       if (activeSettled.status === "fulfilled") {
-        setActiveThreads(activeSettled.value.data ?? []);
+        const data = activeSettled.value.data ?? [];
+        setActiveThreads((prev) => mergePageOne(prev, data));
+        setActiveNextCursor((prev) =>
+          filterChanged || !prev ? (activeSettled.value.nextCursor ?? null) : prev,
+        );
+        recordWorkspaces(data);
       } else {
+        if (filterChanged) {
+          setActiveThreads([]);
+          setActiveNextCursor(null);
+        }
         errors.push(errorMessage(activeSettled.reason));
       }
 
       if (archivedSettled.status === "fulfilled") {
-        setArchivedThreads(archivedSettled.value.data ?? []);
+        const data = archivedSettled.value.data ?? [];
+        setArchivedThreads((prev) => mergePageOne(prev, data));
+        setArchivedNextCursor((prev) =>
+          filterChanged || !prev ? (archivedSettled.value.nextCursor ?? null) : prev,
+        );
+        recordWorkspaces(data);
       } else {
+        if (filterChanged) {
+          setArchivedThreads([]);
+          setArchivedNextCursor(null);
+        }
         errors.push(errorMessage(archivedSettled.reason));
       }
 
@@ -264,15 +349,132 @@ export function HistoryPage({
         setLoading(false);
       }
     }
-  }, [connected]);
+  }, [connected, workspaceFilter, recordWorkspaces]);
 
   useEffect(() => {
     void loadHistory();
   }, [loadHistory]);
 
+  useEffect(() => {
+    if (lastThreadsSignatureRef.current === null) {
+      lastThreadsSignatureRef.current = threadsSignature;
+      return;
+    }
+    if (lastThreadsSignatureRef.current === threadsSignature) return;
+    lastThreadsSignatureRef.current = threadsSignature;
+    if (!connected || loadMoreInFlightRef.current) return;
+    const timer = window.setTimeout(() => {
+      void loadHistory();
+    }, SHELL_REFRESH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [threadsSignature, connected, loadHistory]);
+
+  const loadMoreHistory = useCallback(async () => {
+    if (!connected || loading || loadMoreInFlightRef.current) return;
+    const prevActiveCursor = statusTab !== "archived" ? activeNextCursor : null;
+    const prevArchivedCursor = statusTab !== "active" ? archivedNextCursor : null;
+    if (!prevActiveCursor && !prevArchivedCursor) return;
+
+    const seq = loadSeqRef.current;
+    loadMoreInFlightRef.current = true;
+    setLoadingMore(true);
+    setLoadError("");
+    const cwd = workspaceFilter || undefined;
+    try {
+      const tasks: Array<Promise<{ kind: "active" | "archived"; data: Thread[]; nextCursor: string | null }>> = [];
+      if (prevActiveCursor) {
+        tasks.push(
+          listThreads({
+            archived: false,
+            limit: 100,
+            cursor: prevActiveCursor,
+            sortKey: "updated_at",
+            modelProviders: [],
+            sourceKinds: SOURCE_KINDS,
+            cwd,
+          }).then((res) => ({
+            kind: "active" as const,
+            data: res.data ?? [],
+            nextCursor:
+              res.nextCursor && res.nextCursor !== prevActiveCursor
+                ? res.nextCursor
+                : null,
+          })),
+        );
+      }
+      if (prevArchivedCursor) {
+        tasks.push(
+          listThreads({
+            archived: true,
+            limit: 100,
+            cursor: prevArchivedCursor,
+            sortKey: "updated_at",
+            modelProviders: [],
+            sourceKinds: SOURCE_KINDS,
+            cwd,
+          }).then((res) => ({
+            kind: "archived" as const,
+            data: res.data ?? [],
+            nextCursor:
+              res.nextCursor && res.nextCursor !== prevArchivedCursor
+                ? res.nextCursor
+                : null,
+          })),
+        );
+      }
+
+      const settled = await Promise.allSettled(tasks);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      const errors: string[] = [];
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          const { kind, data, nextCursor } = result.value;
+          if (kind === "active") {
+            setActiveThreads((prev) => appendUniqueThreads(prev, data));
+            setActiveNextCursor(nextCursor);
+          } else {
+            setArchivedThreads((prev) => appendUniqueThreads(prev, data));
+            setArchivedNextCursor(nextCursor);
+          }
+          recordWorkspaces(data);
+        } else {
+          errors.push(errorMessage(result.reason));
+        }
+      }
+      if (errors.length > 0) {
+        setLoadError(errors[0] ?? "Failed to load more conversation history.");
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setLoadError(errorMessage(err));
+    } finally {
+      if (seq === loadSeqRef.current) {
+        loadMoreInFlightRef.current = false;
+        if (mountedRef.current) {
+          setLoadingMore(false);
+        }
+      }
+    }
+  }, [
+    connected,
+    loading,
+    statusTab,
+    activeNextCursor,
+    archivedNextCursor,
+    workspaceFilter,
+    recordWorkspaces,
+  ]);
+
   const searchTerm = query.trim();
 
   useEffect(() => {
+    searchLoadingMoreRef.current = false;
+    setSearchLoadingMore(false);
+    setSearchNextCursor(null);
+    setSearchArchivedNextCursor(null);
     if (!searchTerm) {
       searchSeqRef.current += 1;
       setRawSearchResults(null);
@@ -331,6 +533,8 @@ export function HistoryPage({
             results = [...combined.values()].sort(
               (a, b) => threadUpdatedMs(b.thread) - threadUpdatedMs(a.thread),
             );
+            setSearchNextCursor(activeRes.nextCursor ?? null);
+            setSearchArchivedNextCursor(archivedRes.nextCursor ?? null);
           } else {
             const isArchived = statusTab === "archived";
             const res = await searchThreads({
@@ -344,12 +548,16 @@ export function HistoryPage({
               ...item,
               archivedHint: isArchived,
             }));
+            setSearchNextCursor(res.nextCursor ?? null);
+            setSearchArchivedNextCursor(null);
           }
           setRawSearchResults(results);
           setSearchFallback(false);
           setSearchError("");
         } catch (err) {
           if (!mountedRef.current || seq !== searchSeqRef.current) return;
+          setSearchNextCursor(null);
+          setSearchArchivedNextCursor(null);
           if (isUnsupportedSearchError(err)) {
             setRawSearchResults(null);
             setSearchFallback(true);
@@ -371,6 +579,153 @@ export function HistoryPage({
       window.clearTimeout(timer);
     };
   }, [searchTerm, statusTab, connected]);
+
+  const loadMoreSearch = useCallback(async () => {
+    if (
+      !connected ||
+      !searchTerm ||
+      searchFallback ||
+      searchLoading ||
+      searchLoadingMoreRef.current
+    ) {
+      return;
+    }
+    const prevActiveCursor = searchNextCursor;
+    const prevArchivedCursor = statusTab === "all" ? searchArchivedNextCursor : null;
+    if (!prevActiveCursor && !prevArchivedCursor) return;
+
+    const seq = searchSeqRef.current;
+    searchLoadingMoreRef.current = true;
+    setSearchLoadingMore(true);
+    setSearchError("");
+    try {
+      const tasks: Array<
+        Promise<{
+          slot: "primary" | "archived";
+          items: SearchResultItem[];
+          nextCursor: string | null;
+        }>
+      > = [];
+      if (statusTab === "all") {
+        if (prevActiveCursor) {
+          tasks.push(
+            searchThreads({
+              searchTerm,
+              archived: false,
+              cursor: prevActiveCursor,
+              sortKey: "updated_at",
+              sourceKinds: SOURCE_KINDS,
+            }).then((res) => ({
+              slot: "primary" as const,
+              items: (res.data ?? []).map((item) => ({ ...item, archivedHint: false })),
+              nextCursor:
+                res.nextCursor && res.nextCursor !== prevActiveCursor
+                  ? res.nextCursor
+                  : null,
+            })),
+          );
+        }
+        if (prevArchivedCursor) {
+          tasks.push(
+            searchThreads({
+              searchTerm,
+              archived: true,
+              cursor: prevArchivedCursor,
+              sortKey: "updated_at",
+              sourceKinds: SOURCE_KINDS,
+            }).then((res) => ({
+              slot: "archived" as const,
+              items: (res.data ?? []).map((item) => ({ ...item, archivedHint: true })),
+              nextCursor:
+                res.nextCursor && res.nextCursor !== prevArchivedCursor
+                  ? res.nextCursor
+                  : null,
+            })),
+          );
+        }
+      } else if (prevActiveCursor) {
+        const isArchived = statusTab === "archived";
+        tasks.push(
+          searchThreads({
+            searchTerm,
+            archived: isArchived,
+            cursor: prevActiveCursor,
+            sortKey: "updated_at",
+            sourceKinds: SOURCE_KINDS,
+          }).then((res) => ({
+            slot: "primary" as const,
+            items: (res.data ?? []).map((item) => ({
+              ...item,
+              archivedHint: isArchived,
+            })),
+            nextCursor:
+              res.nextCursor && res.nextCursor !== prevActiveCursor
+                ? res.nextCursor
+                : null,
+          })),
+        );
+      }
+
+      const settled = await Promise.allSettled(tasks);
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
+
+      const incoming: SearchResultItem[] = [];
+      const errors: string[] = [];
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          incoming.push(...result.value.items);
+          if (result.value.slot === "primary") {
+            setSearchNextCursor(result.value.nextCursor);
+          } else {
+            setSearchArchivedNextCursor(result.value.nextCursor);
+          }
+        } else {
+          errors.push(errorMessage(result.reason));
+        }
+      }
+
+      if (incoming.length > 0) {
+        setRawSearchResults((prev) => {
+          const combined = new Map<string, SearchResultItem>();
+          for (const item of prev ?? []) {
+            combined.set(item.thread.id, item);
+          }
+          for (const item of incoming) {
+            const existing = combined.get(item.thread.id);
+            if (!existing) {
+              combined.set(item.thread.id, item);
+            } else if (!existing.archivedHint && item.archivedHint) {
+              combined.set(item.thread.id, { ...existing, archivedHint: true });
+            }
+          }
+          return [...combined.values()].sort(
+            (a, b) => threadUpdatedMs(b.thread) - threadUpdatedMs(a.thread),
+          );
+        });
+      }
+      if (errors.length > 0) {
+        setSearchError(errors[0] ?? "Failed to load more search results.");
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
+      setSearchError(errorMessage(err));
+    } finally {
+      if (seq === searchSeqRef.current) {
+        searchLoadingMoreRef.current = false;
+        if (mountedRef.current) {
+          setSearchLoadingMore(false);
+        }
+      }
+    }
+  }, [
+    connected,
+    searchTerm,
+    searchFallback,
+    searchLoading,
+    statusTab,
+    searchNextCursor,
+    searchArchivedNextCursor,
+  ]);
 
   const archivedIdSet = useMemo(() => {
     const ids = new Set<string>();
@@ -404,6 +759,7 @@ export function HistoryPage({
   const workspaceOptions = useMemo(() => {
     const merged = mergeWorkspaces([
       ...workspaces,
+      ...knownWorkspaces,
       ...allEntries.map((entry) => entry.thread.cwd),
     ]);
     const nameCounts = new Map<string, number>();
@@ -418,7 +774,7 @@ export function HistoryPage({
         (nameCounts.get(base) ?? 0) > 1 && detail ? `${base} — ${detail}` : base;
       return { path, label };
     });
-  }, [workspaces, allEntries]);
+  }, [workspaces, knownWorkspaces, allEntries]);
 
   const workspaceFilteredEntries = useMemo(() => {
     if (!workspaceFilter) return allEntries;
@@ -818,6 +1174,12 @@ export function HistoryPage({
   };
 
   const isSearchMode = searchTerm.length > 0;
+  const hasMoreHistory =
+    (statusTab !== "archived" && Boolean(activeNextCursor)) ||
+    (statusTab !== "active" && Boolean(archivedNextCursor));
+  const hasMoreSearch =
+    Boolean(searchNextCursor) ||
+    (statusTab === "all" && Boolean(searchArchivedNextCursor));
 
   return (
     <div className="rail-page">
@@ -927,27 +1289,55 @@ export function HistoryPage({
           {isSearchMode ? (
             searchLoading ? (
               <p className="rail-muted">Searching conversation history…</p>
-            ) : displayedSearchEntries.length === 0 ? (
-              <div className="rail-empty">
-                <Icon name="search" size={22} />
-                <p className="rail-empty__title">No matching conversations</p>
-                <p className="rail-empty__helper">
-                  Try a different search query, status filter, or workspace.
-                </p>
-              </div>
             ) : (
-              <section className="rail-section" aria-label="Search results">
-                <div className="rail-section__header">
-                  <h2 className="rail-section__title">Search results</h2>
-                  <span className="rail-section__meta">
-                    {displayedSearchEntries.length}{" "}
-                    {displayedSearchEntries.length === 1 ? "match" : "matches"}
-                  </span>
-                </div>
-                <ul className="rail-stack" aria-label="Search results list">
-                  {displayedSearchEntries.map(renderRow)}
-                </ul>
-              </section>
+              <>
+                {displayedSearchEntries.length === 0 ? (
+                  <div className="rail-empty">
+                    <Icon name="search" size={22} />
+                    <p className="rail-empty__title">No matching conversations</p>
+                    <p className="rail-empty__helper">
+                      Try a different search query, status filter, or workspace.
+                    </p>
+                  </div>
+                ) : (
+                  <section className="rail-section" aria-label="Search results">
+                    <div className="rail-section__header">
+                      <h2 className="rail-section__title">Search results</h2>
+                      <span className="rail-section__meta">
+                        {displayedSearchEntries.length}{" "}
+                        {displayedSearchEntries.length === 1 ? "match" : "matches"}
+                      </span>
+                    </div>
+                    <ul className="rail-stack" aria-label="Search results list">
+                      {displayedSearchEntries.map(renderRow)}
+                    </ul>
+                  </section>
+                )}
+                {!searchFallback && hasMoreSearch && (
+                  <div style={{ display: "flex", justifyContent: "center", padding: "12px 0 4px" }}>
+                    <button
+                      type="button"
+                      className="rail-button"
+                      disabled={!connected || searchLoadingMore}
+                      onClick={() => void loadMoreSearch()}
+                    >
+                      {searchLoadingMore ? "Loading more…" : "Load more"}
+                    </button>
+                  </div>
+                )}
+                {searchFallback && hasMoreHistory && (
+                  <div style={{ display: "flex", justifyContent: "center", padding: "12px 0 4px" }}>
+                    <button
+                      type="button"
+                      className="rail-button"
+                      disabled={!connected || loading || loadingMore}
+                      onClick={() => void loadMoreHistory()}
+                    >
+                      {loadingMore ? "Loading more…" : "Load more"}
+                    </button>
+                  </div>
+                )}
+              </>
             )
           ) : loading && allEntries.length === 0 ? (
             <p className="rail-muted">Loading conversation history…</p>
@@ -968,28 +1358,42 @@ export function HistoryPage({
               </p>
             </div>
           ) : (
-            groupedSections.map((section) => (
-              <section
-                key={section.bucket}
-                className="rail-section"
-                aria-labelledby={`history-group-${section.bucket.replace(/\s+/g, "-").toLowerCase()}`}
-              >
-                <div className="rail-section__header">
-                  <h2
-                    id={`history-group-${section.bucket.replace(/\s+/g, "-").toLowerCase()}`}
-                    className="rail-section__title"
+            <>
+              {groupedSections.map((section) => (
+                <section
+                  key={section.bucket}
+                  className="rail-section"
+                  aria-labelledby={`history-group-${section.bucket.replace(/\s+/g, "-").toLowerCase()}`}
+                >
+                  <div className="rail-section__header">
+                    <h2
+                      id={`history-group-${section.bucket.replace(/\s+/g, "-").toLowerCase()}`}
+                      className="rail-section__title"
+                    >
+                      {section.bucket}
+                    </h2>
+                    <span className="rail-section__meta">
+                      {section.entries.length}
+                    </span>
+                  </div>
+                  <ul className="rail-stack" aria-label={section.bucket}>
+                    {section.entries.map(renderRow)}
+                  </ul>
+                </section>
+              ))}
+              {hasMoreHistory && (
+                <div style={{ display: "flex", justifyContent: "center", padding: "12px 0 4px" }}>
+                  <button
+                    type="button"
+                    className="rail-button"
+                    disabled={!connected || loading || loadingMore}
+                    onClick={() => void loadMoreHistory()}
                   >
-                    {section.bucket}
-                  </h2>
-                  <span className="rail-section__meta">
-                    {section.entries.length}
-                  </span>
+                    {loadingMore ? "Loading more…" : "Load more"}
+                  </button>
                 </div>
-                <ul className="rail-stack" aria-label={section.bucket}>
-                  {section.entries.map(renderRow)}
-                </ul>
-              </section>
-            ))
+              )}
+            </>
           )}
         </div>
       </div>

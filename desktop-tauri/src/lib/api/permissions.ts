@@ -33,8 +33,9 @@ export function isWorkspacePermissionId(id: string | null | undefined): boolean 
   );
 }
 
-export function approvalPolicyForPermissionId(id: string): AskForApproval {
-  return id === BUILTIN_FULL_ACCESS_PERMISSION_ID ? "never" : "on-request";
+export function approvalPolicyForPermissionId(id: string): AskForApproval | undefined {
+  if (id === BUILTIN_FULL_ACCESS_PERMISSION_ID) return "never";
+  return "on-request";
 }
 
 export function readSavedPermissionPreference(): string | null {
@@ -141,11 +142,47 @@ export function resolvePreferredPermissionCandidates(
   return candidates;
 }
 
+const profileArrayCwd = new WeakMap<PermissionProfileSummary[], string | null>();
+let lastListedProfilesCwd: string | null = null;
+let listRequestSeq = 0;
+
+function normalizeCwd(cwd: string | null | undefined): string | null {
+  if (typeof cwd !== "string") return null;
+  const trimmed = cwd.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+async function requestPermissionProfiles(
+  params: PermissionProfileListParams,
+  updateLastCwd: boolean,
+): Promise<PermissionProfileListResponse> {
+  const reqCwd = normalizeCwd(params.cwd);
+  const seq = updateLastCwd ? ++listRequestSeq : 0;
+  const response = await rpcRequest<PermissionProfileListResponse>(
+    "permissionProfile/list",
+    params,
+  );
+  if (Array.isArray(response?.data)) {
+    profileArrayCwd.set(response.data, reqCwd);
+  }
+  if (updateLastCwd && seq === listRequestSeq) {
+    lastListedProfilesCwd = reqCwd;
+  }
+  return response;
+}
+
 export async function applyPermissionToThread(
   threadId: string,
   id: string,
 ): Promise<string> {
   const approvalPolicy = approvalPolicyForPermissionId(id);
+  if (approvalPolicy === undefined) {
+    await updateThreadSettings({
+      threadId,
+      permissions: id,
+    });
+    return id;
+  }
   try {
     await updateThreadSettings({
       threadId,
@@ -171,18 +208,39 @@ export async function applyPreferredPermissionToThread(options: {
   threadId: string;
   profiles: PermissionProfileSummary[];
   cwd?: string | null;
+  cachedCwd?: string | null;
   onProfilesLoaded?: (profiles: PermissionProfileSummary[]) => void;
 }): Promise<string | null> {
-  const { threadId, cwd, onProfilesLoaded } = options;
+  const { threadId, cwd, cachedCwd, onProfilesLoaded } = options;
   let effectiveProfiles = Array.isArray(options.profiles) ? options.profiles : [];
-  if (effectiveProfiles.length === 0) {
+  const requestedCwd = normalizeCwd(cwd);
+  const effectiveCachedCwd =
+    cachedCwd !== undefined
+      ? normalizeCwd(cachedCwd)
+      : Array.isArray(options.profiles) && profileArrayCwd.has(options.profiles)
+        ? (profileArrayCwd.get(options.profiles) ?? null)
+        : lastListedProfilesCwd;
+  const needsFetch =
+    effectiveProfiles.length === 0 ||
+    (requestedCwd !== null && requestedCwd !== effectiveCachedCwd);
+
+  if (needsFetch) {
+    const crossCwd = requestedCwd !== null && requestedCwd !== effectiveCachedCwd;
     try {
-      const response = await listPermissionProfiles({ cwd: cwd || undefined });
+      const response = await requestPermissionProfiles(
+        { cwd: requestedCwd ?? undefined },
+        effectiveProfiles.length === 0,
+      );
       if (Array.isArray(response?.data) && response.data.length > 0) {
         effectiveProfiles = response.data;
         onProfilesLoaded?.(effectiveProfiles);
+      } else if (crossCwd) {
+        effectiveProfiles = [];
       }
     } catch {
+      if (crossCwd) {
+        effectiveProfiles = [];
+      }
       // Fall back to deterministic candidate probe order below.
     }
   }
@@ -211,5 +269,5 @@ export async function applyPreferredPermissionToThread(options: {
 export function listPermissionProfiles(
   params: PermissionProfileListParams = {},
 ): Promise<PermissionProfileListResponse> {
-  return rpcRequest<PermissionProfileListResponse>("permissionProfile/list", params);
+  return requestPermissionProfiles(params, true);
 }

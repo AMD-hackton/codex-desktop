@@ -22,6 +22,7 @@ import {
   subscribeTts,
 } from "../../lib/api/tts";
 import { Icon } from "../icons";
+import type { UserInput } from "../../lib/protocol/v2/UserInput";
 import "./message-actions.css";
 
 export type MessageActionsProps = {
@@ -31,18 +32,57 @@ export type MessageActionsProps = {
   turnId?: string | null;
   turnsFromEnd?: number;
   userPromptText?: string;
+  userPromptInputs?: UserInput[];
   busy?: boolean;
-  onRetryTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
-  onEditTurn?(info: { turnId: string; turnsFromEnd: number; promptText: string }): void | Promise<void>;
+  onRetryTurn?(info: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+    promptInputs?: UserInput[];
+  }): void | Promise<void>;
+  onEditTurn?(info: {
+    turnId: string;
+    turnsFromEnd: number;
+    promptText: string;
+    promptInputs?: UserInput[];
+  }): void | Promise<void>;
   onRollbackTurn?(info: { turnId: string; turnsFromEnd: number }): void | Promise<void>;
-  onForkThread?(): void | Promise<void>;
+  onForkThread?(lastTurnId?: string | null): void | Promise<void>;
 };
 
 /** How long the copy button keeps its confirmation icon before reverting. */
 const COPY_FEEDBACK_MS = 1200;
+const ERROR_FEEDBACK_MS = 4000;
+const VOTE_CACHE_MAX_ENTRIES = 500;
 const VIEWPORT_MARGIN = 8;
 const PANEL_GAP = 6;
 const MENU_ITEM_SELECTOR = '[role="menuitem"]:not(:disabled)';
+
+const voteCache = new Map<string, "up" | "down">();
+const voteCacheSeq = new Map<string, number>();
+
+function bumpVoteCacheSeq(key: string): number {
+  const next = (voteCacheSeq.get(key) ?? 0) + 1;
+  voteCacheSeq.set(key, next);
+  if (voteCacheSeq.size > VOTE_CACHE_MAX_ENTRIES * 2) {
+    const oldest = voteCacheSeq.keys().next().value;
+    if (oldest !== undefined) voteCacheSeq.delete(oldest);
+  }
+  return next;
+}
+
+function setCachedVote(key: string, value: "up" | "down"): void {
+  if (voteCache.has(key)) {
+    voteCache.delete(key);
+  }
+  voteCache.set(key, value);
+  if (voteCache.size > VOTE_CACHE_MAX_ENTRIES) {
+    const oldest = voteCache.keys().next().value;
+    if (oldest !== undefined) {
+      voteCache.delete(oldest);
+    }
+  }
+}
 
 function menuItemsIn(node: HTMLElement | null): HTMLElement[] {
   return Array.from(node?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR) ?? []);
@@ -95,14 +135,20 @@ export function MessageActions({
   turnId = null,
   turnsFromEnd,
   userPromptText,
+  userPromptInputs,
   busy = false,
   onRetryTurn,
   onEditTurn,
   onRollbackTurn,
   onForkThread,
 }: MessageActionsProps): ReactElement {
+  const voteCacheKey = threadId && turnId ? `${threadId}:${turnId}` : null;
   const [copied, setCopied] = useState(false);
-  const [vote, setVote] = useState<"up" | "down" | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [vote, setVote] = useState<"up" | "down" | null>(() =>
+    voteCacheKey ? (voteCache.get(voteCacheKey) ?? null) : null,
+  );
+  const [voteError, setVoteError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuInitialFocus, setMenuInitialFocus] = useState<"first" | "last">("first");
   const [confirmingRollback, setConfirmingRollback] = useState(false);
@@ -120,6 +166,10 @@ export function MessageActions({
   const feedbackId = useId();
 
   const copyTimer = useRef<number | null>(null);
+  const copyErrorTimer = useRef<number | null>(null);
+  const voteErrorTimer = useRef<number | null>(null);
+  const copySeqRef = useRef(0);
+  const voteSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -144,11 +194,15 @@ export function MessageActions({
   const utteranceKeyRef = useRef(utteranceKey);
   utteranceKeyRef.current = utteranceKey;
 
+  const hasPromptContent = Boolean(
+    userPromptText?.trim() ||
+      userPromptInputs?.some((part) => part.type !== "text" || part.text.trim().length > 0),
+  );
   const canRetry = Boolean(
-    turnId && turnsFromEnd && turnsFromEnd >= 1 && userPromptText?.trim() && onRetryTurn && !busy,
+    turnId && turnsFromEnd && turnsFromEnd >= 1 && hasPromptContent && onRetryTurn && !busy,
   );
   const canEdit = Boolean(
-    turnId && turnsFromEnd && turnsFromEnd >= 1 && userPromptText?.trim() && onEditTurn && !busy,
+    turnId && turnsFromEnd && turnsFromEnd >= 1 && hasPromptContent && onEditTurn && !busy,
   );
   const canFork = Boolean(onForkThread && !busy);
   const canRollback = Boolean(
@@ -161,6 +215,12 @@ export function MessageActions({
       mountedRef.current = false;
       if (copyTimer.current !== null) {
         window.clearTimeout(copyTimer.current);
+      }
+      if (copyErrorTimer.current !== null) {
+        window.clearTimeout(copyErrorTimer.current);
+      }
+      if (voteErrorTimer.current !== null) {
+        window.clearTimeout(voteErrorTimer.current);
       }
       stopSpeaking(utteranceKeyRef.current);
     };
@@ -176,23 +236,39 @@ export function MessageActions({
     }
   }, [utteranceKey]);
 
-  // Reset message-scoped UI state when switching to a different thread or message.
-  const prevContextRef = useRef({ threadId, messageId });
+  // Reset message-scoped UI state when switching to a different thread, message, or turn.
+  const prevContextRef = useRef({ threadId, messageId, voteCacheKey });
   useEffect(() => {
     const prev = prevContextRef.current;
-    if (prev.threadId === threadId && prev.messageId === messageId) {
+    if (
+      prev.threadId === threadId &&
+      prev.messageId === messageId &&
+      prev.voteCacheKey === voteCacheKey
+    ) {
       return;
     }
-    prevContextRef.current = { threadId, messageId };
+    prevContextRef.current = { threadId, messageId, voteCacheKey };
     if (copyTimer.current !== null) {
       window.clearTimeout(copyTimer.current);
       copyTimer.current = null;
     }
+    if (copyErrorTimer.current !== null) {
+      window.clearTimeout(copyErrorTimer.current);
+      copyErrorTimer.current = null;
+    }
+    if (voteErrorTimer.current !== null) {
+      window.clearTimeout(voteErrorTimer.current);
+      voteErrorTimer.current = null;
+    }
+    copySeqRef.current += 1;
+    voteSeqRef.current += 1;
     feedbackSeqRef.current += 1;
     feedbackSendingRef.current = false;
     rollbackTransitionRef.current = null;
     setCopied(false);
-    setVote(null);
+    setCopyError(null);
+    setVote(voteCacheKey ? (voteCache.get(voteCacheKey) ?? null) : null);
+    setVoteError(null);
     setMenuOpen(false);
     setConfirmingRollback(false);
     setFeedbackOpen(false);
@@ -201,7 +277,7 @@ export function MessageActions({
     setFeedbackSending(false);
     setFeedbackSent(false);
     setFeedbackError(null);
-  }, [threadId, messageId]);
+  }, [threadId, messageId, voteCacheKey]);
 
   // Reset inline rollback confirmation whenever the menu closes, target changes, or rollback becomes unavailable.
   const prevRollbackTargetRef = useRef({ turnId, turnsFromEnd });
@@ -380,14 +456,52 @@ export function MessageActions({
     setFeedbackOpen(true);
   }
 
+  function showBriefCopyError(message: string): void {
+    setCopied(false);
+    setCopyError(message);
+    if (copyErrorTimer.current !== null) {
+      window.clearTimeout(copyErrorTimer.current);
+    }
+    copyErrorTimer.current = window.setTimeout(() => {
+      copyErrorTimer.current = null;
+      if (mountedRef.current) {
+        setCopyError(null);
+      }
+    }, ERROR_FEEDBACK_MS);
+  }
+
+  function showBriefVoteError(message: string): void {
+    setVoteError(message);
+    if (voteErrorTimer.current !== null) {
+      window.clearTimeout(voteErrorTimer.current);
+    }
+    voteErrorTimer.current = window.setTimeout(() => {
+      voteErrorTimer.current = null;
+      if (mountedRef.current) {
+        setVoteError(null);
+      }
+    }, ERROR_FEEDBACK_MS);
+  }
+
   function handleCopy(): void {
+    const seq = ++copySeqRef.current;
+    if (copyErrorTimer.current !== null) {
+      window.clearTimeout(copyErrorTimer.current);
+      copyErrorTimer.current = null;
+    }
+    setCopyError(null);
+
     try {
       const clipboard = navigator.clipboard;
-      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      if (!clipboard || typeof clipboard.writeText !== "function") {
+        showBriefCopyError("Clipboard unavailable.");
+        return;
+      }
 
       void clipboard.writeText(text).then(
         () => {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || copySeqRef.current !== seq) return;
+          setCopyError(null);
           setCopied(true);
           if (copyTimer.current !== null) {
             window.clearTimeout(copyTimer.current);
@@ -400,18 +514,50 @@ export function MessageActions({
           }, COPY_FEEDBACK_MS);
         },
         () => {
-          // Clipboard permission can be denied; stay quiet and keep the icon.
+          if (!mountedRef.current || copySeqRef.current !== seq) return;
+          showBriefCopyError("Failed to copy to clipboard.");
         },
       );
     } catch {
-      // Accessing the clipboard can throw in restricted contexts; never surface it.
+      showBriefCopyError("Failed to copy to clipboard.");
     }
   }
 
   function handleVote(target: "up" | "down"): void {
+    const prevVote = vote;
     const nextVote = vote === target ? null : target;
+    const seq = ++voteSeqRef.current;
+    const keyAtRequest = voteCacheKey;
+
+    if (voteErrorTimer.current !== null) {
+      window.clearTimeout(voteErrorTimer.current);
+      voteErrorTimer.current = null;
+    }
+    setVoteError(null);
     setVote(nextVote);
+    const cacheSeq = keyAtRequest ? bumpVoteCacheSeq(keyAtRequest) : 0;
+    if (keyAtRequest) {
+      if (nextVote === null) {
+        voteCache.delete(keyAtRequest);
+      } else {
+        setCachedVote(keyAtRequest, nextVote);
+      }
+    }
     if (nextVote === null) return;
+
+    const revert = (err: unknown) => {
+      if (keyAtRequest && voteCacheSeq.get(keyAtRequest) === cacheSeq) {
+        bumpVoteCacheSeq(keyAtRequest);
+        if (prevVote === null) {
+          voteCache.delete(keyAtRequest);
+        } else {
+          setCachedVote(keyAtRequest, prevVote);
+        }
+      }
+      if (!mountedRef.current || voteSeqRef.current !== seq) return;
+      setVote(prevVote);
+      showBriefVoteError(formatErrorMessage(err));
+    };
 
     try {
       void uploadFeedback({
@@ -419,9 +565,9 @@ export function MessageActions({
         threadId: threadId ?? null,
         includeLogs: false,
         tags: turnId ? { turn_id: turnId } : null,
-      }).catch(() => undefined);
-    } catch {
-      // Feedback upload is best-effort for quick reactions.
+      }).catch(revert);
+    } catch (err) {
+      revert(err);
     }
   }
 
@@ -603,11 +749,18 @@ export function MessageActions({
               className="message-actions__menu-item"
               disabled={!canRetry}
               onClick={() => {
-                if (!canRetry || !turnId || !turnsFromEnd || !userPromptText || !onRetryTurn) return;
-                const promptText = userPromptText;
+                if (!canRetry || !turnId || !turnsFromEnd || !hasPromptContent || !onRetryTurn) return;
+                const promptText = userPromptText ?? "";
+                const promptInputs =
+                  userPromptInputs && userPromptInputs.length > 0 ? userPromptInputs : undefined;
                 closeMenu(false);
                 void Promise.resolve(
-                  onRetryTurn({ turnId, turnsFromEnd, promptText }),
+                  onRetryTurn({
+                    turnId,
+                    turnsFromEnd,
+                    promptText,
+                    ...(promptInputs ? { promptInputs } : {}),
+                  }),
                 ).catch(() => undefined);
               }}
             >
@@ -622,11 +775,18 @@ export function MessageActions({
               className="message-actions__menu-item"
               disabled={!canEdit}
               onClick={() => {
-                if (!canEdit || !turnId || !turnsFromEnd || !userPromptText || !onEditTurn) return;
-                const promptText = userPromptText;
+                if (!canEdit || !turnId || !turnsFromEnd || !hasPromptContent || !onEditTurn) return;
+                const promptText = userPromptText ?? "";
+                const promptInputs =
+                  userPromptInputs && userPromptInputs.length > 0 ? userPromptInputs : undefined;
                 closeMenu(false);
                 void Promise.resolve(
-                  onEditTurn({ turnId, turnsFromEnd, promptText }),
+                  onEditTurn({
+                    turnId,
+                    turnsFromEnd,
+                    promptText,
+                    ...(promptInputs ? { promptInputs } : {}),
+                  }),
                 ).catch(() => undefined);
               }}
             >
@@ -634,21 +794,23 @@ export function MessageActions({
               <span>Edit &amp; resend</span>
             </button>
 
-            <button
-              type="button"
-              role="menuitem"
-              tabIndex={-1}
-              className="message-actions__menu-item"
-              disabled={!canFork}
-              onClick={() => {
-                if (!canFork || !onForkThread) return;
-                closeMenu(false);
-                void Promise.resolve(onForkThread()).catch(() => undefined);
-              }}
-            >
-              <Icon name="git-branch" size={14} />
-              <span>Fork from chat</span>
-            </button>
+            {onForkThread ? (
+              <button
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                className="message-actions__menu-item"
+                disabled={!canFork}
+                onClick={() => {
+                  if (!canFork || !onForkThread) return;
+                  closeMenu(false);
+                  void Promise.resolve(onForkThread(turnId ?? null)).catch(() => undefined);
+                }}
+              >
+                <Icon name="git-branch" size={14} />
+                <span>Fork from chat</span>
+              </button>
+            ) : null}
 
             {confirmingRollback && canRollback && turnId && turnsFromEnd ? (
               <>
@@ -818,7 +980,13 @@ export function MessageActions({
         </div>
       ) : null}
 
-      <span className="visually-hidden" role="status">
+      {voteError || copyError ? (
+        <div className="message-actions__error" role="status" aria-live="polite">
+          {voteError ?? copyError}
+        </div>
+      ) : null}
+
+      <span className="visually-hidden" role="status" aria-live="polite">
         {copied ? "Copied to clipboard" : ""}
       </span>
     </div>

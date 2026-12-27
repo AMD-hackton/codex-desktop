@@ -125,6 +125,7 @@ impl TempFileGuard {
             match opts.open(&path) {
                 Ok(mut file) => {
                     let guard = Self { path };
+                    crate::provider::restrict_private_path(&guard.path);
                     file.write_all(bytes)
                         .and_then(|()| file.flush())
                         .map_err(|err| format!("failed to write request body temp file: {err}"))?;
@@ -2400,10 +2401,8 @@ fn non_neg_i64(val: Option<&Value>) -> Option<i64> {
     let v = val?;
     if let Some(n) = v.as_i64() {
         Some(n.max(0))
-    } else if let Some(n) = v.as_u64() {
-        Some(i64::try_from(n).unwrap_or(i64::MAX))
     } else {
-        None
+        v.as_u64().map(|n| i64::try_from(n).unwrap_or(i64::MAX))
     }
 }
 
@@ -2516,9 +2515,9 @@ fn normalize_usage_object(usage: &mut Map<String, Value>) -> bool {
         }
     } else {
         let sum_io = input.saturating_add(output);
-        if total <= 0 && sum_io > 0 {
-            total = sum_io;
-        } else if cached > 0 && input >= cached && total == sum_io.saturating_add(cached) {
+        if (total <= 0 && sum_io > 0)
+            || (cached > 0 && input >= cached && total == sum_io.saturating_add(cached))
+        {
             total = sum_io;
         }
     }

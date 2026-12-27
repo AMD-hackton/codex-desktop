@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import type { PluginDetail } from "./protocol/v2/PluginDetail";
 import type { PluginMarketplaceEntry } from "./protocol/v2/PluginMarketplaceEntry";
 import type { PluginSummary } from "./protocol/v2/PluginSummary";
@@ -48,11 +49,6 @@ export function flattenMarketplaces(marketplaces: PluginMarketplaceEntry[]): Plu
 export function isChatGptBound(detail: PluginDetail | null | undefined): boolean {
   if (!detail) return false;
   return detail.apps.length > 0 && detail.mcpServers.length === 0 && detail.skills.length === 0;
-}
-
-/** Usable parts only: apps are never surfaced. */
-export function usableParts(detail: PluginDetail): { mcpServers: string[]; skills: PluginDetail["skills"] } {
-  return { mcpServers: detail.mcpServers, skills: detail.skills };
 }
 
 export function matchesQuery(entry: PluginEntry, query: string): boolean {
@@ -123,6 +119,36 @@ export function safeBrandColor(value: string | null | undefined): string | null 
 export function safeExternalUrl(value: string | null | undefined): string | null {
   const trimmed = value?.trim() ?? "";
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+export const MCP_OAUTH_COMPLETED_EVENT = "codex:mcp-oauth-completed";
+
+export interface McpOauthCompletedDetail {
+  name?: string;
+  threadId?: string | null;
+  loginId?: string | null;
+  success?: boolean;
+  error?: string | null;
+}
+
+/**
+ * Opens an external http(s) URL via Tauri's `open_external_url` command, falling
+ * back to `window.open` when running outside Tauri or if invoke fails.
+ */
+export async function openExternalAuthUrl(url: string): Promise<void> {
+  const safeUrl = safeExternalUrl(url);
+  if (!safeUrl) return;
+  try {
+    await invoke<void>("open_external_url", { url: safeUrl });
+  } catch {
+    if (typeof window !== "undefined") {
+      try {
+        window.open(safeUrl, "_blank", "noopener,noreferrer");
+      } catch {
+        // Best-effort browser open; the link banner remains visible to open or copy.
+      }
+    }
+  }
 }
 
 export const BUILTIN_MARKETPLACES: ReadonlySet<string> = new Set([

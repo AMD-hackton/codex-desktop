@@ -1101,10 +1101,11 @@ export function buildExcelHelperPy(): string {
 import argparse
 import json
 import math
+import os
 import posixpath
 import re
-import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -1116,6 +1117,23 @@ POLICY_PATH = BASE_DIR / "policy.json"
 XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
 SHEET_FORBIDDEN_RE = re.compile(r"[\\/?*\[\]:]")
+SHEET_DATA_RE = re.compile(
+    r"<(?:[A-Za-z0-9_]+:)?sheetData\b[^>]*>.*?</(?:[A-Za-z0-9_]+:)?sheetData>"
+    r"|<(?:[A-Za-z0-9_]+:)?sheetData\b[^>]*/>",
+    re.DOTALL,
+)
+SHEETS_TAG_RE = re.compile(
+    r"</(?:[A-Za-z0-9_]+:)?sheets\s*>|<(?:[A-Za-z0-9_]+:)?sheets\b[^>]*/>",
+    re.DOTALL,
+)
+RELS_CLOSE_RE = re.compile(
+    r"</(?:[A-Za-z0-9_]+:)?Relationships\s*>|<(?:[A-Za-z0-9_]+:)?Relationships\b[^>]*/>",
+    re.DOTALL,
+)
+TYPES_CLOSE_RE = re.compile(r"</(?:[A-Za-z0-9_]+:)?Types\s*>")
+SST_OPEN_RE = re.compile(r"<(?:[A-Za-z0-9_]+:)?sst\b[^>]*>")
+SST_CLOSE_RE = re.compile(r"</(?:[A-Za-z0-9_]+:)?sst\s*>")
+SST_SELF_CLOSE_RE = re.compile(r"<(?:([A-Za-z0-9_]+):)?sst\b([^>]*?)/>")
 
 
 def _emit_stdout(payload):
@@ -1309,11 +1327,14 @@ def _parse_sheet_rows(zf, sheet_target, shared_strings, limit=None):
             ctype = cell_el.attrib.get("t", "")
 
             v_el = None
+            f_el = None
             is_el = None
             for sub in cell_el:
                 ln = _local_name(sub.tag)
                 if ln == "v":
                     v_el = sub
+                elif ln == "f":
+                    f_el = sub
                 elif ln == "is":
                     is_el = sub
 
@@ -1334,6 +1355,8 @@ def _parse_sheet_rows(zf, sheet_target, shared_strings, limit=None):
             else:
                 if v_el is not None and v_el.text is not None:
                     value = v_el.text
+                elif f_el is not None and f_el.text is not None:
+                    value = f"={f_el.text}"
             row_cells[col_idx] = value
 
         if not has_cell:
@@ -1423,17 +1446,455 @@ def _cmd_read(args):
     )
 
 
-def _cmd_write(args):
+def _extract_cell_styles(sheet_bytes):
+    styles = {}
     try:
-        rows = json.loads(args.rows_json)
-    except Exception as exc:
-        _fail(f"Invalid --rows-json: {exc}")
-    if not isinstance(rows, list) or any(not isinstance(r, list) for r in rows):
-        _fail("--rows-json must be a JSON array of row arrays")
+        ws_root = ET.fromstring(sheet_bytes)
+    except Exception:
+        return styles
+    for cell_el in ws_root.iter():
+        if _local_name(cell_el.tag) != "c":
+            continue
+        ref = cell_el.attrib.get("r", "")
+        style_id = cell_el.attrib.get("s")
+        if ref and style_id is not None:
+            styles[ref] = style_id
+    return styles
 
-    raw_sheet = (args.sheet or "Sheet1").strip()
-    sheet_name = SHEET_FORBIDDEN_RE.sub("_", raw_sheet)[:31] or "Sheet1"
 
+def _build_sheet_data_xml(rows, intern_string, cell_styles=None, prefix=""):
+    row_xml_parts = []
+    style_map = cell_styles or {}
+    p = f"{prefix}:" if prefix else ""
+    for r_idx, row in enumerate(rows, start=1):
+        cell_xml_parts = []
+        for c_idx, cell in enumerate(row):
+            ref = f"{_col_index_to_letters(c_idx)}{r_idx}"
+            style_id = style_map.get(ref)
+            style_attr = f" s={quoteattr(str(style_id))}" if style_id is not None else ""
+            if cell is None:
+                continue
+            if isinstance(cell, bool):
+                cell_xml_parts.append(
+                    f'<{p}c r="{ref}"{style_attr} t="b"><{p}v>{"1" if cell else "0"}</{p}v></{p}c>'
+                )
+            elif isinstance(cell, (int, float)) and math.isfinite(cell):
+                cell_xml_parts.append(
+                    f'<{p}c r="{ref}"{style_attr} t="n"><{p}v>{cell}</{p}v></{p}c>'
+                )
+            elif isinstance(cell, str) and cell.startswith("=") and len(cell) > 1:
+                formula = escape(_clean_xml_text(cell[1:]))
+                cell_xml_parts.append(
+                    f'<{p}c r="{ref}"{style_attr}><{p}f>{formula}</{p}f></{p}c>'
+                )
+            else:
+                idx = intern_string(str(cell))
+                cell_xml_parts.append(
+                    f'<{p}c r="{ref}"{style_attr} t="s"><{p}v>{idx}</{p}v></{p}c>'
+                )
+        row_xml_parts.append(f'<{p}row r="{r_idx}">{"".join(cell_xml_parts)}</{p}row>')
+    return f'<{p}sheetData>{"".join(row_xml_parts)}</{p}sheetData>'
+
+
+def _next_rid(existing_rids):
+    n = 1
+    while f"rId{n}" in existing_rids:
+        n += 1
+    return f"rId{n}"
+
+
+def _write_entries_atomically(out_path, entries):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_name, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, data in entries.items():
+                zf.writestr(name, data)
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _update_content_types(ct_bytes, part_name, content_type):
+    text = ct_bytes.decode("utf-8")
+    normalized = "/" + part_name.lstrip("/")
+    if f'PartName="{normalized}"' in text or f"PartName='{normalized}'" in text:
+        return ct_bytes
+    m_close = TYPES_CLOSE_RE.search(text)
+    if m_close:
+        m_pfx = re.match(r"</([A-Za-z0-9_]+):Types\s*>", m_close.group(0))
+        p = f"{m_pfx.group(1)}:" if m_pfx else ""
+        override = f'  <{p}Override PartName={quoteattr(normalized)} ContentType={quoteattr(content_type)}/>\n'
+        updated = text[: m_close.start()] + override + m_close.group(0) + text[m_close.end() :]
+        return updated.encode("utf-8")
+    return ct_bytes
+
+
+def _append_relationship(rels_text, rid, rel_type, target):
+    def repl(match):
+        token = match.group(0)
+        m_pfx = re.match(r"</?([A-Za-z0-9_]+):Relationships\b", token)
+        p = f"{m_pfx.group(1)}:" if m_pfx else ""
+        rel_xml = (
+            f'  <{p}Relationship Id={quoteattr(rid)} Type={quoteattr(rel_type)} '
+            f'Target={quoteattr(target)}/>\n'
+        )
+        if token.startswith("</"):
+            return rel_xml + token
+        return token[:-2] + ">\n" + rel_xml + f"</{p}Relationships>"
+    return RELS_CLOSE_RE.sub(repl, rels_text, count=1)
+
+
+def _remove_calc_chain(entries, rels_text, wb_part, wb_dir):
+    names = set(entries.keys())
+    calc_parts = set()
+    for name in list(names):
+        if name.lower().endswith("/calcchain.xml") or name.lower() == "calcchain.xml":
+            calc_parts.add(name)
+            entries.pop(name, None)
+
+    def drop_rel(match):
+        tag = match.group(0)
+        m_type = re.search(r'\bType=(["\'])(.*?)\1', tag)
+        m_target = re.search(r'\bTarget=(["\'])(.*?)\1', tag)
+        if m_type and m_type.group(2).endswith("/calcChain"):
+            if m_target:
+                resolved = _resolve_zip_target(wb_part, m_target.group(2), names)
+                if resolved and resolved in entries:
+                    calc_parts.add(resolved)
+                    entries.pop(resolved, None)
+            return ""
+        return tag
+
+    rels_text = re.sub(
+        r"[ \t]*<(?:[A-Za-z0-9_]+:)?Relationship\b[^>]*/>\r?\n?"
+        r"|[ \t]*<(?:[A-Za-z0-9_]+:)?Relationship\b[^>]*>.*?</(?:[A-Za-z0-9_]+:)?Relationship>\r?\n?",
+        drop_rel,
+        rels_text,
+        flags=re.DOTALL,
+    )
+    if "[Content_Types].xml" in entries and calc_parts:
+        ct_text = entries["[Content_Types].xml"].decode("utf-8")
+        lower_targets = {"/" + p.lstrip("/").lower() for p in calc_parts}
+        def drop_override(match):
+            tag = match.group(0)
+            m_part = re.search(r'\bPartName=(["\'])(.*?)\1', tag)
+            if m_part and ("/" + m_part.group(2).lstrip("/")).lower() in lower_targets:
+                return ""
+            return tag
+        ct_text = re.sub(
+            r"[ \t]*<(?:[A-Za-z0-9_]+:)?Override\b[^>]*/>\r?\n?",
+            drop_override,
+            ct_text,
+        )
+        entries["[Content_Types].xml"] = ct_text.encode("utf-8")
+    return rels_text
+
+
+def _replace_or_add_int_attr(attrs, attr_name, value, increment=False):
+    m = re.search(rf'\b({attr_name}=)(["\'])(\d+)\2', attrs)
+    if m:
+        next_val = (int(m.group(3)) + value) if increment else value
+        return attrs[: m.start(3)] + str(next_val) + attrs[m.end(3) :]
+    return attrs + f' {attr_name}="{value}"'
+
+
+def _update_shared_strings_xml(existing_bytes, new_items, total_added):
+    text = existing_bytes.decode("utf-8")
+    if not new_items and total_added == 0:
+        return existing_bytes
+    m_open = SST_OPEN_RE.search(text)
+    m_close = SST_CLOSE_RE.search(text)
+    if m_open and m_close:
+        m_pfx = re.match(r"<([A-Za-z0-9_]+):sst\b", m_open.group(0))
+        p = f"{m_pfx.group(1)}:" if m_pfx else ""
+        si_xml = "".join(
+            f'<{p}si><{p}t xml:space="preserve">{escape(item)}</{p}t></{p}si>'
+            for item in new_items
+        )
+        def bump_attrs(match):
+            tag = match.group(0)
+            inner = tag[:-1]
+            inner = _replace_or_add_int_attr(inner, "count", total_added, increment=True)
+            inner = _replace_or_add_int_attr(inner, "uniqueCount", len(new_items), increment=True)
+            return inner + ">"
+        text = SST_OPEN_RE.sub(bump_attrs, text, count=1)
+        text = SST_CLOSE_RE.sub(lambda m: si_xml + m.group(0), text, count=1)
+        return text.encode("utf-8")
+    m = SST_SELF_CLOSE_RE.search(text)
+    if m:
+        prefix = m.group(1) or ""
+        p = f"{prefix}:" if prefix else ""
+        attrs = m.group(2)
+        attrs = _replace_or_add_int_attr(attrs, "count", total_added, increment=False)
+        attrs = _replace_or_add_int_attr(attrs, "uniqueCount", len(new_items), increment=False)
+        prefixed_items = "".join(
+            f'<{p}si><{p}t xml:space="preserve">{escape(item)}</{p}t></{p}si>'
+            for item in new_items
+        )
+        replacement = f'<{p}sst{attrs}>{prefixed_items}</{p}sst>'
+        return (text[: m.start()] + replacement + text[m.end() :]).encode("utf-8")
+    return existing_bytes
+
+
+def _write_with_openpyxl(out_path, sheet_name, rows):
+    import openpyxl
+    from openpyxl.cell.cell import MergedCell
+
+    if out_path.is_file():
+        wb = openpyxl.load_workbook(out_path)
+        if sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            for rng in list(ws.merged_cells.ranges):
+                ws.unmerge_cells(str(rng))
+            for row in ws.iter_rows():
+                for cell in row:
+                    if not isinstance(cell, MergedCell):
+                        cell.value = None
+        else:
+            ws = wb.create_sheet(title=sheet_name)
+    else:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = sheet_name
+
+    for r_idx, row in enumerate(rows, start=1):
+        for c_idx, cell_val in enumerate(row, start=1):
+            if cell_val is None:
+                continue
+            target = ws.cell(row=r_idx, column=c_idx)
+            if isinstance(target, MergedCell):
+                continue
+            if isinstance(cell_val, str):
+                cleaned = _clean_xml_text(cell_val)
+                target.value = cleaned
+            elif isinstance(cell_val, (int, float)) and not isinstance(cell_val, bool) and not math.isfinite(cell_val):
+                target.value = str(cell_val)
+            else:
+                target.value = cell_val
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_path)
+
+
+def _write_existing_stdlib(out_path, sheet_name, rows):
+    with zipfile.ZipFile(out_path, "r") as zf:
+        entries = {name: zf.read(name) for name in zf.namelist()}
+
+    names = set(entries.keys())
+    wb_part = "xl/workbook.xml"
+    if "[Content_Types].xml" in names:
+        ct_root = ET.fromstring(entries["[Content_Types].xml"])
+        for child in ct_root:
+            if _local_name(child.tag) == "Override":
+                ctype = child.attrib.get("ContentType", "")
+                pname = child.attrib.get("PartName", "").lstrip("/")
+                if ctype.endswith("spreadsheetml.sheet.main+xml") and pname in names:
+                    wb_part = pname
+                    break
+    if wb_part not in names:
+        raise ValueError(f"Workbook part '{wb_part}' not found in archive")
+
+    wb_dir = posixpath.dirname(wb_part)
+    wb_file = posixpath.basename(wb_part)
+    rels_part = posixpath.join(wb_dir, "_rels", f"{wb_file}.rels") if wb_dir else f"_rels/{wb_file}.rels"
+
+    rel_targets = {}
+    existing_rids = set()
+    ss_part = None
+    if rels_part in names:
+        rels_root = ET.fromstring(entries[rels_part])
+        for rel in rels_root:
+            if _local_name(rel.tag) != "Relationship":
+                continue
+            rid = rel.attrib.get("Id", "")
+            rtype = rel.attrib.get("Type", "")
+            target = rel.attrib.get("Target", "")
+            if rid:
+                existing_rids.add(rid)
+            resolved = _resolve_zip_target(wb_part, target, names)
+            if rid and resolved:
+                rel_targets[rid] = resolved
+            if rtype.endswith("/sharedStrings") and resolved:
+                ss_part = resolved
+    if ss_part is None:
+        default_ss = posixpath.join(wb_dir, "sharedStrings.xml") if wb_dir else "sharedStrings.xml"
+        if default_ss in names:
+            ss_part = default_ss
+
+    existing_ss = []
+    if ss_part and ss_part in names:
+        ss_root = ET.fromstring(entries[ss_part])
+        for child in ss_root:
+            if _local_name(child.tag) == "si":
+                existing_ss.append(_extract_si_text(child))
+
+    ss_map = {}
+    for idx, text in enumerate(existing_ss):
+        if text not in ss_map:
+            ss_map[text] = idx
+    new_ss = []
+    ss_total_added = 0
+
+    def intern_string(val):
+        nonlocal ss_total_added
+        cleaned = _clean_xml_text(val)
+        ss_total_added += 1
+        idx = ss_map.get(cleaned)
+        if idx is None:
+            idx = len(existing_ss) + len(new_ss)
+            ss_map[cleaned] = idx
+            new_ss.append(cleaned)
+        return idx
+
+    wb_root = ET.fromstring(entries[wb_part])
+    existing_sheet_ids = []
+    target_sheet_part = None
+    for el in wb_root.iter():
+        if _local_name(el.tag) != "sheet":
+            continue
+        raw_sid = el.attrib.get("sheetId", "")
+        if raw_sid.isdigit():
+            existing_sheet_ids.append(int(raw_sid))
+        if el.attrib.get("name") == sheet_name:
+            rid = None
+            for k, v in el.attrib.items():
+                if _local_name(k) == "id":
+                    rid = v
+                    break
+            target_sheet_part = rel_targets.get(rid) if rid else None
+
+    rels_text = (
+        entries[rels_part].decode("utf-8")
+        if rels_part in names
+        else (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            '</Relationships>\n'
+        )
+    )
+
+    if target_sheet_part and target_sheet_part in entries:
+        existing_ws_bytes = entries[target_sheet_part]
+        cell_styles = _extract_cell_styles(existing_ws_bytes)
+        ws_text = existing_ws_bytes.decode("utf-8")
+        m_sd = SHEET_DATA_RE.search(ws_text)
+        prefix = ""
+        if m_sd:
+            m_pfx = re.match(r"<([A-Za-z0-9_]+):sheetData\b", m_sd.group(0))
+            if m_pfx:
+                prefix = m_pfx.group(1)
+        new_sd = _build_sheet_data_xml(rows, intern_string, cell_styles=cell_styles, prefix=prefix)
+        if m_sd:
+            ws_text = SHEET_DATA_RE.sub(lambda _m: new_sd, ws_text, count=1)
+        else:
+            ws_text = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'{new_sd}</worksheet>\n'
+            )
+        entries[target_sheet_part] = ws_text.encode("utf-8")
+        rels_text = _remove_calc_chain(entries, rels_text, wb_part, wb_dir)
+    else:
+        sheet_num = 1
+        while True:
+            rel_target = f"worksheets/sheet{sheet_num}.xml"
+            part_candidate = posixpath.join(wb_dir, rel_target) if wb_dir else rel_target
+            if part_candidate not in entries:
+                break
+            sheet_num += 1
+        new_sheet_part = posixpath.join(wb_dir, f"worksheets/sheet{sheet_num}.xml") if wb_dir else f"worksheets/sheet{sheet_num}.xml"
+        new_rid = _next_rid(existing_rids)
+        existing_rids.add(new_rid)
+        next_sheet_id = max(existing_sheet_ids, default=0) + 1
+
+        new_sd = _build_sheet_data_xml(rows, intern_string)
+        new_sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'{new_sd}</worksheet>\n'
+        )
+        entries[new_sheet_part] = new_sheet_xml.encode("utf-8")
+
+        rels_text = _append_relationship(
+            rels_text,
+            new_rid,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            f"worksheets/sheet{sheet_num}.xml",
+        )
+
+        wb_text = entries[wb_part].decode("utf-8")
+        m_r_ns = re.search(
+            r'xmlns:([A-Za-z0-9_]+)=(["\'])http://schemas\.openxmlformats\.org/officeDocument/2006/relationships\2',
+            wb_text,
+        )
+        r_prefix = m_r_ns.group(1) if m_r_ns else "r"
+        def add_sheet_repl(match):
+            token = match.group(0)
+            m_p = re.match(r"</?([A-Za-z0-9_]+):sheets\b", token)
+            p = f"{m_p.group(1)}:" if m_p else ""
+            sheet_el_xml = (
+                f'    <{p}sheet name={quoteattr(sheet_name)} sheetId="{next_sheet_id}" '
+                f'{r_prefix}:id={quoteattr(new_rid)}/>\n'
+            )
+            if token.startswith("</"):
+                return sheet_el_xml + token
+            return token[:-2] + ">\n" + sheet_el_xml + f"</{p}sheets>"
+        if SHEETS_TAG_RE.search(wb_text):
+            wb_text = SHEETS_TAG_RE.sub(add_sheet_repl, wb_text, count=1)
+        entries[wb_part] = wb_text.encode("utf-8")
+
+        if "[Content_Types].xml" in entries:
+            entries["[Content_Types].xml"] = _update_content_types(
+                entries["[Content_Types].xml"],
+                new_sheet_part,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+            )
+
+    if ss_part and ss_part in entries:
+        entries[ss_part] = _update_shared_strings_xml(
+            entries[ss_part], new_ss, ss_total_added
+        )
+    elif new_ss:
+        target_ss_rel = "sharedStrings.xml"
+        new_ss_part = posixpath.join(wb_dir, target_ss_rel) if wb_dir else target_ss_rel
+        si_items = "".join(
+            f'<si><t xml:space="preserve">{escape(text)}</t></si>' for text in new_ss
+        )
+        entries[new_ss_part] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            f'count="{ss_total_added}" uniqueCount="{len(new_ss)}">{si_items}</sst>\n'
+        ).encode("utf-8")
+        ss_rid = _next_rid(existing_rids)
+        existing_rids.add(ss_rid)
+        rels_text = _append_relationship(
+            rels_text,
+            ss_rid,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
+            target_ss_rel,
+        )
+        if "[Content_Types].xml" in entries:
+            entries["[Content_Types].xml"] = _update_content_types(
+                entries["[Content_Types].xml"],
+                new_ss_part,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml",
+            )
+
+    entries[rels_part] = rels_text.encode("utf-8")
+    _write_entries_atomically(out_path, entries)
+
+
+def _write_new_stdlib(out_path, sheet_name, rows):
     shared_strings = []
     ss_map = {}
     ss_total = 0
@@ -1449,23 +1910,7 @@ def _cmd_write(args):
             shared_strings.append(cleaned)
         return idx
 
-    row_xml_parts = []
-    for r_idx, row in enumerate(rows, start=1):
-        cell_xml_parts = []
-        for c_idx, cell in enumerate(row):
-            ref = f"{_col_index_to_letters(c_idx)}{r_idx}"
-            if cell is None:
-                continue
-            if isinstance(cell, bool):
-                cell_xml_parts.append(
-                    f'<c r="{ref}" t="b"><v>{"1" if cell else "0"}</v></c>'
-                )
-            elif isinstance(cell, (int, float)) and math.isfinite(cell):
-                cell_xml_parts.append(f'<c r="{ref}" t="n"><v>{cell}</v></c>')
-            else:
-                idx = intern_string(str(cell))
-                cell_xml_parts.append(f'<c r="{ref}" t="s"><v>{idx}</v></c>')
-        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cell_xml_parts)}</row>')
+    sheet_data_xml = _build_sheet_data_xml(rows, intern_string)
 
     content_types_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -1523,20 +1968,43 @@ def _cmd_write(args):
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<sheetData>{"".join(row_xml_parts)}</sheetData></worksheet>\n'
+        f'{sheet_data_xml}</worksheet>\n'
     )
 
-    out_path = Path(args.xlsx_path)
+    _write_entries_atomically(
+        out_path,
+        {
+            "[Content_Types].xml": content_types_xml.encode("utf-8"),
+            "_rels/.rels": root_rels_xml.encode("utf-8"),
+            "xl/workbook.xml": workbook_xml.encode("utf-8"),
+            "xl/_rels/workbook.xml.rels": workbook_rels_xml.encode("utf-8"),
+            "xl/styles.xml": styles_xml.encode("utf-8"),
+            "xl/sharedStrings.xml": shared_strings_xml.encode("utf-8"),
+            "xl/worksheets/sheet1.xml": sheet_xml.encode("utf-8"),
+        },
+    )
+
+
+def _cmd_write(args):
     try:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("[Content_Types].xml", content_types_xml.encode("utf-8"))
-            zf.writestr("_rels/.rels", root_rels_xml.encode("utf-8"))
-            zf.writestr("xl/workbook.xml", workbook_xml.encode("utf-8"))
-            zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml.encode("utf-8"))
-            zf.writestr("xl/styles.xml", styles_xml.encode("utf-8"))
-            zf.writestr("xl/sharedStrings.xml", shared_strings_xml.encode("utf-8"))
-            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml.encode("utf-8"))
+        rows = json.loads(args.rows_json)
+    except Exception as exc:
+        _fail(f"Invalid --rows-json: {exc}")
+    if not isinstance(rows, list) or any(not isinstance(r, list) for r in rows):
+        _fail("--rows-json must be a JSON array of row arrays")
+
+    raw_sheet = (args.sheet or "Sheet1").strip()
+    sheet_name = SHEET_FORBIDDEN_RE.sub("_", raw_sheet)[:31] or "Sheet1"
+    out_path = Path(args.xlsx_path)
+
+    try:
+        try:
+            _write_with_openpyxl(out_path, sheet_name, rows)
+        except ImportError:
+            if out_path.is_file():
+                _write_existing_stdlib(out_path, sheet_name, rows)
+            else:
+                _write_new_stdlib(out_path, sheet_name, rows)
     except Exception as exc:
         _fail(f"Failed to write workbook: {exc}")
 
@@ -1546,48 +2014,6 @@ def _cmd_write(args):
             "path": str(out_path),
             "sheet": sheet_name,
             "rowCount": len(rows),
-        }
-    )
-
-
-def _cmd_com_status(_args):
-    if sys.platform != "win32":
-        _emit_stdout(
-            {
-                "ok": True,
-                "platform": sys.platform,
-                "comAvailable": False,
-                "state": "unsupported_os",
-            }
-        )
-        return
-    ps_script = (
-        "try { "
-        "$null = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application'); "
-        "Write-Output 'running' "
-        "} catch { "
-        "try { "
-        "$t = [Type]::GetTypeFromProgID('Excel.Application'); "
-        "if ($t) { Write-Output 'available' } else { Write-Output 'unavailable' } "
-        "} catch { Write-Output 'unavailable' } "
-        "}"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        state = (proc.stdout or "").strip() or "unavailable"
-    except Exception:
-        state = "unavailable"
-    _emit_stdout(
-        {
-            "ok": True,
-            "platform": sys.platform,
-            "comAvailable": state in ("running", "available"),
-            "state": state,
         }
     )
 
@@ -1606,12 +2032,10 @@ def main():
     p_read.add_argument("--sheet", default=None)
     p_read.add_argument("--limit", type=int, default=None)
 
-    p_write = sub.add_parser("write", help="Write rows to a new .xlsx workbook")
+    p_write = sub.add_parser("write", help="Write or update rows in an .xlsx workbook")
     p_write.add_argument("xlsx_path")
     p_write.add_argument("--sheet", default="Sheet1")
     p_write.add_argument("--rows-json", required=True)
-
-    sub.add_parser("com-status", help="Check Windows Excel.Application COM availability")
 
     args = parser.parse_args()
     _enforce_policy()
@@ -1624,8 +2048,6 @@ def main():
         _cmd_read(args)
     elif args.command == "write":
         _cmd_write(args)
-    elif args.command == "com-status":
-        _cmd_com_status(args)
 
 
 if __name__ == "__main__":
@@ -1640,7 +2062,6 @@ export function buildWordHelperPy(): string {
 import argparse
 import json
 import re
-import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1863,48 +2284,6 @@ def _cmd_write(args):
     )
 
 
-def _cmd_com_status(_args):
-    if sys.platform != "win32":
-        _emit_stdout(
-            {
-                "ok": True,
-                "platform": sys.platform,
-                "comAvailable": False,
-                "state": "unsupported_os",
-            }
-        )
-        return
-    ps_script = (
-        "try { "
-        "$null = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application'); "
-        "Write-Output 'running' "
-        "} catch { "
-        "try { "
-        "$t = [Type]::GetTypeFromProgID('Word.Application'); "
-        "if ($t) { Write-Output 'available' } else { Write-Output 'unavailable' } "
-        "} catch { Write-Output 'unavailable' } "
-        "}"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        state = (proc.stdout or "").strip() or "unavailable"
-    except Exception:
-        state = "unavailable"
-    _emit_stdout(
-        {
-            "ok": True,
-            "platform": sys.platform,
-            "comAvailable": state in ("running", "available"),
-            "state": state,
-        }
-    )
-
-
 def main():
     parser = argparse.ArgumentParser(description="Codex Word (.docx) helper CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1918,8 +2297,6 @@ def main():
     p_write.add_argument("docx_path")
     p_write.add_argument("--paragraphs-json", required=True)
 
-    sub.add_parser("com-status", help="Check Windows Word.Application COM availability")
-
     args = parser.parse_args()
     _enforce_policy()
 
@@ -1929,8 +2306,6 @@ def main():
         _cmd_read(args)
     elif args.command == "write":
         _cmd_write(args)
-    elif args.command == "com-status":
-        _cmd_com_status(args)
 
 
 if __name__ == "__main__":
@@ -1981,11 +2356,17 @@ def _load_policy():
     return data
 
 
+def _strip_exe_suffix(value):
+    if value.endswith(".exe") and len(value) > 4:
+        return value[:-4]
+    return value
+
+
 def _norm_basename(value):
     cleaned = str(value or "").strip().replace("\\", "/").rstrip("/")
     if not cleaned:
         return ""
-    return cleaned.rsplit("/", 1)[-1].lower()
+    return _strip_exe_suffix(cleaned.rsplit("/", 1)[-1].lower())
 
 
 def is_app_allowed(target, policy=None):
@@ -2002,6 +2383,7 @@ def is_app_allowed(target, policy=None):
         return False
     if bool((policy.get("anyApp") or {}).get("enabled")):
         return True
+    needle_no_exe = _strip_exe_suffix(needle)
     needle_base = _norm_basename(needle) if not has_sep else ""
     entries = policy.get("alwaysAllowedApps") or []
     for entry in entries:
@@ -2018,13 +2400,39 @@ def is_app_allowed(target, policy=None):
             cand = raw.strip().lower()
             if not cand:
                 continue
-            if needle == cand:
+            cand_no_exe = _strip_exe_suffix(cand)
+            if needle == cand or needle_no_exe == cand_no_exe:
                 return True
             if not has_sep:
                 cand_base = _norm_basename(cand)
                 if needle_base and cand_base and needle_base == cand_base:
                     return True
     return False
+
+
+def _is_wayland():
+    session_type = (os.environ.get("XDG_SESSION_TYPE") or "").strip().lower()
+    return session_type == "wayland" or bool((os.environ.get("WAYLAND_DISPLAY") or "").strip())
+
+
+def _window_allowed(window, policy):
+    if is_app_allowed(window.get("app") or "", policy):
+        return True
+    if is_app_allowed(window.get("bundleId") or "", policy):
+        return True
+    if "wmClass" in window:
+        wm_class = str(window.get("wmClass") or "")
+        if not wm_class:
+            return False
+        if is_app_allowed(wm_class, policy):
+            return True
+        for part in wm_class.split("."):
+            if part and is_app_allowed(part, policy):
+                return True
+        return False
+    if sys.platform != "win32" and sys.platform != "darwin":
+        return False
+    return is_app_allowed(window.get("title") or "", policy)
 
 
 def _enforce_action_policy(policy, action, app_target):
@@ -2112,13 +2520,23 @@ def _list_windows_native():
         )
         return json.loads(out or "[]")
     if shutil.which("wmctrl"):
-        out = _run_tool(["wmctrl", "-lp"])
+        out = _run_tool(["wmctrl", "-lpx"])
         windows = []
         for line in out.splitlines():
-            parts = line.split(None, 4)
+            parts = line.split(None, 5)
             if len(parts) >= 5:
+                raw_cls = parts[3]
+                wm_class = "" if raw_cls == "N/A" else raw_cls
+                app_name = wm_class.split(".", 1)[0] if "." in wm_class else wm_class
+                title = parts[5] if len(parts) >= 6 else ""
                 windows.append(
-                    {"windowId": parts[0], "pid": parts[2], "title": parts[4], "app": parts[4]}
+                    {
+                        "windowId": parts[0],
+                        "pid": parts[2],
+                        "wmClass": wm_class,
+                        "app": app_name,
+                        "title": title,
+                    }
                 )
         return windows
     if shutil.which("xdotool"):
@@ -2134,9 +2552,33 @@ def _list_windows_native():
                 text=True,
                 timeout=5,
             ).stdout.strip()
-            windows.append({"windowId": wid, "title": title, "app": title})
+            cls_proc = subprocess.run(
+                ["xdotool", "getwindowclassname", wid],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            wm_class = cls_proc.stdout.strip() if cls_proc.returncode == 0 else ""
+            windows.append(
+                {
+                    "windowId": wid,
+                    "wmClass": wm_class,
+                    "app": wm_class,
+                    "title": title,
+                }
+            )
         return windows
-    _fail("No Linux window inspection tool found (install wmctrl or xdotool).", code=1)
+    if _is_wayland():
+        _fail(
+            "No Linux window inspection tool found (install wmctrl or xdotool on X11; "
+            "Wayland sessions may require compositor tools, and input requires wtype or ydotool).",
+            code=1,
+        )
+    _fail(
+        "No Linux window inspection tool found (install wmctrl or xdotool; "
+        "on Wayland, use wtype or ydotool for input).",
+        code=1,
+    )
 
 
 def _focus_app_native(app):
@@ -2151,9 +2593,13 @@ def _focus_app_native(app):
             "}\n"
             "'@\n"
             "$target = $env:CODEX_CU_APP\n"
+            "$targetBase = if ($target.Length -gt 4) { $target -replace '(?i)\\.exe$', '' } else { $target }\n"
             "$escaped = [System.Management.Automation.WildcardPattern]::Escape($target)\n"
+            "$escapedBase = [System.Management.Automation.WildcardPattern]::Escape($targetBase)\n"
             "$proc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and "
-            "($_.ProcessName -ieq $target -or $_.MainWindowTitle -like ('*' + $escaped + '*')) } | Select-Object -First 1\n"
+            "($_.ProcessName -ieq $target -or ($targetBase -and $_.ProcessName -ieq $targetBase) "
+            "-or $_.MainWindowTitle -like ('*' + $escaped + '*') "
+            "-or ($targetBase -and $_.MainWindowTitle -like ('*' + $escapedBase + '*'))) } | Select-Object -First 1\n"
             "if (-not $proc) { throw ('Window not found for app: ' + $target) }\n"
             "[CodexWinFocus]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null\n"
             "[CodexWinFocus]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null\n"
@@ -2187,7 +2633,17 @@ def _focus_app_native(app):
             _fail(f"No matching window found for '{app}'", code=1)
         _run_tool(["xdotool", "windowactivate", "--sync", wids[0].strip()])
         return
-    _fail("No Linux window focus tool found (install wmctrl or xdotool).", code=1)
+    if _is_wayland():
+        _fail(
+            "No Linux window focus tool found (install wmctrl or xdotool on X11; "
+            "Wayland sessions may require compositor focus commands alongside wtype/ydotool).",
+            code=1,
+        )
+    _fail(
+        "No Linux window focus tool found (install wmctrl or xdotool; "
+        "on Wayland, use compositor tools with wtype/ydotool).",
+        code=1,
+    )
 
 
 def _screenshot_native(out_png):
@@ -2196,6 +2652,14 @@ def _screenshot_native(out_png):
     resolved_out = str(out_path)
     if sys.platform == "win32":
         script = (
+            "Add-Type -TypeDefinition @'\n"
+            "using System;\n"
+            "using System.Runtime.InteropServices;\n"
+            "public class CodexWinDpi {\n"
+            "  [DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();\n"
+            "}\n"
+            "'@\n"
+            "[CodexWinDpi]::SetProcessDPIAware() | Out-Null\n"
             "Add-Type -AssemblyName System.Windows.Forms\n"
             "Add-Type -AssemblyName System.Drawing\n"
             "$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen\n"
@@ -2238,10 +2702,12 @@ def _click_native(x, y):
             "using System;\n"
             "using System.Runtime.InteropServices;\n"
             "public class CodexWinMouse {\n"
+            "  [DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();\n"
             "  [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X, int Y);\n"
             "  [DllImport(\"user32.dll\")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);\n"
             "}\n"
             "'@\n"
+            "[CodexWinMouse]::SetProcessDPIAware() | Out-Null\n"
             "$x = [int]$env:CODEX_CU_X\n"
             "$y = [int]$env:CODEX_CU_Y\n"
             "[CodexWinMouse]::SetCursorPos($x, $y) | Out-Null\n"
@@ -2261,9 +2727,14 @@ def _click_native(x, y):
         )
         _run_tool(["osascript", "-l", "JavaScript", "-e", jxa])
         return
+    hint = (
+        "xdotool (X11/XWayland) is required for mouse clicks on Linux."
+        if _is_wayland()
+        else "xdotool (X11/XWayland) is required for mouse clicks on Linux."
+    )
     _run_tool(
         ["xdotool", "mousemove", "--sync", str(xi), str(yi), "click", "1"],
-        missing_hint="xdotool is required for mouse clicks on Linux.",
+        missing_hint=hint,
     )
 
 
@@ -2299,9 +2770,14 @@ def _type_native(text):
             ]
         )
         return
+    hint = (
+        "xdotool (X11/XWayland) is required for keyboard input on Linux."
+        if _is_wayland()
+        else "xdotool (X11/XWayland) is required for keyboard input on Linux."
+    )
     _run_tool(
         ["xdotool", "type", "--clearmodifiers", "--", text],
-        missing_hint="xdotool is required for keyboard input on Linux.",
+        missing_hint=hint,
     )
 
 
@@ -2310,26 +2786,65 @@ def _key_native(combo):
     if not parts:
         _fail("Key combo cannot be empty", code=1)
     if sys.platform == "win32":
-        key_map = {
+        mod_map = {
             "ctrl": "^",
             "control": "^",
             "alt": "%",
             "shift": "+",
+        }
+        key_map = {
             "enter": "{ENTER}",
             "return": "{ENTER}",
             "tab": "{TAB}",
             "esc": "{ESC}",
             "escape": "{ESC}",
             "backspace": "{BACKSPACE}",
+            "bs": "{BACKSPACE}",
             "delete": "{DELETE}",
+            "del": "{DELETE}",
+            "forwarddelete": "{DELETE}",
+            "insert": "{INSERT}",
+            "ins": "{INSERT}",
+            "home": "{HOME}",
+            "end": "{END}",
+            "pgup": "{PGUP}",
+            "pageup": "{PGUP}",
+            "page_up": "{PGUP}",
+            "page-up": "{PGUP}",
+            "pgdn": "{PGDN}",
+            "pagedown": "{PGDN}",
+            "page_down": "{PGDN}",
+            "page-down": "{PGDN}",
             "up": "{UP}",
             "down": "{DOWN}",
             "left": "{LEFT}",
             "right": "{RIGHT}",
+            "capslock": "{CAPSLOCK}",
+            "numlock": "{NUMLOCK}",
+            "scrolllock": "{SCROLLLOCK}",
+            "printscreen": "{PRTSC}",
+            "prtsc": "{PRTSC}",
+            "break": "{BREAK}",
+            "help": "{HELP}",
             "space": " ",
+            **{f"f{i}": f"{{F{i}}}" for i in range(1, 17)},
         }
-        mods = "".join(key_map.get(p, "") for p in parts[:-1])
-        main_key = key_map.get(parts[-1], parts[-1])
+        mods = ""
+        for p in parts[:-1]:
+            if p not in mod_map:
+                _fail(f"Unsupported Windows modifier key '{p}' in combo '{combo}'.", code=1)
+            mods += mod_map[p]
+        main_part = parts[-1]
+        if main_part in mod_map or main_part in ("super", "meta", "win", "cmd", "command", "option"):
+            _fail(f"Bare modifier key '{main_part}' is not supported by Windows SendKeys.", code=1)
+        if main_part in key_map:
+            main_key = key_map[main_part]
+        elif len(main_part) == 1 and main_part in "+^%~(){}[]":
+            main_key = "{" + main_part + "}"
+        elif len(main_part) == 1:
+            main_key = main_part
+        else:
+            _fail(f"Unsupported Windows key '{main_part}' in combo '{combo}'.", code=1)
         script = (
             "Add-Type -AssemblyName System.Windows.Forms\n"
             "[System.Windows.Forms.SendKeys]::SendWait($env:CODEX_CU_KEYS)\n"
@@ -2340,36 +2855,140 @@ def _key_native(combo):
         mod_map = {
             "cmd": "command down",
             "command": "command down",
+            "super": "command down",
+            "meta": "command down",
+            "win": "command down",
             "ctrl": "control down",
             "control": "control down",
             "alt": "option down",
             "option": "option down",
             "shift": "shift down",
         }
-        mods = [mod_map[p] for p in parts[:-1] if p in mod_map]
+        mods = []
+        for p in parts[:-1]:
+            if p not in mod_map:
+                _fail(f"Unsupported macOS modifier key '{p}' in combo '{combo}'.", code=1)
+            mods.append(mod_map[p])
         key = parts[-1]
+        if key in mod_map:
+            _fail(f"Bare modifier key '{key}' is not supported by macOS key combos.", code=1)
         using_clause = f" using {{{', '.join(mods)}}}" if mods else ""
         code_map = {
             "enter": "36",
             "return": "36",
             "tab": "48",
             "space": "49",
+            "backspace": "51",
+            "bs": "51",
             "escape": "53",
             "esc": "53",
-            "backspace": "51",
+            "capslock": "57",
+            "delete": "117",
+            "del": "117",
+            "forwarddelete": "117",
+            "help": "114",
+            "insert": "114",
+            "ins": "114",
+            "home": "115",
+            "pageup": "116",
+            "pgup": "116",
+            "page_up": "116",
+            "page-up": "116",
+            "end": "119",
+            "pagedown": "121",
+            "pgdn": "121",
+            "page_down": "121",
+            "page-down": "121",
+            "left": "123",
+            "right": "124",
+            "down": "125",
+            "up": "126",
+            "f1": "122",
+            "f2": "120",
+            "f3": "99",
+            "f4": "118",
+            "f5": "96",
+            "f6": "97",
+            "f7": "98",
+            "f8": "100",
+            "f9": "101",
+            "f10": "109",
+            "f11": "103",
+            "f12": "111",
+            "f13": "105",
+            "f14": "107",
+            "f15": "113",
+            "f16": "106",
         }
         if key in code_map:
             stmt = f'tell application "System Events" to key code {code_map[key]}{using_clause}'
-        else:
+        elif len(key) == 1:
             stmt = f'tell application "System Events" to keystroke (item 1 of argv){using_clause}'
+        else:
+            _fail(f"Unsupported macOS key '{key}' in combo '{combo}'.", code=1)
         cmd = ["osascript", "-e", "on run argv", "-e", stmt, "-e", "end run"]
         if key not in code_map:
             cmd.append(key)
         _run_tool(cmd)
         return
+    x11_mod_map = {
+        "ctrl": "ctrl",
+        "control": "ctrl",
+        "alt": "alt",
+        "option": "alt",
+        "shift": "shift",
+        "super": "super",
+        "meta": "super",
+        "win": "super",
+        "cmd": "super",
+        "command": "super",
+    }
+    x11_key_map = {
+        "enter": "Return",
+        "return": "Return",
+        "esc": "Escape",
+        "escape": "Escape",
+        "backspace": "BackSpace",
+        "bs": "BackSpace",
+        "delete": "Delete",
+        "del": "Delete",
+        "forwarddelete": "Delete",
+        "tab": "Tab",
+        "space": "space",
+        "up": "Up",
+        "down": "Down",
+        "left": "Left",
+        "right": "Right",
+        "home": "Home",
+        "end": "End",
+        "pgup": "Prior",
+        "pageup": "Prior",
+        "page_up": "Prior",
+        "page-up": "Prior",
+        "pgdn": "Next",
+        "pagedown": "Next",
+        "page_down": "Next",
+        "page-down": "Next",
+        "insert": "Insert",
+        "ins": "Insert",
+        "capslock": "Caps_Lock",
+        "numlock": "Num_Lock",
+        "scrolllock": "Scroll_Lock",
+        "printscreen": "Print",
+        "prtsc": "Print",
+        **{f"f{i}": f"F{i}" for i in range(1, 17)},
+    }
+    x_mods = [x11_mod_map.get(p, p) for p in parts[:-1]]
+    x_key = x11_key_map.get(parts[-1], parts[-1])
+    x_combo = "+".join([*x_mods, x_key])
+    hint = (
+        "xdotool (X11/XWayland) is required for key chords on Linux."
+        if _is_wayland()
+        else "xdotool (X11/XWayland) is required for key chords on Linux."
+    )
     _run_tool(
-        ["xdotool", "key", "--clearmodifiers", "--", combo],
-        missing_hint="xdotool is required for key chords on Linux.",
+        ["xdotool", "key", "--clearmodifiers", "--", x_combo],
+        missing_hint=hint,
     )
 
 
@@ -2438,13 +3057,7 @@ def main():
             _fail("Computer use is disabled (no allowed apps and anyApp is off).", code=2)
         windows = _list_windows_native()
         if not any_app_enabled:
-            windows = [
-                w
-                for w in windows
-                if is_app_allowed(w.get("app") or "", policy)
-                or is_app_allowed(w.get("bundleId") or "", policy)
-                or is_app_allowed(w.get("title") or "", policy)
-            ]
+            windows = [w for w in windows if _window_allowed(w, policy)]
         _emit_stdout({"ok": True, "windows": windows})
         return
 
@@ -2544,22 +3157,21 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
       return [
         "---",
         "name: codex-excel-control",
-        'description: "Inspect, read, and write Excel (.xlsx) workbooks via the Codex OpenXML helper."',
+        'description: "Inspect, read, and write Excel (.xlsx) files offline via the Codex OpenXML helper (not live COM control)."',
         "metadata:",
-        '  short-description: "Read and write .xlsx workbooks"',
+        '  short-description: "Read and write .xlsx files offline"',
         "---",
         "",
         "# Codex Excel Control",
         "",
-        "Use the local Python OpenXML helper to inspect, read, and create `.xlsx` spreadsheets without extra dependencies.",
+        "Use the local Python OpenXML helper to inspect, read, and update `.xlsx` files offline (no live desktop Excel COM control). Existing sheets and styles are preserved when updating or adding a sheet (using `openpyxl` if installed, or stdlib ZIP preservation).",
         "",
         "## Commands",
         "",
         `- Check policy status: \`${pythonInvocation} status\``,
         `- Inspect workbook sheets: \`${pythonInvocation} inspect "/path/to/workbook.xlsx"\``,
         `- Read worksheet rows: \`${pythonInvocation} read "/path/to/workbook.xlsx" --sheet Sheet1 --limit 100\``,
-        `- Write a workbook: \`${pythonInvocation} write "/path/to/output.xlsx" --sheet Sheet1 --rows-json '[["Item","Qty"],["GPU",4]]'\``,
-        `- Check Windows Excel COM availability: \`${pythonInvocation} com-status\``,
+        `- Write or update a worksheet: \`${pythonInvocation} write "/path/to/output.xlsx" --sheet Sheet1 --rows-json '[["Item","Qty"],["GPU",4]]'\``,
         "",
         "If the helper exits with code 2, Excel control is disabled in Settings -> Integrations -> Computer use.",
         "",
@@ -2569,21 +3181,20 @@ export function buildSkillMarkdown(kind: ComputerUseSkillKind, helperPath: strin
       return [
         "---",
         "name: codex-word-control",
-        'description: "Read and create Word (.docx) documents via the Codex OpenXML helper."',
+        'description: "Read and create Word (.docx) files offline via the Codex OpenXML helper (not live COM control)."',
         "metadata:",
-        '  short-description: "Read and write .docx documents"',
+        '  short-description: "Read and write .docx files offline"',
         "---",
         "",
         "# Codex Word Control",
         "",
-        "Use the local Python OpenXML helper to extract paragraphs/tables from `.docx` files and write new `.docx` documents.",
+        "Use the local Python OpenXML helper to extract paragraphs/tables from `.docx` files and write new `.docx` files offline (no live desktop Word COM control).",
         "",
         "## Commands",
         "",
         `- Check policy status: \`${pythonInvocation} status\``,
         `- Read paragraphs and tables: \`${pythonInvocation} read "/path/to/document.docx"\``,
         `- Write a document: \`${pythonInvocation} write "/path/to/output.docx" --paragraphs-json '["Title","Body paragraph"]'\``,
-        `- Check Windows Word COM availability: \`${pythonInvocation} com-status\``,
         "",
         "If the helper exits with code 2, Word control is disabled in Settings -> Integrations -> Computer use.",
         "",

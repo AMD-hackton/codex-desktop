@@ -4,7 +4,6 @@ import {
   listAllExperimentalFeatures,
   readConfigRequirements,
   setExperimentalFeatureEnablement,
-  writeConfigValue,
 } from "../../lib/api/config";
 import { isMultiAgentDeprecationWarning } from "../../lib/api/liveProgress";
 import type { JsonValue } from "../../lib/protocol/serde_json/JsonValue";
@@ -319,10 +318,15 @@ export function ExperimentalSettingsPanel({
           if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
           onClearConfigWarnings?.((w) => isMultiAgentDeprecationWarning(w.summary));
         } else {
-          writeRes = await writeConfigValue({
-            keyPath: `features.${feature.name}`,
-            value: effectiveEnabled,
-            mergeStrategy: "upsert",
+          writeRes = await batchWriteConfig({
+            edits: [
+              {
+                keyPath: `features.${feature.name}`,
+                value: effectiveEnabled,
+                mergeStrategy: "upsert",
+              },
+            ],
+            reloadUserConfig: true,
           });
           if (!mountedRef.current || sessionGen !== sessionGenRef.current) return;
         }
@@ -413,7 +417,9 @@ export function ExperimentalSettingsPanel({
           <div>
             <h3 className="settings-section-title">Experimental features</h3>
             <p className="muted">
-              Toggle engine feature flags at runtime and mirror changes into <code>features.*</code>.
+              Toggle engine feature flags and mirror changes into <code>features.*</code>. Most
+              feature flags take effect on new threads or after an engine restart; only allowlisted
+              MCP and timing flags hot-reload live.
             </p>
           </div>
           <div className="settings-actions">

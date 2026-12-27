@@ -265,6 +265,22 @@ export function attachmentFromPath(
   };
 }
 
+export function attachmentsFromPaths(
+  paths: readonly string[],
+  workspaceRoot?: string | null,
+): { attachments: ComposerAttachment[]; errors: string[] } {
+  const attachments: ComposerAttachment[] = [];
+  const errors: string[] = [];
+  for (const path of paths) {
+    try {
+      attachments.push(attachmentFromPath(path, workspaceRoot));
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  return { attachments, errors };
+}
+
 export function attachmentFromSkill(
   name: string,
   path: string,

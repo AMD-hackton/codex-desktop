@@ -7,7 +7,7 @@
 /** Default display cap for text rendered in the UI (200 KiB). */
 const DEFAULT_LIMIT = 204_800;
 
-export type Truncated = {
+type Truncated = {
   text: string;
   truncated: boolean;
   originalLength: number;
@@ -53,16 +53,4 @@ export function truncateForDisplay(
   }
 
   return { text: input.slice(0, end), truncated: true, originalLength: input.length };
-}
-
-/**
- * Returns a short human-readable note for a truncation result, or `""` when the
- * text was not truncated.
- *
- * @example
- * previewNote(truncateForDisplay(huge)) // "output truncated (5200000 chars total)"
- */
-export function previewNote(result: Truncated): string {
-  if (!result.truncated) return "";
-  return `output truncated (${result.originalLength} chars total)`;
 }

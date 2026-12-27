@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
+import { MAX_FOLDERS } from "../lib/projects";
 import { sameWorkspace, workspaceDetail, workspaceName } from "../lib/workspaces";
 import "./create-project.css";
 
@@ -34,8 +35,12 @@ export function CreateProjectDialog({
   const pointerDownOnBackdropRef = useRef(false);
   const [name, setName] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
   const [picking, setPicking] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
+  const maxFoldersMessage = `A project can include up to ${MAX_FOLDERS} folders.`;
+  const atFolderLimit = folders.length >= MAX_FOLDERS;
 
   useEffect(() => {
     sessionRef.current += 1;
@@ -70,6 +75,10 @@ export function CreateProjectDialog({
 
   const addFolder = async () => {
     if (picking || pickingRef.current) return;
+    if (foldersRef.current.length >= MAX_FOLDERS) {
+      setPickError(maxFoldersMessage);
+      return;
+    }
     const session = sessionRef.current;
     pickingRef.current = true;
     setPicking(true);
@@ -79,8 +88,16 @@ export function CreateProjectDialog({
       if (session !== sessionRef.current) return;
       const folder = raw?.trim();
       if (!folder) return;
+      if (foldersRef.current.some((entry) => sameWorkspace(entry, folder))) {
+        return;
+      }
+      if (foldersRef.current.length >= MAX_FOLDERS) {
+        setPickError(maxFoldersMessage);
+        return;
+      }
       setFolders((current) =>
-        current.some((entry) => sameWorkspace(entry, folder))
+        current.some((entry) => sameWorkspace(entry, folder)) ||
+        current.length >= MAX_FOLDERS
           ? current
           : [...current, folder],
       );
@@ -104,6 +121,7 @@ export function CreateProjectDialog({
   const removeFolder = (path: string, index: number) => {
     const nextPath = folders[index + 1] ?? folders[index - 1];
     setFolders((current) => current.filter((entry) => entry !== path));
+    setPickError((current) => (current === maxFoldersMessage ? null : current));
     if (nextPath) {
       removeButtonRefs.current.get(nextPath)?.focus();
     } else {
@@ -112,7 +130,9 @@ export function CreateProjectDialog({
   };
 
   const trimmed = name.trim();
-  const canCreate = trimmed.length > 0 && folders.length > 0;
+  const canCreate =
+    trimmed.length > 0 && folders.length > 0 && folders.length <= MAX_FOLDERS;
+  const displayedError = pickError || (atFolderLimit ? maxFoldersMessage : null);
 
   return (
     <dialog
@@ -209,7 +229,7 @@ export function CreateProjectDialog({
               type="button"
               className="create-project__add"
               aria-label="Add a folder on this computer"
-              aria-disabled={picking || undefined}
+              aria-disabled={picking || atFolderLimit || undefined}
               aria-busy={picking || undefined}
               onClick={() => void addFolder()}
             >
@@ -217,13 +237,12 @@ export function CreateProjectDialog({
               <span className="create-project__add-label">
                 Add a folder on this computer
               </span>
-              <Icon name="chevron-down" size={12} className="create-project__add-chevron" />
             </button>
             <button
               ref={addTriggerRef}
               type="button"
               className="create-project__add-button"
-              aria-disabled={picking || undefined}
+              aria-disabled={picking || atFolderLimit || undefined}
               aria-busy={picking || undefined}
               onClick={() => void addFolder()}
             >
@@ -231,9 +250,9 @@ export function CreateProjectDialog({
             </button>
           </div>
 
-          {pickError && (
+          {displayedError && (
             <p className="create-project__error" role="alert">
-              {pickError}
+              {displayedError}
             </p>
           )}
         </div>

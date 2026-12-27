@@ -109,6 +109,9 @@ export function TerminalPane({
   const activeRef = useRef(active);
   const everConnectedRef = useRef(connected);
   const resizeTimerRef = useRef<number | null>(null);
+  const platformOsRef = useRef<string | null>(platformOs ?? null);
+  platformOsRef.current = platformOs ?? null;
+  const lastSpawnRef = useRef<{ term: Terminal; cwd: string } | null>(null);
   const lastAppliedAppearanceRef = useRef<{
     resolvedTheme: string;
     fontScale: string;
@@ -198,6 +201,7 @@ export function TerminalPane({
         resizeTimerRef.current = null;
       }
       lastAppliedAppearanceRef.current = null;
+      lastSpawnRef.current = null;
       termRef.current = null;
       fitAddonRef.current = null;
       term.dispose();
@@ -293,6 +297,12 @@ export function TerminalPane({
     everConnectedRef.current = true;
     let disposed = false;
 
+    const prevSpawn = lastSpawnRef.current;
+    if (prevSpawn && prevSpawn.term === term && prevSpawn.cwd !== cwd) {
+      term.reset();
+    }
+    lastSpawnRef.current = { term, cwd };
+
     if (activeRef.current && hostEl && fitAddon && hostEl.clientWidth > 20 && hostEl.clientHeight > 20) {
       try {
         fitAddon.fit();
@@ -331,7 +341,8 @@ export function TerminalPane({
         cwd,
         cols: term.cols,
         rows: term.rows,
-        platformOs: platformOs ?? undefined,
+        platformOs: platformOsRef.current ?? undefined,
+        isCancelled: () => disposed,
       }),
     ).then(
       (res: unknown) => {
@@ -365,7 +376,7 @@ export function TerminalPane({
         void terminateTerminal(processId).catch(() => undefined);
       }
     };
-  }, [sessionKey, connected, cwd, platformOs, restartSeq]);
+  }, [sessionKey, connected, cwd, restartSeq]);
 
   const handleClear = () => {
     termRef.current?.clear();

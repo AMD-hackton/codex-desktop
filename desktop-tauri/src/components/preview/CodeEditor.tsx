@@ -221,6 +221,31 @@ export function CodeEditor({
       const ta = event.currentTarget;
       const start = ta.selectionStart ?? 0;
       const end = ta.selectionEnd ?? start;
+      if (!event.shiftKey && start === end) {
+        const prevValue = ta.value;
+        let inputFired = false;
+        const onInput = () => {
+          inputFired = true;
+        };
+        ta.addEventListener("input", onInput, { once: true });
+        let insertedViaExecCommand = false;
+        if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+          try {
+            insertedViaExecCommand = document.execCommand("insertText", false, INDENT);
+          } catch {
+            insertedViaExecCommand = false;
+          }
+        }
+        ta.removeEventListener("input", onInput);
+        if (insertedViaExecCommand && ta.value !== prevValue) {
+          if (!inputFired) {
+            updateCursorFromElement(ta, ta.value);
+            onChange(ta.value);
+          }
+          syncGutterScroll();
+          return;
+        }
+      }
       const result = applyTabIndentation(source, start, end, event.shiftKey);
       if (!result.changed) {
         return;

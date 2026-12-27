@@ -220,15 +220,6 @@ function parseHighlightedHtmlLines(html: string): ReactNode[] {
 }
 
 /**
- * Normalize a fenced code block language label for display.
- * Returns trimmed lowercase when non-empty, or `"text"` otherwise.
- */
-export function normalizeFenceLanguage(language?: string | null): string {
-  const trimmed = typeof language === "string" ? language.trim().toLowerCase() : "";
-  return trimmed || "text";
-}
-
-/**
  * Resolve a fence tag or language name to a registered highlight.js grammar.
  */
 export function resolveHighlightGrammar(language?: string | null): string | null {

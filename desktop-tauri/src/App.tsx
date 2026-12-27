@@ -10,6 +10,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { connect, resetConnection, type EngineProvider, type JsonRpcMessage } from "./lib/rpc";
+import { readAccount } from "./lib/api/account";
+import {
+  desktopPythonRuntimeStatus,
+  listenPythonRuntimeStatus,
+} from "./lib/api/pythonRuntime";
 import {
   providerListModels,
   providerSelectModel,
@@ -67,7 +72,12 @@ import {
   unarchiveThread,
   updateThreadSettings,
 } from "./lib/api/threads";
-import { createClientUserMessageId, startTurn, textInput } from "./lib/api/turns";
+import {
+  createClientUserMessageId,
+  interruptTurn,
+  startTurn,
+  textInput,
+} from "./lib/api/turns";
 import { listModels, reasoningEffortsFor } from "./lib/api/models";
 import {
   applyPermissionToThread,
@@ -118,8 +128,11 @@ import {
   computeNextRunAt,
   createScheduledTask,
   dueScheduledTasks,
+  hasSavedScheduledTasksInStorage,
   loadScheduledTasks,
+  persistScheduledTasksToConfig,
   saveScheduledTasks,
+  syncScheduledTasksFromConfig,
   type ScheduleInterval,
   type ScheduledTask,
 } from "./lib/scheduledTasks";
@@ -152,6 +165,7 @@ import type { McpServerStatus } from "./lib/protocol/v2/McpServerStatus";
 import type { ReviewDelivery } from "./lib/protocol/v2/ReviewDelivery";
 import type { ReviewStartResponse } from "./lib/protocol/v2/ReviewStartResponse";
 import type { Thread } from "./lib/protocol/v2/Thread";
+import type { UserInput } from "./lib/protocol/v2/UserInput";
 
 const SettingsDialog = lazy(() =>
   import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
@@ -280,7 +294,25 @@ function setThreadsNextCursorValue(next: string | null): void {
   threadsNextCursorValue = next;
   onThreadsCursorChange?.(next);
 }
+const MAX_CONCURRENT_AUTOMATION_RUNS = 2;
 const automationTurnWaiters = new Map<string, PendingTurnCompletion>();
+
+function deriveInitialsFromText(raw: string | null | undefined): string | null {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) return null;
+  const local = text.includes("@") ? (text.split("@")[0] ?? "") : text;
+  const parts = local
+    .split(/[\s._-]+/)
+    .map((part) => part.replace(/[^A-Za-z0-9]/g, ""))
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  if (parts.length === 1) {
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  return null;
+}
 
 function rejectAutomationTurnWaiters(reason: string): void {
   for (const [threadId, waiter] of automationTurnWaiters) {
@@ -292,7 +324,7 @@ function rejectAutomationTurnWaiters(reason: string): void {
 function handleEngineMessage(msg: JsonRpcMessage): void {
   store.handleMessage(msg);
   sideChatRegistry.handleMessage(msg);
-  if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
+  if (msg.method === "__engine/exited") {
     rejectAutomationTurnWaiters("Engine disconnected before automation finished.");
     return;
   }
@@ -538,12 +570,20 @@ async function applyDefaultPermission(
 async function syncDesktopAppearanceFromConfig(
   cwd: string | null | undefined,
   generation: number = bootGeneration,
+  onAutomationsLoaded?: (tasks: ScheduledTask[]) => void,
 ): Promise<void> {
   if (generation !== bootGeneration) return;
   try {
     const cfg = await readConfig({ cwd: cwd || null, includeLayers: false });
     if (generation !== bootGeneration) return;
     syncAppearanceFromDesktopConfig(cfg?.config?.desktop);
+    const hadLocalAutomations = hasSavedScheduledTasksInStorage();
+    const syncedTasks = syncScheduledTasksFromConfig(
+      cfg?.config as Record<string, unknown> | null | undefined,
+    );
+    if (syncedTasks !== null && !hadLocalAutomations) {
+      onAutomationsLoaded?.(syncedTasks);
+    }
   } catch (err) {
     if (generation !== bootGeneration) return;
     console.warn("config/read appearance sync failed:", err);
@@ -616,6 +656,7 @@ async function boot(
   shouldClearSavedWorkspace: () => boolean = () => true,
   onConnectedCwd?: (cwd: string) => void,
   getTargetWorkspace?: () => { changed: boolean; workspace: string | null },
+  onAutomationsLoaded?: (tasks: ScheduledTask[]) => void,
 ): Promise<string | null> {
   const { cwd, init, provider, pythonRuntime } = await connect(handleEngineMessage);
   if (generation !== bootGeneration) return null;
@@ -640,6 +681,12 @@ async function boot(
   store.setProvider(activeProvider);
   const codexHome = engine?.codexHome?.trim() ?? "";
   if (codexHome) {
+    void import("./lib/computerUse")
+      .then(({ syncComputerUseOnBoot }) => {
+        if (generation !== bootGeneration) return;
+        return syncComputerUseOnBoot(codexHome);
+      })
+      .catch(() => undefined);
     if (!activeProvider) {
       void import("./lib/curatedSkills")
         .then(({ syncRouterSkillsAgentsIndex }) => {
@@ -762,7 +809,7 @@ async function boot(
   // Catalogue calls are independent of the chat surface: a failure here must
   // never fail the boot.
   void refreshThreads(generation);
-  void syncDesktopAppearanceFromConfig(used, generation);
+  void syncDesktopAppearanceFromConfig(used, generation, onAutomationsLoaded);
   // With a pinned provider the engine still reports the OpenAI catalogue,
   // which that backend does not serve; the picker is locked instead.
   if (!provider) void refreshModels(generation);
@@ -800,6 +847,7 @@ export default function App() {
   const [transcriptSearchNonce, setTranscriptSearchNonce] = useState(0);
   const openTranscriptSearch = () => {
     if (!store.threadId) return;
+    if (splitExpanded) setSplitExpanded(false);
     transcriptSearchOpenRef.current = true;
     setTranscriptSearchOpen(true);
     setTranscriptSearchNonce((n) => n + 1);
@@ -913,6 +961,16 @@ export default function App() {
       return next;
     });
   };
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (Object.values(dirtyTabFilesRef.current).some(Boolean)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
   const reviewOriginSwitchSeqRef = useRef(0);
   const pendingThreadIdRef = useRef<string | null>(null);
   const engineDefaultCwdRef = useRef("");
@@ -1316,6 +1374,13 @@ export default function App() {
     const closedIndex = currentTabs.findIndex((tab) => tab.id === id);
     if (closedIndex < 0) return;
 
+    if (
+      dirtyTabFilesRef.current[id] &&
+      !window.confirm("Discard unsaved changes in this file?")
+    ) {
+      return;
+    }
+
     const closedTab = currentTabs[closedIndex];
     if (closedTab.kind === "sideChat") {
       sideChatRegistry.destroySession(closedTab.id);
@@ -1529,7 +1594,21 @@ export default function App() {
     if (shouldRestoreFocus) restoreFocusAfterSplitClose();
   };
 
+  const toggleRightPanel = () => {
+    if (effectiveViewRef.current !== "chat") {
+      setView("chat");
+      setRightPanelOpen(true);
+      return;
+    }
+    setRightPanelOpen((open) => !open);
+  };
+
   const toggleSplit = () => {
+    if (effectiveViewRef.current !== "chat") {
+      setView("chat");
+      ensureSplitOpen();
+      return;
+    }
     const next = !splitOpenRef.current;
     const shouldRestoreFocus = !next && isFocusInsideBrowser();
     splitOpenRef.current = next;
@@ -1589,7 +1668,7 @@ export default function App() {
       switchSeqRef.current += 1;
       pendingThreadIdRef.current = null;
       setSwitching(false);
-      if (!store.threadId && !isStartChatInFlight() && store.connection === "ready") {
+      if (!store.threadId && !isStartChatInFlight() && store.isConnected) {
         if (activeWorkspaceRef.current) {
           void startChatIn(activeWorkspaceRef.current);
         } else {
@@ -1820,7 +1899,7 @@ export default function App() {
 
   const loadMoreThreads = async () => {
     const cursor = threadsNextCursor;
-    if (!cursor || loadingMoreThreadsRef.current || store.connection !== "ready") return;
+    if (!cursor || loadingMoreThreadsRef.current || !store.isConnected) return;
     const gen = bootGeneration;
     const listGenAtStart = threadsListGen;
     const loadSeq = ++loadMoreSeqRef.current;
@@ -2128,6 +2207,18 @@ export default function App() {
         changed: workspaceSeqAtStart !== workspaceSeqRef.current,
         workspace: activeWorkspaceRef.current,
       }),
+      (syncedTasks) => {
+        if (generation !== bootGeneration) return;
+        if (
+          !automationsMutatedRef.current &&
+          automationsRef.current.length === 0 &&
+          syncedTasks.length > 0
+        ) {
+          automationsRef.current = syncedTasks;
+          saveScheduledTasks(syncedTasks);
+          if (mountedRef.current) setAutomations(syncedTasks);
+        }
+      },
     )
       .then((used) => {
         if (generation !== bootGeneration) return;
@@ -2176,20 +2267,78 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    let off: (() => void) | null = null;
+    void listenPythonRuntimeStatus((status) => {
+      if (!cancelled) store.setEnginePythonRuntime(status);
+    }).then((unlisten) => {
+      if (cancelled) {
+        unlisten();
+        return;
+      }
+      off = unlisten;
+      if (store.engine?.pythonRuntime?.state === "installing") {
+        void desktopPythonRuntimeStatus()
+          .then((status) => {
+            if (!cancelled && status && typeof status === "object") {
+              store.setEnginePythonRuntime(status);
+            }
+          })
+          .catch(() => undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onThreadReverted = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId?: unknown } | null>).detail;
+      const revertedThreadId =
+        typeof detail?.threadId === "string" ? detail.threadId.trim() : "";
+      if (!revertedThreadId || revertedThreadId !== store.threadId) return;
+      if (!store.isConnected) return;
+      const gen = bootGeneration;
+      const switchSeq = switchSeqRef.current;
+      void readThread({ threadId: revertedThreadId, includeTurns: true })
+        .then((read) => {
+          if (
+            gen !== bootGeneration ||
+            switchSeq !== switchSeqRef.current ||
+            store.threadId !== revertedThreadId
+          ) {
+            return;
+          }
+          store.hydrateItems(read?.thread?.turns ?? []);
+        })
+        .catch((err) => {
+          if (gen === bootGeneration) {
+            console.warn("thread/read after revert failed:", err);
+          }
+        });
+    };
+    window.addEventListener("codex:thread-reverted", onThreadReverted);
+    return () => window.removeEventListener("codex:thread-reverted", onThreadReverted);
+  }, []);
+
   // Notifications such as `thread/unarchived` invalidate the sidebar; refetch
   // once per invalidation rather than after every store revision.
   useEffect(() => {
-    if (store.connection !== "ready" || !store.threadsStale || threadsRefreshInFlight) return;
+    if (!store.isConnected || !store.threadsStale || threadsRefreshInFlight) return;
     void refreshThreads();
   }, [revision]);
 
   const restart = () => {
     if (
-      Object.keys(dirtyTabFilesRef.current).length > 0 &&
+      Object.values(dirtyTabFilesRef.current).some(Boolean) &&
       !window.confirm("You have unsaved file edits in Split View. Restart the engine anyway?")
     ) {
       return;
     }
+    activeAutomationRunsRef.current.clear();
     rejectAutomationTurnWaiters("Engine restarted before automation finished.");
     commitSplitState([], "");
     dirtyTabFilesRef.current = {};
@@ -2198,6 +2347,10 @@ export default function App() {
     threadsListGen += 1;
     loadMoreSeqRef.current += 1;
     workModeRetryThreadsRef.current.clear();
+    activeAutomationRunsRef.current.clear();
+    rejectAutomationTurnWaiters("Engine restarted.");
+    runningTaskIdsRef.current = new Set();
+    setRunningTaskIds(new Set());
     setThreadsNextCursorValue(null);
     loadingMoreThreadsRef.current = false;
     setLoadingMoreThreads(false);
@@ -2221,7 +2374,53 @@ export default function App() {
     runBoot();
   };
 
-  const connected = store.connection === "ready";
+  const connected = store.isConnected;
+  const pythonRuntimeState = store.engine?.pythonRuntime?.state ?? null;
+  useEffect(() => {
+    if (!connected || pythonRuntimeState !== "installing") {
+      return undefined;
+    }
+    let cancelled = false;
+    const poll = () => {
+      void desktopPythonRuntimeStatus()
+        .then((status) => {
+          if (!cancelled && status && typeof status === "object") {
+            store.setEnginePythonRuntime(status);
+          }
+        })
+        .catch(() => undefined);
+    };
+    const timer = window.setInterval(poll, 3_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connected, pythonRuntimeState]);
+  const [accountInitials, setAccountInitials] = useState<string | null>(null);
+  useEffect(() => {
+    if (!connected) {
+      setAccountInitials(null);
+      return undefined;
+    }
+    let cancelled = false;
+    void readAccount({ refreshToken: false })
+      .then((res) => {
+        if (cancelled) return;
+        const acct = res?.account as
+          | { email?: string | null; name?: string | null }
+          | null
+          | undefined;
+        const fromEmail = deriveInitialsFromText(acct?.email);
+        const fromName = deriveInitialsFromText(acct?.name);
+        setAccountInitials(fromEmail ?? fromName ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setAccountInitials(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, bootSeq]);
   const hasMutableRouterProvider = Boolean(store.provider && !store.provider.contextFromEnv);
   const prevAutoCompactPercentRef = useRef<number | null>(null);
   useEffect(() => {
@@ -2282,7 +2481,7 @@ export default function App() {
   }, [connected, currentCwd, bootSeq]);
 
   const refreshMcpServers = async () => {
-    if (store.connection !== "ready") return;
+    if (!store.isConnected) return;
     const seq = ++mcpLoadSeqRef.current;
     try {
       const collected: McpServerStatus[] = [];
@@ -2349,7 +2548,7 @@ export default function App() {
     folder: string | null | undefined,
     options: { preserveError?: boolean; remember?: boolean } = {},
   ) => {
-    if (store.connection !== "ready") return;
+    if (!store.isConnected) return;
     const gen = bootGeneration;
     supersedeHistoryNavigation();
     const seq = ++switchSeqRef.current;
@@ -2544,9 +2743,56 @@ export default function App() {
       return projectKey === "" && targetKeys.size === 0;
     };
 
-    const matchingThreads = store.threads.filter((thread) =>
-      matchesTarget(thread.cwd),
-    );
+    const matchingThreadMap = new Map<string, Thread>();
+    for (const thread of store.threads) {
+      if (matchesTarget(thread.cwd)) {
+        matchingThreadMap.set(thread.id, thread);
+      }
+    }
+    if (store.isConnected) {
+      const MAX_PAGES = 20;
+      for (const rawPath of paths) {
+        const cwd = typeof rawPath === "string" ? rawPath.trim() : "";
+        if (!cwd) continue;
+        let cursor: string | null = null;
+        const seenCursors = new Set<string>();
+        for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+          if (gen !== bootGeneration) return;
+          let page;
+          try {
+            page = await listThreads({
+              cwd,
+              archived: false,
+              modelProviders: [],
+              sourceKinds: ["cli", "vscode", "appServer"],
+              limit: 100,
+              ...(cursor ? { cursor } : {}),
+            });
+          } catch (err) {
+            console.warn("thread/list during workspace removal failed:", err);
+            break;
+          }
+          for (const thread of page?.data ?? []) {
+            if (
+              thread?.id &&
+              matchesTarget(thread.cwd) &&
+              !matchingThreadMap.has(thread.id)
+            ) {
+              matchingThreadMap.set(thread.id, thread);
+            }
+          }
+          const nextCursor =
+            typeof page?.nextCursor === "string" && page.nextCursor.length > 0
+              ? page.nextCursor
+              : null;
+          if (!nextCursor || seenCursors.has(nextCursor)) break;
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+        }
+      }
+    }
+    if (gen !== bootGeneration) return;
+    const matchingThreads = Array.from(matchingThreadMap.values());
     const unlistedActiveId =
       store.threadId &&
       !matchingThreads.some((thread) => thread.id === store.threadId) &&
@@ -2561,6 +2807,7 @@ export default function App() {
       activeWorkspaceRef.current !== null &&
       matchesTarget(activeWorkspaceRef.current);
 
+    let removalFailed = false;
     suppressAutoThreadRecoveryRef.current = true;
     try {
       for (const thread of matchingThreads) {
@@ -2571,11 +2818,15 @@ export default function App() {
           } else {
             await remove(thread.id, true);
           }
-        } catch {
-          return;
+        } catch (err) {
+          removalFailed = true;
+          if (!isStoreDead()) {
+            store.pushError(errorMessage(err));
+          }
+          break;
         }
       }
-      if (unlistedActiveId && gen === bootGeneration) {
+      if (!removalFailed && unlistedActiveId && gen === bootGeneration) {
         void (
           mode === "archive"
             ? archiveThread({ threadId: unlistedActiveId })
@@ -2587,6 +2838,19 @@ export default function App() {
       suppressAutoThreadRecoveryRef.current = false;
     }
     if (gen !== bootGeneration) return;
+
+    if (removalFailed) {
+      if (!store.threadId && store.isConnected) {
+        const survivingThreads = store.threads.filter((thread) => !matchesTarget(thread.cwd));
+        const fallbackThread = survivingThreads[0] ?? store.threads[0] ?? null;
+        if (fallbackThread) {
+          void selectThread(fallbackThread.id);
+        } else if (activeWorkspaceRef.current && !isStartChatInFlight()) {
+          void startChatIn(activeWorkspaceRef.current);
+        }
+      }
+      return;
+    }
 
     if (targetKeys.size > 0) {
       const nextHidden = Array.from(
@@ -2604,7 +2868,7 @@ export default function App() {
       setPickedWorkspaces(nextPicked);
     }
 
-    if (projectKey !== "" || targetKeys.size > 0) {
+    if (mode === "delete" && (projectKey !== "" || targetKeys.size > 0)) {
       setUserProjects((prev) => {
         let changed = false;
         const next: UserProject[] = [];
@@ -2672,9 +2936,9 @@ export default function App() {
         ) ??
         sortedSurviving[0] ??
         null;
-      if (nextThread && store.connection === "ready") {
+      if (nextThread && store.isConnected) {
         void selectThread(nextThread.id);
-      } else if (nextFallbackWorkspace && store.connection === "ready") {
+      } else if (nextFallbackWorkspace && store.isConnected) {
         if (!isStartChatInFlight()) {
           void startChatIn(nextFallbackWorkspace);
         }
@@ -2695,7 +2959,7 @@ export default function App() {
     options: { recordHistory?: boolean; preserveSplitIfRemaining?: boolean } = {},
   ): Promise<"ok" | "aborted" | "error"> => {
     const recordHistory = options.recordHistory !== false;
-    if (store.connection !== "ready") return "aborted";
+    if (!store.isConnected) return "aborted";
     if (id === store.threadId) {
       setSplitExpanded(false);
       if (recordHistory) supersedeHistoryNavigation();
@@ -2782,7 +3046,7 @@ export default function App() {
           reconcileHistoryToAttached();
         }
         store.pushError(errorMessage(err));
-        shouldRecoverEmptyThread = !store.threadId && store.connection === "ready";
+        shouldRecoverEmptyThread = !store.threadId && store.isConnected;
         return "error";
       }
       return "aborted";
@@ -2805,7 +3069,7 @@ export default function App() {
   };
 
   const navigateHistory = async (delta: -1 | 1) => {
-    if (store.connection !== "ready") return;
+    if (!store.isConnected) return;
     const { stack, index } = historyRef.current;
     const nextIndex = delta < 0 ? index - 1 : index + 1;
     if (nextIndex < 0 || nextIndex >= stack.length) return;
@@ -2906,11 +3170,12 @@ export default function App() {
     id: string,
     switchToChat = true,
     throwOnError = !switchToChat,
+    lastTurnId?: string | null,
   ) => {
     if (switchToChat && (forkInFlightRef.current || transcriptActionBusyRef.current || switching)) {
       return;
     }
-    if (store.connection !== "ready") {
+    if (!store.isConnected) {
       if (throwOnError) {
         throw new Error("Engine is not connected.");
       }
@@ -2932,6 +3197,13 @@ export default function App() {
     }
     const gen = bootGeneration;
     const switchSeq = switchSeqRef.current;
+    const trimmedLastTurnId =
+      typeof lastTurnId === "string" && lastTurnId.trim()
+        ? lastTurnId.trim()
+        : null;
+    const forkParams = trimmedLastTurnId
+      ? { threadId: id, lastTurnId: trimmedLastTurnId }
+      : { threadId: id };
     if (switchToChat) {
       forkInFlightRef.current = true;
       setForkBusy(true);
@@ -2941,12 +3213,12 @@ export default function App() {
       if (!switchToChat) {
         store.beginBackgroundThreadStart();
         try {
-          res = await forkThread({ threadId: id });
+          res = await forkThread(forkParams);
         } finally {
           store.endBackgroundThreadStart();
         }
       } else {
-        res = await forkThread({ threadId: id });
+        res = await forkThread(forkParams);
       }
       if (gen !== bootGeneration) return;
       if (res?.cwd) {
@@ -2998,14 +3270,20 @@ export default function App() {
 
   const [automations, setAutomations] = useState<ScheduledTask[]>(loadScheduledTasks);
   const automationsRef = useRef(automations);
+  const automationsMutatedRef = useRef(false);
+  const activeAutomationRunsRef = useRef<
+    Map<string, { threadId: string; turnId: string | null }>
+  >(new Map());
   useLayoutEffect(() => {
     automationsRef.current = automations;
   }, [automations]);
 
   const updateAutomations = (updater: (prev: ScheduledTask[]) => ScheduledTask[]) => {
+    automationsMutatedRef.current = true;
     const next = updater(automationsRef.current);
     automationsRef.current = next;
     saveScheduledTasks(next);
+    void persistScheduledTasksToConfig(next);
     if (mountedRef.current) setAutomations(next);
   };
 
@@ -3038,6 +3316,55 @@ export default function App() {
     }
   };
 
+  const updateAutomation = (
+    id: string,
+    patch: {
+      name: string;
+      prompt: string;
+      workspace: string | null;
+      schedule: ScheduleInterval;
+      enabled: boolean;
+    },
+  ) => {
+    const name = patch.name.trim();
+    if (!name) {
+      store.pushError("Task name cannot be empty.");
+      return;
+    }
+    const prompt = patch.prompt.trim();
+    if (!prompt) {
+      store.pushError("Task prompt cannot be empty.");
+      return;
+    }
+    const workspace =
+      typeof patch.workspace === "string" && patch.workspace.trim()
+        ? patch.workspace.trim()
+        : null;
+    const now = Date.now();
+    updateAutomations((prev) =>
+      prev.map((task) => {
+        if (task.id !== id) return task;
+        const scheduleChanged = task.schedule !== patch.schedule;
+        const enabledChanged = task.enabled !== patch.enabled;
+        const nextRunAt =
+          !patch.enabled || patch.schedule === "manual"
+            ? null
+            : scheduleChanged || enabledChanged || task.nextRunAt === null
+              ? computeNextRunAt(patch.schedule, patch.enabled, now)
+              : task.nextRunAt;
+        return {
+          ...task,
+          name,
+          prompt,
+          workspace,
+          schedule: patch.schedule,
+          enabled: patch.enabled,
+          nextRunAt,
+        };
+      }),
+    );
+  };
+
   const toggleAutomation = (id: string, enabled: boolean) => {
     const now = Date.now();
     updateAutomations((prev) =>
@@ -3054,17 +3381,32 @@ export default function App() {
   };
 
   const deleteAutomation = (id: string) => {
+    const activeRun = activeAutomationRunsRef.current.get(id);
+    if (activeRun) {
+      activeAutomationRunsRef.current.delete(id);
+      automationTurnWaiters.delete(activeRun.threadId);
+      if (activeRun.turnId && store.isConnected) {
+        void interruptTurn({
+          threadId: activeRun.threadId,
+          turnId: activeRun.turnId,
+        }).catch(() => undefined);
+      }
+      store.unregisterBackgroundThread(activeRun.threadId);
+      setTaskRunning(id, false);
+    }
     updateAutomations((prev) => prev.filter((task) => task.id !== id));
   };
 
   const runAutomationTask = async (id: string) => {
-    if (store.connection !== "ready") return;
+    if (!store.isConnected) return;
     if (runningTaskIdsRef.current.has(id)) return;
+    if (runningTaskIdsRef.current.size >= MAX_CONCURRENT_AUTOMATION_RUNS) return;
     const task = automationsRef.current.find((entry) => entry.id === id);
     if (!task || task.lastStatus === "running") return;
 
     const gen = bootGeneration;
     let createdThreadId: string | null = null;
+    const isTaskDeleted = () => !automationsRef.current.some((entry) => entry.id === id);
     const resetAbortedByRestart = () => {
       updateAutomations((prev) =>
         prev.map((entry) =>
@@ -3091,17 +3433,36 @@ export default function App() {
           resetAbortedByRestart();
           return;
         }
+        if (isTaskDeleted()) return;
       }
 
       const targetCwd =
         task.workspace || activeWorkspaceRef.current || store.cwd || undefined;
+      const sendingMode: ModeKind = store.collaborationMode;
+      const automationIsWorkMode = getAppearanceSnapshot().interfaceMode === "work";
+      const needExplicitMode = automationIsWorkMode || sendingMode === "plan";
+      const effectiveModelId = store.model ?? store.provider?.model ?? null;
+      const fallbackModelId = store.provider
+        ? (store.routerModels[0]?.id ?? null)
+        : (store.models.find((entry) => entry.isDefault)?.id ?? store.models[0]?.id ?? null);
+      const collaborationModePayload = needExplicitMode
+        ? buildRetryCollaborationMode(
+            sendingMode,
+            store.collaborationModes,
+            effectiveModelId,
+            store.effort,
+            fallbackModelId,
+            automationIsWorkMode,
+          )
+        : undefined;
+
       store.beginBackgroundThreadStart();
       let started;
       try {
         started = await startThread({
           cwd: targetCwd,
           ephemeral: false,
-          model: store.provider?.model ?? undefined,
+          model: effectiveModelId ?? undefined,
         });
       } finally {
         store.endBackgroundThreadStart();
@@ -3115,17 +3476,20 @@ export default function App() {
         throw new Error("Engine did not return a thread id for automation run.");
       }
       createdThreadId = newThreadId;
-      store.registerBackgroundThread(newThreadId);
       if (gen !== bootGeneration) {
         resetAbortedByRestart();
         return;
       }
+      store.registerBackgroundThread(newThreadId);
+      activeAutomationRunsRef.current.set(id, { threadId: newThreadId, turnId: null });
+      if (isTaskDeleted()) return;
 
       await applyDefaultPermission(newThreadId, () => gen === bootGeneration, targetCwd);
       if (gen !== bootGeneration) {
         resetAbortedByRestart();
         return;
       }
+      if (isTaskDeleted()) return;
 
       const taskTitle = `[Task] ${task.name}`;
       await renameThread({ threadId: newThreadId, name: taskTitle }).catch(() => undefined);
@@ -3133,6 +3497,7 @@ export default function App() {
         resetAbortedByRestart();
         return;
       }
+      if (isTaskDeleted()) return;
       store.setThreadName(newThreadId, taskTitle);
 
       const turnCompletion = new Promise<{ status: string; error?: string | null }>(
@@ -3140,12 +3505,21 @@ export default function App() {
           automationTurnWaiters.set(newThreadId, { resolve, reject });
         },
       );
+      let startedTurnId: string | null = null;
       try {
-        await startTurn({
+        const turnRes = await startTurn({
           threadId: newThreadId,
+          cwd: targetCwd,
           input: [textInput(task.prompt)],
-          ...(store.provider?.model ? { model: store.provider.model } : {}),
+          ...(collaborationModePayload
+            ? { collaborationMode: collaborationModePayload }
+            : {
+                ...(effectiveModelId ? { model: effectiveModelId } : {}),
+                ...(store.effort ? { effort: store.effort } : {}),
+              }),
         });
+        startedTurnId =
+          typeof turnRes?.turn?.id === "string" && turnRes.turn.id ? turnRes.turn.id : null;
       } catch (err) {
         automationTurnWaiters.delete(newThreadId);
         if (gen !== bootGeneration) {
@@ -3160,12 +3534,27 @@ export default function App() {
         resetAbortedByRestart();
         return;
       }
+      if (isTaskDeleted()) {
+        automationTurnWaiters.delete(newThreadId);
+        if (startedTurnId && store.isConnected) {
+          void interruptTurn({
+            threadId: newThreadId,
+            turnId: startedTurnId,
+          }).catch(() => undefined);
+        }
+        return;
+      }
+      activeAutomationRunsRef.current.set(id, {
+        threadId: newThreadId,
+        turnId: startedTurnId,
+      });
 
       const completion = await turnCompletion;
       if (gen !== bootGeneration) {
         resetAbortedByRestart();
         return;
       }
+      if (isTaskDeleted()) return;
 
       const finishedAt = Date.now();
       const failed =
@@ -3200,6 +3589,7 @@ export default function App() {
         resetAbortedByRestart();
         return;
       }
+      if (isTaskDeleted()) return;
       const failedAt = Date.now();
       const message = errorMessage(err);
       updateAutomations((prev) =>
@@ -3221,9 +3611,15 @@ export default function App() {
       }
     } finally {
       if (createdThreadId) {
-        store.unregisterBackgroundThread(createdThreadId);
+        const activeRun = activeAutomationRunsRef.current.get(id);
+        if (activeRun?.threadId === createdThreadId) {
+          activeAutomationRunsRef.current.delete(id);
+          store.unregisterBackgroundThread(createdThreadId);
+          setTaskRunning(id, false);
+        }
+      } else {
+        setTaskRunning(id, false);
       }
-      setTaskRunning(id, false);
     }
   };
 
@@ -3235,9 +3631,10 @@ export default function App() {
   useEffect(() => {
     if (!connected) return undefined;
     const checkDue = () => {
-      if (store.connection !== "ready") return;
+      if (!store.isConnected) return;
       const due = dueScheduledTasks(automationsRef.current, Date.now());
       for (const task of due) {
+        if (runningTaskIdsRef.current.size >= MAX_CONCURRENT_AUTOMATION_RUNS) break;
         if (!runningTaskIdsRef.current.has(task.id)) {
           void runAutomationTaskRef.current(task.id);
         }
@@ -3262,7 +3659,7 @@ export default function App() {
     const threadId = store.threadId;
     // A provider may offer several models (`routerModels`); only ids it
     // lists are selectable, because the picker is built from that list.
-    if (!threadId || store.connection !== "ready") return;
+    if (!threadId || !store.isConnected) return;
     if (store.provider && !store.routerModels.some((entry) => entry.id === id)) return;
     const selectSeq = ++modelSelectSeq;
     try {
@@ -3294,7 +3691,7 @@ export default function App() {
   const selectEffort = async (next: string | null) => {
     const gen = bootGeneration;
     const threadId = store.threadId;
-    if (!threadId || store.connection !== "ready") return;
+    if (!threadId || !store.isConnected) return;
     try {
       await updateThreadSettings({ threadId, effort: next });
       if (gen === bootGeneration && store.threadId === threadId) {
@@ -3308,7 +3705,7 @@ export default function App() {
   const selectPermission = async (id: string) => {
     const gen = bootGeneration;
     const threadId = store.threadId;
-    if (store.connection !== "ready") return;
+    if (!store.isConnected) return;
     if (!threadId) {
       savePermissionPreference(id);
       store.setThreadMeta({ permissionProfile: id });
@@ -3350,10 +3747,11 @@ export default function App() {
     setCommandPaletteOpen(false);
   };
 
-  const openCommandPalette = () => {
-    if (store.serverRequests.length > 0) return;
+  const dismissModalsForNavigation = () => {
     settingsOpenRef.current = false;
     setSettingsOpen(false);
+    commandPaletteOpenRef.current = false;
+    setCommandPaletteOpen(false);
     createProjectOpenRef.current = false;
     setCreateProjectOpen(false);
     reviewOpenRef.current = false;
@@ -3370,6 +3768,11 @@ export default function App() {
     setMcpInspectorOpen(false);
     autoUpdateOpenRef.current = false;
     setAutoUpdateOpen(false);
+  };
+
+  const openCommandPalette = () => {
+    if (store.serverRequests.length > 0) return;
+    dismissModalsForNavigation();
     commandPaletteOpenRef.current = true;
     setCommandPaletteMounted(true);
     setCommandPaletteOpen(true);
@@ -3440,10 +3843,10 @@ export default function App() {
     }
   };
 
-  const forkCurrentThread = () => {
+  const forkCurrentThread = (lastTurnId?: string | null) => {
     if (getAppearanceSnapshot().interfaceMode === "work") return undefined;
     if (forkInFlightRef.current || transcriptActionBusyRef.current) return undefined;
-    if (store.connection !== "ready" || switching || !store.threadId) return undefined;
+    if (!store.isConnected || switching || !store.threadId) return undefined;
     if (store.isRollbackInFlight(store.threadId)) {
       store.pushError("Wait for the current rollback to finish before forking.");
       return undefined;
@@ -3452,7 +3855,7 @@ export default function App() {
       store.pushError("Finish or stop the active turn before forking.");
       return undefined;
     }
-    return fork(store.threadId, true);
+    return fork(store.threadId, true, false, lastTurnId);
   };
 
   const populateComposerDraft = (text: string, focus = true) => {
@@ -3471,7 +3874,7 @@ export default function App() {
   }) => {
     if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
     const targetThreadId = store.threadId;
-    if (!targetThreadId || store.connection !== "ready") return;
+    if (!targetThreadId || !store.isConnected) return;
     if (store.isRollbackInFlight(targetThreadId)) {
       store.pushError("A rollback is already in progress for this thread.");
       return;
@@ -3510,14 +3913,29 @@ export default function App() {
     turnId,
     turnsFromEnd,
     promptText,
+    promptInputs,
   }: {
     turnId: string;
     turnsFromEnd: number;
     promptText: string;
+    promptInputs?: UserInput[];
   }) => {
+    const trimmed = promptText.trim();
+    const forwardedInputs =
+      Array.isArray(promptInputs) && promptInputs.length > 0 ? promptInputs : null;
+    const hasNonTextInputs = Boolean(
+      forwardedInputs?.some((part) => part.type !== "text"),
+    );
+    if (!trimmed && !forwardedInputs) return;
+    if (!trimmed && hasNonTextInputs) {
+      store.pushError(
+        "Attachment-only messages cannot be edited as text; use Retry or re-attach the files in a new message.",
+      );
+      return;
+    }
     if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
     const targetThreadId = store.threadId;
-    if (!targetThreadId || store.connection !== "ready") return;
+    if (!targetThreadId || !store.isConnected) return;
     if (store.isRollbackInFlight(targetThreadId)) {
       store.pushError("A rollback is already in progress for this thread.");
       return;
@@ -3543,7 +3961,20 @@ export default function App() {
       void refreshThreads(gen);
       transcriptActionBusyRef.current = false;
       setTranscriptActionBusy(false);
-      populateComposerDraft(promptText, true);
+      const draftText =
+        promptText ||
+        (forwardedInputs
+          ? forwardedInputs
+              .map((part) => (part.type === "text" ? part.text : ""))
+              .filter(Boolean)
+              .join("\n")
+          : "");
+      populateComposerDraft(draftText, true);
+      if (hasNonTextInputs) {
+        store.pushError(
+          "Your text was restored, but attached files or images must be re-attached before sending.",
+        );
+      }
     } catch (err) {
       if (gen === bootGeneration && !isStoreDead()) {
         store.pushError(errorMessage(err));
@@ -3560,16 +3991,20 @@ export default function App() {
     turnId,
     turnsFromEnd,
     promptText,
+    promptInputs,
   }: {
     turnId: string;
     turnsFromEnd: number;
     promptText: string;
+    promptInputs?: UserInput[];
   }) => {
     const trimmed = promptText.trim();
-    if (!trimmed) return;
+    const forwardedInputs =
+      Array.isArray(promptInputs) && promptInputs.length > 0 ? promptInputs : null;
+    if (!trimmed && !forwardedInputs) return;
     if (transcriptActionBusyRef.current || forkInFlightRef.current || switching) return;
     const targetThreadId = store.threadId;
-    if (!targetThreadId || store.connection !== "ready") return;
+    if (!targetThreadId || !store.isConnected) return;
     if (store.isRollbackInFlight(targetThreadId)) {
       store.pushError("A rollback is already in progress for this thread.");
       return;
@@ -3602,7 +4037,7 @@ export default function App() {
         gen !== bootGeneration ||
         switchSeq !== switchSeqRef.current ||
         store.threadId !== effectiveThreadId ||
-        store.connection !== "ready"
+        !store.isConnected
       ) {
         return;
       }
@@ -3633,7 +4068,9 @@ export default function App() {
       store.setTurnDispatchPending(effectiveThreadId, true);
       dispatchPendingSet = true;
       const clientUserMessageId = createClientUserMessageId();
-      const retryInput = [textInput(trimmed)];
+      const retryInput: UserInput[] = forwardedInputs
+        ? [...forwardedInputs]
+        : [textInput(trimmed)];
       store.addOptimisticUserMessage({
         threadId: effectiveThreadId,
         clientId: clientUserMessageId,
@@ -3701,7 +4138,25 @@ export default function App() {
         if (rollbackSucceeded && store.threadId === effectiveThreadId) {
           transcriptActionBusyRef.current = false;
           setTranscriptActionBusy(false);
-          populateComposerDraft(promptText, true);
+          const hasNonTextInputs = Boolean(
+            forwardedInputs?.some((part) => part.type !== "text"),
+          );
+          const draftText =
+            promptText ||
+            (forwardedInputs
+              ? forwardedInputs
+                  .map((part) => (part.type === "text" ? part.text : ""))
+                  .filter(Boolean)
+                  .join("\n")
+              : "");
+          populateComposerDraft(draftText, true);
+          if (hasNonTextInputs) {
+            store.pushError(
+              draftText
+                ? "Your prompt text was restored, but attached files or images must be re-attached before retrying."
+                : "Retry failed; attached files or images must be re-attached before retrying.",
+            );
+          }
         }
         if (!isStoreDead()) {
           store.pushError(errorMessage(err));
@@ -3789,7 +4244,7 @@ export default function App() {
       !store.threadId &&
       pendingThreadIdRef.current === null &&
       !isStartChatInFlight() &&
-      store.connection === "ready"
+      store.isConnected
     ) {
       if (activeWorkspaceRef.current) {
         void startChatIn(activeWorkspaceRef.current);
@@ -3827,8 +4282,9 @@ export default function App() {
     openTranscriptSearch,
     toggleDarkMode: handleToggleDarkMode,
     forkCurrentThread,
+    dismissModalsForNavigation,
     toggleSidebar: () => setSidebarOpen((open) => !open),
-    togglePanel: () => setRightPanelOpen((open) => !open),
+    togglePanel: toggleRightPanel,
     reload: () => window.location.reload(),
   });
   const onThreadRemovedRef = useRef(handleThreadRemoved);
@@ -3854,8 +4310,9 @@ export default function App() {
       openTranscriptSearch,
       toggleDarkMode: handleToggleDarkMode,
       forkCurrentThread,
+      dismissModalsForNavigation,
       toggleSidebar: () => setSidebarOpen((open) => !open),
-      togglePanel: () => setRightPanelOpen((open) => !open),
+      togglePanel: toggleRightPanel,
       reload: () => window.location.reload(),
     };
     isModalOpenRef.current = isModalOpen;
@@ -3918,10 +4375,7 @@ export default function App() {
           actions.current.openSettings("model");
           break;
         case "approvals":
-          actions.current.openSettings("permissions");
-          break;
         case "security":
-          if (getAppearanceSnapshot().interfaceMode === "work") break;
           actions.current.openSettings("permissions");
           break;
         case "status":
@@ -4003,23 +4457,28 @@ export default function App() {
           else offs.push(off);
         };
         await bind("desktop://new-chat", () => {
-          if (isModalOpen()) return;
+          if (store.serverRequests.length > 0) return;
+          actions.current.dismissModalsForNavigation();
           void actions.current.newThread();
         });
         await bind("desktop://open-tasks", () => {
-          if (isModalOpen()) return;
+          if (store.serverRequests.length > 0) return;
+          actions.current.dismissModalsForNavigation();
           actions.current.openTasks();
         });
         await bind("desktop://settings", () => {
-          if (isModalOpen()) return;
+          if (store.serverRequests.length > 0) return;
+          actions.current.dismissModalsForNavigation();
           actions.current.openSettings();
         });
         await bind("desktop://check-updates", () => {
-          if (isModalOpen()) return;
+          if (store.serverRequests.length > 0) return;
+          actions.current.dismissModalsForNavigation();
           actions.current.openAutoUpdate();
         });
         await bind("desktop://about", () => {
-          if (isModalOpen()) return;
+          if (store.serverRequests.length > 0) return;
+          actions.current.dismissModalsForNavigation();
           actions.current.openSettings("about");
         });
         await bind("desktop://toggle-sidebar", () => {
@@ -4050,23 +4509,17 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const key = event.key.toLowerCase();
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.shiftKey &&
-        !event.altKey &&
-        !event.repeat &&
-        key === "e"
-      ) {
-        if (isModalOpen()) return;
-        event.preventDefault();
-        actions.current.openShare();
-        return;
-      }
       const isMac = isMacPlatform();
       const cmdOrCtrl = isMac
         ? event.metaKey && !event.ctrlKey
         : event.ctrlKey && !event.metaKey;
       if (!cmdOrCtrl || event.altKey || event.repeat) return;
+      if (key === "e" && event.shiftKey) {
+        if (isModalOpen() || !store.threadId) return;
+        event.preventDefault();
+        actions.current.openShare();
+        return;
+      }
       if (key === "k" && !event.shiftKey) {
         if (commandPaletteOpenRef.current) {
           if (store.serverRequests.length > 0) return;
@@ -4088,12 +4541,18 @@ export default function App() {
         event.preventDefault();
         void actions.current.newThread();
       } else if (key === "f" && !event.shiftKey) {
-        if (effectiveViewRef.current !== "chat") return;
+        if (
+          effectiveViewRef.current !== "chat" ||
+          !store.threadId ||
+          chatSectionRef.current?.hidden
+        ) {
+          return;
+        }
         const targetEl = event.target instanceof Element ? event.target : null;
         const activeEl =
           document.activeElement instanceof Element ? document.activeElement : null;
         const nativeFindSelector =
-          ".cm-editor, .xterm, [data-native-find], .preview-editor, .preview-editor__textarea, .file-editor, .code-editor";
+          ".cm-editor, .xterm, [data-native-find], .preview-editor, .preview-editor__textarea, .file-editor, .code-editor, .side-chat, .app-browser";
         if (
           targetEl?.closest(nativeFindSelector) ||
           activeEl?.closest(nativeFindSelector)
@@ -4325,10 +4784,7 @@ export default function App() {
       setView("chat");
       openBrowserPreviewTab();
     },
-    onToggleRightPanel: () => {
-      setView("chat");
-      setRightPanelOpen((open) => !open);
-    },
+    onToggleRightPanel: toggleRightPanel,
     onOpenSettings: (tab) => openSettings(tab),
     onRestart: restart,
   };
@@ -4397,6 +4853,7 @@ export default function App() {
   const shortcutMod = isMacPlatform() ? "Cmd" : "Ctrl";
   const paletteActionsRef = useRef({
     openNewChat,
+    toggleRightPanel,
     toggleSplit,
     openGitDiffTab,
     openSideChatTab,
@@ -4416,6 +4873,7 @@ export default function App() {
   });
   paletteActionsRef.current = {
     openNewChat,
+    toggleRightPanel,
     toggleSplit,
     openGitDiffTab,
     openSideChatTab,
@@ -4451,7 +4909,7 @@ export default function App() {
         actions: {
           openNewChat: () => paletteActionsRef.current.openNewChat(),
           toggleSidebar: () => setSidebarOpen((open) => !open),
-          toggleRightPanel: () => setRightPanelOpen((open) => !open),
+          toggleRightPanel: () => paletteActionsRef.current.toggleRightPanel(),
           setChatView: () => setView("chat"),
           toggleSplit: () => paletteActionsRef.current.toggleSplit(),
           openGitDiffTab: (opts) => paletteActionsRef.current.openGitDiffTab(opts),
@@ -4486,6 +4944,12 @@ export default function App() {
       store.threadId,
     ],
   );
+
+  const activeSplitTab = splitTabs.find((tab) => tab.id === activeSplitTabId) ?? null;
+  const railInitials =
+    accountInitials ??
+    deriveInitialsFromText(provider?.name || provider?.id) ??
+    "CD";
 
   return (
     <div className="app-shell">
@@ -4543,6 +5007,7 @@ export default function App() {
         rightPanelOpen={rightPanelOpen}
         splitOpen={splitOpen}
         darkMode={appearance.resolvedTheme === "dark"}
+        isWorkMode={isWorkMode}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
         onGoBack={() => void goBack()}
         onGoForward={() => void goForward()}
@@ -4555,7 +5020,7 @@ export default function App() {
         onCheckForUpdates={openAutoUpdateDialog}
         onOpenAbout={() => openSettings("about")}
         onRestart={restart}
-        onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
+        onToggleRightPanel={toggleRightPanel}
         onToggleSplit={toggleSplit}
         onReload={() => window.location.reload()}
         onOpenCommandPalette={openCommandPalette}
@@ -4572,9 +5037,7 @@ export default function App() {
           tasksBadgeCount={runningTaskIds.size}
           moreMenuActions={moreMenuActions}
           interfaceMode={appearance.interfaceMode}
-          onNewChat={() => {
-            void openNewChat();
-          }}
+          initials={railInitials}
           onSelect={selectRailSection}
           onToggleSplit={toggleSplit}
           onOpenSettings={() => openSettings()}
@@ -4681,6 +5144,7 @@ export default function App() {
                   automations={automations}
                   runningTaskIds={runningTaskIds}
                   onCreateAutomation={createAutomation}
+                  onUpdateAutomation={updateAutomation}
                   onToggleAutomation={toggleAutomation}
                   onRunAutomation={(id) => void runAutomationTask(id)}
                   onDeleteAutomation={deleteAutomation}
@@ -4950,12 +5414,13 @@ export default function App() {
                     rightPanelOpen={rightPanelOpen}
                     splitOpen={splitOpen}
                     hideSplitButton={splitOpen}
-                    onToggleRightPanel={() => setRightPanelOpen((open) => !open)}
+                    isWorkMode={isWorkMode}
+                    onToggleRightPanel={toggleRightPanel}
                     onToggleSplit={toggleSplit}
                     onOpenSettings={() => openSettings()}
                     onOpenAbout={() => openSettings("about")}
                     onRestart={restart}
-                    onShare={() => openShareDialog()}
+                    onShare={store.threadId ? () => openShareDialog() : undefined}
                   />
                   <GoalTrackerStrip
                     goal={
@@ -5014,7 +5479,11 @@ export default function App() {
                       populateComposerDraft(promptText, true);
                     }}
                     onPickStarterPrompt={(text) => populateComposerDraft(text, true)}
-                    onForkThread={isWorkMode ? undefined : () => forkCurrentThread()}
+                    onForkThread={
+                      isWorkMode
+                        ? undefined
+                        : (lastTurnId) => forkCurrentThread(lastTurnId)
+                    }
                   />
                   {store.quotaExhausted && (
                     <div className="app-usage" ref={usageCardRef}>
@@ -5028,7 +5497,7 @@ export default function App() {
                           store.dismissQuota();
                           if (shouldRestoreFocus) focusComposerOrChat();
                         }}
-                        onOpenSettings={() => openSettings("general")}
+                        onOpenSettings={() => openSettings("account")}
                       />
                     </div>
                   )}
@@ -5102,6 +5571,7 @@ export default function App() {
                         <ProjectBar
                           workspace={activeWorkspace}
                           workspaces={workspaces}
+                          userProjects={userProjects}
                           onActivate={chooseWorkspace}
                           onClear={clearWorkspace}
                           onBrowseFolder={() => void browseWorkspace()}
@@ -5351,6 +5821,10 @@ export default function App() {
                 onPreview={(entry) => {
                   if (entry.path) openFilePreviewTab(entry.path);
                 }}
+                onOpenUrl={(url) => {
+                  setView("chat");
+                  openBrowserPreviewTab({ initialUrl: url });
+                }}
               />
             )}
           </div>
@@ -5456,6 +5930,11 @@ export default function App() {
           <ReviewDialog
             open={reviewOpen && !isWorkMode && store.serverRequests.length === 0}
             threadId={store.threadId}
+            cwd={
+              splitOpen && activeSplitTab?.kind === "gitDiff"
+                ? activeSplitTab.cwd || store.cwd
+                : store.cwd
+            }
             running={store.turnStatus === "inProgress"}
             onClose={() => {
               reviewOpenRef.current = false;

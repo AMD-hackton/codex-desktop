@@ -67,21 +67,6 @@ export function baseName(path: string): string {
 }
 
 /**
- * Reports whether a path is Windows-shaped: drive-letter absolute or
- * drive-relative (`C:`, `C:\x`, `C:/x`), a backslash UNC prefix
- * (`\\server\share`), or a relative path that uses only backslashes.
- *
- * POSIX absolute paths (`/srv/app`) and mixed paths stay non-Windows.
- */
-export function isWindowsPath(path: string): boolean {
-  if (path.length >= 2 && isDriveLetter(path.charAt(0)) && path.charAt(1) === ":") {
-    return true;
-  }
-  if (path.startsWith("\\\\")) return true;
-  return path.includes("\\") && !path.includes("/");
-}
-
-/**
  * Shortens a long path with a middle ellipsis, keeping the root prefix and the
  * filename-bearing tail. Short paths (any `path.length <= maxLen`) are returned
  * untouched, and invalid limits fall back to the default of 48 characters.

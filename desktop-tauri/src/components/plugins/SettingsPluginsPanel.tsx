@@ -8,7 +8,8 @@ import {
   type KeyboardEvent,
   type ReactElement,
 } from "react";
-import { readConfig, writeConfigValue } from "../../lib/api/config";
+import { isVisibleMcpServer } from "../../lib/api/advanced";
+import { batchWriteConfig, readConfig, writeConfigValue } from "../../lib/api/config";
 import {
   listMcpServerStatus,
   mcpServerOauthLogin,
@@ -20,10 +21,14 @@ import {
   BUILTIN_MARKETPLACES,
   errorMessage,
   matchesQuery,
+  MCP_OAUTH_COMPLETED_EVENT,
   mcpEnabledKeyPath,
+  mcpServerKeyPath,
+  openExternalAuthUrl,
   pluginBlurb,
   pluginTitle,
   safeExternalUrl,
+  type McpOauthCompletedDetail,
   type PluginEntry,
 } from "../../lib/plugins";
 import type { McpServerStatus } from "../../lib/protocol/v2/McpServerStatus";
@@ -49,10 +54,12 @@ export interface SettingsPluginsPanelProps {
 }
 
 type SubTab = "plugins" | "mcps" | "skills" | "marketplace";
+type McpSource = "user" | "external" | "plugin";
 
 interface McpItem {
   name: string;
   enabled: boolean;
+  source: McpSource;
   status: McpServerStatus | null;
 }
 
@@ -74,14 +81,20 @@ const MCP_POLL_MS = 2000;
 const MCP_POLL_MAX = 45;
 
 function mcpStatusText(item: McpItem): string {
-  if (!item.enabled) return "Disabled";
+  const sourceSuffix =
+    item.source === "plugin"
+      ? " · Managed by plugin"
+      : item.source === "external"
+        ? " · Project/managed config"
+        : "";
+  if (!item.enabled) return `Disabled${sourceSuffix}`;
   const status = item.status;
-  if (!status) return "Configured";
+  if (!status) return `${item.source === "plugin" ? "Plugin-contributed" : "Configured"}${sourceSuffix}`;
   const toolCount = Object.keys(status.tools ?? {}).length;
   const toolSuffix = toolCount > 0 ? ` · ${toolCount} ${toolCount === 1 ? "tool" : "tools"}` : "";
-  if (status.authStatus === "notLoggedIn") return "Sign-in required";
-  if (status.authStatus === "oAuth") return `Signed in${toolSuffix}`;
-  return `Ready${toolSuffix}`;
+  if (status.authStatus === "notLoggedIn") return `Sign-in required${sourceSuffix}`;
+  if (status.authStatus === "oAuth") return `Signed in${toolSuffix}${sourceSuffix}`;
+  return `Ready${toolSuffix}${sourceSuffix}`;
 }
 
 export function SettingsPluginsPanel({
@@ -96,6 +109,8 @@ export function SettingsPluginsPanel({
   const storeRevision = useSyncExternalStore(store.subscribeShell, store.getShellSnapshot);
   void storeRevision;
   const codexHome = store.engine?.codexHome ?? null;
+  const activeThreadId =
+    typeof store.threadId === "string" && store.threadId.trim() ? store.threadId.trim() : null;
 
   const visibleNow = open && active;
   const [activated, setActivated] = useState(visibleNow);
@@ -110,6 +125,7 @@ export function SettingsPluginsPanel({
   const [mcpError, setMcpError] = useState("");
   const [mcpBusy, setMcpBusy] = useState<ReadonlySet<string>>(new Set());
   const [mcpReloading, setMcpReloading] = useState(false);
+  const [confirmRemoveMcp, setConfirmRemoveMcp] = useState<string | null>(null);
   const [loginPending, setLoginPending] = useState<string | null>(null);
   const [loginUrl, setLoginUrl] = useState<{ server: string; url: string } | null>(null);
 
@@ -140,6 +156,8 @@ export function SettingsPluginsPanel({
   const pollRef = useRef(0);
   const loginAttemptRef = useRef(0);
   const loginPendingRef = useRef<string | null>(null);
+  const loginIdRef = useRef<string | null>(null);
+  const loginAwaitingStartRef = useRef(false);
   const mcpGenRef = useRef(0);
   const mcpBusyRef = useRef<Set<string>>(new Set());
   const mcpReloadingRef = useRef(false);
@@ -155,6 +173,8 @@ export function SettingsPluginsPanel({
       pollRef.current += 1;
       loginAttemptRef.current += 1;
       loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
     };
   }, []);
 
@@ -163,8 +183,11 @@ export function SettingsPluginsPanel({
       pollRef.current += 1;
       loginAttemptRef.current += 1;
       loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
       setLoginPending(null);
       setLoginUrl(null);
+      setConfirmRemoveMcp(null);
     }
   }, [open, active, connected, subTab]);
 
@@ -175,20 +198,26 @@ export function SettingsPluginsPanel({
       setAddMarketplaceOpen(false);
       setInstallSkillOpen(false);
       setSelectedKey(null);
+      setConfirmRemoveMcp(null);
     }
   }, [open]);
 
   const refreshMcps = useCallback(async (): Promise<Record<string, McpServerStatus> | null> => {
     const gen = ++mcpGenRef.current;
     try {
+      const currentThreadId = store.threadId?.trim() || null;
       const [statusRes, configRes] = await Promise.all([
-        listMcpServerStatus({ detail: "toolsAndAuthOnly" }),
-        readConfig({ cwd: cwd || null, includeLayers: false }),
+        listMcpServerStatus({
+          detail: "toolsAndAuthOnly",
+          threadId: currentThreadId ?? undefined,
+        }),
+        readConfig({ cwd: cwd || null, includeLayers: true }),
       ]);
       if (!mounted.current || gen !== mcpGenRef.current) return null;
 
       const statusMap: Record<string, McpServerStatus> = {};
       for (const server of statusRes.data) {
+        if (!isVisibleMcpServer(server)) continue;
         statusMap[server.name] = server;
       }
 
@@ -198,12 +227,50 @@ export function SettingsPluginsPanel({
           ? (rawMcpServers as Record<string, unknown>)
           : {};
 
-      const names = [...new Set([...Object.keys(statusMap), ...Object.keys(configMap)])].sort(
-        (a, b) => a.localeCompare(b),
+      let userConfigMap: Record<string, unknown> | null = null;
+      if (Array.isArray(configRes.layers)) {
+        userConfigMap = {};
+        for (const layer of configRes.layers) {
+          if (layer?.name?.type !== "user" || layer.disabledReason) continue;
+          const layerCfg =
+            layer.config && typeof layer.config === "object" && !Array.isArray(layer.config)
+              ? (layer.config as Record<string, unknown>)
+              : null;
+          const layerMcps =
+            layerCfg?.mcp_servers &&
+            typeof layerCfg.mcp_servers === "object" &&
+            !Array.isArray(layerCfg.mcp_servers)
+              ? (layerCfg.mcp_servers as Record<string, unknown>)
+              : null;
+          if (layerMcps) {
+            Object.assign(userConfigMap, layerMcps);
+          }
+        }
+      }
+
+      const visibleConfigNames = Object.keys(configMap).filter((name) =>
+        isVisibleMcpServer({ name } as McpServerStatus),
       );
+      const visibleUserNames = userConfigMap
+        ? Object.keys(userConfigMap).filter((name) =>
+            isVisibleMcpServer({ name } as McpServerStatus),
+          )
+        : [];
+      const names = [
+        ...new Set([...Object.keys(statusMap), ...visibleConfigNames, ...visibleUserNames]),
+      ].sort((a, b) => a.localeCompare(b));
 
       const items: McpItem[] = names.map((name) => {
-        const rawCfg = configMap[name];
+        const inEffectiveConfig = Object.prototype.hasOwnProperty.call(configMap, name);
+        const inUserLayer = userConfigMap
+          ? Object.prototype.hasOwnProperty.call(userConfigMap, name)
+          : inEffectiveConfig;
+        const source: McpSource = inUserLayer
+          ? "user"
+          : inEffectiveConfig
+            ? "external"
+            : "plugin";
+        const rawCfg = configMap[name] ?? userConfigMap?.[name];
         const cfgObj =
           rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)
             ? (rawCfg as Record<string, unknown>)
@@ -211,11 +278,17 @@ export function SettingsPluginsPanel({
         return {
           name,
           enabled: cfgObj?.enabled !== false,
+          source,
           status: statusMap[name] ?? null,
         };
       });
 
       setMcpItems(items);
+      setConfirmRemoveMcp((current) =>
+        current && items.some((item) => item.name === current && item.source === "user")
+          ? current
+          : null,
+      );
       setMcpError("");
       setMcpLoaded(true);
       return statusMap;
@@ -233,7 +306,47 @@ export function SettingsPluginsPanel({
       return;
     }
     void refreshMcps();
-  }, [visibleNow, connected, refreshMcps]);
+  }, [visibleNow, connected, activeThreadId, refreshMcps]);
+
+  useEffect(() => {
+    const onOauthCompleted = (event: Event) => {
+      const detailPayload = (event as CustomEvent<McpOauthCompletedDetail | undefined>).detail;
+      if (!detailPayload || typeof detailPayload.name !== "string") return;
+      const pendingServer = loginPendingRef.current;
+      if (!pendingServer || detailPayload.name !== pendingServer) return;
+      if (loginAwaitingStartRef.current && detailPayload.loginId) {
+        return;
+      }
+      if (
+        loginIdRef.current &&
+        detailPayload.loginId &&
+        detailPayload.loginId !== loginIdRef.current
+      ) {
+        return;
+      }
+      pollRef.current += 1;
+      loginAttemptRef.current += 1;
+      loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
+      if (mounted.current) {
+        setLoginPending(null);
+        setLoginUrl(null);
+      }
+      if (detailPayload.success === false || detailPayload.error) {
+        const msg =
+          typeof detailPayload.error === "string" && detailPayload.error.trim()
+            ? detailPayload.error.trim()
+            : `Sign-in failed for ${detailPayload.name}.`;
+        store.pushError(msg);
+      }
+      if (mounted.current && visibleRef.current && connectedRef.current) {
+        void refreshMcps();
+      }
+    };
+    window.addEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+    return () => window.removeEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+  }, [refreshMcps]);
 
   useEffect(() => {
     const prevVisible = prevVisibleRef.current;
@@ -456,15 +569,61 @@ export function SettingsPluginsPanel({
     }
   };
 
+  const removeMcp = async (name: string) => {
+    if (mcpBusyRef.current.has(name)) return;
+    mcpBusyRef.current.add(name);
+    setMcpBusy((current) => new Set(current).add(name));
+    try {
+      await batchWriteConfig({
+        edits: [
+          {
+            keyPath: mcpServerKeyPath(name),
+            value: null,
+            mergeStrategy: "replace",
+          },
+        ],
+        reloadUserConfig: true,
+      });
+      if (mounted.current) {
+        setConfirmRemoveMcp((current) => (current === name ? null : current));
+      }
+      try {
+        await reloadMcpServers();
+      } catch (err) {
+        store.pushError(errorMessage(err));
+      }
+      if (mounted.current && visibleRef.current && connectedRef.current) {
+        await refreshMcps();
+      }
+    } catch (err) {
+      store.pushError(errorMessage(err));
+    } finally {
+      mcpBusyRef.current.delete(name);
+      if (mounted.current) {
+        setMcpBusy((current) => {
+          const next = new Set(current);
+          next.delete(name);
+          return next;
+        });
+      }
+    }
+  };
+
   const signInMcp = async (server: string) => {
     if (loginPendingRef.current !== null) return;
     if (!visibleRef.current || !connectedRef.current || subTabRef.current !== "mcps") return;
     const loginAttempt = ++loginAttemptRef.current;
     loginPendingRef.current = server;
+    loginIdRef.current = null;
+    loginAwaitingStartRef.current = true;
     setLoginPending(server);
     setLoginUrl(null);
     try {
-      const res = await mcpServerOauthLogin({ name: server });
+      const currentThreadId = store.threadId?.trim() || null;
+      const res = await mcpServerOauthLogin({
+        name: server,
+        threadId: currentThreadId ?? undefined,
+      });
       if (
         !mounted.current ||
         loginAttempt !== loginAttemptRef.current ||
@@ -474,6 +633,8 @@ export function SettingsPluginsPanel({
       ) {
         return;
       }
+      loginIdRef.current = typeof res.loginId === "string" && res.loginId ? res.loginId : null;
+      loginAwaitingStartRef.current = false;
       const safeAuthUrl = safeExternalUrl(res.authorizationUrl);
       if (!safeAuthUrl) {
         setLoginUrl(null);
@@ -481,11 +642,7 @@ export function SettingsPluginsPanel({
         return;
       }
       setLoginUrl({ server, url: safeAuthUrl });
-      try {
-        window.open(safeAuthUrl, "_blank", "noopener,noreferrer");
-      } catch {
-        // ignore
-      }
+      void openExternalAuthUrl(safeAuthUrl);
       const poll = ++pollRef.current;
       for (let attempt = 0; attempt < MCP_POLL_MAX; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, MCP_POLL_MS));
@@ -522,6 +679,8 @@ export function SettingsPluginsPanel({
     } finally {
       if (loginAttempt === loginAttemptRef.current) {
         loginPendingRef.current = null;
+        loginIdRef.current = null;
+        loginAwaitingStartRef.current = false;
         if (mounted.current) setLoginPending(null);
       }
     }
@@ -894,6 +1053,8 @@ export function SettingsPluginsPanel({
                 <ul className="settings-plugins__list" aria-label="MCP servers">
                   {filteredMcps.map((item) => {
                     const busy = mcpBusy.has(item.name);
+                    const isUserDefined = item.source === "user";
+                    const confirmingRemove = isUserDefined && confirmRemoveMcp === item.name;
                     const needsLogin =
                       item.enabled && item.status?.authStatus === "notLoggedIn";
                     return (
@@ -910,7 +1071,7 @@ export function SettingsPluginsPanel({
                           </span>
                         </div>
                         <div className="settings-ext-row__actions">
-                          {onInspectMcpServer && (
+                          {onInspectMcpServer && !confirmingRemove && (
                             <button
                               type="button"
                               className="plugins-button"
@@ -926,7 +1087,7 @@ export function SettingsPluginsPanel({
                               Inspect tools
                             </button>
                           )}
-                          {needsLogin && (
+                          {needsLogin && !confirmingRemove && (
                             <button
                               type="button"
                               className="plugins-button"
@@ -937,17 +1098,67 @@ export function SettingsPluginsPanel({
                               {loginPending === item.name ? "Waiting…" : "Sign in"}
                             </button>
                           )}
-                          <button
-                            type="button"
-                            role="switch"
-                            className="plugins-switch plugins-switch--warm"
-                            aria-checked={item.enabled}
-                            aria-label={`Enable ${item.name}`}
-                            disabled={busy}
-                            onClick={() => void toggleMcp(item.name, !item.enabled)}
-                          >
-                            <span className="plugins-switch__thumb" />
-                          </button>
+                          {isUserDefined ? (
+                            confirmingRemove ? (
+                              <div
+                                className="skill-row__confirm"
+                                role="group"
+                                aria-label={`Confirm remove ${item.name}`}
+                              >
+                                <button
+                                  type="button"
+                                  className="plugins-button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmRemoveMcp(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  className="plugins-button plugins-button--danger"
+                                  disabled={busy}
+                                  aria-label={`Confirm remove ${item.name}`}
+                                  onClick={() => void removeMcp(item.name)}
+                                >
+                                  {busy ? "Removing…" : "Confirm remove"}
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="plugins-button plugins-button--danger"
+                                  disabled={busy}
+                                  aria-label={`Remove ${item.name}`}
+                                  onClick={() => setConfirmRemoveMcp(item.name)}
+                                >
+                                  Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  className="plugins-switch plugins-switch--warm"
+                                  aria-checked={item.enabled}
+                                  aria-label={`Enable ${item.name}`}
+                                  disabled={busy}
+                                  onClick={() => void toggleMcp(item.name, !item.enabled)}
+                                >
+                                  <span className="plugins-switch__thumb" />
+                                </button>
+                              </>
+                            )
+                          ) : (
+                            <span
+                              className="plugins-muted settings-ext-row__hint"
+                              title={
+                                item.source === "plugin"
+                                  ? "Disable or uninstall the owning plugin to manage this MCP server."
+                                  : "Configured in a project .codex/config.toml or managed config layer."
+                              }
+                            >
+                              {item.source === "plugin" ? "Plugin-managed" : "External config"}
+                            </span>
+                          )}
                         </div>
                       </li>
                     );
@@ -959,7 +1170,15 @@ export function SettingsPluginsPanel({
                 <p className="plugin-detail__login" role="status">
                   Finish signing in to {loginUrl.server} in your browser:{" "}
                   {safeLoginHref && (
-                    <a href={safeLoginHref} target="_blank" rel="noopener noreferrer">
+                    <a
+                      href={safeLoginHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        void openExternalAuthUrl(safeLoginHref);
+                      }}
+                    >
                       Open sign-in page
                     </a>
                   )}

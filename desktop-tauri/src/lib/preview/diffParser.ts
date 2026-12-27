@@ -42,6 +42,7 @@ export type ParsedDiffSummary = {
 };
 
 const HUNK_NUMERIC_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const COMBINED_HUNK_RE = /^(@{3,})\s+((?:-\d+(?:,\d+)?\s+){2,})\+(\d+)(?:,(\d+))?\s+\1(.*)$/;
 const DEV_NULL = "/dev/null";
 
 function unquoteGitPath(raw: string): string {
@@ -237,6 +238,18 @@ function parseDiffGitLine(line: string): { oldPath: string; newPath: string } | 
   }
 
   return null;
+}
+
+function parseCombinedDiffHeaderLine(line: string): { path: string } | null {
+  const prefix = line.startsWith("diff --cc ")
+    ? "diff --cc "
+    : line.startsWith("diff --combined ")
+      ? "diff --combined "
+      : null;
+  if (!prefix) return null;
+  const rest = line.slice(prefix.length).trim();
+  if (!rest) return null;
+  return { path: unquoteGitPath(rest) };
 }
 
 function parseBinaryFilesLine(
@@ -482,6 +495,9 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
   let oldRemaining = 0;
   let newRemaining = 0;
   let unboundedHunk = false;
+  let combinedColumns = 0;
+  let combinedParentLines: number[] = [];
+  let combinedParentRemaining: number[] = [];
 
   let totalAdditions = 0;
   let totalDeletions = 0;
@@ -491,6 +507,8 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
   const hasExplicitHeaders = rawLines.some(
     (line) =>
       line.startsWith("diff --git ") ||
+      line.startsWith("diff --cc ") ||
+      line.startsWith("diff --combined ") ||
       line.startsWith("--- ") ||
       line.startsWith("+++ ") ||
       line.startsWith("@@") ||
@@ -560,7 +578,16 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
     oldRemaining = 0;
     newRemaining = 0;
     unboundedHunk = false;
+    combinedColumns = 0;
+    combinedParentLines = [];
+    combinedParentRemaining = [];
   };
+
+  const isDiffBoundaryLine = (candidate: string): boolean =>
+    candidate.startsWith("diff --git ") ||
+    candidate.startsWith("diff --cc ") ||
+    candidate.startsWith("diff --combined ") ||
+    candidate.startsWith("@@");
 
   const pushDiffLine = (diffLine: DiffLine): boolean => {
     if (!currentHunk) return true;
@@ -573,6 +600,110 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
     return true;
   };
 
+  const consumeCombinedLine = (line: string): "consumed" | "break" | "exit" => {
+    if (line.startsWith("\\")) {
+      if (!pushDiffLine({ kind: "meta", content: line, oldLine: null, newLine: null })) {
+        return "break";
+      }
+      return "consumed";
+    }
+    if (line === "*** End of File") {
+      if (!pushDiffLine({ kind: "meta", content: line, oldLine: null, newLine: null })) {
+        return "break";
+      }
+      resetHunk();
+      return "consumed";
+    }
+    if (line.length >= combinedColumns) {
+      const prefix = line.slice(0, combinedColumns);
+      let validPrefix = true;
+      let hasPlus = false;
+      let hasMinus = false;
+      for (let p = 0; p < combinedColumns; p += 1) {
+        const ch = prefix.charAt(p);
+        if (ch === "+") {
+          hasPlus = true;
+        } else if (ch === "-") {
+          hasMinus = true;
+        } else if (ch !== " ") {
+          validPrefix = false;
+          break;
+        }
+      }
+      if (hasPlus && hasMinus) {
+        validPrefix = false;
+      }
+
+      if (validPrefix) {
+        // Inside a bounded combined hunk, make sure remaining line counts match this prefix.
+        let countsAllow = true;
+        if (!unboundedHunk) {
+          for (let p = 0; p < combinedColumns; p += 1) {
+            const ch = prefix.charAt(p);
+            const consumesParent = hasMinus ? ch === "-" : ch === " ";
+            if (consumesParent && combinedParentRemaining[p] <= 0) {
+              countsAllow = false;
+              break;
+            }
+          }
+          if (!hasMinus && newRemaining <= 0) {
+            countsAllow = false;
+          }
+        }
+
+        if (countsAllow) {
+          const content = line.slice(combinedColumns);
+          let kind: DiffLineKind = "context";
+          let lineOld: number | null = combinedParentLines[0] ?? oldLine;
+          let lineNew: number | null = newLine;
+
+          if (hasMinus) {
+            kind = "del";
+            lineOld = prefix.charAt(0) === "-" ? (combinedParentLines[0] ?? oldLine) : null;
+            lineNew = null;
+          } else if (hasPlus) {
+            kind = "add";
+            lineOld = null;
+            lineNew = newLine;
+          }
+
+          if (!pushDiffLine({ kind, content, oldLine: lineOld, newLine: lineNew })) {
+            return "break";
+          }
+
+          if (kind === "add") {
+            currentFile!.additions += 1;
+            totalAdditions += 1;
+          } else if (kind === "del") {
+            currentFile!.deletions += 1;
+            totalDeletions += 1;
+          }
+
+          for (let p = 0; p < combinedColumns; p += 1) {
+            const ch = prefix.charAt(p);
+            const consumesParent = hasMinus ? ch === "-" : ch === " ";
+            if (consumesParent) {
+              combinedParentLines[p] = (combinedParentLines[p] ?? 1) + 1;
+              if (!unboundedHunk && combinedParentRemaining[p] > 0) {
+                combinedParentRemaining[p] -= 1;
+              }
+            }
+          }
+          if (!hasMinus) {
+            newLine += 1;
+            if (!unboundedHunk && newRemaining > 0) {
+              newRemaining -= 1;
+            }
+          }
+          oldLine = combinedParentLines[0] ?? oldLine;
+          oldRemaining = combinedParentRemaining[0] ?? 0;
+          return "consumed";
+        }
+      }
+    }
+    return "exit";
+  };
+
   for (let i = 0; i < rawLines.length; i += 1) {
     if (i >= MAX_SCANNED_LINES) {
       truncated = true;
@@ -581,9 +712,57 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
 
     const line = rawLines[i];
 
+    // If inside a bounded combined conflict hunk with remaining lines, parse N-column prefixes
+    // before checking header markers so lines like `++---` or `-- ` are preserved as hunk lines.
+    if (
+      currentHunk &&
+      combinedColumns >= 2 &&
+      !unboundedHunk &&
+      (combinedParentRemaining.some((rem) => rem > 0) || newRemaining > 0)
+    ) {
+      const outcome = consumeCombinedLine(line);
+      if (outcome === "consumed") continue;
+      if (outcome === "break") break;
+
+      if (
+        line === "" &&
+        combinedParentRemaining.every((rem) => rem > 0) &&
+        newRemaining > 0
+      ) {
+        const nextLine = rawLines[i + 1];
+        if (nextLine !== undefined && !isDiffBoundaryLine(nextLine)) {
+          if (
+            !pushDiffLine({
+              kind: "context",
+              content: "",
+              oldLine: combinedParentLines[0] ?? oldLine,
+              newLine,
+            })
+          ) {
+            break;
+          }
+          for (let p = 0; p < combinedColumns; p += 1) {
+            combinedParentLines[p] = (combinedParentLines[p] ?? 1) + 1;
+            combinedParentRemaining[p] -= 1;
+          }
+          oldLine = combinedParentLines[0] ?? oldLine;
+          oldRemaining = combinedParentRemaining[0] ?? 0;
+          newLine += 1;
+          newRemaining -= 1;
+          continue;
+        }
+      }
+      resetHunk();
+    }
+
     // If inside a bounded hunk and expected line counts remain, treat +, -, space, and \ as hunk lines
     // so lines like `---` or `+++` inside file contents aren't mistaken for file headers.
-    if (currentHunk && !unboundedHunk && (oldRemaining > 0 || newRemaining > 0)) {
+    if (
+      currentHunk &&
+      combinedColumns === 0 &&
+      !unboundedHunk &&
+      (oldRemaining > 0 || newRemaining > 0)
+    ) {
       const marker = line.charAt(0);
       if (marker === "+" && newRemaining > 0) {
         if (!pushDiffLine({ kind: "add", content: line.slice(1), oldLine: null, newLine })) {
@@ -624,11 +803,7 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
       if (line === "" && oldRemaining > 0 && newRemaining > 0) {
         // Some tools strip trailing space on blank context lines inside a hunk.
         const nextLine = rawLines[i + 1];
-        if (
-          nextLine !== undefined &&
-          !nextLine.startsWith("diff --git ") &&
-          !nextLine.startsWith("@@")
-        ) {
+        if (nextLine !== undefined && !isDiffBoundaryLine(nextLine)) {
           if (!pushDiffLine({ kind: "context", content: "", oldLine, newLine })) {
             break;
           }
@@ -656,6 +831,19 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
         "modified",
         false,
       );
+      files.push(currentFile);
+      continue;
+    }
+
+    if (line.startsWith("diff --cc ") || line.startsWith("diff --combined ")) {
+      if (parsedLineCount >= MAX_PARSED_LINES) {
+        truncated = true;
+        break;
+      }
+      resetHunk();
+      const header = parseCombinedDiffHeaderLine(line);
+      const path = header?.path ?? fallback;
+      currentFile = createMutableFile(path, path, "modified", false);
       files.push(currentFile);
       continue;
     }
@@ -733,6 +921,7 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
         line.startsWith("old mode ") ||
         line.startsWith("new mode ") ||
         line.startsWith("index ") ||
+        line.startsWith("mode ") ||
         line.startsWith("similarity index ") ||
         line.startsWith("dissimilarity index ") ||
         line.startsWith("copy from ") ||
@@ -789,12 +978,62 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
       continue;
     }
 
+    if (line.startsWith("@@@")) {
+      if (parsedLineCount >= MAX_PARSED_LINES) {
+        truncated = true;
+        break;
+      }
+      const file = ensureFile();
+      const combinedMatch = COMBINED_HUNK_RE.exec(line);
+      if (combinedMatch) {
+        const parentRanges = combinedMatch[2]
+          .trim()
+          .split(/\s+/)
+          .map((token) => {
+            const m = /^-(\d+)(?:,(\d+))?$/.exec(token);
+            return {
+              line: m ? Number.parseInt(m[1], 10) : 1,
+              remaining: parseHunkCount(m?.[2]),
+            };
+          });
+        combinedColumns = parentRanges.length;
+        combinedParentLines = parentRanges.map((range) => range.line);
+        combinedParentRemaining = parentRanges.map((range) => range.remaining);
+        oldLine = combinedParentLines[0] ?? 1;
+        oldRemaining = combinedParentRemaining[0] ?? 0;
+        newLine = Number.parseInt(combinedMatch[3], 10);
+        newRemaining = parseHunkCount(combinedMatch[4]);
+        unboundedHunk = false;
+      } else {
+        const atCount = /^@+/.exec(line)?.[0].length ?? 3;
+        combinedColumns = Math.max(2, atCount - 1);
+        combinedParentLines = Array.from({ length: combinedColumns }, () => 1);
+        combinedParentRemaining = Array.from({ length: combinedColumns }, () => 0);
+        oldLine = 1;
+        newLine = 1;
+        oldRemaining = 0;
+        newRemaining = 0;
+        unboundedHunk = true;
+      }
+      currentHunk = {
+        header: line,
+        oldStart: oldLine,
+        newStart: newLine,
+        lines: [],
+      };
+      file.hunks.push(currentHunk);
+      continue;
+    }
+
     if (line.startsWith("@@")) {
       if (parsedLineCount >= MAX_PARSED_LINES) {
         truncated = true;
         break;
       }
       const file = ensureFile();
+      combinedColumns = 0;
+      combinedParentLines = [];
+      combinedParentRemaining = [];
       const numericMatch = HUNK_NUMERIC_RE.exec(line);
       if (numericMatch) {
         oldLine = Number.parseInt(numericMatch[1], 10);
@@ -820,6 +1059,12 @@ export function parseUnifiedDiff(rawDiff: string, fallbackPath?: string): Parsed
     }
 
     if (currentHunk) {
+      if (combinedColumns >= 2) {
+        const outcome = consumeCombinedLine(line);
+        if (outcome === "consumed") continue;
+        if (outcome === "break") break;
+        continue;
+      }
       if (line.startsWith("+")) {
         if (!pushDiffLine({ kind: "add", content: line.slice(1), oldLine: null, newLine })) {
           break;

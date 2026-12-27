@@ -4,7 +4,6 @@ import {
   readConfig,
   readConfigRequirements,
   setExperimentalFeatureEnablement,
-  writeConfigValue,
 } from "../../lib/api/config";
 import { isMultiAgentDeprecationWarning } from "../../lib/api/liveProgress";
 import type { ReasoningSummary } from "../../lib/protocol/ReasoningSummary";
@@ -46,7 +45,7 @@ type QuickDraft = {
   reasoningSummary: string;
   modelVerbosity: string;
   reviewModel: string;
-  instructions: string;
+  developerInstructions: string;
 };
 
 const EMPTY_DRAFT: QuickDraft = {
@@ -56,7 +55,7 @@ const EMPTY_DRAFT: QuickDraft = {
   reasoningSummary: "",
   modelVerbosity: "",
   reviewModel: "",
-  instructions: "",
+  developerInstructions: "",
 };
 
 const APPROVAL_OPTIONS: ReadonlyArray<{ value: Exclude<AskForApproval, { granular: unknown }>; label: string }> = [
@@ -191,7 +190,8 @@ function draftFromConfig(res: ConfigReadResponse | null): QuickDraft {
     reasoningSummary: typeof cfg.model_reasoning_summary === "string" ? cfg.model_reasoning_summary : "",
     modelVerbosity: typeof cfg.model_verbosity === "string" ? cfg.model_verbosity : "",
     reviewModel: typeof cfg.review_model === "string" ? cfg.review_model : "",
-    instructions: typeof cfg.instructions === "string" ? cfg.instructions : "",
+    developerInstructions:
+      typeof cfg.developer_instructions === "string" ? cfg.developer_instructions : "",
   };
 }
 
@@ -225,10 +225,10 @@ function mergeDraftPreservingDirty(
       currentDraft.reviewModel !== prevBase.reviewModel
         ? currentDraft.reviewModel
         : nextBase.reviewModel,
-    instructions:
-      currentDraft.instructions !== prevBase.instructions
-        ? currentDraft.instructions
-        : nextBase.instructions,
+    developerInstructions:
+      currentDraft.developerInstructions !== prevBase.developerInstructions
+        ? currentDraft.developerInstructions
+        : nextBase.developerInstructions,
   };
 }
 
@@ -574,7 +574,11 @@ export function ConfigSettingsPanel({
     pushIfChanged("model_reasoning_summary", draft.reasoningSummary, baseDraft.reasoningSummary);
     pushIfChanged("model_verbosity", draft.modelVerbosity, baseDraft.modelVerbosity);
     pushIfChanged("review_model", draft.reviewModel, baseDraft.reviewModel, true);
-    pushIfChanged("instructions", draft.instructions, baseDraft.instructions);
+    pushIfChanged(
+      "developer_instructions",
+      draft.developerInstructions,
+      baseDraft.developerInstructions,
+    );
     return edits;
   }, [draft, baseDraft]);
 
@@ -673,10 +677,15 @@ export function ConfigSettingsPanel({
     mutatingRef.current = true;
     setSavingOverride(true);
     try {
-      const response = await writeConfigValue({
-        keyPath,
-        value: parsed.value,
-        mergeStrategy: overrideStrategy,
+      const response = await batchWriteConfig({
+        edits: [
+          {
+            keyPath,
+            value: parsed.value,
+            mergeStrategy: overrideStrategy,
+          },
+        ],
+        reloadUserConfig: true,
       });
       if (
         !mountedRef.current ||
@@ -976,7 +985,9 @@ export function ConfigSettingsPanel({
       <section className="settings-section settings-section--divided">
         <h3 className="settings-section-title">Quick configuration editor</h3>
         <p className="muted">
-          Write common user defaults to <code>config.toml</code> and hot-reload loaded threads.
+          Write common user defaults to <code>config.toml</code>. Changes apply to new threads (the{" "}
+          <code>desktop-workspace</code> permission profile and router flags take precedence over
+          legacy <code>sandbox_mode</code> and <code>web_search</code>).
         </p>
 
         {hasGranularPolicy && draft.approvalPolicy === "" && (
@@ -1130,15 +1141,17 @@ export function ConfigSettingsPanel({
           </div>
 
           <label className="settings-field">
-            <span className="settings-field__label">Custom instructions</span>
+            <span className="settings-field__label">
+              Developer instructions (appended to turns)
+            </span>
             <textarea
-              aria-label="Custom instructions"
+              aria-label="Developer instructions (appended to turns)"
               rows={3}
-              placeholder="Optional custom instructions appended to turns…"
-              value={draft.instructions}
+              placeholder="Optional developer instructions appended to turns…"
+              value={draft.developerInstructions}
               disabled={!connected || operationBusy}
               onChange={(event) => {
-                setDraft((prev) => ({ ...prev, instructions: event.target.value }));
+                setDraft((prev) => ({ ...prev, developerInstructions: event.target.value }));
                 setQuickStatus(null);
                 setQuickError(null);
               }}

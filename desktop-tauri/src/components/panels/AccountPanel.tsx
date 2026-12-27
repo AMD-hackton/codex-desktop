@@ -1,12 +1,17 @@
 import { useEffect, useState } from "react";
 import { batchWriteConfig } from "../../lib/api/config";
 import {
+  describeLogoutError,
   describeProviderError,
   providerLogout,
   providerStatus,
   ProviderError,
 } from "../../lib/api/provider";
 import type { ProviderStatus } from "../../lib/api/provider";
+
+function isTauriShell(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 /**
  * Settings > Account: masked key and Log out. Logging out clears the stored key in Rust, stops the engine and
@@ -26,9 +31,24 @@ export function AccountPanel({ open }: { open: boolean }) {
         if (cancelled) return;
         setStatus(next);
         setUnavailable(false);
+        setError(null);
       })
-      .catch(() => {
-        if (!cancelled) setUnavailable(true);
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setStatus(null);
+        if (!isTauriShell()) {
+          setUnavailable(true);
+          setError(null);
+        } else {
+          setUnavailable(false);
+          const message =
+            err instanceof ProviderError
+              ? describeProviderError(err)
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          setError(message || "Could not load account status.");
+        }
       });
     return () => {
       cancelled = true;
@@ -40,6 +60,7 @@ export function AccountPanel({ open }: { open: boolean }) {
     setBusy(true);
     setError(null);
     try {
+      await providerLogout();
       await batchWriteConfig({
         reloadUserConfig: false,
         edits: [
@@ -47,14 +68,9 @@ export function AccountPanel({ open }: { open: boolean }) {
           { keyPath: "model_auto_compact_token_limit", value: null, mergeStrategy: "replace" },
         ],
       }).catch(() => {});
-      await providerLogout();
       window.location.reload();
     } catch (err) {
-      setError(
-        describeProviderError(
-          err instanceof ProviderError ? err : new ProviderError("unknown", String(err)),
-        ),
-      );
+      setError(describeLogoutError(err));
       setBusy(false);
     }
   };
@@ -72,6 +88,18 @@ export function AccountPanel({ open }: { open: boolean }) {
             <dd>
               <code>{status.keyMasked ?? (status.loggedIn ? "set in environment" : "not set")}</code>
             </dd>
+            <dt>Router URL</dt>
+            <dd>
+              <code>{status.baseUrl}</code>
+            </dd>
+            {status.source === "file" && status.keyFile && (
+              <>
+                <dt>Key file</dt>
+                <dd>
+                  <code>{status.keyFile}</code>
+                </dd>
+              </>
+            )}
           </dl>
           {status.source === "file" && (
             <p className="muted">
@@ -81,7 +109,9 @@ export function AccountPanel({ open }: { open: boolean }) {
           )}
           {status.source === "environment" ? (
             <p className="muted">
-              The key comes from <code>CODEX_DESKTOP_API_KEY</code>; unset it to sign out.
+              The key is provided by an environment variable (<code>CODEX_DESKTOP_API_KEY</code>,{" "}
+              <code>CODEX_DESKTOP_API_KEY_ENV</code>, or the variable named by <code>envKey</code> in{" "}
+              <code>desktop-provider.json</code>). Unset it to sign out.
             </p>
           ) : (
             <button

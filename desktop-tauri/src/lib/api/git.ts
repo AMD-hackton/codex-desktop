@@ -15,6 +15,7 @@ export interface GitStatusFileEntry {
   unstaged: boolean;
   untracked: boolean;
   deleted: boolean;
+  unmerged: boolean;
 }
 
 export interface GitStatusSnapshot {
@@ -98,13 +99,16 @@ export function resolveRepoFilePath(repoRoot: string, relPath: string): string {
 
   const usesBackslash =
     cleanRoot.startsWith("\\\\") ||
-    (cleanRoot.includes("\\") && !cleanRoot.includes("/"));
+    (cleanRoot.includes("\\") && !cleanRoot.startsWith("/"));
   const sep = usesBackslash ? "\\" : "/";
+  const normalizedRoot = usesBackslash ? cleanRoot.replace(/\//g, "\\") : cleanRoot;
 
   const trimmedRoot =
-    cleanRoot === "/" || cleanRoot === "\\" || /^[a-zA-Z]:[\\/]$/.test(cleanRoot)
-      ? cleanRoot
-      : cleanRoot.replace(/[\\/]+$/, "");
+    normalizedRoot === "/" ||
+    normalizedRoot === "\\" ||
+    /^[a-zA-Z]:[\\/]$/.test(normalizedRoot)
+      ? normalizedRoot
+      : normalizedRoot.replace(/[\\/]+$/, "");
 
   const relSegments = cleanRel
     .split(/[\\/]/)
@@ -355,6 +359,7 @@ function parsePorcelainFileLine(line: string): GitStatusFileEntry | null {
     unstaged,
     untracked,
     deleted,
+    unmerged: isUnmerged,
   };
 }
 
@@ -415,7 +420,16 @@ export async function inspectGitStatus(cwd: string): Promise<GitStatusSnapshot> 
   }
 
   const statusRes = await execCommand({
-    command: ["git", "-C", cleanCwd, "status", "--porcelain=v1", "-b"],
+    command: [
+      "git",
+      "--no-optional-locks",
+      "-C",
+      cleanCwd,
+      "status",
+      "--porcelain=v1",
+      "-b",
+      "-uall",
+    ],
     cwd: cleanCwd,
     timeoutMs: 10_000,
   });
@@ -463,13 +477,13 @@ export async function loadGitDiff(
   scope: Exclude<GitDiffScope, "turn">,
   statusFiles?: GitStatusFileEntry[],
   repoRoot?: string | null,
-): Promise<{ diff: string; baseSha: string | null }> {
+): Promise<{ diff: string; baseSha: string | null; omittedUntrackedCount: number }> {
   const cleanCwd = validateGitCwd(cwd);
   const effectiveRoot = repoRoot?.trim() ? validateGitCwd(repoRoot) : cleanCwd;
 
   if (scope === "remote") {
     const res = await gitDiffToRemote(cleanCwd);
-    return { diff: res.diff, baseSha: res.sha };
+    return { diff: res.diff, baseSha: res.sha, omittedUntrackedCount: 0 };
   }
 
   if (scope === "unstaged") {
@@ -477,11 +491,12 @@ export async function loadGitDiff(
       command: ["git", "-C", effectiveRoot, "diff", "--no-ext-diff"],
       cwd: effectiveRoot,
       timeoutMs: GIT_DIFF_TIMEOUT_MS,
+      disableOutputCap: true,
     });
     if (res.exitCode !== 0) {
       throw new Error((res.stderr || res.stdout || "git diff failed").trim());
     }
-    return { diff: res.stdout, baseSha: null };
+    return { diff: res.stdout, baseSha: null, omittedUntrackedCount: 0 };
   }
 
   if (scope === "staged") {
@@ -489,11 +504,12 @@ export async function loadGitDiff(
       command: ["git", "-C", effectiveRoot, "diff", "--no-ext-diff", "--cached"],
       cwd: effectiveRoot,
       timeoutMs: GIT_DIFF_TIMEOUT_MS,
+      disableOutputCap: true,
     });
     if (res.exitCode !== 0) {
       throw new Error((res.stderr || res.stdout || "git diff --cached failed").trim());
     }
-    return { diff: res.stdout, baseSha: null };
+    return { diff: res.stdout, baseSha: null, omittedUntrackedCount: 0 };
   }
 
   // scope === "head"
@@ -501,6 +517,7 @@ export async function loadGitDiff(
     command: ["git", "-C", effectiveRoot, "diff", "--no-ext-diff", "HEAD"],
     cwd: effectiveRoot,
     timeoutMs: GIT_DIFF_TIMEOUT_MS,
+    disableOutputCap: true,
   });
 
   let diffText = "";
@@ -513,11 +530,13 @@ export async function loadGitDiff(
         command: ["git", "-C", effectiveRoot, "diff", "--no-ext-diff", "--cached"],
         cwd: effectiveRoot,
         timeoutMs: GIT_DIFF_TIMEOUT_MS,
+        disableOutputCap: true,
       }),
       execCommand({
         command: ["git", "-C", effectiveRoot, "diff", "--no-ext-diff"],
         cwd: effectiveRoot,
         timeoutMs: GIT_DIFF_TIMEOUT_MS,
+        disableOutputCap: true,
       }),
     ]);
 
@@ -532,12 +551,17 @@ export async function loadGitDiff(
       .join("\n");
   }
 
-  const untrackedEntries = (statusFiles ?? [])
-    .filter((entry) => entry.untracked && !entry.path.endsWith("/"))
-    .slice(0, MAX_UNTRACKED_DIFF_FILES);
+  const allUntrackedEntries = (statusFiles ?? []).filter(
+    (entry) => entry.untracked && !entry.path.endsWith("/"),
+  );
+  const untrackedEntries = allUntrackedEntries.slice(0, MAX_UNTRACKED_DIFF_FILES);
+  let omittedUntrackedCount = Math.max(
+    0,
+    allUntrackedEntries.length - untrackedEntries.length,
+  );
 
   if (untrackedEntries.length === 0) {
-    return { diff: diffText, baseSha: null };
+    return { diff: diffText, baseSha: null, omittedUntrackedCount: 0 };
   }
 
   const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -548,33 +572,44 @@ export async function loadGitDiff(
       const cleanRel = validateGitRelativePath(entry.path);
       const absPath = resolveRepoFilePath(effectiveRoot, cleanRel);
       const meta = await getMetadata({ path: absPath });
-      if (meta.isSymlink || !meta.isFile) continue;
+      if (meta.isSymlink || !meta.isFile) {
+        omittedUntrackedCount += 1;
+        continue;
+      }
       const sizeBytes = (meta as FsGetMetadataResponse & { sizeBytes?: unknown }).sizeBytes;
       if (typeof sizeBytes === "number" && sizeBytes > MAX_UNTRACKED_FILE_BYTES) {
+        omittedUntrackedCount += 1;
         continue;
       }
 
       const fileRes = await readFile({ path: absPath });
       const bytes = base64ToBytes(fileRes.dataBase64);
-      if (bytes.byteLength > MAX_UNTRACKED_FILE_BYTES) continue;
-      if (bytes.includes(0)) continue;
+      if (bytes.byteLength > MAX_UNTRACKED_FILE_BYTES) {
+        omittedUntrackedCount += 1;
+        continue;
+      }
+      if (bytes.includes(0)) {
+        omittedUntrackedCount += 1;
+        continue;
+      }
 
       const text = decoder.decode(bytes);
       untrackedBlocks.push(buildUntrackedUnifiedBlock(cleanRel, text));
     } catch {
       // Skip unreadable or non-regular entries without breaking the rest of the diff.
+      omittedUntrackedCount += 1;
     }
   }
 
   if (untrackedBlocks.length === 0) {
-    return { diff: diffText, baseSha: null };
+    return { diff: diffText, baseSha: null, omittedUntrackedCount };
   }
 
   const combined = [diffText.replace(/\n+$/, ""), ...untrackedBlocks]
     .filter((part) => part.length > 0)
     .join("\n");
 
-  return { diff: combined, baseSha: null };
+  return { diff: combined, baseSha: null, omittedUntrackedCount };
 }
 
 export async function stageGitFile(cwd: string, relPath: string): Promise<void> {
@@ -615,7 +650,7 @@ export async function unstageGitFile(
   const maybeUnbornHead =
     /ambiguous argument 'HEAD'|unknown revision|Failed to resolve 'HEAD'|bad revision/i.test(
       combinedErr,
-    ) || combinedErr.trim().length === 0;
+    );
 
   if (maybeUnbornHead) {
     const rmRes = await execCommand({
@@ -648,6 +683,65 @@ export async function stageAllGitFiles(cwd: string): Promise<void> {
   }
 }
 
+export async function unstageAllGitFiles(cwd: string): Promise<void> {
+  const cleanCwd = validateGitCwd(cwd);
+
+  const resetRes = await execCommand({
+    command: ["git", "-C", cleanCwd, "reset", "HEAD", "--"],
+    cwd: cleanCwd,
+    timeoutMs: GIT_DIFF_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
+  });
+
+  if (resetRes.exitCode === 0) return;
+
+  const combinedErr = `${resetRes.stderr}\n${resetRes.stdout}`;
+  const maybeUnbornHead =
+    /ambiguous argument 'HEAD'|unknown revision|Failed to resolve 'HEAD'|bad revision/i.test(
+      combinedErr,
+    );
+
+  if (maybeUnbornHead) {
+    const rmRes = await execCommand({
+      command: ["git", "-C", cleanCwd, "rm", "--cached", "-r", "-f", "--", "."],
+      cwd: cleanCwd,
+      timeoutMs: GIT_DIFF_TIMEOUT_MS,
+      sandboxPolicy: { type: "dangerFullAccess" },
+    });
+    if (rmRes.exitCode === 0) return;
+    throw new Error(
+      (rmRes.stderr || rmRes.stdout || resetRes.stderr || "git rm --cached -r -f . failed").trim(),
+    );
+  }
+
+  throw new Error((resetRes.stderr || resetRes.stdout || "git reset HEAD failed").trim());
+}
+
+export async function commitGitChanges(cwd: string, message: string): Promise<void> {
+  const cleanCwd = validateGitCwd(cwd);
+  if (typeof message !== "string") {
+    throw new Error("Commit message must be a string.");
+  }
+  if (message.includes("\0")) {
+    throw new Error("Commit message cannot contain NUL bytes.");
+  }
+  const trimmedMessage = message.trim();
+  if (!trimmedMessage) {
+    throw new Error("Commit message cannot be empty.");
+  }
+
+  const res = await execCommand({
+    command: ["git", "-C", cleanCwd, "commit", "-m", trimmedMessage],
+    cwd: cleanCwd,
+    timeoutMs: GIT_DIFF_TIMEOUT_MS,
+    sandboxPolicy: { type: "dangerFullAccess" },
+  });
+
+  if (res.exitCode !== 0) {
+    throw new Error((res.stderr || res.stdout || "git commit failed").trim());
+  }
+}
+
 export async function discardGitFile(
   cwd: string,
   entry: GitStatusFileEntry,
@@ -656,6 +750,9 @@ export async function discardGitFile(
   const cleanCwd = validateGitCwd(cwd);
   const cleanRoot = repoRoot?.trim() ? validateGitCwd(repoRoot) : cleanCwd;
   const cleanPath = validateGitRelativePath(entry.path);
+  if (entry.unmerged) {
+    throw new Error(`Cannot discard unmerged conflict file: ${cleanPath}`);
+  }
 
   if (entry.untracked) {
     const absTarget = resolveRepoFilePath(cleanRoot, cleanPath);

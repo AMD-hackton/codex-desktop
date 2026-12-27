@@ -314,7 +314,12 @@ export function SkillsTab({
         await load(true);
       } catch (err) {
         const msg = errorMessage(err);
-        if (mounted.current) setActionError(msg);
+        if (mounted.current) {
+          setActionError(msg);
+          if (msg.startsWith("Installed '") && enabledRef.current) {
+            void load(true);
+          }
+        }
         store.pushError(msg);
       } finally {
         curatedPendingRef.current.delete(entry.id);
@@ -968,10 +973,22 @@ export function SkillsTab({
         onClose={() => setEffectiveInstallOpen(false)}
         codexHome={effectiveCodexHome}
         cwd={cwd}
-        onInstalled={(skillName) => {
+        onPartialInstall={() => {
+          void load(true);
+        }}
+        onInstalled={(skillName, result) => {
           setEffectiveInstallOpen(false);
           setActionError("");
-          setActionStatus(`Installed ${skillName}.`);
+          if (result?.source === "snapshot-fallback") {
+            const reason = result.fallbackReason ? ` (${result.fallbackReason})` : "";
+            setActionStatus(
+              `Installed ${skillName} from offline snapshot fallback because live GitHub download failed${reason}.`,
+            );
+          } else if (result?.source === "github") {
+            setActionStatus(`Installed ${skillName} from live GitHub.`);
+          } else {
+            setActionStatus(`Installed ${skillName}.`);
+          }
           void load(true);
         }}
       />

@@ -34,6 +34,29 @@ export function setThreadMemoryMode(
   return rpcRequest<Record<string, never>>("thread/memoryMode/set", params);
 }
 
+/** Read the persisted memory summary for a thread. */
+export function readThreadMemory(params: {
+  threadId: string;
+}): Promise<{ summary?: string | null; memorySummary?: string | null; [key: string]: unknown }> {
+  return rpcRequest<{ summary?: string | null; memorySummary?: string | null; [key: string]: unknown }>(
+    "thread/memory/read",
+    params,
+  );
+}
+
+/** Read persistent memory v2 consolidation status. */
+export function readMemoryStatus(): Promise<{
+  v2ConsolidatedThreads?: number;
+  v2Ready?: boolean;
+  [key: string]: unknown;
+}> {
+  return rpcRequest<{
+    v2ConsolidatedThreads?: number;
+    v2Ready?: boolean;
+    [key: string]: unknown;
+  }>("memory/status", {});
+}
+
 /** Reset persistent memory. */
 export function resetMemory(): Promise<MemoryResetResponse> {
   // Unit params: omit the params member entirely.

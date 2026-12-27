@@ -128,3 +128,155 @@ export function prependQueuedForThread(
     [threadId]: [item, ...existing],
   };
 }
+
+export const TURN_QUEUE_STORAGE_KEY = "codex.desktop.turnQueue.v1";
+
+const VALID_ATTACHMENT_KINDS = new Set([
+  "image",
+  "pdf",
+  "doc",
+  "code",
+  "other",
+  "skill",
+]);
+
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidAttachmentSource(value: unknown): value is ComposerAttachment["source"] {
+  if (!isPlainObject(value) || typeof value.type !== "string") {
+    return false;
+  }
+  switch (value.type) {
+    case "localImage":
+      return typeof value.path === "string" && value.path.length > 0;
+    case "image":
+      return typeof value.url === "string" && value.url.length > 0;
+    case "mention":
+    case "skill":
+      return (
+        typeof value.name === "string" &&
+        typeof value.path === "string" &&
+        value.path.length > 0
+      );
+    case "inlineText":
+      return typeof value.name === "string" && typeof value.text === "string";
+    default:
+      return false;
+  }
+}
+
+function sanitizeAttachment(value: unknown): ComposerAttachment | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.id !== "string" || !value.id) return null;
+  if (typeof value.name !== "string") return null;
+  if (typeof value.kind !== "string" || !VALID_ATTACHMENT_KINDS.has(value.kind)) return null;
+  if (value.subtitle !== undefined && typeof value.subtitle !== "string") return null;
+  if (value.previewUrl !== undefined && typeof value.previewUrl !== "string") return null;
+  if (!isValidAttachmentSource(value.source)) return null;
+
+  return {
+    id: value.id,
+    name: value.name,
+    kind: value.kind as ComposerAttachment["kind"],
+    ...(value.subtitle !== undefined ? { subtitle: value.subtitle } : {}),
+    ...(value.previewUrl !== undefined ? { previewUrl: value.previewUrl } : {}),
+    source: { ...value.source },
+  };
+}
+
+function sanitizeQueuedMessage(value: unknown): QueuedTurnMessage | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.id !== "string" || !value.id) return null;
+  if (typeof value.text !== "string") return null;
+  if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return null;
+  if (!Array.isArray(value.attachments)) return null;
+
+  const attachments: ComposerAttachment[] = [];
+  for (const rawAtt of value.attachments) {
+    const cleanAtt = sanitizeAttachment(rawAtt);
+    if (!cleanAtt) {
+      // Skip the whole message rather than risking silently dropped attachments.
+      return null;
+    }
+    attachments.push(cleanAtt);
+  }
+
+  if (!value.text.trim() && attachments.length === 0) {
+    return null;
+  }
+
+  return {
+    id: value.id,
+    text: value.text,
+    attachments,
+    createdAt: value.createdAt,
+  };
+}
+
+function resolveSessionStorage(storage?: Storage | null): Storage | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function loadTurnQueue(storage?: Storage | null): Record<string, QueuedTurnMessage[]> {
+  const target = resolveSessionStorage(storage);
+  if (!target) return {};
+  try {
+    const raw = target.getItem(TURN_QUEUE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return {};
+
+    const result: Record<string, QueuedTurnMessage[]> = {};
+    for (const [threadId, entries] of Object.entries(parsed)) {
+      if (!threadId || UNSAFE_KEYS.has(threadId) || !Array.isArray(entries)) {
+        continue;
+      }
+      const valid: QueuedTurnMessage[] = [];
+      for (const entry of entries) {
+        const clean = sanitizeQueuedMessage(entry);
+        if (clean) {
+          valid.push(clean);
+          if (valid.length >= MAX_QUEUED_MESSAGES) break;
+        }
+      }
+      if (valid.length > 0) {
+        result[threadId] = valid;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function saveTurnQueue(
+  map: Record<string, QueuedTurnMessage[]>,
+  storage?: Storage | null,
+): void {
+  const target = resolveSessionStorage(storage);
+  if (!target) return;
+  try {
+    if (Object.keys(map).length === 0) {
+      target.removeItem(TURN_QUEUE_STORAGE_KEY);
+    } else {
+      target.setItem(TURN_QUEUE_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Drop any previous snapshot so sent/removed items cannot resurrect after quota failure.
+    try {
+      target.removeItem(TURN_QUEUE_STORAGE_KEY);
+    } catch {
+      // Ignore restricted-context failures.
+    }
+  }
+}

@@ -38,6 +38,7 @@ export type BrowserControlState = {
 
 export type ComputerUseState = {
   alwaysAllowedApps: AllowedAppEntry[];
+  dismissedConfigApps?: string[];
   browsers: Record<BrowserId, BrowserControlState>;
   excelEnabled: boolean;
   wordEnabled: boolean;
@@ -200,6 +201,7 @@ async function ensureHelperAndSkill(
 export function defaultComputerUseState(codexHome: string): ComputerUseState {
   return {
     alwaysAllowedApps: [],
+    dismissedConfigApps: [],
     browsers: {
       chrome: {
         installed: false,
@@ -218,6 +220,25 @@ export function defaultComputerUseState(codexHome: string): ComputerUseState {
     policyLocked: false,
     policyReason: null,
   };
+}
+
+function normalizeDismissedConfigApps(rawList: unknown): {
+  list: string[];
+  set: Set<string>;
+} {
+  const list: string[] = [];
+  const set = new Set<string>();
+  if (!Array.isArray(rawList)) {
+    return { list, set };
+  }
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    const norm = item.trim().toLowerCase();
+    if (!norm || set.has(norm)) continue;
+    set.add(norm);
+    list.push(norm);
+  }
+  return { list, set };
 }
 
 function parseDesktopAllowedApps(rawList: unknown): {
@@ -252,6 +273,7 @@ function mergeEngineComputerUseApps(
   rawEngineComputerUse: unknown,
   entries: AllowedAppEntry[],
   seenIdentifiers: Set<string>,
+  dismissedIdentifiers: ReadonlySet<string>,
 ): void {
   if (!isPlainObject(rawEngineComputerUse)) return;
 
@@ -260,7 +282,7 @@ function mergeEngineComputerUseApps(
     const cleanName = name.trim() || cleanId;
     if (!cleanId) return;
     const norm = cleanId.toLowerCase();
-    if (seenIdentifiers.has(norm)) return;
+    if (dismissedIdentifiers.has(norm) || seenIdentifiers.has(norm)) return;
     seenIdentifiers.add(norm);
     entries.push({
       id: `${idPrefix}:${norm}`,
@@ -365,10 +387,18 @@ export async function loadComputerUseState(codexHome: string): Promise<ComputerU
   const desktopSection = isPlainObject(configRecord?.desktop) ? configRecord.desktop : null;
   const saved = isPlainObject(desktopSection?.computerUse) ? desktopSection.computerUse : null;
 
+  const { list: dismissedConfigApps, set: dismissedSet } = normalizeDismissedConfigApps(
+    saved?.dismissedConfigApps,
+  );
   const { entries: alwaysAllowedApps, seenIdentifiers } = parseDesktopAllowedApps(
     saved?.alwaysAllowedApps,
   );
-  mergeEngineComputerUseApps(configRecord?.computer_use, alwaysAllowedApps, seenIdentifiers);
+  mergeEngineComputerUseApps(
+    configRecord?.computer_use,
+    alwaysAllowedApps,
+    seenIdentifiers,
+    dismissedSet,
+  );
 
   const savedBrowsers = isPlainObject(saved?.browsers) ? saved.browsers : null;
   const savedChrome = isPlainObject(savedBrowsers?.chrome) ? savedBrowsers.chrome : null;
@@ -382,6 +412,7 @@ export async function loadComputerUseState(codexHome: string): Promise<ComputerU
 
   const state: ComputerUseState = {
     alwaysAllowedApps,
+    dismissedConfigApps,
     browsers: {
       chrome: {
         installed: chromeInstalled,
@@ -422,6 +453,57 @@ export async function loadComputerUseState(codexHome: string): Promise<ComputerU
   return state;
 }
 
+/**
+ * Syncs computer-use policy state on startup: ensures `policy.json` exists and
+ * disables all four computer-use skills when managed requirements lock them.
+ */
+export async function syncComputerUseOnBoot(codexHome?: string | null): Promise<void> {
+  const home = codexHome?.trim() || store.engine?.codexHome?.trim() || "";
+  if (!home) return;
+
+  const state = await loadComputerUseState(home);
+  const policyPath = joinHostPath(home, "computer-use", "policy.json");
+  if (!(await pathIsFile(policyPath))) {
+    await writePolicyFile(home, state);
+  }
+  if (!state.policyLocked) return;
+
+  const managedSkillNames = new Set<string>(Object.values(SKILL_NAMES));
+  const pathsToDisable = new Map<string, string>();
+  const addPath = (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    const key = trimmed.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (!pathsToDisable.has(key)) {
+      pathsToDisable.set(key, trimmed);
+    }
+  };
+
+  const kinds: ComputerUseSkillKind[] = ["browser", "computer", "excel", "word"];
+  const existingPaths = await Promise.all(
+    kinds.map(async (kind) => {
+      const skillPath = skillMdPathFor(home, kind);
+      return (await pathIsFile(skillPath)) ? skillPath : null;
+    }),
+  );
+  for (const skillPath of existingPaths) {
+    if (skillPath) addPath(skillPath);
+  }
+
+  const skillsRes = await listSkills({ cwds: [home], forceReload: true }).catch(() => null);
+  for (const entry of skillsRes?.data ?? []) {
+    for (const skill of entry.skills ?? []) {
+      if (managedSkillNames.has(skill.name) && skill.enabled) {
+        addPath(skill.path);
+      }
+    }
+  }
+
+  for (const skillPath of pathsToDisable.values()) {
+    await writeSkillConfig({ path: skillPath, enabled: false }).catch(() => undefined);
+  }
+}
+
 export async function persistComputerUseState(
   codexHome: string,
   next: ComputerUseState,
@@ -432,6 +514,7 @@ export async function persistComputerUseState(
     name: entry.name,
     identifier: entry.identifier,
   }));
+  const { list: dismissedConfigApps } = normalizeDismissedConfigApps(next.dismissedConfigApps);
 
   await writeConfigValue({
     keyPath: "desktop.computerUse",
@@ -439,6 +522,7 @@ export async function persistComputerUseState(
     value: {
       version: 1,
       alwaysAllowedApps: serializedApps,
+      dismissedConfigApps,
       browsers: {
         chrome: { enabled: next.browsers.chrome.enabled },
         edge: { enabled: next.browsers.edge.enabled },
@@ -1111,9 +1195,11 @@ export async function addAllowedApp(
       ];
 
   const { skillMdPath } = await ensureHelperAndSkill(home, "computer");
+  const { list: currentDismissed } = normalizeDismissedConfigApps(current.dismissedConfigApps);
   const next: ComputerUseState = {
     ...current,
     alwaysAllowedApps: nextApps,
+    dismissedConfigApps: currentDismissed.filter((item) => item !== normalizedIdentifier),
   };
 
   await persistComputerUseState(home, next);
@@ -1128,9 +1214,21 @@ export async function removeAllowedApp(
   id: string,
 ): Promise<ComputerUseState> {
   const home = requireCodexHome(codexHome);
+  const removed = current.alwaysAllowedApps.find((entry) => entry.id === id);
+  const { list: currentDismissed, set: dismissedSet } = normalizeDismissedConfigApps(
+    current.dismissedConfigApps,
+  );
+  const nextDismissed = [...currentDismissed];
+  if (removed) {
+    const norm = removed.identifier.trim().toLowerCase();
+    if (norm && !dismissedSet.has(norm)) {
+      nextDismissed.push(norm);
+    }
+  }
   const next: ComputerUseState = {
     ...current,
     alwaysAllowedApps: current.alwaysAllowedApps.filter((entry) => entry.id !== id),
+    dismissedConfigApps: nextDismissed,
   };
 
   await persistComputerUseState(home, next);

@@ -33,23 +33,13 @@ function errorMessage(err: unknown): string {
 }
 
 function statusMeta(
-  status: GuardianApprovalReviewStatus,
-  overridden: boolean,
+  status: Exclude<GuardianApprovalReviewStatus, "approved">,
 ): {
   label: string;
   cardClass: string;
   badgeClass: string;
   icon: IconName;
 } {
-  if (overridden) {
-    return {
-      label: "Approved",
-      cardClass: "guardian-banner--overridden",
-      badgeClass: "guardian-badge--overridden",
-      icon: "check",
-    };
-  }
-
   switch (status) {
     case "inProgress":
       return {
@@ -64,13 +54,6 @@ function statusMeta(
         cardClass: "guardian-banner--denied",
         badgeClass: "guardian-badge--denied",
         icon: "alert",
-      };
-    case "approved":
-      return {
-        label: "Approved",
-        cardClass: "guardian-banner--approved",
-        badgeClass: "guardian-badge--approved",
-        icon: "check",
       };
     case "timedOut":
       return {
@@ -288,7 +271,19 @@ export function GuardianReviewBanner({
   const renderReviewCard = (review: GuardianReviewRecord, dismissible: boolean) => {
     const isOverridden =
       review.overridden === true || confirmedOverrideIds.has(review.reviewId);
-    const meta = statusMeta(review.status, isOverridden);
+    let meta: ReturnType<typeof statusMeta>;
+    if (isOverridden) {
+      meta = {
+        label: "Approved",
+        cardClass: "guardian-banner--overridden",
+        badgeClass: "guardian-badge--overridden",
+        icon: "check",
+      };
+    } else if (review.status === "approved") {
+      return null;
+    } else {
+      meta = statusMeta(review.status);
+    }
     const actionDesc = describeGuardianAction(review.action);
     const actionSummary = formatGuardianAction(review.action);
     const rationaleText = review.rationale ? stripControlChars(review.rationale).trim() : "";

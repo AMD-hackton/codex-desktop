@@ -14,6 +14,112 @@ export interface AddMcpServerDialogProps {
 type TransportKind = "stdio" | "http";
 
 const SERVER_NAME_RE = /^[A-Za-z0-9_-]+$/;
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseShellArgs(input: string): { args: string[]; error?: string } {
+  const args: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "\\") {
+        if (i + 1 >= input.length) {
+          return { args: [], error: "Unterminated escape sequence in arguments." };
+        }
+        const next = input[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+    } else if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+    } else if (ch === "\\") {
+      if (i + 1 >= input.length) {
+        return { args: [], error: "Trailing backslash in arguments." };
+      }
+      current += input[i + 1];
+      i += 1;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = "";
+        hasToken = false;
+      }
+    } else {
+      current += ch;
+      hasToken = true;
+    }
+  }
+
+  if (inSingle) {
+    return { args: [], error: "Unterminated single quote in arguments." };
+  }
+  if (inDouble) {
+    return { args: [], error: "Unterminated double quote in arguments." };
+  }
+  if (hasToken) {
+    args.push(current);
+  }
+  return { args };
+}
+
+function parseEnvLines(input: string): { env: Record<string, string>; error?: string } {
+  const env: Record<string, string> = {};
+  const lines = input.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i].replace(/\r$/, "");
+    if (!rawLine.trim()) continue;
+    const eqIdx = rawLine.indexOf("=");
+    if (eqIdx <= 0) {
+      return {
+        env: {},
+        error: `Environment variable line ${i + 1} must use KEY=VALUE format.`,
+      };
+    }
+    const key = rawLine.slice(0, eqIdx).trim();
+    if (
+      !ENV_VAR_NAME_RE.test(key) ||
+      key === "__proto__" ||
+      key === "constructor" ||
+      key === "prototype"
+    ) {
+      return {
+        env: {},
+        error: `Environment variable line ${i + 1} has an invalid variable name '${key}'.`,
+      };
+    }
+    env[key] = rawLine.slice(eqIdx + 1);
+  }
+  return { env };
+}
 
 function isAllowedMcpUrl(raw: string): boolean {
   try {
@@ -49,7 +155,9 @@ export function AddMcpServerDialog({
   const [transport, setTransport] = useState<TransportKind>("stdio");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
+  const [envText, setEnvText] = useState("");
   const [url, setUrl] = useState("");
+  const [bearerTokenEnvVar, setBearerTokenEnvVar] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -58,7 +166,9 @@ export function AddMcpServerDialog({
   const transportLegendId = useId();
   const commandId = useId();
   const argsId = useId();
+  const envId = useId();
   const urlId = useId();
+  const bearerTokenEnvVarId = useId();
 
   useEffect(() => {
     mounted.current = true;
@@ -77,7 +187,9 @@ export function AddMcpServerDialog({
       setTransport("stdio");
       setCommand("");
       setArgsText("");
+      setEnvText("");
       setUrl("");
+      setBearerTokenEnvVar("");
       setError("");
       setBusy(false);
       dialog.showModal();
@@ -109,9 +221,24 @@ export function AddMcpServerDialog({
         setError("Command is required.");
         return;
       }
-      const trimmedArgs = argsText.trim();
-      const args = trimmedArgs ? trimmedArgs.split(/\s+/) : [];
-      value = args.length > 0 ? { command: trimmedCommand, args } : { command: trimmedCommand };
+      const parsedArgs = parseShellArgs(argsText);
+      if (parsedArgs.error) {
+        setError(parsedArgs.error);
+        return;
+      }
+      const parsedEnv = parseEnvLines(envText);
+      if (parsedEnv.error) {
+        setError(parsedEnv.error);
+        return;
+      }
+      const entry: { [key: string]: JsonValue } = { command: trimmedCommand };
+      if (parsedArgs.args.length > 0) {
+        entry.args = parsedArgs.args;
+      }
+      if (Object.keys(parsedEnv.env).length > 0) {
+        entry.env = parsedEnv.env;
+      }
+      value = entry;
     } else {
       const trimmedUrl = url.trim();
       if (!trimmedUrl) {
@@ -124,7 +251,16 @@ export function AddMcpServerDialog({
         );
         return;
       }
-      value = { url: trimmedUrl };
+      const trimmedTokenVar = bearerTokenEnvVar.trim();
+      if (trimmedTokenVar && !ENV_VAR_NAME_RE.test(trimmedTokenVar)) {
+        setError(
+          "Bearer token env var must be a valid environment variable name (e.g. MCP_API_TOKEN).",
+        );
+        return;
+      }
+      value = trimmedTokenVar
+        ? { url: trimmedUrl, bearer_token_env_var: trimmedTokenVar }
+        : { url: trimmedUrl };
     }
 
     const attempt = ++attemptRef.current;
@@ -135,7 +271,7 @@ export function AddMcpServerDialog({
       await writeConfigValue({
         keyPath: mcpServerKeyPath(trimmedName),
         value,
-        mergeStrategy: "upsert",
+        mergeStrategy: "replace",
       });
       if (!mounted.current) return;
       await reloadMcpServers();
@@ -144,7 +280,9 @@ export function AddMcpServerDialog({
       setTransport("stdio");
       setCommand("");
       setArgsText("");
+      setEnvText("");
       setUrl("");
+      setBearerTokenEnvVar("");
       onAdded();
     } catch (err) {
       if (mounted.current && attempt === attemptRef.current && openRef.current) {
@@ -288,7 +426,7 @@ export function AddMcpServerDialog({
               <input
                 id={argsId}
                 className="plugins-dialog__input"
-                placeholder="Optional, space-separated (e.g. -y @modelcontextprotocol/server-github)"
+                placeholder={'Optional, shell-quoted (e.g. -y @scope/server --dir "/path with spaces")'}
                 value={argsText}
                 onChange={(event) => {
                   setArgsText(event.target.value);
@@ -298,25 +436,64 @@ export function AddMcpServerDialog({
                 autoComplete="off"
               />
             </div>
+
+            <div className="plugins-dialog__field">
+              <label htmlFor={envId} className="plugins-dialog__label">
+                Environment variables (optional)
+              </label>
+              <textarea
+                id={envId}
+                className="plugins-dialog__textarea"
+                placeholder={"KEY=VALUE\nANOTHER_KEY=value (one per line)"}
+                value={envText}
+                onChange={(event) => {
+                  setEnvText(event.target.value);
+                  if (error) setError("");
+                }}
+                spellCheck={false}
+                autoComplete="off"
+                rows={3}
+              />
+            </div>
           </>
         ) : (
-          <div className="plugins-dialog__field">
-            <label htmlFor={urlId} className="plugins-dialog__label">
-              Server URL
-            </label>
-            <input
-              id={urlId}
-              className="plugins-dialog__input"
-              placeholder="https://example.com/mcp or http://localhost:3000/mcp"
-              value={url}
-              onChange={(event) => {
-                setUrl(event.target.value);
-                if (error) setError("");
-              }}
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </div>
+          <>
+            <div className="plugins-dialog__field">
+              <label htmlFor={urlId} className="plugins-dialog__label">
+                Server URL
+              </label>
+              <input
+                id={urlId}
+                className="plugins-dialog__input"
+                placeholder="https://example.com/mcp or http://localhost:3000/mcp"
+                value={url}
+                onChange={(event) => {
+                  setUrl(event.target.value);
+                  if (error) setError("");
+                }}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </div>
+
+            <div className="plugins-dialog__field">
+              <label htmlFor={bearerTokenEnvVarId} className="plugins-dialog__label">
+                Bearer token env var (optional)
+              </label>
+              <input
+                id={bearerTokenEnvVarId}
+                className="plugins-dialog__input"
+                placeholder="e.g. MCP_API_TOKEN"
+                value={bearerTokenEnvVar}
+                onChange={(event) => {
+                  setBearerTokenEnvVar(event.target.value);
+                  if (error) setError("");
+                }}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </div>
+          </>
         )}
 
         {error && (

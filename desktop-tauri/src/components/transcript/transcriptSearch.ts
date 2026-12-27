@@ -1,4 +1,5 @@
 import type { UiItem } from "../../store/appStore";
+import { formatDurationAlways } from "../../lib/format/duration";
 
 export type SearchableTranscriptSegment =
   | { kind: "item"; key: string; item: UiItem }
@@ -53,6 +54,49 @@ function extractCommandText(command: unknown): string {
     if (typeof entry === "string" && entry.length > 0) parts.push(entry);
   }
   return parts.join(" ");
+}
+
+function stringifySearchValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  const seen = new WeakSet<object>();
+  try {
+    const serialized = JSON.stringify(value, (_key: string, current: unknown) => {
+      if (typeof current === "bigint") return current.toString();
+      if (typeof current === "object" && current !== null) {
+        if (seen.has(current)) return "[Circular]";
+        seen.add(current);
+      }
+      return current;
+    });
+    if (typeof serialized === "string") return serialized;
+  } catch {
+    // Fall through to String() below.
+  }
+  try {
+    return String(value);
+  } catch {
+    return "";
+  }
+}
+
+function extractErrorSearchText(errorValue: unknown): string {
+  const error = asRecord(errorValue);
+  if (error) {
+    return asNonEmptyString(error.message) || stringifySearchValue(error);
+  }
+  return stringifySearchValue(errorValue);
+}
+
+const BASE64_IMAGE_DATA_URI_RE = /^\s*data:/i;
+const RAW_BASE64_IMAGE_RE = /^[A-Za-z0-9+/=\r\n]+$/;
+
+function isEncodedImagePayload(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    BASE64_IMAGE_DATA_URI_RE.test(trimmed) ||
+    (trimmed.length > 128 && RAW_BASE64_IMAGE_RE.test(trimmed))
+  );
 }
 
 /**
@@ -159,6 +203,51 @@ export function extractItemSearchText(item: UiItem): string {
           if (message) parts.push(message);
         }
       }
+      const argsText = stringifySearchValue(raw?.arguments);
+      if (argsText) parts.push(argsText);
+      const resultRecord = asRecord(raw?.result);
+      if (resultRecord) {
+        let pushedResult = false;
+        if (Array.isArray(resultRecord.content)) {
+          for (const entry of resultRecord.content) {
+            const entryRecord = asRecord(entry);
+            if (entryRecord && entryRecord.type === "text" && typeof entryRecord.text === "string") {
+              if (entryRecord.text.length > 0) {
+                parts.push(entryRecord.text);
+                pushedResult = true;
+              }
+              continue;
+            }
+            if (entryRecord && (entryRecord.type === "image" || entryRecord.type === "audio")) {
+              continue;
+            }
+            if (typeof entryRecord?.text === "string" && entryRecord.text.length > 0) {
+              parts.push(entryRecord.text);
+              pushedResult = true;
+            } else {
+              const serialized = stringifySearchValue(entry);
+              if (serialized) {
+                parts.push(serialized);
+                pushedResult = true;
+              }
+            }
+          }
+        }
+        const structured = stringifySearchValue(resultRecord.structuredContent);
+        if (structured) {
+          parts.push(structured);
+          pushedResult = true;
+        }
+        if (!pushedResult) {
+          const fallbackResult = stringifySearchValue(resultRecord);
+          if (fallbackResult) parts.push(fallbackResult);
+        }
+      } else {
+        const resultText = stringifySearchValue(raw?.result);
+        if (resultText) parts.push(resultText);
+      }
+      const errorText = extractErrorSearchText(raw?.error);
+      if (errorText) parts.push(errorText);
       break;
     }
 
@@ -168,6 +257,8 @@ export function extractItemSearchText(item: UiItem): string {
       const seen = new Set<string>();
       pushUnique(parts, seen, raw?.name);
       pushUnique(parts, seen, raw?.tool);
+      const argsText = stringifySearchValue(raw?.arguments);
+      if (argsText) parts.push(argsText);
       const contentItems = raw?.contentItems;
       if (Array.isArray(contentItems)) {
         for (const entry of contentItems) {
@@ -176,6 +267,8 @@ export function extractItemSearchText(item: UiItem): string {
           if (text) parts.push(text);
         }
       }
+      const errorText = extractErrorSearchText(raw?.error);
+      if (errorText) parts.push(errorText);
       break;
     }
 
@@ -211,6 +304,71 @@ export function extractItemSearchText(item: UiItem): string {
       if (kind) parts.push(kind);
       if (agentThreadId) parts.push(agentThreadId);
       if (agentPath) parts.push(agentPath);
+      break;
+    }
+
+    case "imageView": {
+      const path = asNonEmptyString(raw?.path);
+      if (path) parts.push(path);
+      break;
+    }
+
+    case "imageGeneration": {
+      const seen = new Set<string>();
+      pushUnique(parts, seen, raw?.revisedPrompt);
+      pushUnique(parts, seen, raw?.savedPath);
+      const result = asNonEmptyString(raw?.result);
+      if (result && !isEncodedImagePayload(result)) {
+        pushUnique(parts, seen, result);
+      }
+      break;
+    }
+
+    case "sleep": {
+      const durationMs =
+        typeof raw?.durationMs === "number" &&
+        Number.isFinite(raw.durationMs) &&
+        raw.durationMs >= 0
+          ? raw.durationMs
+          : null;
+      const prefix = item.completed ? "Waited" : "Waiting";
+      const formatted = durationMs === null ? "" : formatDurationAlways(durationMs);
+      parts.push(formatted ? `${prefix} ${formatted}` : prefix);
+      break;
+    }
+
+    case "hookPrompt": {
+      const fragments = raw?.fragments;
+      if (Array.isArray(fragments)) {
+        for (const entry of fragments) {
+          const fragment = asRecord(entry);
+          const text = asNonEmptyString(fragment?.text);
+          if (text) parts.push(text);
+        }
+      }
+      break;
+    }
+
+    case "functionCallOutput": {
+      const namespace = asNonEmptyString(raw?.namespace);
+      const name = asNonEmptyString(raw?.name);
+      if (namespace) parts.push(namespace);
+      if (name) parts.push(name);
+      const output = raw?.output;
+      if (typeof output === "string" && output.length > 0) {
+        parts.push(output);
+      } else if (Array.isArray(output)) {
+        for (const entry of output) {
+          const part = asRecord(entry);
+          const text = asNonEmptyString(part?.text);
+          if (text) parts.push(text);
+        }
+      }
+      break;
+    }
+
+    case "contextCompaction": {
+      parts.push("Context compacted");
       break;
     }
 

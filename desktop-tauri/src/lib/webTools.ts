@@ -76,6 +76,8 @@ function webToolsPaths(codexHome: string): {
   searchSkillPath: string;
   fetchSkillDir: string;
   fetchSkillPath: string;
+  policyDir: string;
+  policyPath: string;
 } {
   if (!codexHome.trim()) {
     return {
@@ -86,6 +88,8 @@ function webToolsPaths(codexHome: string): {
       searchSkillPath: "",
       fetchSkillDir: "",
       fetchSkillPath: "",
+      policyDir: "",
+      policyPath: "",
     };
   }
   const binDir = joinHostPath(codexHome, "web-tools", "bin");
@@ -95,6 +99,8 @@ function webToolsPaths(codexHome: string): {
   const searchSkillPath = joinHostPath(searchSkillDir, "SKILL.md");
   const fetchSkillDir = joinHostPath(codexHome, "skills", WEB_FETCH_SKILL_NAME);
   const fetchSkillPath = joinHostPath(fetchSkillDir, "SKILL.md");
+  const policyDir = joinHostPath(codexHome, "skills", "web-tools");
+  const policyPath = joinHostPath(policyDir, "policy.json");
   return {
     binDir,
     helperPath,
@@ -103,6 +109,8 @@ function webToolsPaths(codexHome: string): {
     searchSkillPath,
     fetchSkillDir,
     fetchSkillPath,
+    policyDir,
+    policyPath,
   };
 }
 
@@ -163,6 +171,123 @@ function runSerializedByHome<T>(codexHome: string, task: () => Promise<T>): Prom
   return next;
 }
 
+function base64ToUtf8(base64: string): string {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+async function readExistingWebToolsPolicy(
+  policyPath: string,
+): Promise<{ searchEnabled: boolean; fetchEnabled: boolean } | null> {
+  if (!policyPath.trim()) return null;
+  try {
+    const raw = await readFile({ path: policyPath });
+    const parsed: unknown = JSON.parse(base64ToUtf8(raw.dataBase64));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      searchEnabled: obj.searchEnabled === true,
+      fetchEnabled: obj.fetchEnabled === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readWebToolsSkillFlags(
+  home: string,
+  paths: ReturnType<typeof webToolsPaths>,
+): Promise<{ searchEnabled: boolean; fetchEnabled: boolean }> {
+  const fallback = (await readExistingWebToolsPolicy(paths.policyPath)) ?? {
+    searchEnabled: false,
+    fetchEnabled: false,
+  };
+  try {
+    let searchEnabled = false;
+    let fetchEnabled = false;
+    const searchTarget = normalizePathForCompare(paths.searchSkillPath);
+    const fetchTarget = normalizePathForCompare(paths.fetchSkillPath);
+    const skillsResponse = await listSkills({ cwds: [home], forceReload: true });
+    for (const entry of skillsResponse.data ?? []) {
+      for (const skill of entry.skills ?? []) {
+        const skillPathNorm = normalizePathForCompare(skill.path);
+        if (skill.name === WEB_SEARCH_SKILL_NAME || skillPathNorm === searchTarget) {
+          searchEnabled = Boolean(skill.enabled);
+        } else if (skill.name === WEB_FETCH_SKILL_NAME || skillPathNorm === fetchTarget) {
+          fetchEnabled = Boolean(skill.enabled);
+        }
+      }
+    }
+    return { searchEnabled, fetchEnabled };
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeWebToolsPolicy(
+  paths: ReturnType<typeof webToolsPaths>,
+  policy: { searchEnabled: boolean; fetchEnabled: boolean },
+): Promise<boolean> {
+  await createDirectory({ path: paths.policyDir, recursive: true });
+  const content =
+    JSON.stringify(
+      {
+        searchEnabled: Boolean(policy.searchEnabled),
+        fetchEnabled: Boolean(policy.fetchEnabled),
+      },
+      null,
+      2,
+    ) + "\n";
+  return writeTextFileIfChanged(paths.policyPath, content);
+}
+
+async function installWebToolsUnlocked(
+  home: string,
+  options?: { skipPolicyWrite?: boolean },
+): Promise<EnsureWebToolsInstalledResult> {
+  const paths = webToolsPaths(home);
+  await createDirectory({ path: paths.binDir, recursive: true });
+  await createDirectory({ path: paths.searchSkillDir, recursive: true });
+  await createDirectory({ path: paths.fetchSkillDir, recursive: true });
+
+  const helperChanged = await writeTextFileIfChanged(
+    paths.helperPath,
+    buildWebToolsHelperPy(),
+  );
+  const ps1Changed = await writeTextFileIfChanged(
+    paths.ps1HelperPath,
+    buildWebToolsHelperPs1(),
+  );
+  const searchChanged = await writeTextFileIfChanged(
+    paths.searchSkillPath,
+    buildWebSearchSkillMd(paths.helperPath, paths.ps1HelperPath),
+  );
+  const fetchChanged = await writeTextFileIfChanged(
+    paths.fetchSkillPath,
+    buildWebFetchSkillMd(paths.helperPath, paths.ps1HelperPath),
+  );
+
+  let policyChanged = false;
+  if (!options?.skipPolicyWrite) {
+    const flags = await readWebToolsSkillFlags(home, paths);
+    policyChanged = await writeWebToolsPolicy(paths, flags);
+  }
+
+  return {
+    helperPath: paths.helperPath,
+    ps1HelperPath: paths.ps1HelperPath,
+    searchSkillPath: paths.searchSkillPath,
+    fetchSkillPath: paths.fetchSkillPath,
+    updated: helperChanged || ps1Changed || searchChanged || fetchChanged || policyChanged,
+  };
+}
+
 /**
  * Ensures the router-backed web tools helpers (`web_tools.py`, `web_tools.ps1`)
  * and both skills (`codex-web-search`, `codex-web-fetch`) exist and match the
@@ -172,37 +297,7 @@ export function ensureWebToolsInstalled(
   codexHome: string,
 ): Promise<EnsureWebToolsInstalledResult> {
   const home = requireCodexHome(codexHome);
-  return runSerializedByHome(home, async () => {
-    const paths = webToolsPaths(home);
-    await createDirectory({ path: paths.binDir, recursive: true });
-    await createDirectory({ path: paths.searchSkillDir, recursive: true });
-    await createDirectory({ path: paths.fetchSkillDir, recursive: true });
-
-    const helperChanged = await writeTextFileIfChanged(
-      paths.helperPath,
-      buildWebToolsHelperPy(),
-    );
-    const ps1Changed = await writeTextFileIfChanged(
-      paths.ps1HelperPath,
-      buildWebToolsHelperPs1(),
-    );
-    const searchChanged = await writeTextFileIfChanged(
-      paths.searchSkillPath,
-      buildWebSearchSkillMd(paths.helperPath, paths.ps1HelperPath),
-    );
-    const fetchChanged = await writeTextFileIfChanged(
-      paths.fetchSkillPath,
-      buildWebFetchSkillMd(paths.helperPath, paths.ps1HelperPath),
-    );
-
-    return {
-      helperPath: paths.helperPath,
-      ps1HelperPath: paths.ps1HelperPath,
-      searchSkillPath: paths.searchSkillPath,
-      fetchSkillPath: paths.fetchSkillPath,
-      updated: helperChanged || ps1Changed || searchChanged || fetchChanged,
-    };
-  });
+  return runSerializedByHome(home, () => installWebToolsUnlocked(home));
 }
 
 function normalizePathForCompare(path: string): string {
@@ -284,18 +379,27 @@ export async function loadWebToolsState(
 
 /**
  * Toggles the `codex-web-search` or `codex-web-fetch` skill via `skills/config/write`,
- * ensuring the helper and skill files are installed on disk before enabling.
+ * ensuring the helper and skill files are installed on disk before enabling, and
+ * persists `<CODEX_HOME>/skills/web-tools/policy.json`.
  */
-export async function setWebToolEnabled(
+export function setWebToolEnabled(
   codexHome: string,
   kind: WebToolKind,
   enabled: boolean,
 ): Promise<void> {
   const home = requireCodexHome(codexHome);
-  if (enabled) {
-    await ensureWebToolsInstalled(home);
-  }
-  const paths = webToolsPaths(home);
-  const skillPath = kind === "search" ? paths.searchSkillPath : paths.fetchSkillPath;
-  await writeSkillConfig({ path: skillPath, enabled });
+  return runSerializedByHome(home, async () => {
+    if (enabled) {
+      await installWebToolsUnlocked(home, { skipPolicyWrite: true });
+    }
+    const paths = webToolsPaths(home);
+    const skillPath = kind === "search" ? paths.searchSkillPath : paths.fetchSkillPath;
+    await writeSkillConfig({ path: skillPath, enabled });
+
+    const flags = await readWebToolsSkillFlags(home, paths);
+    await writeWebToolsPolicy(paths, {
+      searchEnabled: kind === "search" ? enabled : flags.searchEnabled,
+      fetchEnabled: kind === "fetch" ? enabled : flags.fetchEnabled,
+    });
+  });
 }

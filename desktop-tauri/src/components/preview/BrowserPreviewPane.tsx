@@ -210,6 +210,7 @@ export function BrowserPreviewPane({
   const [renderMode, setRenderMode] = useState<RenderMode>("checking");
   const [nativeLoading, setNativeLoading] = useState(false);
   const [occluded, setOccluded] = useState(false);
+  const [iframeNotice, setIframeNotice] = useState<"default" | "reloaded" | "error">("default");
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const htmlSeqRef = useRef(0);
@@ -357,6 +358,7 @@ export function BrowserPreviewPane({
       setInputValue(activeEntry.display);
     }
     setErrorText(null);
+    setIframeNotice("default");
     if (activeEntry.kind === "url") {
       if (activeEntry.title && activeEntry.title.trim()) {
         onTitleChangeRef.current?.(activeEntry.title);
@@ -541,7 +543,8 @@ export function BrowserPreviewPane({
             viewportHeight,
           };
 
-      const syncKey = `${effectiveSessionId}|${targetUrl}|${visible ? 1 : 0}|${bounds.x},${bounds.y},${bounds.width},${bounds.height}|${bounds.viewportWidth}x${bounds.viewportHeight}`;
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const syncKey = `${effectiveSessionId}|${targetUrl}|${visible ? 1 : 0}|${bounds.x},${bounds.y},${bounds.width},${bounds.height}|${bounds.viewportWidth}x${bounds.viewportHeight}|${dpr}`;
       if (lastSyncKeyRef.current === syncKey) return;
       lastSyncKeyRef.current = syncKey;
 
@@ -581,6 +584,30 @@ export function BrowserPreviewPane({
       resizeObserver.observe(viewportRef.current);
       resizeObserver.observe(document.documentElement);
     }
+
+    let dprQuery: MediaQueryList | null = null;
+    const handleDprChange = () => {
+      if (cancelled) return;
+      watchDpr();
+      scheduleSync();
+    };
+    const watchDpr = () => {
+      if (cancelled) return;
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      if (dprQuery && typeof dprQuery.removeEventListener === "function") {
+        dprQuery.removeEventListener("change", handleDprChange);
+      }
+      const currentDpr = window.devicePixelRatio || 1;
+      const nextQuery = window.matchMedia(`(resolution: ${currentDpr}dppx)`);
+      if (nextQuery && typeof nextQuery.addEventListener === "function") {
+        nextQuery.addEventListener("change", handleDprChange);
+        dprQuery = nextQuery;
+      } else {
+        dprQuery = null;
+      }
+    };
+    watchDpr();
+
     window.addEventListener("resize", scheduleSync);
     window.addEventListener("scroll", scheduleSync, true);
 
@@ -588,6 +615,9 @@ export function BrowserPreviewPane({
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
+      if (dprQuery && typeof dprQuery.removeEventListener === "function") {
+        dprQuery.removeEventListener("change", handleDprChange);
+      }
       window.removeEventListener("resize", scheduleSync);
       window.removeEventListener("scroll", scheduleSync, true);
     };
@@ -624,12 +654,17 @@ export function BrowserPreviewPane({
     );
   };
 
+  const isIframeUrlFallback = renderMode === "iframe" && activeEntry?.kind === "url";
+
   const handleReload = () => {
     if (!activeEntry) return;
     if (renderMode === "native" && activeEntry.kind === "url") {
       setNativeLoading(true);
       void reloadBrowserWebview(effectiveSessionId).catch(() => undefined);
       return;
+    }
+    if (isIframeUrlFallback) {
+      setIframeNotice("reloaded");
     }
     setReloadNonce((n) => n + 1);
   };
@@ -674,7 +709,11 @@ export function BrowserPreviewPane({
             type="button"
             className="browser-preview__btn"
             aria-label="Reload page"
-            title="Reload page"
+            title={
+              isIframeUrlFallback
+                ? "Reload entered URL (iframe fallback cannot track or reload cross-origin navigations)"
+                : "Reload page"
+            }
             disabled={!activeEntry}
             onClick={handleReload}
           >
@@ -783,14 +822,39 @@ export function BrowserPreviewPane({
             />
           )
         ) : renderMode === "iframe" ? (
-          <iframe
-            key={`url-${activeEntry.url}-${reloadNonce}`}
-            className="browser-preview__frame"
-            title="Browser preview frame"
-            src={activeEntry.url}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            referrerPolicy="no-referrer"
-          />
+          <>
+            <div
+              className="preview-banner preview-banner--warning preview-banner--actions"
+              role="note"
+            >
+              <Icon name="alert" size={14} />
+              <span className="preview-banner__message">
+                {iframeNotice === "reloaded"
+                  ? "Iframe fallback reloaded to the entered URL (in-frame cross-origin navigation cannot be tracked). Sites that block embedding may appear blank."
+                  : "Iframe fallback mode: sites that block embedding (X-Frame-Options or CSP frame-ancestors) may appear blank, and in-frame navigation cannot be tracked here."}
+              </span>
+              {onOpenExternal ? (
+                <div className="preview-banner__controls">
+                  <button
+                    type="button"
+                    className="preview-toolbar__btn"
+                    onClick={() => onOpenExternal(activeEntry.url)}
+                  >
+                    <Icon name="external" size={13} />
+                    <span>Open externally</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+            <iframe
+              key={`url-${activeEntry.url}-${reloadNonce}`}
+              className="browser-preview__frame"
+              title="Browser preview frame"
+              src={activeEntry.url}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              referrerPolicy="no-referrer"
+            />
+          </>
         ) : (
           <div className="browser-preview__native-host">
             <span className="browser-preview__empty-icon">

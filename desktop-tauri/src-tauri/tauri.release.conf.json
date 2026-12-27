@@ -1,5 +1,9 @@
 {
   "bundle": {
-    "externalBin": ["binaries/codex"]
+    "externalBin": ["binaries/codex", "binaries/codex-uv"],
+    "resources": {
+      "resources/python-runtime.tar.gz": "python-runtime.tar.gz",
+      "resources/python-wheels.tar.gz": "python-wheels.tar.gz"
+    }
   }
 }

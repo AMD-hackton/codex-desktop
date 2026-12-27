@@ -9,6 +9,7 @@ on:
       - "desktop-tauri/**"
       - ".github/workflows/desktop-*.yml"
       - ".cursor/skills/verify-codex-desktop/scripts/*.py"
+      - ".cursor/skills/verify-codex-desktop/scripts/control-desktop"
   pull_request:
     branches:
       - main
@@ -17,6 +18,7 @@ on:
       - "desktop-tauri/**"
       - ".github/workflows/desktop-*.yml"
       - ".cursor/skills/verify-codex-desktop/scripts/*.py"
+      - ".cursor/skills/verify-codex-desktop/scripts/control-desktop"
 
 permissions:
   contents: read
@@ -127,6 +129,7 @@ jobs:
             .cursor/skills/verify-codex-desktop/scripts/router_bridge.py \
             .cursor/skills/verify-codex-desktop/scripts/plugins_fixture.py \
             .cursor/skills/verify-codex-desktop/scripts/test_router_bridge.py
+          python3 -c "import py_compile; py_compile.compile('.cursor/skills/verify-codex-desktop/scripts/control-desktop', doraise=True)"
 
       - name: Run verification Python unit tests
         shell: bash
@@ -227,6 +230,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: desktop-tauri/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop-tauri/pnpm-lock.yaml
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -235,6 +250,18 @@ jobs:
         with:
           workspaces: "desktop-tauri/src-tauri -> target"
           key: ${{ matrix.os }}
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri install --frozen-lockfile
+
+      - name: Build frontend and run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop-tauri build && pnpm --dir desktop-tauri test
 
       - name: Run standalone Rust tests
         shell: bash
@@ -258,8 +285,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f desktop-tauri/dist/index.html ]]; then
-            mkdir -p desktop-tauri/dist
-            printf '<!doctype html><title>codex-desktop-ci</title>\n' > desktop-tauri/dist/index.html
-          fi
           cargo check --manifest-path desktop-tauri/src-tauri/Cargo.toml --locked --tests

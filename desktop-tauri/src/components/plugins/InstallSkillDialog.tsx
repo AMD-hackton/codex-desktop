@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactElement } from "react";
-import { installSkillFromGitHub } from "../../lib/curatedSkills";
+import { installSkillFromGitHub, type CuratedInstallResult } from "../../lib/curatedSkills";
 import { errorMessage } from "../../lib/plugins";
 import { store } from "../../store/appStore";
 import { Icon } from "../icons";
@@ -9,7 +9,8 @@ export interface InstallSkillDialogProps {
   onClose(): void;
   codexHome: string | null;
   cwd: string;
-  onInstalled(skillName: string): void;
+  onInstalled(skillName: string, result?: CuratedInstallResult): void;
+  onPartialInstall?(): void;
   returnFocusTo?: HTMLElement | null;
 }
 
@@ -27,6 +28,7 @@ export function InstallSkillDialog({
   codexHome,
   cwd,
   onInstalled,
+  onPartialInstall,
   returnFocusTo = null,
 }: InstallSkillDialogProps): ReactElement | null {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -198,9 +200,12 @@ export function InstallSkillDialog({
         return;
       }
       setPendingReplace(null);
-      onInstalled(res.skillName);
+      onInstalled(res.skillName, res);
     } catch (err) {
       const msg = errorMessage(err);
+      if (msg.startsWith("Installed '")) {
+        onPartialInstall?.();
+      }
       if (mounted.current && attempt === attemptRef.current && openRef.current) {
         setError(msg);
       } else {

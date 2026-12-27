@@ -18,6 +18,10 @@ export type ActivityGroupProps = {
   turnStartedAt?: number | null;
   /** Active thread/workspace directory for resolving relative paths. */
   cwd?: string | null;
+  /** Temporarily reveals the group body (e.g. when transcript search matches inside it). */
+  forceOpen?: boolean;
+  /** True when this group holds the currently focused search match. */
+  isActiveMatch?: boolean;
 };
 
 function areActivityGroupPropsEqual(
@@ -28,7 +32,9 @@ function areActivityGroupPropsEqual(
     prev.durationMs !== next.durationMs ||
     prev.running !== next.running ||
     prev.turnStartedAt !== next.turnStartedAt ||
-    prev.cwd !== next.cwd
+    prev.cwd !== next.cwd ||
+    prev.forceOpen !== next.forceOpen ||
+    prev.isActiveMatch !== next.isActiveMatch
   ) {
     return false;
   }
@@ -61,6 +67,8 @@ function summaryLabelFor(item: UiItem | undefined): string {
   switch (type) {
     case "reasoning":
       return "Thinking";
+    case "plan":
+      return "Planning";
     case "commandExecution":
       return "Running command";
     case "fileChange":
@@ -69,10 +77,22 @@ function summaryLabelFor(item: UiItem | undefined): string {
       return "Searching web";
     case "imageView":
       return "Inspecting image";
+    case "imageGeneration":
+      return "Generating image";
     case "mcpToolCall":
       return "Using tool";
+    case "dynamicToolCall":
+      return "Running tool";
     case "collabAgentToolCall":
       return "Coordinating agents";
+    case "subAgentActivity":
+      return "Agent activity";
+    case "sleep":
+      return "Waiting";
+    case "hookPrompt":
+      return "Running hook";
+    case "functionCallOutput":
+      return "Tool output";
     default:
       return "";
   }
@@ -89,6 +109,8 @@ export const ActivityGroup = memo(function ActivityGroup({
   running,
   turnStartedAt = null,
   cwd = null,
+  forceOpen = false,
+  isActiveMatch = false,
 }: ActivityGroupProps): JSX.Element {
   const appearance = useSyncExternalStore(
     subscribeAppearance,
@@ -103,6 +125,17 @@ export const ActivityGroup = memo(function ActivityGroup({
   const prevRunningRef = useRef(running);
   const manualWorkOpenAfterDoneRef = useRef(false);
   const [open, setOpen] = useState(() => (isWorkMode ? false : running));
+  const [userDismissedForceOpen, setUserDismissedForceOpen] = useState(false);
+  const [prevForceOpen, setPrevForceOpen] = useState(forceOpen);
+  const [prevActiveMatch, setPrevActiveMatch] = useState(isActiveMatch);
+  if (prevForceOpen !== forceOpen || prevActiveMatch !== isActiveMatch) {
+    setPrevForceOpen(forceOpen);
+    setPrevActiveMatch(isActiveMatch);
+    if (!forceOpen || isActiveMatch) {
+      setUserDismissedForceOpen(false);
+    }
+  }
+  const effectiveOpen = (forceOpen && !userDismissedForceOpen) || open;
   const [, setTick] = useState(0);
   const bodyId = useId();
 
@@ -156,7 +189,7 @@ export const ActivityGroup = memo(function ActivityGroup({
       : "Worked";
   const rows = Array.isArray(items) ? items : [];
   const activeSummary = running ? summaryLabelFor(rows[rows.length - 1]) : "";
-  const showSummary = running && !open && (Boolean(activeSummary) || rows.length > 0);
+  const showSummary = running && !effectiveOpen && (Boolean(activeSummary) || rows.length > 0);
   const summaryStep = activeSummary || "Working";
   const summaryText =
     rows.length > 1 ? ` · ${summaryStep} (${rows.length})` : ` · ${summaryStep}`;
@@ -166,10 +199,13 @@ export const ActivityGroup = memo(function ActivityGroup({
       <button
         type="button"
         className="activity-group-header"
-        aria-expanded={open}
+        aria-expanded={effectiveOpen}
         aria-controls={bodyId}
         onClick={() => {
-          const next = !open;
+          const next = !effectiveOpen;
+          if (forceOpen) {
+            setUserDismissedForceOpen(!next);
+          }
           if (isWorkMode && !running) {
             manualWorkOpenAfterDoneRef.current = next;
           }
@@ -184,7 +220,7 @@ export const ActivityGroup = memo(function ActivityGroup({
         <Icon name="chevron-right" size={12} className="activity-group-chevron" />
       </button>
 
-      {open ? (
+      {effectiveOpen ? (
         <div className="activity-group-body" id={bodyId}>
           <div className="activity-group-rows">
             {rows.map((item) =>

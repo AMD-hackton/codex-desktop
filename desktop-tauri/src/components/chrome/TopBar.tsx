@@ -11,6 +11,7 @@ export type TopBarProps = {
   rightPanelOpen: boolean;
   splitOpen: boolean;
   hideSplitButton?: boolean;
+  isWorkMode?: boolean;
   onToggleRightPanel(): void;
   onToggleSplit(): void;
   onOpenSettings(): void;
@@ -27,6 +28,7 @@ export function TopBar({
   rightPanelOpen,
   splitOpen,
   hideSplitButton = false,
+  isWorkMode = false,
   onToggleRightPanel,
   onToggleSplit,
   onOpenSettings,
@@ -137,7 +139,7 @@ export function TopBar({
   };
 
   const restart = () => {
-    if (restartDisabled) return;
+    if (restartDisabled || isWorkMode) return;
     closeMenu(true);
     onRestart?.();
   };
@@ -246,16 +248,18 @@ export function TopBar({
               >
                 Settings
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                tabIndex={-1}
-                className="top-bar__menu-item"
-                disabled={restartDisabled}
-                onClick={restart}
-              >
-                Restart
-              </button>
+              {!isWorkMode ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="top-bar__menu-item"
+                  disabled={restartDisabled}
+                  onClick={restart}
+                >
+                  Restart
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"

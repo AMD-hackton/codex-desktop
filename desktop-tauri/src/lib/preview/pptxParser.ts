@@ -28,6 +28,7 @@ export type PptxSlide = {
 export type ParsedPptx = {
   aspectRatio: number;
   slides: PptxSlide[];
+  warnings: string[];
   revokeUrls: () => void;
 };
 
@@ -399,6 +400,15 @@ export function parsePptx(bytes: Uint8Array): ParsedPptx {
       throw new Error("Invalid PPTX archive: no slides found");
     }
 
+    const warnings: string[] = [];
+    const seenWarnings = new Set<string>();
+    const addWarning = (message: string): void => {
+      if (!seenWarnings.has(message)) {
+        seenWarnings.add(message);
+        warnings.push(message);
+      }
+    };
+
     const resolveSlideImage = (
       slideRels: Map<string, RelEntry>,
       rId: string,
@@ -407,7 +417,20 @@ export function parsePptx(bytes: Uint8Array): ParsedPptx {
       const rel = slideRels.get(rId);
       if (!rel || rel.external) return null;
       const mimeType = getStrictImageMime(rel.target);
-      if (!mimeType) return null;
+      if (!mimeType) {
+        const dot = rel.target.lastIndexOf(".");
+        const lastSlash = rel.target.lastIndexOf("/");
+        const ext =
+          dot > lastSlash && dot < rel.target.length - 1
+            ? rel.target.slice(dot + 1).toLowerCase()
+            : "";
+        if (ext) {
+          addWarning(`Skipped non-raster media (.${ext}).`);
+        } else {
+          addWarning("Skipped non-raster media.");
+        }
+        return null;
+      }
       const mediaBytes = files.get(rel.target);
       if (!mediaBytes) return null;
 
@@ -496,18 +519,48 @@ export function parsePptx(bytes: Uint8Array): ParsedPptx {
                   ? (getAttr(cNvPr, "descr") ?? getAttr(cNvPr, "title") ?? getAttr(cNvPr, "name"))
                   : null)
                   ?.trim() || undefined;
+              let resolvedPicImage = false;
               for (const blip of findDescendants(child, "blip")) {
                 seenBlips.add(blip);
                 const rId = getRelAttr(blip, "embed") ?? getRelAttr(blip, "link");
                 if (!rId) continue;
                 const img = resolveSlideImage(slideRels, rId, alt);
-                if (img) images.push(img);
+                if (img) {
+                  resolvedPicImage = true;
+                  images.push(img);
+                }
+              }
+              if (!resolvedPicImage) {
+                for (const svgBlip of findDescendants(child, "svgBlip")) {
+                  const rId = getRelAttr(svgBlip, "embed") ?? getRelAttr(svgBlip, "link");
+                  if (rId) resolveSlideImage(slideRels, rId, alt);
+                }
               }
               break;
             }
             case "graphicFrame": {
               for (const tbl of findDescendants(child, "tbl")) {
                 collectTable(tbl);
+              }
+              if (
+                findDescendants(child, "chart").some(
+                  (el) =>
+                    !el.namespaceURI ||
+                    el.namespaceURI.toLowerCase().includes("chart") ||
+                    el.tagName.startsWith("c:"),
+                )
+              ) {
+                addWarning("Embedded charts are not supported in preview and were skipped.");
+              }
+              if (
+                findDescendants(child, "relIds").some(
+                  (el) =>
+                    !el.namespaceURI ||
+                    el.namespaceURI.toLowerCase().includes("diagram") ||
+                    el.tagName.startsWith("dgm:"),
+                )
+              ) {
+                addWarning("SmartArt diagrams are not supported in preview and were skipped.");
               }
               break;
             }
@@ -556,7 +609,7 @@ export function parsePptx(bytes: Uint8Array): ParsedPptx {
       });
     }
 
-    return { aspectRatio, slides, revokeUrls };
+    return { aspectRatio, slides, warnings, revokeUrls };
   } catch (err) {
     revokeUrls();
     throw err;

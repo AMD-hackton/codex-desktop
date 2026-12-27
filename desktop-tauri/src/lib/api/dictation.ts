@@ -96,6 +96,7 @@ export function createDictationController(
   let recognition: SpeechRecognitionLike | null = null;
   let state: DictationState = "idle";
   let listening = false;
+  let starting = false;
   let intentionalStop = false;
 
   const setState = (next: DictationState) => {
@@ -124,14 +125,24 @@ export function createDictationController(
         return false;
       }
 
-      if (listening && recognition) {
+      if ((listening || starting) && recognition) {
         return true;
       }
 
-      detachHandlers(recognition);
+      if (recognition) {
+        const previous = recognition;
+        recognition = null;
+        detachHandlers(previous);
+        try {
+          previous.abort();
+        } catch {
+          // Ignore abort errors on stale instances.
+        }
+      }
       const instance = new Ctor();
       recognition = instance;
       intentionalStop = false;
+      starting = true;
 
       instance.continuous = true;
       instance.interimResults = true;
@@ -139,11 +150,14 @@ export function createDictationController(
         lang || (typeof navigator !== "undefined" ? navigator.language : "") || "en-US";
 
       instance.onstart = () => {
+        if (recognition !== instance) return;
+        starting = false;
         listening = true;
         setState("listening");
       };
 
       instance.onresult = (event: SpeechRecognitionEventLike) => {
+        if (recognition !== instance) return;
         let finalized = "";
         let interim = "";
 
@@ -168,9 +182,12 @@ export function createDictationController(
       };
 
       instance.onerror = (event: SpeechRecognitionErrorEventLike) => {
+        if (recognition !== instance) return;
         if (event.error === "aborted" && intentionalStop) {
+          starting = false;
           return;
         }
+        starting = false;
         listening = false;
         callbacks.onInterim("");
         callbacks.onError(mapDictationError(event.error));
@@ -178,12 +195,12 @@ export function createDictationController(
       };
 
       instance.onend = () => {
+        if (recognition !== instance) return;
+        starting = false;
         listening = false;
         callbacks.onInterim("");
-        if (recognition === instance) {
-          detachHandlers(instance);
-          recognition = null;
-        }
+        detachHandlers(instance);
+        recognition = null;
         if (state !== "error") {
           setState("idle");
         }
@@ -191,10 +208,9 @@ export function createDictationController(
 
       try {
         instance.start();
-        listening = true;
-        setState("listening");
         return true;
       } catch (err) {
+        starting = false;
         listening = false;
         detachHandlers(instance);
         recognition = null;
@@ -216,6 +232,7 @@ export function createDictationController(
       try {
         recognition.stop();
       } catch {
+        starting = false;
         listening = false;
         callbacks.onInterim("");
         setState("idle");
@@ -227,6 +244,7 @@ export function createDictationController(
       const instance = recognition;
       recognition = null;
       detachHandlers(instance);
+      starting = false;
       listening = false;
       callbacks.onInterim("");
       if (instance) {
@@ -240,7 +258,7 @@ export function createDictationController(
     },
 
     isListening(): boolean {
-      return listening;
+      return listening || starting;
     },
   };
 }

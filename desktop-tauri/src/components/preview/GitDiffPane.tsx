@@ -8,12 +8,14 @@ import {
   type ReactElement,
 } from "react";
 import {
+  commitGitChanges,
   discardGitFile,
   inspectGitStatus,
   loadGitDiff,
   resolveRepoFilePath,
   stageAllGitFiles,
   stageGitFile,
+  unstageAllGitFiles,
   unstageGitFile,
   type GitDiffScope,
   type GitStatusFileEntry,
@@ -135,6 +137,9 @@ function statusBadgeFromEntry(entry: GitStatusFileEntry): {
   badge: string;
   tone: SidebarItem["badgeTone"];
 } {
+  if (entry.unmerged) {
+    return { badge: "U", tone: "deleted" };
+  }
   if (entry.untracked) {
     return { badge: "?", tone: "untracked" };
   }
@@ -247,6 +252,8 @@ export function GitDiffPane({
   const [snapshot, setSnapshot] = useState<GitStatusSnapshot | null>(null);
   const [rawDiff, setRawDiff] = useState("");
   const [baseSha, setBaseSha] = useState<string | null>(null);
+  const [omittedUntrackedCount, setOmittedUntrackedCount] = useState(0);
+  const [commitMessage, setCommitMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -306,12 +313,14 @@ export function GitDiffPane({
     setSelectedKey(null);
     setRawDiff("");
     setBaseSha(null);
+    setOmittedUntrackedCount(0);
     setError(null);
   }, [cwd, scope]);
 
-  // Clear repository snapshot immediately when workspace changes.
+  // Clear repository snapshot and draft commit message immediately when workspace changes.
   useEffect(() => {
     setSnapshot(null);
+    setCommitMessage("");
   }, [cwd]);
 
   // Move focus cleanly between Discard and Cancel during 2-step confirmation.
@@ -340,6 +349,7 @@ export function GitDiffPane({
     if (scope === "turn") {
       setError(null);
       setBaseSha(null);
+      setOmittedUntrackedCount(0);
       if (!connected || !trimmedCwd) {
         setLoading(false);
         return;
@@ -381,6 +391,7 @@ export function GitDiffPane({
       });
       setRawDiff("");
       setBaseSha(null);
+      setOmittedUntrackedCount(0);
       setError(null);
       setLoading(false);
       return;
@@ -406,6 +417,7 @@ export function GitDiffPane({
         if (!nextSnapshot.isGitRepo) {
           setRawDiff("");
           setBaseSha(null);
+          setOmittedUntrackedCount(0);
           return;
         }
 
@@ -419,10 +431,12 @@ export function GitDiffPane({
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setRawDiff(loaded.diff);
         setBaseSha(loaded.baseSha);
+        setOmittedUntrackedCount(loaded.omittedUntrackedCount ?? 0);
       } catch (err) {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setRawDiff("");
         setBaseSha(null);
+        setOmittedUntrackedCount(0);
         setError(errorMessage(err));
       } finally {
         if (mountedRef.current && seq === loadSeqRef.current) {
@@ -555,6 +569,9 @@ export function GitDiffPane({
   const hasStageableFiles = Boolean(
     snapshot?.isGitRepo && snapshot.files.some((entry) => entry.unstaged || entry.untracked),
   );
+  const hasStagedFiles = Boolean(
+    snapshot?.isGitRepo && snapshot.files.some((entry) => entry.staged),
+  );
 
   const handleRefresh = useCallback(() => {
     pendingDiscardFocusRef.current = null;
@@ -610,9 +627,27 @@ export function GitDiffPane({
       await stageAllGitFiles(effectiveRoot);
     });
 
-  const handleDiscard = (entry: GitStatusFileEntry) =>
+  const handleUnstageAll = () =>
     runMutation(async () => {
       if (!effectiveRoot) return;
+      await unstageAllGitFiles(effectiveRoot);
+    });
+
+  const handleCommit = () => {
+    const trimmed = commitMessage.trim();
+    if (!trimmed || !hasStagedFiles || !effectiveRoot || mutating) return;
+    const startCwd = cwdRef.current;
+    return runMutation(async () => {
+      await commitGitChanges(effectiveRoot, trimmed);
+      if (mountedRef.current && cwdRef.current === startCwd) {
+        setCommitMessage("");
+      }
+    });
+  };
+
+  const handleDiscard = (entry: GitStatusFileEntry) =>
+    runMutation(async () => {
+      if (!effectiveRoot || entry.unmerged) return;
       await discardGitFile(effectiveRoot, entry, snapshot?.repoRoot ?? effectiveRoot);
     });
 
@@ -791,6 +826,17 @@ export function GitDiffPane({
               Stage all
             </button>
 
+            {scope === "staged" || hasStagedFiles ? (
+              <button
+                type="button"
+                className="git-diff__btn"
+                disabled={!connected || !snapshot?.isGitRepo || !hasStagedFiles || mutating}
+                onClick={() => void handleUnstageAll()}
+              >
+                Unstage all
+              </button>
+            ) : null}
+
             <button
               type="button"
               className="git-diff__btn"
@@ -854,6 +900,40 @@ export function GitDiffPane({
             );
           })}
         </div>
+
+        {connected && snapshot?.isGitRepo && hasStagedFiles ? (
+          <form
+            className="git-diff__toolbar-row"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCommit();
+            }}
+          >
+            <input
+              type="text"
+              className="git-diff__search"
+              style={{ flex: "1 1 200px", paddingLeft: "10px" }}
+              aria-label="Commit message"
+              placeholder="Commit message…"
+              value={commitMessage}
+              disabled={mutating}
+              onChange={(event) => setCommitMessage(event.target.value)}
+            />
+            <button
+              type="submit"
+              className="git-diff__btn git-diff__btn--primary"
+              disabled={
+                !connected ||
+                !snapshot?.isGitRepo ||
+                !hasStagedFiles ||
+                !commitMessage.trim() ||
+                mutating
+              }
+            >
+              Commit
+            </button>
+          </form>
+        ) : null}
       </header>
 
       {error ? (
@@ -868,6 +948,17 @@ export function GitDiffPane({
           <Icon name="alert" size={14} />
           <span>
             Diff preview truncated at 25,000 lines to keep the viewer responsive.
+          </span>
+        </div>
+      ) : null}
+
+      {omittedUntrackedCount > 0 ? (
+        <div className="git-diff__banner git-diff__banner--warning" role="status">
+          <Icon name="alert" size={14} />
+          <span>
+            {omittedUntrackedCount} untracked{" "}
+            {omittedUntrackedCount === 1 ? "file was" : "files were"} omitted from the
+            inline diff (limit: 15 files, 64 KiB each, text only).
           </span>
         </div>
       ) : null}
@@ -957,11 +1048,12 @@ export function GitDiffPane({
                   {filteredSidebarItems.map((item) => {
                     const entry = item.statusEntry;
                     const isSelected = selectedKey === item.key;
+                    const isUnmerged = Boolean(entry?.unmerged);
                     const canStage = Boolean(entry && (entry.unstaged || entry.untracked));
                     const canUnstage = Boolean(entry && entry.staged);
                     const canDiscard = Boolean(entry && (entry.unstaged || entry.untracked));
                     const isConfirmingDiscard =
-                      Boolean(entry) && confirmDiscardPath === entry?.path;
+                      Boolean(entry) && !isUnmerged && confirmDiscardPath === entry?.path;
 
                     return (
                       <li
@@ -973,12 +1065,13 @@ export function GitDiffPane({
                           type="button"
                           className="git-diff__file-select"
                           onClick={() => handleSelectSidebarItem(item)}
-                          title={item.label}
+                          title={isUnmerged ? `${item.label} (unmerged conflict)` : item.label}
                         >
                           <span
                             className="git-diff__status-pill"
                             data-tone={item.badgeTone}
                             aria-hidden="true"
+                            title={isUnmerged ? "Unmerged conflict" : undefined}
                           >
                             {item.badge}
                           </span>
@@ -1079,7 +1172,12 @@ export function GitDiffPane({
                                   type="button"
                                   className="git-diff__action git-diff__action--danger-subtle"
                                   aria-label={`Discard ${entry.path}`}
-                                  disabled={mutating}
+                                  title={
+                                    isUnmerged
+                                      ? "Cannot discard an unmerged conflict file — resolve the conflict and stage it instead."
+                                      : undefined
+                                  }
+                                  disabled={mutating || isUnmerged}
                                   onClick={() => requestDiscardConfirm(entry.path)}
                                 >
                                   Discard

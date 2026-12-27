@@ -286,19 +286,22 @@ async fn provider_list_web_models(
 /// together with the default model (the first the router lists). The webview
 /// boots the engine afterwards, and `app_start` picks the provider up.
 #[tauri::command]
-async fn provider_login(api_key: String) -> Result<Value, RouterError> {
-    let base = provider::default_base_url();
+async fn provider_login(
+    caller: tauri::Webview,
+    api_key: String,
+    base_url: Option<String>,
+) -> Result<Value, RouterError> {
+    if caller.label() != "main" {
+        return Err(RouterError::new(
+            "forbidden",
+            "provider command may only be invoked from main",
+        ));
+    }
+    let base = provider::validate_login_base_url(base_url.as_deref())?;
     let key = api_key.trim().to_string();
     let models = router::fetch_models(&base, &key).await?;
-    let (default_model, default_context_length) = models
-        .first()
-        .map(|first| (first.id.clone(), first.context_length))
-        .ok_or_else(|| RouterError::new("bad_response", "the router lists no models"))?;
-    let base = router::validate_base_url(&base)?;
-    provider::save_login(&base, &key, &default_model, default_context_length)
-        .map_err(|message| RouterError::new("storage", message))?;
-    let _ = provider::sync_router_catalog(&models);
-    Ok(json!({ "status": provider::status(), "models": models }))
+    let status = provider::save_login_with_base_url(&key, Some(&base), &models)?;
+    Ok(json!({ "status": status, "models": models }))
 }
 
 /// Persists the selected model and its context length so subsequent engine
@@ -343,14 +346,21 @@ fn provider_set_auto_compact_percent(percent: u8) -> Result<ProviderStatus, Rout
 /// environment cannot be removed from here.
 #[tauri::command]
 async fn provider_logout(
+    caller: tauri::Webview,
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<Hub>>,
     browser_state: tauri::State<'_, Arc<browser::BrowserWebviewManager>>,
 ) -> Result<ProviderStatus, RouterError> {
+    if caller.label() != "main" {
+        return Err(RouterError::new(
+            "forbidden",
+            "provider command may only be invoked from main",
+        ));
+    }
     if provider::status().source == "environment" {
         return Err(RouterError::new(
             "invalid_input",
-            "the API key comes from the environment; unset CODEX_DESKTOP_API_KEY instead",
+            "the API key comes from the environment; unset CODEX_DESKTOP_API_KEY / CODEX_DESKTOP_API_KEY_ENV instead",
         ));
     }
     provider::clear_login().map_err(|message| RouterError::new("storage", message))?;
@@ -504,7 +514,10 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "zsh",
 ];
 
-fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathBuf, String> {
+fn resolve_confined_path(path: &str, root: Option<&str>) -> Result<std::path::PathBuf, String> {
+    if path.contains('\0') {
+        return Err("path contains null byte".to_string());
+    }
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("path cannot be empty".to_string());
@@ -512,6 +525,9 @@ fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathB
 
     let resolved_root = match root {
         Some(raw) => {
+            if raw.contains('\0') {
+                return Err("workspace root contains null byte".to_string());
+            }
             let trimmed_root = raw.trim();
             if trimmed_root.is_empty() {
                 return Err("workspace root cannot be empty".to_string());
@@ -552,6 +568,12 @@ fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathB
             return Err("path is outside the active workspace".to_string());
         }
     }
+
+    Ok(resolved)
+}
+
+fn validate_open_path(path: &str, root: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let resolved = resolve_confined_path(path, root)?;
 
     if !resolved.is_file() {
         return Err(format!("not a regular file: {path}"));
@@ -726,6 +748,9 @@ fn open_external_url(caller: tauri::Webview, url: String) -> Result<(), String> 
     }
     let validated = browser::validate_external_http_url(&url)?;
     let parsed = tauri::Url::parse(&validated).map_err(|err| err.to_string())?;
+    if !browser::is_valid_parsed_external_url(&parsed) {
+        return Err("Only external http:// and https:// URLs can be previewed.".to_string());
+    }
     let final_url = parsed.to_string();
 
     #[cfg(target_os = "windows")]
@@ -809,6 +834,183 @@ fn open_path(caller: tauri::Webview, path: String, root: Option<String>) -> Resu
     }
 }
 
+/// Reveals a workspace file or directory in the OS file manager without
+/// opening or executing it.
+#[tauri::command]
+fn reveal_path(caller: tauri::Webview, path: String, root: String) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err("reveal_path may only be invoked from main".to_string());
+    }
+    if root.trim().is_empty() {
+        return Err("workspace root cannot be empty".to_string());
+    }
+    let resolved = resolve_confined_path(&path, Some(&root))?;
+
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").arg(&resolved);
+        command
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let raw = resolved
+            .to_str()
+            .ok_or_else(|| format!("cannot represent path as UTF-8: {}", resolved.display()))?;
+        let display_path = strip_windows_verbatim_prefix(raw)?;
+        if display_path.contains('"') {
+            return Err("cannot reveal path containing double quotes".to_string());
+        }
+        let mut command = std::process::Command::new("explorer.exe");
+        command.raw_arg(format!("/select,\"{display_path}\""));
+        command
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let target_dir = resolved.parent().unwrap_or(&resolved);
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(target_dir);
+        command
+    };
+
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = command
+        .spawn()
+        .map_err(|err| format!("cannot reveal {path}: {err}"))?;
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+const DEFAULT_EXPORT_FILENAME: &str = "codex-export.txt";
+static EXPORT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sanitize_export_filename(raw: &str) -> String {
+    let without_controls: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let leaf = without_controls
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let mut cleaned: String = leaf
+        .chars()
+        .filter(|ch| !matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        DEFAULT_EXPORT_FILENAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_export_file_atomic(dest: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    if dest.file_name().is_none() {
+        return Err("export destination has no file name".to_string());
+    }
+    let parent = match dest.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => return Err("export destination has no parent directory".to_string()),
+    };
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..128 {
+        let seq = EXPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".codex-export.{pid}.{seq}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(handle) => {
+                created = Some((tmp, handle));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("cannot create temporary export file: {err}")),
+        }
+    }
+    let (tmp_path, mut handle) = created
+        .ok_or_else(|| format!("cannot create temporary export file in {}", parent.display()))?;
+
+    if let Err(err) = handle
+        .write_all(content.as_bytes())
+        .and_then(|_| handle.sync_all())
+    {
+        drop(handle);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("cannot write export file {}: {err}", dest.display()));
+    }
+    drop(handle);
+
+    provider::restrict_private_path(&tmp_path);
+    provider::clear_readonly_windows(dest);
+
+    if let Err(err) = provider::replace_file(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("cannot save export file {}: {err}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Prompts the user for a destination path and writes exported content
+/// atomically with owner-only permissions. Resolves to `None` when cancelled.
+#[tauri::command]
+async fn save_export_file(
+    caller: tauri::Webview,
+    app: tauri::AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    if caller.label() != "main" {
+        return Err("save_export_file may only be invoked from main".to_string());
+    }
+    let safe_name = sanitize_export_filename(&default_name);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog()
+            .file()
+            .set_file_name(safe_name)
+            .save_file(move |file| {
+                let _ = tx.send(file);
+            });
+    }
+    let Some(chosen) = rx
+        .await
+        .map_err(|_| "save dialog closed without a result".to_string())?
+    else {
+        return Ok(None);
+    };
+    let dest = chosen
+        .into_path()
+        .map_err(|err| format!("invalid export destination path: {err}"))?;
+    let write_dest = dest.clone();
+    tokio::task::spawn_blocking(move || write_export_file_atomic(&write_dest, &content))
+        .await
+        .map_err(|err| format!("export write task failed: {err}"))??;
+    Ok(Some(dest.to_string_lossy().into_owned()))
+}
+
 pub fn run() {
     let tray_flags = tray::load_initial_flags();
     let setup_tray_flags = tray_flags.clone();
@@ -823,6 +1025,7 @@ pub fn run() {
             if let Some(win) = app.get_window("main") {
                 let _ = win.set_resizable(true);
             }
+            setup_python_mgr.set_app_handle(app.handle().clone());
             setup_python_mgr.set_resource_dir(app.path().resource_dir().ok());
             tray::install_tray(app.handle(), &setup_tray_flags);
             Ok(())
@@ -843,9 +1046,11 @@ pub fn run() {
             rpc_respond,
             rpc_respond_error,
             open_path,
+            reveal_path,
             open_external_url,
             pick_folder,
             pick_files,
+            save_export_file,
             projects::workspace_projects,
             provider_status,
             provider_list_models,
@@ -1442,5 +1647,87 @@ mod tests {
 
         fs::remove_dir_all(&home).unwrap();
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn resolve_confined_path_allows_blocked_extensions_and_dirs_but_rejects_nul_and_escape() {
+        let base = scratch_dir("reveal-confined");
+        let ws = base.join("ws");
+        let sub = ws.join("scripts");
+        let script = sub.join("run.sh");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        fs::write(&outside, "secret").unwrap();
+
+        let ws_str = ws.to_str().unwrap();
+        assert_eq!(
+            resolve_confined_path("scripts/run.sh", Some(ws_str)).unwrap(),
+            script.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_confined_path("scripts", Some(ws_str)).unwrap(),
+            sub.canonicalize().unwrap()
+        );
+        assert!(resolve_confined_path("run\0.sh", Some(ws_str))
+            .unwrap_err()
+            .contains("null byte"));
+        assert!(resolve_confined_path("scripts/run.sh", Some("bad\0root"))
+            .unwrap_err()
+            .contains("null byte"));
+        assert!(resolve_confined_path("../secret.txt", Some(ws_str))
+            .unwrap_err()
+            .contains("outside"));
+        assert!(resolve_confined_path("missing.sh", Some(ws_str))
+            .unwrap_err()
+            .contains("not found"));
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn sanitize_export_filename_strips_separators_controls_and_dotdot() {
+        assert_eq!(sanitize_export_filename("conversation.md"), "conversation.md");
+        assert_eq!(sanitize_export_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_export_filename(r"C:\Users\alice\chat.json"),
+            "chat.json"
+        );
+        assert_eq!(sanitize_export_filename("bad\0name\r\n.md"), "badname.md");
+        assert_eq!(sanitize_export_filename("report..2026.md"), "report.2026.md");
+        assert_eq!(sanitize_export_filename("notes.md. "), "notes.md");
+        assert_eq!(sanitize_export_filename("chat:1*?.md"), "chat1.md");
+        for fallback in ["", "   ", ".", "..", "...", "....", "a/b/..", "dir/", "\0\n"] {
+            assert_eq!(
+                sanitize_export_filename(fallback),
+                DEFAULT_EXPORT_FILENAME,
+                "for {fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_export_file_atomic_replaces_content_and_restricts_unix_mode() {
+        let dir = scratch_dir("export-atomic");
+        let dest = dir.join("export.md");
+        fs::write(&dest, "old").unwrap();
+
+        write_export_file_atomic(&dest, "new content").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new content");
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("export.md")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

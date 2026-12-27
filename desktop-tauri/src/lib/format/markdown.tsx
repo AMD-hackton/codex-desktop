@@ -9,9 +9,12 @@
  */
 
 import type { ReactNode } from "react";
+import { decodeFileUrl } from "./documentFiles";
 
 export type RenderMarkdownOptions = {
   renderCodeBlock?: (code: string, language: string, key: string) => ReactNode;
+  cwd?: string | null;
+  onOpenFile?: (path: string) => void;
 };
 
 type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
@@ -34,7 +37,8 @@ type InlineToken =
   | { type: "strong"; value: string }
   | { type: "em"; value: string }
   | { type: "code"; value: string }
-  | { type: "link"; label: string; url: string };
+  | { type: "link"; label: string; url: string }
+  | { type: "fileLink"; label: string; path: string };
 
 const FENCE_OPEN = /^\s*```([A-Za-z0-9_+#.-]*)(?:[^A-Za-z0-9_+#.-`\n][^`]*)?$/;
 const FENCE_CLOSE = /^\s*```\s*$/;
@@ -47,8 +51,37 @@ const TASK_PREFIX = /^\[([ xX])\](?:[ \t]+(.*))?$/;
 const TABLE_ALIGN_CELL = /^:?-{1,}:?$/;
 const MAX_QUOTE_DEPTH = 8;
 
-/** Only these schemes may become a link; everything else stays as text. */
+/** Only these schemes may become an anchor; local file paths become file-link buttons. */
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+const CONTROL_CHAR_ANY_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const WINDOWS_DRIVE_LINK_RE = /^[A-Za-z]:[\\/]/;
+
+function resolveLocalFileLink(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_ANY_RE.test(trimmed)) return null;
+  const candidate = /^file:/i.test(trimmed) ? decodeFileUrl(trimmed) : trimmed;
+  if (!candidate) return null;
+  // Reject protocol-relative, UNC, and parent-traversal paths so unopenable links stay plain text.
+  if (
+    candidate.startsWith("//") ||
+    candidate.startsWith("/\\") ||
+    candidate.startsWith("\\\\") ||
+    candidate.split(/[\\/]/).includes("..")
+  ) {
+    return null;
+  }
+  if (/^file:/i.test(trimmed)) {
+    return candidate;
+  }
+  if (
+    candidate.startsWith("/") ||
+    candidate.startsWith("./") ||
+    WINDOWS_DRIVE_LINK_RE.test(candidate)
+  ) {
+    return candidate;
+  }
+  return null;
+}
 
 const ESCAPABLE = new Set([
   "\\",
@@ -315,8 +348,8 @@ function tokenizeInline(input: string): InlineToken[] {
       continue;
     }
 
-    // [label](url) — rendered as an anchor only for http(s)/mailto. Anything
-    // else is preserved verbatim as plain text.
+    // [label](url) — rendered as an anchor for http(s)/mailto, or a button for
+    // safe local file paths. Anything else stays visible as plain text.
     if (char === "[") {
       const labelEnd = input.indexOf("]", index + 1);
       if (labelEnd > index && input[labelEnd + 1] === "(") {
@@ -327,6 +360,13 @@ function tokenizeInline(input: string): InlineToken[] {
           if (SAFE_URL.test(url)) {
             flush();
             tokens.push({ type: "link", label, url });
+            index = urlEnd + 1;
+            continue;
+          }
+          const localPath = resolveLocalFileLink(url);
+          if (localPath !== null) {
+            flush();
+            tokens.push({ type: "fileLink", label, path: localPath });
             index = urlEnd + 1;
             continue;
           }
@@ -352,6 +392,8 @@ function tokenizeInline(input: string): InlineToken[] {
 function renderInlineTokens(
   tokens: InlineToken[],
   keyPrefix: string,
+  options?: RenderMarkdownOptions,
+  inLink = false,
 ): ReactNode[] {
   return tokens.map((token, tokenIndex) => {
     const key = `${keyPrefix}-${tokenIndex}`;
@@ -363,25 +405,64 @@ function renderInlineTokens(
       case "strong":
         return (
           <strong key={key}>
-            {renderInlineTokens(tokenizeInline(token.value), key)}
+            {renderInlineTokens(tokenizeInline(token.value), key, options, inLink)}
           </strong>
         );
       case "em":
         return (
-          <em key={key}>{renderInlineTokens(tokenizeInline(token.value), key)}</em>
+          <em key={key}>
+            {renderInlineTokens(tokenizeInline(token.value), key, options, inLink)}
+          </em>
         );
       case "link":
+        if (inLink) {
+          return renderInlineTokens(tokenizeInline(token.label), key, options, true);
+        }
         return (
           <a key={key} href={token.url} target="_blank" rel="noreferrer">
-            {renderInlineTokens(tokenizeInline(token.label), key)}
+            {renderInlineTokens(tokenizeInline(token.label), key, options, true)}
           </a>
+        );
+      case "fileLink":
+        if (inLink) {
+          return renderInlineTokens(tokenizeInline(token.label), key, options, true);
+        }
+        return (
+          <button
+            key={key}
+            type="button"
+            className="md-file-link"
+            title={`Open ${token.path}`}
+            onClick={() => {
+              if (options?.onOpenFile) {
+                options.onOpenFile(token.path);
+                return;
+              }
+              const trimmedCwd = typeof options?.cwd === "string" ? options.cwd.trim() : "";
+              window.dispatchEvent(
+                new CustomEvent("codex:open-file", {
+                  detail: {
+                    path: token.path,
+                    edit: false,
+                    ...(trimmedCwd ? { cwd: trimmedCwd } : {}),
+                  },
+                }),
+              );
+            }}
+          >
+            {renderInlineTokens(tokenizeInline(token.label), key, options, true)}
+          </button>
         );
     }
   });
 }
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
-  return renderInlineTokens(tokenizeInline(text), keyPrefix);
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  options?: RenderMarkdownOptions,
+): ReactNode[] {
+  return renderInlineTokens(tokenizeInline(text), keyPrefix, options);
 }
 
 function parseBulletItem(rawText: string, spaces: string): ListItem {
@@ -576,9 +657,9 @@ function renderBlocks(
     const key = `${keyPrefix}-${blockIndex}`;
     switch (block.kind) {
       case "paragraph":
-        return <p key={key}>{renderInline(block.text, key)}</p>;
+        return <p key={key}>{renderInline(block.text, key, options)}</p>;
       case "heading": {
-        const content = renderInline(block.text, key);
+        const content = renderInline(block.text, key, options);
         switch (block.level) {
           case 1:
             return <h1 key={key}>{content}</h1>;
@@ -625,7 +706,7 @@ function renderBlocks(
                         key={cellKey}
                         style={align ? { textAlign: align } : undefined}
                       >
-                        {renderInline(header, cellKey)}
+                        {renderInline(header, cellKey, options)}
                       </th>
                     );
                   })}
@@ -643,7 +724,7 @@ function renderBlocks(
                             key={cellKey}
                             style={align ? { textAlign: align } : undefined}
                           >
-                            {renderInline(cell, cellKey)}
+                            {renderInline(cell, cellKey, options)}
                           </td>
                         );
                       })}
@@ -668,7 +749,7 @@ function renderBlocks(
                   {item.text ? " " : null}
                 </>
               ) : null}
-              {item.text ? renderInline(item.text, itemKey) : null}
+              {item.text ? renderInline(item.text, itemKey, options) : null}
             </li>
           );
         });
@@ -719,24 +800,14 @@ export function renderMarkdownWithMeta(
 }
 
 /**
- * Returns `true` when the trailing parsed block cannot display a CSS `::after`
- * streaming caret on its own (empty document, void `<hr>` rule, or an empty
- * `<blockquote>` whose inner block list is empty or ends in a void block).
- */
-export function needsTrailingBlockCursor(source: string): boolean {
-  const normalized = typeof source === "string" ? source : "";
-  return trailingBlocksNeedCursor(parseBlocks(normalized));
-}
-
-/**
  * Renders a safe Markdown subset to React nodes.
  *
  * Supported: blank-line paragraphs, `**bold**`, `*italic*`/`_italic_`,
- * `` `inline code` ``, `[label](url)` links (http(s)/mailto only), `-`/`*`
- * bullets, `- [ ]`/`- [x]` task items, `1.` lists, `#`–`######` headings,
- * `>` blockquotes, GFM pipe tables, `---` rules and ``` fenced code.
- * Unclosed markers render literally. The input is treated as untrusted data:
- * no raw HTML is ever produced.
+ * `` `inline code` ``, `[label](url)` links (http(s)/mailto and safe local
+ * file paths), `-`/`*` bullets, `- [ ]`/`- [x]` task items, `1.` lists,
+ * `#`–`######` headings, `>` blockquotes, GFM pipe tables, `---` rules and
+ * ``` fenced code. Unclosed markers render literally. The input is treated as
+ * untrusted data: no raw HTML is ever produced.
  */
 export function renderMarkdown(
   text: string,

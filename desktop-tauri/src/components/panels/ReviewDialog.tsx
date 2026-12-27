@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { startReview } from "../../lib/api/interactions";
+import { archiveThread, deleteThread, startThread } from "../../lib/api/threads";
 import type { ReviewDelivery } from "../../lib/protocol/v2/ReviewDelivery";
 import type { ReviewStartResponse } from "../../lib/protocol/v2/ReviewStartResponse";
 import type { ReviewTarget } from "../../lib/protocol/v2/ReviewTarget";
@@ -10,6 +11,8 @@ export interface ReviewDialogProps {
   open: boolean;
   threadId: string | null;
   running: boolean;
+  cwd?: string | null;
+  initialTarget?: ReviewTarget["type"];
   onClose(): void;
   onStarted(result: ReviewStartResponse, delivery: ReviewDelivery): void;
 }
@@ -74,6 +77,8 @@ export function ReviewDialog({
   open,
   threadId,
   running,
+  cwd,
+  initialTarget,
   onClose,
   onStarted,
 }: ReviewDialogProps) {
@@ -85,12 +90,17 @@ export function ReviewDialog({
 
   const openRef = useRef(open);
   openRef.current = open;
+  const initialTargetRef = useRef(initialTarget);
+  initialTargetRef.current = initialTarget;
   const mountedRef = useRef(true);
   const sessionRef = useRef(0);
   const submittingRef = useRef(false);
+  const branchDirtyRef = useRef(false);
   const pointerDownOnBackdropRef = useRef(false);
 
-  const [targetType, setTargetType] = useState<TargetPreset>("uncommittedChanges");
+  const [targetType, setTargetType] = useState<TargetPreset>(
+    initialTarget ?? "uncommittedChanges",
+  );
   const [branch, setBranch] = useState("main");
   const [sha, setSha] = useState("");
   const [commitTitle, setCommitTitle] = useState("");
@@ -121,7 +131,8 @@ export function ReviewDialog({
     pointerDownOnBackdropRef.current = false;
 
     if (open) {
-      setTargetType("uncommittedChanges");
+      branchDirtyRef.current = false;
+      setTargetType(initialTargetRef.current ?? "uncommittedChanges");
       setBranch("main");
       setSha("");
       setCommitTitle("");
@@ -145,13 +156,20 @@ export function ReviewDialog({
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
+    // Keep "main" as the default base branch rather than prefilling the current
+    // checked-out HEAD branch (which would compare HEAD against itself).
+  }, [open, cwd]);
+
+  useEffect(() => {
     if (open) {
       initialRadioRef.current?.focus();
     }
   }, [open]);
 
+  const missingInlineThread = delivery === "inline" && !threadId;
   const inlineBlockedByRunning = delivery === "inline" && running;
-  const canSubmit = Boolean(threadId) && !inlineBlockedByRunning && !submitting;
+  const canSubmit = !missingInlineThread && !inlineBlockedByRunning && !submitting;
 
   const handleTargetChange = (next: TargetPreset) => {
     setTargetType(next);
@@ -165,8 +183,8 @@ export function ReviewDialog({
 
   const handleSubmit = async () => {
     if (submitting || submittingRef.current) return;
-    if (!threadId) {
-      setError("Start or select a chat before starting a review.");
+    if (delivery === "inline" && !threadId) {
+      setError("Start or select a chat before starting an inline review.");
       return;
     }
     if (delivery === "inline" && running) {
@@ -221,7 +239,38 @@ export function ReviewDialog({
     setError(null);
 
     try {
-      const result = await startReview({ threadId, target, delivery });
+      let result: ReviewStartResponse;
+      if (delivery === "detached") {
+        // codex-rs ReviewDelivery only accepts "inline"; emulate detached delivery
+        // by creating a fresh thread and running an inline review on it.
+        const trimmedCwd = cwd?.trim();
+        const created = await startThread({
+          ...(trimmedCwd ? { cwd: trimmedCwd } : {}),
+        });
+        const createdThreadId = created.thread.id;
+        const cleanupCreated = () => {
+          void deleteThread({ threadId: createdThreadId }).catch(() =>
+            archiveThread({ threadId: createdThreadId }).catch(() => undefined),
+          );
+        };
+        if (!mountedRef.current || session !== sessionRef.current) {
+          cleanupCreated();
+          return;
+        }
+        try {
+          const reviewRes = await startReview({
+            threadId: createdThreadId,
+            target,
+            delivery: "inline",
+          });
+          result = { ...reviewRes, reviewThreadId: createdThreadId };
+        } catch (reviewErr) {
+          cleanupCreated();
+          throw reviewErr;
+        }
+      } else {
+        result = await startReview({ threadId: threadId!, target, delivery: "inline" });
+      }
       if (!mountedRef.current || session !== sessionRef.current) return;
       onStarted(result, delivery);
       onClose();
@@ -290,11 +339,11 @@ export function ReviewDialog({
         </header>
 
         <div className="interaction-dialog__body">
-          {!threadId && (
+          {missingInlineThread && (
             <div className="interaction-dialog__alert interaction-dialog__alert--warning" role="status">
               <Icon name="info" size={14} />
               <div className="interaction-dialog__alert-content">
-                Start or select a conversation before running a code review.
+                Start or select a conversation before running an inline code review, or choose Detached delivery.
               </div>
             </div>
           )}
@@ -347,6 +396,7 @@ export function ReviewDialog({
                             placeholder="main"
                             value={branch}
                             onChange={(event) => {
+                              branchDirtyRef.current = true;
                               setBranch(event.target.value);
                               if (error) setError(null);
                             }}

@@ -189,6 +189,6 @@ export function stripAnsi(input: string): string {
 }
 
 /** Returns true when the text contains any ANSI escape introducer (ESC or C1). */
-export function hasAnsi(input: string): boolean {
+function hasAnsi(input: string): boolean {
   return ANSI_PRESENT.test(input);
 }

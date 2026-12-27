@@ -51,6 +51,44 @@ export function isUnsupportedMethodError(err: unknown): boolean {
   return false;
 }
 
+const MAX_BACKGROUND_TERMINAL_PAGES = 10;
+
+function matchesThreadNotFoundText(text: string): boolean {
+  return text.toLowerCase().includes("thread not found");
+}
+
+function isInvalidRequestCode(code: unknown): boolean {
+  return code === -32600 || code === "-32600";
+}
+
+function isThreadNotFoundError(err: unknown): boolean {
+  if (err === null || err === undefined) return false;
+  if (typeof err === "string") {
+    return matchesThreadNotFoundText(err) && err.includes("-32600");
+  }
+  if (err instanceof Error) {
+    const maybeCoded = err as Error & { code?: unknown };
+    if (isInvalidRequestCode(maybeCoded.code) && matchesThreadNotFoundText(err.message)) {
+      return true;
+    }
+    return matchesThreadNotFoundText(err.message) && err.message.includes("-32600");
+  }
+  if (typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (
+      isInvalidRequestCode(record.code) &&
+      typeof record.message === "string" &&
+      matchesThreadNotFoundText(record.message)
+    ) {
+      return true;
+    }
+    if ("error" in record && record.error !== undefined && record.error !== err) {
+      return isThreadNotFoundError(record.error);
+    }
+  }
+  return false;
+}
+
 /**
  * Fetch the active thread goal, degrading gracefully when the engine does not
  * implement `thread/goal/get`.
@@ -66,38 +104,85 @@ export async function getThreadGoal(
     if (isUnsupportedMethodError(err)) {
       return { goal: null, supported: false };
     }
+    if (isThreadNotFoundError(err)) {
+      return { goal: null, supported: true };
+    }
     throw err;
   }
 }
 
 /** Set or update the goal for a thread. */
 export async function setThreadGoal(params: ThreadGoalSetParams): Promise<ThreadGoal> {
-  const res = await rpcRequest<ThreadGoalSetResponse>("thread/goal/set", params);
+  // Generated TS bindings lag the Rust schema's `origin` provenance field;
+  // pass `origin: "user"` so explicit desktop UI actions remain authorized.
+  const wireParams = {
+    ...params,
+    origin: "user",
+  } as unknown as ThreadGoalSetParams;
+  const res = await rpcRequest<ThreadGoalSetResponse>("thread/goal/set", wireParams);
   return res.goal;
 }
 
 /** Clear the goal configured on a thread. */
 export function clearThreadGoal(threadId: string): Promise<ThreadGoalClearResponse> {
-  const params: ThreadGoalClearParams = { threadId };
+  // Generated TS bindings lag the Rust schema's `origin` provenance field.
+  const params = { threadId, origin: "user" } as unknown as ThreadGoalClearParams;
   return rpcRequest<ThreadGoalClearResponse>("thread/goal/clear", params);
 }
 
 /**
- * List running background terminals for a thread, degrading gracefully when the
- * engine does not implement `thread/backgroundTerminals/list`.
+ * List running background terminals for a thread, following pagination cursors
+ * up to 10 pages. Degrades gracefully when the engine does not implement
+ * `thread/backgroundTerminals/list`, and treats `-32600` "thread not found"
+ * errors on unloaded historical threads as empty.
  */
 export async function listThreadBackgroundTerminals(
   params: ThreadBackgroundTerminalsListParams,
 ): Promise<{ data: ThreadBackgroundTerminal[]; supported: boolean }> {
+  const data: ThreadBackgroundTerminal[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null =
+    typeof params.cursor === "string" && params.cursor.length > 0
+      ? params.cursor
+      : null;
+  if (cursor !== null) {
+    seenCursors.add(cursor);
+  }
+
   try {
-    const res = await rpcRequest<ThreadBackgroundTerminalsListResponse>(
-      "thread/backgroundTerminals/list",
-      params,
-    );
-    return { data: res?.data ?? [], supported: true };
+    for (let page = 0; page < MAX_BACKGROUND_TERMINAL_PAGES; page += 1) {
+      const pageParams: ThreadBackgroundTerminalsListParams =
+        cursor !== null
+          ? { ...params, cursor }
+          : {
+              threadId: params.threadId,
+              ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            };
+      const res = await rpcRequest<ThreadBackgroundTerminalsListResponse>(
+        "thread/backgroundTerminals/list",
+        pageParams,
+      );
+      if (Array.isArray(res?.data)) {
+        data.push(...res.data);
+      }
+
+      const nextCursor =
+        typeof res?.nextCursor === "string" && res.nextCursor.length > 0
+          ? res.nextCursor
+          : null;
+      if (!nextCursor || seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return { data, supported: true };
   } catch (err) {
     if (isUnsupportedMethodError(err)) {
       return { data: [], supported: false };
+    }
+    if (isThreadNotFoundError(err)) {
+      return { data: [], supported: true };
     }
     throw err;
   }

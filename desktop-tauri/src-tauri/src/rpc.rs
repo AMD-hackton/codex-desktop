@@ -483,6 +483,12 @@ impl Hub {
     }
 }
 
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Only string and integer ids are valid JSON-RPC ids; anything else (float,
 /// bool, object, null) would produce a response the engine cannot correlate.
 fn validate_response_id(id: &Value) -> Result<(), String> {
@@ -501,11 +507,7 @@ fn spawn_stderr_reader(
         let mut reader = BufReader::new(stderr);
         let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut discarding = false;
-        loop {
-            let available = match reader.fill_buf().await {
-                Ok(buf) => buf,
-                Err(_) => break,
-            };
+        while let Ok(available) = reader.fill_buf().await {
             if available.is_empty() {
                 if !line_buf.is_empty() {
                     while matches!(line_buf.last(), Some(b'\r')) {
@@ -548,6 +550,7 @@ fn spawn_stderr_reader(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reader_task(
     shared: Arc<Shared>,
     stdin_slot: Arc<tokio::sync::Mutex<Option<(u64, ChildStdin)>>>,

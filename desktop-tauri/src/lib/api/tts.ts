@@ -7,6 +7,9 @@
  */
 
 const MAX_SPEECH_CHARS = 12_000;
+const MAX_UTTERANCE_CHARS = 2_500;
+const VOICES_TIMEOUT_MS = 400;
+const CANCEL_TO_SPEAK_DELAY_MS = 30;
 const INLINE_CODE_BLOCK_MAX_CHARS = 220;
 const INLINE_CODE_BLOCK_MAX_LINES = 4;
 
@@ -27,10 +30,22 @@ let activeThreadId: string | null | undefined = undefined;
 let currentUtterance: SpeechSynthesisUtterance | null = null;
 let lastError: TtsError | null = null;
 let lastErrorThreadId: string | null | undefined = undefined;
+let activeToken = 0;
+let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+let voicesLoaded = false;
+let voicesAvailable: boolean | null = null;
+let voicesProbePromise: Promise<boolean> | null = null;
 
 function notify(): void {
   for (const listener of listeners) {
     listener();
+  }
+}
+
+function clearPendingTimer(): void {
+  if (pendingTimer !== null) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
   }
 }
 
@@ -41,6 +56,168 @@ function getUtteranceConstructor(): typeof SpeechSynthesisUtterance | null {
     return win.SpeechSynthesisUtterance;
   }
   return null;
+}
+
+function hasSpeechApi(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "speechSynthesis" in window &&
+    Boolean(window.speechSynthesis) &&
+    typeof window.speechSynthesis.speak === "function" &&
+    typeof window.speechSynthesis.cancel === "function" &&
+    getUtteranceConstructor() !== null
+  );
+}
+
+function safeGetVoices(synth: SpeechSynthesis): SpeechSynthesisVoice[] {
+  if (typeof synth.getVoices !== "function") return [];
+  try {
+    const voices = synth.getVoices();
+    return Array.isArray(voices) ? voices : [];
+  } catch {
+    return [];
+  }
+}
+
+function probeVoicesOnce(synth: SpeechSynthesis): Promise<boolean> {
+  if (safeGetVoices(synth).length > 0) {
+    voicesLoaded = true;
+    voicesAvailable = true;
+    return Promise.resolve(true);
+  }
+  if (voicesLoaded) {
+    return Promise.resolve(voicesAvailable === true);
+  }
+  if (voicesProbePromise) {
+    return voicesProbePromise;
+  }
+
+  voicesProbePromise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (typeof synth.removeEventListener === "function") {
+        try {
+          synth.removeEventListener("voiceschanged", handleVoicesChanged);
+        } catch {
+          // Ignore listener removal errors on partial mocks.
+        }
+      }
+    };
+
+    const finish = (available: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      voicesLoaded = true;
+      voicesAvailable = available;
+      voicesProbePromise = null;
+      notify();
+      resolve(available);
+    };
+
+    const handleVoicesChanged = () => {
+      if (safeGetVoices(synth).length > 0) {
+        finish(true);
+      }
+    };
+
+    if (typeof synth.addEventListener === "function") {
+      try {
+        synth.addEventListener("voiceschanged", handleVoicesChanged);
+      } catch {
+        // Fall back to the timeout check alone.
+      }
+    }
+
+    timer = setTimeout(() => {
+      finish(safeGetVoices(synth).length > 0);
+    }, VOICES_TIMEOUT_MS);
+  });
+
+  return voicesProbePromise;
+}
+
+function findLastRegexCut(
+  text: string,
+  regex: RegExp,
+  minCut: number,
+  fullText?: string,
+): number {
+  let best = -1;
+  regex.lastIndex = 0;
+  let match = regex.exec(text);
+  while (match !== null) {
+    const end = match.index + match[0].length;
+    const atValidBoundary =
+      !fullText || end < text.length || fullText[end] === undefined || /\s/.test(fullText[end]);
+    if (end >= minCut && end <= text.length && atValidBoundary) {
+      best = end;
+    }
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+    }
+    match = regex.exec(text);
+  }
+  return best;
+}
+
+function splitTextForSpeech(text: string, maxChunkChars = MAX_UTTERANCE_CHARS): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChunkChars) return [trimmed];
+
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  const minBreak = Math.floor(maxChunkChars * 0.4);
+
+  while (remaining.length > maxChunkChars) {
+    const windowText = remaining.slice(0, maxChunkChars);
+    let cut = -1;
+
+    const paraIdx = windowText.lastIndexOf("\n\n");
+    if (paraIdx >= minBreak) {
+      cut = paraIdx + 2;
+    } else {
+      const lineIdx = windowText.lastIndexOf("\n");
+      if (lineIdx >= minBreak) {
+        cut = lineIdx + 1;
+      }
+    }
+
+    if (cut < 0) {
+      cut = findLastRegexCut(windowText, /[.!?]["')\]]*(?:\s+|$)/g, minBreak, remaining);
+    }
+    if (cut < 0) {
+      cut = findLastRegexCut(windowText, /[;:,](?:\s+|$)/g, minBreak, remaining);
+    }
+    if (cut < 0) {
+      cut = findLastRegexCut(windowText, /\s+/g, 1, remaining);
+    }
+    if (cut <= 0) {
+      cut = maxChunkChars;
+      const lastCode = remaining.charCodeAt(cut - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+        cut -= 1;
+      }
+    }
+
+    const chunk = remaining.slice(0, cut).trim();
+    if (chunk) {
+      chunks.push(chunk);
+    }
+    remaining = remaining.slice(cut).trimStart();
+  }
+
+  if (remaining) {
+    chunks.push(remaining);
+  }
+  return chunks;
 }
 
 function formatTtsError(event: unknown): string {
@@ -133,14 +310,20 @@ function stripInlineLinksAndImages(input: string, imagesOnly: boolean): string {
 }
 
 export function isTtsSupported(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    "speechSynthesis" in window &&
-    Boolean(window.speechSynthesis) &&
-    typeof window.speechSynthesis.speak === "function" &&
-    typeof window.speechSynthesis.cancel === "function" &&
-    getUtteranceConstructor() !== null
-  );
+  if (!hasSpeechApi()) return false;
+  const synth = window.speechSynthesis;
+  if (typeof synth.getVoices !== "function") return true;
+  const voices = safeGetVoices(synth);
+  if (voices.length > 0) {
+    voicesLoaded = true;
+    voicesAvailable = true;
+    return true;
+  }
+  if (voicesLoaded && voicesAvailable === false) {
+    return false;
+  }
+  void probeVoicesOnce(synth);
+  return true;
 }
 
 /**
@@ -255,58 +438,132 @@ export function clearTtsError(id?: string): void {
 }
 
 export function speakText(id: string, rawText: string, threadId?: string | null): boolean {
-  if (!isTtsSupported()) return false;
+  if (!hasSpeechApi()) return false;
 
   const cleaned = stripMarkdownForSpeech(rawText);
   if (!cleaned) {
     return false;
   }
 
+  const chunks = splitTextForSpeech(cleaned, MAX_UTTERANCE_CHARS);
+  if (chunks.length === 0) {
+    return false;
+  }
+
   const Utterance = getUtteranceConstructor();
   if (!Utterance) return false;
 
-  try {
-    // Clear currentUtterance before cancel() so synchronous end/error callbacks
-    // for a previous utterance do not overwrite the new utterance state.
-    currentUtterance = null;
-    activeId = null;
-    activeThreadId = undefined;
-    lastError = null;
-    lastErrorThreadId = undefined;
-    window.speechSynthesis.cancel();
+  const synth = window.speechSynthesis;
+  const needsVoiceProbe = typeof synth.getVoices === "function" && safeGetVoices(synth).length === 0;
+  if (needsVoiceProbe && voicesLoaded && voicesAvailable === false) {
+    return false;
+  }
 
-    const utterance = new Utterance(cleaned);
-    currentUtterance = utterance;
+  const token = ++activeToken;
+  let failedSynchronously = false;
+
+  try {
+    // Clear pending timers and currentUtterance before cancel() so synchronous
+    // end/error callbacks for a previous utterance do not clobber the new state.
+    clearPendingTimer();
+    const needsCancelDelay = Boolean(synth.speaking || synth.pending);
+    currentUtterance = null;
     activeId = id;
     activeThreadId = threadId;
-    let failedSynchronously = false;
-
-    utterance.onend = () => {
-      if (currentUtterance !== utterance) return;
-      currentUtterance = null;
-      activeId = null;
-      activeThreadId = undefined;
-      notify();
-    };
-
-    utterance.onerror = (event) => {
-      if (currentUtterance !== utterance) return;
-      failedSynchronously = true;
-      currentUtterance = null;
-      activeId = null;
-      activeThreadId = undefined;
-      lastError = {
-        id,
-        message: formatTtsError(event),
-      };
-      lastErrorThreadId = threadId;
-      notify();
-    };
-
+    lastError = null;
+    lastErrorThreadId = undefined;
+    synth.cancel();
     notify();
-    window.speechSynthesis.speak(utterance);
+
+    const speakChunk = (chunkIndex: number) => {
+      if (token !== activeToken) return;
+      if (chunkIndex >= chunks.length) {
+        currentUtterance = null;
+        activeId = null;
+        activeThreadId = undefined;
+        notify();
+        return;
+      }
+
+      try {
+        const utterance = new Utterance(chunks[chunkIndex]);
+        currentUtterance = utterance;
+
+        utterance.onend = () => {
+          if (token !== activeToken || currentUtterance !== utterance) return;
+          speakChunk(chunkIndex + 1);
+        };
+
+        utterance.onerror = (event) => {
+          if (token !== activeToken || currentUtterance !== utterance) return;
+          failedSynchronously = true;
+          currentUtterance = null;
+          activeId = null;
+          activeThreadId = undefined;
+          lastError = {
+            id,
+            message: formatTtsError(event),
+          };
+          lastErrorThreadId = threadId;
+          notify();
+        };
+
+        synth.speak(utterance);
+      } catch (err) {
+        if (token !== activeToken) return;
+        failedSynchronously = true;
+        currentUtterance = null;
+        activeId = null;
+        activeThreadId = undefined;
+        lastError = {
+          id,
+          message:
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : "Unable to start speech playback.",
+        };
+        lastErrorThreadId = threadId;
+        notify();
+      }
+    };
+
+    const scheduleStart = () => {
+      if (token !== activeToken) return;
+      if (needsCancelDelay) {
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
+          speakChunk(0);
+        }, CANCEL_TO_SPEAK_DELAY_MS);
+      } else {
+        speakChunk(0);
+      }
+    };
+
+    if (needsVoiceProbe) {
+      void probeVoicesOnce(synth).then((hasVoices) => {
+        if (token !== activeToken) return;
+        if (!hasVoices) {
+          currentUtterance = null;
+          activeId = null;
+          activeThreadId = undefined;
+          lastError = {
+            id,
+            message: "No speech voice is available.",
+          };
+          lastErrorThreadId = threadId;
+          notify();
+          return;
+        }
+        scheduleStart();
+      });
+      return true;
+    }
+
+    scheduleStart();
     return !failedSynchronously;
   } catch (err) {
+    if (token !== activeToken) return false;
+    clearPendingTimer();
     currentUtterance = null;
     activeId = null;
     activeThreadId = undefined;
@@ -336,7 +593,9 @@ export function stopSpeaking(id?: string): void {
     return;
   }
 
-  const hadActive = activeId !== null || currentUtterance !== null;
+  const hadActive = activeId !== null || currentUtterance !== null || pendingTimer !== null;
+  activeToken += 1;
+  clearPendingTimer();
   currentUtterance = null;
   activeId = null;
   activeThreadId = undefined;
@@ -364,7 +623,8 @@ export function stopSpeakingForThread(threadId: string | null | undefined): void
   if (threadId === undefined) return;
 
   const matchesActive =
-    (activeId !== null || currentUtterance !== null) && activeThreadId === threadId;
+    (activeId !== null || currentUtterance !== null || pendingTimer !== null) &&
+    activeThreadId === threadId;
   const matchesError = lastError !== null && lastErrorThreadId === threadId;
 
   if (matchesActive && activeId !== null) {

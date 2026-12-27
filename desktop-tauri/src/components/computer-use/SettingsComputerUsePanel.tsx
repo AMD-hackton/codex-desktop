@@ -39,20 +39,28 @@ const BROWSER_LABELS: Record<BrowserId, string> = {
 
 function browserStatusText(
   installed: boolean,
+  enabled: boolean,
+  policyLocked: boolean,
   result?: BrowserConnectionTestResult | null,
 ): string {
   if (!installed) {
     return "Browser extension not installed";
   }
+  if (policyLocked) {
+    return "Disabled by managed requirements";
+  }
+  if (!enabled) {
+    return "Extension installed (disabled)";
+  }
   if (result?.connected) {
     if (typeof result.tabCount === "number") {
-      return `Browser extension connected · ${result.tabCount} open ${
+      return `Bridge connected · ${result.tabCount} open ${
         result.tabCount === 1 ? "tab" : "tabs"
       }`;
     }
-    return "Browser extension connected";
+    return "Bridge connected";
   }
-  return "Browser extension installed";
+  return "Extension files unpacked (load in browser & test connection)";
 }
 
 export function SettingsComputerUsePanel({
@@ -544,6 +552,9 @@ export function SettingsComputerUsePanel({
                 Add app
               </button>
             </div>
+            <p className="computer-use__section-desc">
+              Enforced by Codex&apos;s helper scripts (not OS TCC permissions or sandbox isolation).
+            </p>
 
             {state.alwaysAllowedApps.length === 0 ? (
               <div className="computer-use__empty-apps">None yet</div>
@@ -596,16 +607,20 @@ export function SettingsComputerUsePanel({
                     <span className="computer-use__row-desc">
                       <span
                         className={`computer-use__status-dot ${
-                          chrome.installed
-                            ? "computer-use__status-dot--installed"
-                            : "computer-use__status-dot--missing"
+                          !chrome.installed || policyLocked || !chrome.enabled
+                            ? "computer-use__status-dot--missing"
+                            : chromeConnection?.connected
+                              ? "computer-use__status-dot--installed"
+                              : "computer-use__status-dot--unpacked"
                         }`}
                         aria-hidden="true"
                       />
                       <span className="computer-use__row-desc-text">
                         {browserStatusText(
                           chrome.installed,
-                          policyLocked ? null : chromeConnection,
+                          chrome.enabled,
+                          policyLocked,
+                          policyLocked || !chrome.enabled ? null : chromeConnection,
                         )}
                       </span>
                     </span>
@@ -662,16 +677,20 @@ export function SettingsComputerUsePanel({
                     <span className="computer-use__row-desc">
                       <span
                         className={`computer-use__status-dot ${
-                          edge.installed
-                            ? "computer-use__status-dot--installed"
-                            : "computer-use__status-dot--missing"
+                          !edge.installed || policyLocked || !edge.enabled
+                            ? "computer-use__status-dot--missing"
+                            : edgeConnection?.connected
+                              ? "computer-use__status-dot--installed"
+                              : "computer-use__status-dot--unpacked"
                         }`}
                         aria-hidden="true"
                       />
                       <span className="computer-use__row-desc-text">
                         {browserStatusText(
                           edge.installed,
-                          policyLocked ? null : edgeConnection,
+                          edge.enabled,
+                          policyLocked,
+                          policyLocked || !edge.enabled ? null : edgeConnection,
                         )}
                       </span>
                     </span>
@@ -725,7 +744,7 @@ export function SettingsComputerUsePanel({
                     <span className="computer-use__row-name">Microsoft Excel</span>
                     <span className="computer-use__row-desc">
                       <span className="computer-use__row-desc-text">
-                        Let Codex use Microsoft Excel tools for additional control
+                        Offline .xlsx file read/write (no live COM desktop control)
                       </span>
                     </span>
                   </div>
@@ -752,7 +771,7 @@ export function SettingsComputerUsePanel({
                     <span className="computer-use__row-name">Microsoft Word</span>
                     <span className="computer-use__row-desc">
                       <span className="computer-use__row-desc-text">
-                        Let Codex use Microsoft Word tools for additional control
+                        Offline .docx file read/write (no live COM desktop control)
                       </span>
                     </span>
                   </div>
@@ -827,6 +846,7 @@ export function SettingsComputerUsePanel({
         }
         policyLocked={policyLocked}
         bridgePort={browserBridgePort(activeManageBrowser)}
+        codexHome={codexHome}
         onUninstall={() =>
           manageBrowser ? handleUninstallBrowser(manageBrowser) : Promise.resolve()
         }

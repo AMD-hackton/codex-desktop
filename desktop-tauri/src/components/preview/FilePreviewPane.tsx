@@ -12,7 +12,9 @@ import type { ReactElement } from "react";
 
 import {
   base64ToBytes,
+  getMetadata,
   readFile,
+  revealPath,
   unwatchPath,
   watchPath,
   writeTextFile,
@@ -23,6 +25,7 @@ import {
   classifyPreviewFile,
   formatByteSize,
 } from "../../lib/preview/fileTypes";
+import type { FsGetMetadataResponse } from "../../lib/protocol/v2/FsGetMetadataResponse";
 import { Icon } from "../icons";
 import { CodeEditor } from "./CodeEditor";
 import "./preview.css";
@@ -62,18 +65,113 @@ type LoadState =
   | { status: "loading" }
   | { status: "error"; message: string }
   | { status: "too_large"; fileSizeBytes: number; reason: string }
-  | { status: "ready"; bytes: Uint8Array };
+  | { status: "ready"; bytes: Uint8Array; nonUtf8?: boolean };
 
 type PendingDirtyAction = "exit-edit" | "reload";
 
 type FsChangedEventDetail = {
-  path?: unknown;
   changedPaths?: unknown;
+};
+
+type PathRenamedEventDetail = {
+  oldPath?: unknown;
+  newPath?: unknown;
 };
 
 const MAX_BINARY_PREVIEW_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const SAVED_NOTICE_MS = 2_200;
+const BLOCKED_OPEN_EXTENSIONS = new Set([
+  "action",
+  "app",
+  "appimage",
+  "applescript",
+  "application",
+  "appx",
+  "appxbundle",
+  "bash",
+  "bat",
+  "bin",
+  "cab",
+  "chm",
+  "cmd",
+  "com",
+  "command",
+  "cpl",
+  "csh",
+  "deb",
+  "desktop",
+  "diagcab",
+  "dmg",
+  "docm",
+  "elf",
+  "exe",
+  "fish",
+  "gadget",
+  "hta",
+  "htm",
+  "html",
+  "img",
+  "inetloc",
+  "inf",
+  "iso",
+  "jar",
+  "js",
+  "jse",
+  "ksh",
+  "library-ms",
+  "lnk",
+  "mpkg",
+  "msc",
+  "msi",
+  "msix",
+  "msixbundle",
+  "msp",
+  "php",
+  "pif",
+  "pkg",
+  "pl",
+  "pptm",
+  "ps1",
+  "ps1xml",
+  "psd1",
+  "psm1",
+  "py",
+  "pyw",
+  "rb",
+  "reg",
+  "rpm",
+  "run",
+  "scf",
+  "scpt",
+  "scptd",
+  "scr",
+  "searchconnector-ms",
+  "settingcontent-ms",
+  "sh",
+  "svg",
+  "terminal",
+  "tool",
+  "url",
+  "vbe",
+  "vbs",
+  "vhd",
+  "vhdx",
+  "vsto",
+  "webloc",
+  "workflow",
+  "wsf",
+  "wsh",
+  "xlsm",
+  "zsh",
+]);
+
+function isBlockedExternalOpen(filePath: string): boolean {
+  const name = baseName(filePath).toLowerCase();
+  const dotIndex = name.lastIndexOf(".");
+  if (dotIndex <= 0 || dotIndex >= name.length - 1) return false;
+  return BLOCKED_OPEN_EXTENSIONS.has(name.slice(dotIndex + 1));
+}
 
 function toForwardSlashes(value: string): string {
   return value.replace(/\\/g, "/");
@@ -89,6 +187,23 @@ function normalizeWatchedPath(value: string): string {
 
 function isSameWatchedPath(a: string, b: string): boolean {
   return normalizeWatchedPath(a) === normalizeWatchedPath(b);
+}
+
+function rebaseWatchedPath(
+  candidate: string,
+  oldPrefix: string,
+  newPrefix: string,
+): string | null {
+  const normCandidate = normalizeWatchedPath(candidate);
+  const normOld = normalizeWatchedPath(oldPrefix).replace(/\/+$/, "");
+  const cleanNew = newPrefix.trim().replace(/[\\/]+$/, "");
+  if (!normCandidate || !normOld || !cleanNew) return null;
+  if (normCandidate === normOld) return cleanNew;
+  if (normCandidate.startsWith(`${normOld}/`)) {
+    const suffix = candidate.trim().slice(oldPrefix.trim().replace(/[\\/]+$/, "").length);
+    return `${cleanNew}${suffix}`;
+  }
+  return null;
 }
 
 function relativeToCwd(path: string, cwd: string): string {
@@ -185,6 +300,8 @@ export function FilePreviewPane({
   const [externalChangeNotice, setExternalChangeNotice] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingDirtyAction | null>(null);
+  const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">("preview");
+  const [revealError, setRevealError] = useState<string | null>(null);
 
   const appearance = useSyncExternalStore(
     subscribeAppearance,
@@ -203,6 +320,10 @@ export function FilePreviewPane({
   const editingRef = useRef(false);
   const isWorkModeRef = useRef(isWorkMode);
   const savedTextRef = useRef(savedText);
+  const loadedPathRef = useRef<string | null>(loadedPath);
+  const loadedIsTextRef = useRef(false);
+  const loadStatusRef = useRef<LoadState["status"]>(loadState.status);
+  const pendingRenameRef = useRef<{ oldPath: string; newPath: string } | null>(null);
   const prevPathRef = useRef<string | null>(null);
   const prevInitialEditRef = useRef(Boolean(initialEditMode));
   const prevEditRequestNonceRef = useRef(editRequestNonce);
@@ -216,6 +337,8 @@ export function FilePreviewPane({
   editingRef.current = editing;
   isWorkModeRef.current = isWorkMode;
   savedTextRef.current = savedText;
+  loadedPathRef.current = loadedPath;
+  loadStatusRef.current = loadState.status;
   onDirtyChangeRef.current = onDirtyChange;
   onSavedRef.current = onSaved;
 
@@ -237,6 +360,28 @@ export function FilePreviewPane({
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPathRenamed = (event: Event) => {
+      const currentPath = pathRef.current;
+      if (!currentPath || !currentPath.trim()) return;
+      const detail = (event as CustomEvent<PathRenamedEventDetail | undefined>).detail;
+      if (!detail || typeof detail !== "object") return;
+      if (typeof detail.oldPath !== "string" || typeof detail.newPath !== "string") {
+        return;
+      }
+      const rebased = rebaseWatchedPath(currentPath, detail.oldPath, detail.newPath);
+      if (rebased && rebased !== currentPath) {
+        pendingRenameRef.current = { oldPath: currentPath, newPath: rebased };
+      }
+    };
+
+    window.addEventListener("codex:path-renamed", onPathRenamed);
+    return () => {
+      window.removeEventListener("codex:path-renamed", onPathRenamed);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isWorkMode) return;
     pendingInitialEditRef.current = false;
     setEditing(false);
@@ -247,10 +392,44 @@ export function FilePreviewPane({
   }, [isWorkMode]);
 
   useEffect(() => {
-    const pathChanged = prevPathRef.current !== path;
+    const prevPath = prevPathRef.current;
+    const pathChanged = prevPath !== path;
     prevPathRef.current = path;
 
-    if (pathChanged) {
+    const pendingRename = pendingRenameRef.current;
+    const isRenameRebase =
+      pathChanged &&
+      pendingRename !== null &&
+      prevPath !== null &&
+      isSameWatchedPath(pendingRename.oldPath, prevPath) &&
+      isSameWatchedPath(pendingRename.newPath, path);
+    if (pathChanged && pendingRename !== null) {
+      pendingRenameRef.current = null;
+    }
+
+    const pathClassification = classifyPreviewFile(path);
+    const pathIsText =
+      pathClassification.kind === "markdown" ||
+      pathClassification.kind === "code" ||
+      pathClassification.isDelimitedTable;
+
+    if (isRenameRebase) {
+      saveSeqRef.current += 1;
+      setSaving(false);
+      // Preserve draftText, savedText, editing, liveSplit, and eolRef only when
+      // both prior and new extensions are text previews.
+      if (
+        loadedPathRef.current !== null &&
+        loadStatusRef.current === "ready" &&
+        loadedIsTextRef.current &&
+        pathIsText
+      ) {
+        setLoadedPath(path);
+        return;
+      }
+    }
+
+    if (pathChanged && !isRenameRebase) {
       saveSeqRef.current += 1;
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
@@ -260,13 +439,16 @@ export function FilePreviewPane({
       pendingInitialEditRef.current = Boolean(initialEditMode) && !isWorkModeRef.current;
       prevInitialEditRef.current = Boolean(initialEditMode);
       prevEditRequestNonceRef.current = editRequestNonce;
+      loadedIsTextRef.current = false;
       setLoadedPath(null);
       setEditing(false);
       setLiveSplit(false);
+      setSvgViewMode("preview");
       setSavedText("");
       setDraftText("");
       setSaving(false);
       setSaveError(null);
+      setRevealError(null);
       setExternalChangeNotice(false);
       setJustSaved(false);
       setPendingAction(null);
@@ -278,10 +460,65 @@ export function FilePreviewPane({
       setLoadState({ status: "loading" });
     }
 
-    readFile({ path })
-      .then((res) => {
+    const loadFile = async () => {
+      try {
+        let metaSizeBytes: number | null = null;
+        try {
+          if (typeof getMetadata === "function") {
+            const meta = await getMetadata({ path });
+            const rawSize = (meta as FsGetMetadataResponse & { sizeBytes?: unknown })
+              ?.sizeBytes;
+            if (typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 0) {
+              metaSizeBytes = rawSize;
+            }
+          }
+        } catch {
+          // Graceful fallback: continue to readFile if metadata is unavailable.
+        }
         if (!aliveRef.current || seq !== seqRef.current) return;
-        const nextBytes = base64ToBytes(res.dataBase64);
+
+        const rejectTooLarge = (fileSizeBytes: number, tooLargeTextLimit: boolean) => {
+          if (silentReload && dirtyRef.current) {
+            setLoadedPath(null);
+            setExternalChangeNotice(true);
+            return;
+          }
+          const reason = `exceeds the ${tooLargeTextLimit ? "2 MB text" : "32 MB binary"} preview limit.`;
+          eolRef.current = "\n";
+          loadedIsTextRef.current = false;
+          setSavedText("");
+          setDraftText("");
+          setExternalChangeNotice(false);
+          pendingInitialEditRef.current = false;
+          setEditing(false);
+          setLiveSplit(false);
+          setLoadedPath(null);
+          setLoadState({
+            status: "too_large",
+            fileSizeBytes,
+            reason,
+          });
+        };
+
+        if (metaSizeBytes !== null) {
+          const tooLargeBinaryMeta = metaSizeBytes > MAX_BINARY_PREVIEW_BYTES;
+          const tooLargeTextMeta = pathIsText && metaSizeBytes > MAX_TEXT_PREVIEW_BYTES;
+          if (tooLargeBinaryMeta || tooLargeTextMeta) {
+            rejectTooLarge(metaSizeBytes, tooLargeTextMeta);
+            return;
+          }
+        }
+
+        const res = await readFile({ path });
+        if (!aliveRef.current || seq !== seqRef.current) return;
+        const rawB64 = typeof res.dataBase64 === "string" ? res.dataBase64 : "";
+        const padding = rawB64.endsWith("==") ? 2 : rawB64.endsWith("=") ? 1 : 0;
+        const estimatedBytes = Math.max(0, Math.floor((rawB64.length * 3) / 4) - padding);
+        if (estimatedBytes > MAX_BINARY_PREVIEW_BYTES || (pathIsText && estimatedBytes > MAX_TEXT_PREVIEW_BYTES)) {
+          rejectTooLarge(estimatedBytes, pathIsText && estimatedBytes > MAX_TEXT_PREVIEW_BYTES);
+          return;
+        }
+        const nextBytes = base64ToBytes(rawB64);
         const nextClassification = classifyPreviewFile(path, nextBytes);
         const nextIsText =
           nextClassification.kind === "markdown" ||
@@ -298,39 +535,48 @@ export function FilePreviewPane({
         }
 
         if (nextTooLarge) {
-          const reason = `exceeds the ${tooLargeText ? "2 MB text" : "32 MB binary"} preview limit.`;
-          eolRef.current = "\n";
-          setSavedText("");
-          setDraftText("");
-          setExternalChangeNotice(false);
-          pendingInitialEditRef.current = false;
-          setEditing(false);
-          setLiveSplit(false);
-          setLoadedPath(null);
-          setLoadState({
-            status: "too_large",
-            fileSizeBytes: nextBytes.byteLength,
-            reason,
-          });
+          rejectTooLarge(nextBytes.byteLength, tooLargeText);
           return;
         }
 
+        let isNonUtf8 = false;
         if (nextIsText) {
-          const raw = new TextDecoder("utf-8", { fatal: false }).decode(nextBytes);
-          const detectedEol: "\n" | "\r\n" = raw.includes("\r\n") ? "\r\n" : "\n";
-          const normalized = raw.replace(/\r\n/g, "\n");
-          eolRef.current = detectedEol;
-          setSavedText(normalized);
-          setDraftText(normalized);
-          setSaveError(null);
-          setExternalChangeNotice(false);
-          if (pendingInitialEditRef.current && !isWorkModeRef.current) {
+          let raw: string | null = null;
+          try {
+            raw = new TextDecoder("utf-8", { fatal: true }).decode(nextBytes);
+          } catch {
+            raw = null;
+          }
+
+          if (raw === null) {
+            isNonUtf8 = true;
+            loadedIsTextRef.current = false;
+            eolRef.current = "\n";
+            setSavedText("");
+            setDraftText("");
+            setSaveError(null);
+            setExternalChangeNotice(false);
             pendingInitialEditRef.current = false;
-            setEditing(true);
+            setEditing(false);
+            setLiveSplit(false);
           } else {
-            pendingInitialEditRef.current = false;
+            loadedIsTextRef.current = true;
+            const detectedEol: "\n" | "\r\n" = raw.includes("\r\n") ? "\r\n" : "\n";
+            const normalized = raw.replace(/\r\n/g, "\n");
+            eolRef.current = detectedEol;
+            setSavedText(normalized);
+            setDraftText(normalized);
+            setSaveError(null);
+            setExternalChangeNotice(false);
+            if (pendingInitialEditRef.current && !isWorkModeRef.current) {
+              pendingInitialEditRef.current = false;
+              setEditing(true);
+            } else {
+              pendingInitialEditRef.current = false;
+            }
           }
         } else {
+          loadedIsTextRef.current = false;
           eolRef.current = "\n";
           setSavedText("");
           setDraftText("");
@@ -341,9 +587,8 @@ export function FilePreviewPane({
         }
 
         setLoadedPath(path);
-        setLoadState({ status: "ready", bytes: nextBytes });
-      })
-      .catch((err: unknown) => {
+        setLoadState({ status: "ready", bytes: nextBytes, nonUtf8: isNonUtf8 });
+      } catch (err: unknown) {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (silentReload && dirtyRef.current) {
           setLoadedPath(null);
@@ -361,7 +606,10 @@ export function FilePreviewPane({
           status: "error",
           message: err instanceof Error ? err.message : String(err),
         });
-      });
+      }
+    };
+
+    void loadFile();
 
     return () => {
       seqRef.current += 1;
@@ -371,6 +619,8 @@ export function FilePreviewPane({
   const fileName = baseName(path) || path || "Untitled";
   const relativePath = relativeToCwd(path, cwd);
   const bytes = loadState.status === "ready" ? loadState.bytes : null;
+  const isNonUtf8 = loadState.status === "ready" && Boolean(loadState.nonUtf8);
+  const isBlockedExternal = isBlockedExternalOpen(path);
 
   const classification = useMemo(
     () => classifyPreviewFile(path, bytes ?? undefined),
@@ -378,9 +628,10 @@ export function FilePreviewPane({
   );
 
   const isTextPreview =
-    classification.kind === "markdown" ||
-    classification.kind === "code" ||
-    classification.isDelimitedTable;
+    !isNonUtf8 &&
+    (classification.kind === "markdown" ||
+      classification.kind === "code" ||
+      classification.isDelimitedTable);
   const canEdit =
     !isWorkMode &&
     loadState.status === "ready" &&
@@ -458,9 +709,6 @@ export function FilePreviewPane({
       if (!detail || typeof detail !== "object") return;
 
       const candidatePaths: string[] = [];
-      if (typeof detail.path === "string" && detail.path.trim().length > 0) {
-        candidatePaths.push(detail.path);
-      }
       if (Array.isArray(detail.changedPaths)) {
         for (const item of detail.changedPaths) {
           if (typeof item === "string" && item.trim().length > 0) {
@@ -498,6 +746,14 @@ export function FilePreviewPane({
         ? loadState.fileSizeBytes
         : null;
   const sizeLabel = sizeBytes !== null ? formatByteSize(sizeBytes) : null;
+
+  const handleRevealInFolder = () => {
+    setRevealError(null);
+    void revealPath(path, cwd).catch((err: unknown) => {
+      if (!aliveRef.current) return;
+      setRevealError(err instanceof Error ? err.message : String(err));
+    });
+  };
 
   const handleDraftChange = (next: string) => {
     setDraftText(next);
@@ -729,7 +985,17 @@ export function FilePreviewPane({
             <Icon name="refresh" size={14} />
           </button>
 
-          {onOpenExternal ? (
+          <button
+            type="button"
+            className="file-preview__btn file-preview__btn--icon"
+            aria-label="Reveal in folder"
+            title="Reveal in folder"
+            onClick={handleRevealInFolder}
+          >
+            <Icon name="folder" size={14} />
+          </button>
+
+          {onOpenExternal && !isBlockedExternal ? (
             <button
               type="button"
               className="file-preview__btn file-preview__btn--icon"
@@ -752,6 +1018,23 @@ export function FilePreviewPane({
             className="preview-banner__dismiss"
             aria-label="Dismiss save error"
             onClick={() => setSaveError(null)}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {revealError ? (
+        <div className="preview-banner preview-banner--error" role="alert">
+          <Icon name="alert" size={15} />
+          <span className="preview-banner__message">
+            Could not reveal in folder: {revealError}
+          </span>
+          <button
+            type="button"
+            className="preview-banner__dismiss"
+            aria-label="Dismiss reveal error"
+            onClick={() => setRevealError(null)}
           >
             <Icon name="x" size={13} />
           </button>
@@ -827,6 +1110,14 @@ export function FilePreviewPane({
               </span>
               <h3 className="preview-state__title">Could not read file</h3>
               <p className="preview-state__meta">{loadState.message}</p>
+              <button
+                type="button"
+                className="file-preview__btn file-preview__btn--primary"
+                onClick={handleRevealInFolder}
+              >
+                <Icon name="folder" size={13} />
+                <span>Reveal in folder</span>
+              </button>
             </div>
           </div>
         ) : loadState.status === "too_large" ? (
@@ -839,16 +1130,30 @@ export function FilePreviewPane({
               <p className="preview-state__meta">
                 {fileName} ({formatByteSize(loadState.fileSizeBytes)}) {loadState.reason}
               </p>
-              {onOpenExternal ? (
+              <div className="preview-banner__controls">
                 <button
                   type="button"
-                  className="file-preview__btn file-preview__btn--primary"
-                  onClick={() => onOpenExternal(path)}
+                  className={
+                    onOpenExternal && !isBlockedExternal
+                      ? "file-preview__btn"
+                      : "file-preview__btn file-preview__btn--primary"
+                  }
+                  onClick={handleRevealInFolder}
                 >
-                  <Icon name="external" size={13} />
-                  <span>Open externally</span>
+                  <Icon name="folder" size={13} />
+                  <span>Reveal in folder</span>
                 </button>
-              ) : null}
+                {onOpenExternal && !isBlockedExternal ? (
+                  <button
+                    type="button"
+                    className="file-preview__btn file-preview__btn--primary"
+                    onClick={() => onOpenExternal(path)}
+                  >
+                    <Icon name="external" size={13} />
+                    <span>Open externally</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : canEdit && editing ? (
@@ -891,7 +1196,7 @@ export function FilePreviewPane({
         ) : classification.kind === "docx" ||
           classification.kind === "pdf" ||
           classification.kind === "pptx" ||
-          classification.kind === "xlsx" ? (
+          (classification.kind === "xlsx" && !isNonUtf8) ? (
           <Suspense
             fallback={
               <div className="preview-state" role="status">
@@ -913,7 +1218,7 @@ export function FilePreviewPane({
               />
             )}
           </Suspense>
-        ) : classification.kind === "markdown" ? (
+        ) : classification.kind === "markdown" && !isNonUtf8 ? (
           <Suspense
             fallback={
               <div className="preview-state" role="status">
@@ -923,7 +1228,56 @@ export function FilePreviewPane({
           >
             <MarkdownPreview text={savedText} fileName={fileName} />
           </Suspense>
-        ) : classification.kind === "code" ? (
+        ) : classification.isSvg && !isNonUtf8 ? (
+          <section className="preview-surface" aria-label="SVG preview">
+            <div className="preview-toolbar">
+              <div className="preview-toolbar__group">
+                <button
+                  type="button"
+                  className="preview-toolbar__btn"
+                  aria-pressed={svgViewMode === "preview"}
+                  onClick={() => setSvgViewMode("preview")}
+                >
+                  Preview
+                </button>
+                <button
+                  type="button"
+                  className="preview-toolbar__btn"
+                  aria-pressed={svgViewMode === "source"}
+                  onClick={() => setSvgViewMode("source")}
+                >
+                  <Icon name="code" size={13} />
+                  <span>Source</span>
+                </button>
+              </div>
+              <div className="preview-toolbar__group">
+                <span className="preview-toolbar__badge">SVG</span>
+                <span className="preview-toolbar__meta">image/svg+xml</span>
+              </div>
+            </div>
+            {svgViewMode === "preview" ? (
+              <ImagePreviewSurface
+                bytes={loadState.bytes}
+                mimeType="image/svg+xml"
+                fileName={fileName}
+              />
+            ) : (
+              <Suspense
+                fallback={
+                  <div className="preview-state" role="status">
+                    Loading viewer…
+                  </div>
+                }
+              >
+                <CodePreview
+                  code={savedText}
+                  language={classification.language}
+                  fileName={fileName}
+                />
+              </Suspense>
+            )}
+          </section>
+        ) : classification.kind === "code" && !isNonUtf8 ? (
           <Suspense
             fallback={
               <div className="preview-state" role="status">
@@ -951,19 +1305,35 @@ export function FilePreviewPane({
               </span>
               <h3 className="preview-state__title">{fileName}</h3>
               <p className="preview-state__meta">
-                {classification.badge} · {formatByteSize(loadState.bytes.byteLength)} — Binary file
-                cannot be previewed inline.
+                {classification.badge} · {formatByteSize(loadState.bytes.byteLength)} —{" "}
+                {isNonUtf8
+                  ? "Non-UTF-8 file cannot be edited or previewed as text."
+                  : "Binary file cannot be previewed inline."}
               </p>
-              {onOpenExternal ? (
+              <div className="preview-banner__controls">
                 <button
                   type="button"
-                  className="file-preview__btn file-preview__btn--primary"
-                  onClick={() => onOpenExternal(path)}
+                  className={
+                    onOpenExternal && !isBlockedExternal
+                      ? "file-preview__btn"
+                      : "file-preview__btn file-preview__btn--primary"
+                  }
+                  onClick={handleRevealInFolder}
                 >
-                  <Icon name="external" size={13} />
-                  <span>Open externally</span>
+                  <Icon name="folder" size={13} />
+                  <span>Reveal in folder</span>
                 </button>
-              ) : null}
+                {onOpenExternal && !isBlockedExternal ? (
+                  <button
+                    type="button"
+                    className="file-preview__btn file-preview__btn--primary"
+                    onClick={() => onOpenExternal(path)}
+                  >
+                    <Icon name="external" size={13} />
+                    <span>Open externally</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         )}

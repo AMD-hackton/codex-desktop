@@ -9,14 +9,7 @@ import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 import type { TurnPlanStepStatus } from "../protocol/v2/TurnPlanStepStatus";
 import { stripControlChars } from "../format/safeText";
 
-export type {
-  ThreadGoal,
-  ThreadGoalStatus,
-  TurnPlanStep,
-  TurnPlanStepStatus,
-  HookRunStatus,
-  McpServerStartupState,
-};
+export type { ThreadGoal, HookRunStatus };
 
 export type TurnPlanState = {
   threadId: string;
@@ -47,7 +40,7 @@ export type McpStartupStatusRecord = {
   updatedAt: number;
 };
 
-export type RealtimeSignalKind =
+type RealtimeSignalKind =
   | "modelRerouted"
   | "safetyBuffering"
   | "warning"
@@ -147,6 +140,8 @@ export function normalizeTurnPlanNotification(
     plan.push({ step, status: status as TurnPlanStepStatus });
   }
 
+  if (params.plan.length > 0 && plan.length === 0) return null;
+
   return {
     threadId: rawThreadId,
     turnId,
@@ -228,7 +223,7 @@ export function normalizeThreadGoal(raw: unknown): ThreadGoal | null {
     return null;
   }
 
-  const now = Date.now();
+  const now = Math.floor(Date.now() / 1000);
   const tokenBudget =
     raw.tokenBudget === null || raw.tokenBudget === undefined
       ? null
@@ -285,7 +280,7 @@ const INTERNAL_SYSTEM_MCP_SERVERS = new Set([
   "codex_apps",
 ]);
 
-export function isInternalSystemMcpServer(name: string): boolean {
+function isInternalSystemMcpServer(name: string): boolean {
   return INTERNAL_SYSTEM_MCP_SERVERS.has(name.trim().toLowerCase());
 }
 
@@ -311,14 +306,14 @@ export function formatModelRerouteReason(
 const SYNTHETIC_MODEL_METADATA_WARNING_RE =
   /^Model metadata for `[^`]+` not found\. Defaulting to fallback metadata\b/i;
 const SKILLS_BUDGET_WARNING_RE = /^Exceeded skills context budget\b/i;
-export const MULTI_AGENT_DEPRECATION_WARNING_RE =
+const MULTI_AGENT_DEPRECATION_WARNING_RE =
   /`\[features\]\.multi_agent`\s+is deprecated\b/i;
 const DEPRECATED_CONFIG_KEY_WARNING_RE = /^`\[[^\]]+\][^`]*`\s+is deprecated\b/i;
 const IGNORED_MANAGED_CONFIG_WARNING_RE = /^Ignoring deprecated managed config file\b/i;
 const UNRECOGNIZED_CONFIG_WARNING_RE =
   /^Codex is ignoring \d+ unrecognized configuration settings?\b/i;
 
-export function isSyntheticModelMetadataWarning(message: string): boolean {
+function isSyntheticModelMetadataWarning(message: string): boolean {
   return SYNTHETIC_MODEL_METADATA_WARNING_RE.test(message.trim());
 }
 
@@ -326,7 +321,7 @@ export function isMultiAgentDeprecationWarning(message: string): boolean {
   return MULTI_AGENT_DEPRECATION_WARNING_RE.test(stripControlChars(message).trim());
 }
 
-export function isDeprecatedConfigStartupWarning(message: string): boolean {
+function isDeprecatedConfigStartupWarning(message: string): boolean {
   const cleaned = stripControlChars(message).trim();
   if (!cleaned) return false;
   return (

@@ -101,7 +101,7 @@ pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
         if host.is_empty()
             || host.trim_matches('.').is_empty()
             || host.contains("..")
-            || host.contains(['/', '\\', '?', '#', '@', ':', '[', ']'])
+            || host.contains(['/', '\\', '?', '#', '@', ':', '[', ']', '%'])
         {
             return Err("Only external http:// and https:// URLs can be previewed.".to_string());
         }
@@ -123,6 +123,15 @@ pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
     Ok(format!("{scheme}{authority}{normalized_tail}"))
 }
 
+/// Post-parse guard ensuring WHATWG URL normalization (percent-decoding / IDNA /
+/// UTS-46 fullwidth characters) did not produce a blocked internal origin,
+/// non-HTTP scheme, or embedded credentials.
+#[cfg(not(browser_standalone))]
+pub fn is_valid_parsed_external_url(url: &tauri::Url) -> bool {
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    is_allowed_navigation_target(url.scheme(), url.host_str(), has_userinfo)
+}
+
 /// Returns true if `host` refers to one of Tauri's internal origin pseudo-hosts.
 pub fn is_blocked_internal_host(host: &str) -> bool {
     let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -138,13 +147,19 @@ pub fn is_blocked_internal_host(host: &str) -> bool {
 }
 
 /// Top-level navigation filter for embedded child webviews: permits `about:`,
-/// `blob:`, `data:`, and `http:` / `https:` (excluding Tauri pseudo-hosts),
-/// while blocking `file:`, `tauri:`, `ipc:`, `asset:`, `javascript:`, and
-/// external OS protocol launches.
-pub fn is_allowed_navigation_target(scheme: &str, host: Option<&str>) -> bool {
+/// `blob:`, `data:`, and `http:` / `https:` (excluding Tauri pseudo-hosts and
+/// URLs with embedded userinfo credentials), while blocking `file:`, `tauri:`,
+/// `ipc:`, `asset:`, `javascript:`, and external OS protocol launches.
+pub fn is_allowed_navigation_target(
+    scheme: &str,
+    host: Option<&str>,
+    has_userinfo: bool,
+) -> bool {
     match scheme.to_ascii_lowercase().as_str() {
         "about" | "blob" | "data" => true,
-        "http" | "https" => host.is_some_and(|h| !h.is_empty() && !is_blocked_internal_host(h)),
+        "http" | "https" => {
+            !has_userinfo && host.is_some_and(|h| !h.is_empty() && !is_blocked_internal_host(h))
+        }
         _ => false,
     }
 }
@@ -196,6 +211,7 @@ struct BrowserSession {
     last_url: String,
     visible: bool,
     last_bounds: Option<(i32, i32, u32, u32)>,
+    last_scale_bits: Option<u64>,
 }
 
 #[cfg(not(browser_standalone))]
@@ -345,12 +361,17 @@ pub async fn browser_webview_sync(
     let session_id = normalize_session_id(&session_id)?;
     let validated_url = validate_external_http_url(&url)?;
     let parsed_url = tauri::Url::parse(&validated_url).map_err(|err| err.to_string())?;
+    if !is_valid_parsed_external_url(&parsed_url) {
+        return Err("Only external http:// and https:// URLs can be previewed.".to_string());
+    }
+    let normalized_url = parsed_url.to_string();
 
     let _op = state.op_lock.lock().await;
 
     let main_window = app
         .get_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
+    let scale_bits = main_window.scale_factor().unwrap_or(1.0).to_bits();
     let target_rect = if visible {
         compute_child_bounds(&caller, &main_window, &bounds)?
     } else {
@@ -367,6 +388,7 @@ pub async fn browser_webview_sync(
                     entry.last_url.clone(),
                     entry.visible,
                     entry.last_bounds,
+                    entry.last_scale_bits,
                 ))
             } else {
                 guard.remove(&session_id);
@@ -377,25 +399,26 @@ pub async fn browser_webview_sync(
         }
     };
 
-    if let Some((label, last_url, was_visible, last_bounds)) = existing {
+    if let Some((label, last_url, was_visible, last_bounds, last_scale_bits)) = existing {
         let Some(child) = app.get_webview(&label) else {
             return Ok(());
         };
 
         let mut next_url = last_url;
-        if next_url != validated_url {
+        if next_url != normalized_url {
             let live_url = filter_reported_url(&child);
-            if live_url.as_deref() != Some(validated_url.as_str()) {
+            if live_url.as_deref() != Some(normalized_url.as_str()) {
                 child.navigate(parsed_url).map_err(|err| err.to_string())?;
             }
-            next_url = validated_url;
+            next_url = normalized_url;
         }
 
         let mut next_visible = was_visible;
         let mut next_bounds = last_bounds;
+        let mut next_scale_bits = last_scale_bits;
 
         if let Some((x, y, w, h)) = target_rect {
-            if last_bounds != Some((x, y, w, h)) {
+            if last_bounds != Some((x, y, w, h)) || last_scale_bits != Some(scale_bits) {
                 child
                     .set_bounds(tauri::Rect {
                         position: tauri::LogicalPosition::new(f64::from(x), f64::from(y)).into(),
@@ -403,6 +426,7 @@ pub async fn browser_webview_sync(
                     })
                     .map_err(|err| err.to_string())?;
                 next_bounds = Some((x, y, w, h));
+                next_scale_bits = Some(scale_bits);
             }
             if !was_visible {
                 child.show().map_err(|err| err.to_string())?;
@@ -419,6 +443,7 @@ pub async fn browser_webview_sync(
             entry.last_url = next_url;
             entry.visible = next_visible;
             entry.last_bounds = next_bounds;
+            entry.last_scale_bits = next_scale_bits;
         }
         return Ok(());
     }
@@ -449,23 +474,28 @@ pub async fn browser_webview_sync(
     .focused(false)
     .enable_clipboard_access()
     .disable_drag_drop_handler()
-    .on_navigation(|target_url| {
-        is_allowed_navigation_target(target_url.scheme(), target_url.host_str())
-    })
+    .on_navigation(|target_url| is_valid_parsed_external_url(target_url))
     .on_new_window(move |target_url, _features| {
         if let Ok(validated) = validate_external_http_url(target_url.as_str()) {
             if let Ok(parsed) = tauri::Url::parse(&validated) {
-                let app_inner = app_for_new_win.clone();
-                let target_label = label_for_new_win.clone();
-                let _ = app_for_new_win.run_on_main_thread(move || {
-                    if let Some(wv) = app_inner.get_webview(&target_label) {
-                        let _ = wv.navigate(parsed);
-                    }
-                });
+                if is_valid_parsed_external_url(&parsed) {
+                    let app_inner = app_for_new_win.clone();
+                    let target_label = label_for_new_win.clone();
+                    let _ = app_for_new_win.run_on_main_thread(move || {
+                        if let Some(wv) = app_inner.get_webview(&target_label) {
+                            let _ = wv.navigate(parsed);
+                        }
+                    });
+                }
             }
         }
         tauri::webview::NewWindowResponse::Deny
     })
+    // Untrusted child webviews have zero Tauri IPC permissions, so we do not
+    // inject an `initialization_script` that calls IPC or mutates
+    // `document.title` (which would flicker/corrupt page titles or trigger
+    // loops with page `<title>` observers). URL updates are observed safely
+    // via `on_page_load` and `on_document_title_changed`.
     .on_document_title_changed(move |webview, title| {
         let reported_title = (!title.trim().is_empty()).then_some(title);
         let reported_url = filter_reported_url(&webview);
@@ -520,9 +550,10 @@ pub async fn browser_webview_sync(
             session_id.clone(),
             BrowserSession {
                 label: label.clone(),
-                last_url: validated_url,
+                last_url: normalized_url,
                 visible: true,
                 last_bounds: Some((x, y, w, h)),
+                last_scale_bits: Some(scale_bits),
             },
         );
     }
@@ -671,27 +702,69 @@ mod tests {
     fn navigation_filter_allows_web_and_subframes_but_blocks_internal_and_local_schemes() {
         assert!(is_allowed_navigation_target(
             "https",
-            Some("www.youtube.com")
+            Some("www.youtube.com"),
+            false
         ));
-        assert!(is_allowed_navigation_target("http", Some("localhost")));
-        assert!(is_allowed_navigation_target("about", None));
-        assert!(is_allowed_navigation_target("blob", None));
-        assert!(is_allowed_navigation_target("data", None));
+        assert!(is_allowed_navigation_target(
+            "http",
+            Some("localhost"),
+            false
+        ));
+        assert!(is_allowed_navigation_target("about", None, false));
+        assert!(is_allowed_navigation_target("blob", None, false));
+        assert!(is_allowed_navigation_target("data", None, false));
 
         assert!(!is_allowed_navigation_target(
             "https",
-            Some("tauri.localhost")
+            Some("tauri.localhost"),
+            false
         ));
         assert!(!is_allowed_navigation_target(
             "http",
-            Some("asset.localhost")
+            Some("asset.localhost"),
+            false
         ));
-        assert!(!is_allowed_navigation_target("https", Some("ipc.localhost")));
-        assert!(!is_allowed_navigation_target("file", None));
-        assert!(!is_allowed_navigation_target("tauri", Some("localhost")));
-        assert!(!is_allowed_navigation_target("ipc", Some("localhost")));
-        assert!(!is_allowed_navigation_target("asset", Some("localhost")));
-        assert!(!is_allowed_navigation_target("javascript", None));
-        assert!(!is_allowed_navigation_target("https", None));
+        assert!(!is_allowed_navigation_target(
+            "https",
+            Some("ipc.localhost"),
+            false
+        ));
+        assert!(!is_allowed_navigation_target("file", None, false));
+        assert!(!is_allowed_navigation_target(
+            "tauri",
+            Some("localhost"),
+            false
+        ));
+        assert!(!is_allowed_navigation_target(
+            "ipc",
+            Some("localhost"),
+            false
+        ));
+        assert!(!is_allowed_navigation_target(
+            "asset",
+            Some("localhost"),
+            false
+        ));
+        assert!(!is_allowed_navigation_target("javascript", None, false));
+        assert!(!is_allowed_navigation_target("https", None, false));
+    }
+
+    #[test]
+    fn navigation_filter_rejects_embedded_userinfo() {
+        assert!(!is_allowed_navigation_target(
+            "https",
+            Some("example.com"),
+            true
+        ));
+        assert!(!is_allowed_navigation_target(
+            "http",
+            Some("localhost"),
+            true
+        ));
+        assert!(!is_allowed_navigation_target(
+            "HTTPS",
+            Some("www.example.com"),
+            true
+        ));
     }
 }

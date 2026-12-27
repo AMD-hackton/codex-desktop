@@ -34,7 +34,7 @@ import { getAppearanceSnapshot } from "../lib/appearance";
 import { stripControlChars } from "../lib/format/safeText";
 import type { UserInput } from "../lib/protocol/v2/UserInput";
 import type { PythonRuntimeStatus } from "../lib/api/pythonRuntime";
-import type { EngineProvider, JsonRpcMessage } from "../lib/rpc";
+import { rpcRespondError, type EngineProvider, type JsonRpcMessage } from "../lib/rpc";
 import type { ModeKind } from "../lib/protocol/ModeKind";
 import type { ThreadMemoryMode } from "../lib/protocol/ThreadMemoryMode";
 import type { CollaborationModeMask } from "../lib/protocol/v2/CollaborationModeMask";
@@ -149,9 +149,10 @@ function appendBounded(current: string, delta: string): { text: string; truncate
   return { text: current + delta.slice(0, end), truncated: true };
 }
 
-/** Server requests that are account/host-wide rather than tied to a single thread. */
-const GLOBAL_REQUEST_METHODS = new Set([
+/** Programmatic server requests the desktop client does not implement. */
+const UNSUPPORTED_SERVER_REQUEST_METHODS = new Set([
   "account/chatgptAuthTokens/refresh",
+  "item/tool/call",
   "attestation/generate",
 ]);
 
@@ -389,6 +390,39 @@ function makeItem(
   return { ...base, ...seeded };
 }
 
+function isHydratedItemCompleted(item: unknown, isInActiveTurn: boolean): boolean {
+  if (!isInActiveTurn) return true;
+  if (!item || typeof item !== "object") return true;
+  const typed = item as { type?: unknown; status?: unknown };
+  const status = typeof typed.status === "string" ? typed.status : null;
+  if (status === "inProgress" || status === "pending" || status === "running") {
+    return false;
+  }
+  if (
+    status === "completed" ||
+    status === "failed" ||
+    status === "declined" ||
+    status === "interrupted"
+  ) {
+    return true;
+  }
+  const type = typeof typed.type === "string" ? typed.type : "unknown";
+  if (
+    type === "agentMessage" ||
+    type === "reasoning" ||
+    type === "plan" ||
+    type === "commandExecution" ||
+    type === "fileChange" ||
+    type === "mcpToolCall" ||
+    type === "collabAgentToolCall" ||
+    type === "dynamicToolCall" ||
+    type === "imageGeneration"
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Plain external store. React reads it through useSyncExternalStore keyed on
  * `revision`; delta streams replace updated UiItem objects immutably and bump
@@ -402,6 +436,7 @@ function makeItem(
  */
 class AppStore {
   connection: ConnStatus = "starting";
+  degradedReason: string | null = null;
   errorText = "";
   cwd = "";
   threadId: string | null = null;
@@ -452,13 +487,18 @@ class AppStore {
   rollbackInFlightByThread: Record<string, boolean> = {};
   /** Monotonic completion sequence keyed by thread id (for active and background threads). */
   lastCompletedSeqByThread: Record<string, number> = {};
+  /** Terminal status (`completed`/`failed`/`interrupted`) of each thread's latest finished turn. */
+  lastCompletedStatusByThread: Record<string, string> = {};
+
+  get isConnected(): boolean {
+    return this.connection === "ready" || this.connection === "degraded";
+  }
   /**
    * Set when the engine reports a quota/usage exhaustion. There is no billing
    * API in this client, so the card is shown on evidence, not on every launch.
    */
   quotaExhausted = false;
   rateLimitResetAt: number | null = null;
-  usageText = "";
   usage: ThreadTokenUsage | null = null;
   model: string | null = null;
   effort: string | null = null;
@@ -755,6 +795,14 @@ class AppStore {
     return updated;
   }
 
+  private canReopenForLiveUpdate(existing: UiItem, eventTurnId?: string): boolean {
+    if (!existing.completed) return true;
+    if (this.turnStatus !== "inProgress" || !this.activeTurnId) return false;
+    if (existing.turnId !== this.activeTurnId) return false;
+    if (eventTurnId && eventTurnId !== this.activeTurnId) return false;
+    return true;
+  }
+
   private applyTextDelta(
     params: any,
     itemType: string,
@@ -765,13 +813,17 @@ class AppStore {
     const delta = typeof params.delta === "string" ? params.delta : "";
     if (!itemId || !delta) return false;
 
-    const existing = this.byId.get(itemId);
-    if (existing && (existing.completed || this.truncatedItems.has(itemId))) return false;
-
     const turnId =
       typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+    const existing = this.byId.get(itemId);
+    if (existing && this.truncatedItems.has(itemId)) return false;
+    const shouldReopen = Boolean(
+      existing?.completed && this.canReopenForLiveUpdate(existing, turnId),
+    );
+    if (existing && existing.completed && !shouldReopen) return false;
+
     const target = existing ?? this.upsert(itemId, itemType, undefined, undefined, turnId);
-    if (!target || target.completed) return false;
+    if (!target || (target.completed && !shouldReopen)) return false;
 
     const { text: nextText, truncated } = appendBounded(target[field], delta);
     if (truncated) this.truncatedItems.add(target.id);
@@ -779,6 +831,10 @@ class AppStore {
     const patch: Partial<UiItem> = {};
     let changed = false;
 
+    if (shouldReopen) {
+      patch.completed = false;
+      changed = true;
+    }
     if (existing && turnId && existing.turnId !== turnId) {
       patch.turnId = turnId;
       changed = true;
@@ -1069,6 +1125,11 @@ class AppStore {
     this.collaborationMode = "default";
     if (this.connection === "ready") {
       this.errorText = "";
+    } else if (
+      this.connection === "degraded" &&
+      (!this.degradedReason || this.errorText !== this.degradedReason)
+    ) {
+      this.errorText = "";
     }
   }
 
@@ -1084,8 +1145,12 @@ class AppStore {
     this.setUsageInternal(nextId ? (this.threadUsageById.get(nextId) ?? null) : null);
     if (cwd) this.cwd = cwd;
     this.applyMeta(meta);
-    this.connection = "ready";
-    this.errorText = "";
+    if (this.connection !== "degraded") {
+      this.connection = "ready";
+      this.errorText = "";
+    } else if (!this.degradedReason || this.errorText !== this.degradedReason) {
+      this.errorText = "";
+    }
     this.bump();
   }
 
@@ -1151,11 +1216,6 @@ class AppStore {
     }
     this.threadsLoading = false;
     return true;
-  }
-
-  upsertThread(thread: Thread): void {
-    if (!this.upsertThreadInternal(thread)) return;
-    this.bump();
   }
 
   private clearThreadProgressOnRollback(threadId: string): void {
@@ -1236,6 +1296,10 @@ class AppStore {
       if (this.stickyCollaborationModeThreads.has(previousThreadId)) {
         this.stickyCollaborationModeThreads.add(thread.id);
         this.stickyCollaborationModeThreads.delete(previousThreadId);
+      }
+      if (this.backgroundThreadIds.has(previousThreadId)) {
+        this.backgroundThreadIds.delete(previousThreadId);
+        this.backgroundThreadIds.add(thread.id);
       }
       if (Object.hasOwn(this.guardianReviewsByThread, previousThreadId)) {
         const { [previousThreadId]: _removedReviews, ...restReviews } =
@@ -1815,18 +1879,31 @@ class AppStore {
   }
 
   private clearThreadCompletionSeq(threadId: string | null | undefined): boolean {
-    if (!threadId || !Object.hasOwn(this.lastCompletedSeqByThread, threadId)) return false;
-    const { [threadId]: _removed, ...rest } = this.lastCompletedSeqByThread;
-    this.lastCompletedSeqByThread = rest;
-    return true;
+    if (!threadId) return false;
+    let changed = false;
+    if (Object.hasOwn(this.lastCompletedSeqByThread, threadId)) {
+      const { [threadId]: _removed, ...rest } = this.lastCompletedSeqByThread;
+      this.lastCompletedSeqByThread = rest;
+      changed = true;
+    }
+    if (Object.hasOwn(this.lastCompletedStatusByThread, threadId)) {
+      const { [threadId]: _removedStatus, ...restStatus } = this.lastCompletedStatusByThread;
+      this.lastCompletedStatusByThread = restStatus;
+      changed = true;
+    }
+    return changed;
   }
 
-  private recordThreadCompletion(threadId: string | null): number {
+  private recordThreadCompletion(threadId: string | null, status = "completed"): number {
     this.completedTurnSeq += 1;
     if (threadId) {
       this.lastCompletedSeqByThread = {
         ...this.lastCompletedSeqByThread,
         [threadId]: this.completedTurnSeq,
+      };
+      this.lastCompletedStatusByThread = {
+        ...this.lastCompletedStatusByThread,
+        [threadId]: status,
       };
     }
     return this.completedTurnSeq;
@@ -1972,6 +2049,12 @@ class AppStore {
     this.bump();
   }
 
+  setEnginePythonRuntime(status: PythonRuntimeStatus): void {
+    if (!this.engine) return;
+    this.engine = { ...this.engine, pythonRuntime: status };
+    this.bump("all");
+  }
+
   setProvider(provider: EngineProvider | null): void {
     const next = provider && typeof provider.id === "string" ? provider : null;
     if (
@@ -1979,7 +2062,8 @@ class AppStore {
       this.provider?.name === next?.name &&
       this.provider?.model === next?.model &&
       this.provider?.contextLength === next?.contextLength &&
-      this.provider?.contextFromEnv === next?.contextFromEnv
+      this.provider?.contextFromEnv === next?.contextFromEnv &&
+      this.provider?.autoCompactPercent === next?.autoCompactPercent
     ) {
       return;
     }
@@ -1991,11 +2075,13 @@ class AppStore {
    * Replaces the transcript with the authoritative items of a resumed thread.
    *
    * `turns` arrives either as a newest-first page from `thread/resume` or as
-   * the ascending history from `thread/read`. Ordering is derived from
-   * `startedAt` when every turn has one, and falls back to reversing the list
-   * (the resume page's order) otherwise. Items are inserted as completed: they
-   * come from disk, not from a live stream, and must not be reopened by a late
-   * `item/started` notification.
+   * the ascending history from `thread/read`. Ordering is sorted ascending by
+   * `startedAt` when every turn has a finite timestamp; when some timestamps
+   * are missing, the list is reversed only when the present timestamps (or an
+   * `inProgress` turn at index 0) indicate newest-first order, otherwise the
+   * caller's order is preserved. Items in finished turns are inserted as
+   * completed, while items in a trailing `inProgress` turn retain open state
+   * according to their raw status/type so live deltas are not dropped.
    */
   hydrateItems(turns: unknown[]): void {
     this.resetTranscript();
@@ -2007,15 +2093,36 @@ class AppStore {
     const list = Array.isArray(turns) ? turns : [];
     const startedAt = (turn: unknown): number => {
       const value = (turn as { startedAt?: unknown } | null)?.startedAt;
-      return typeof value === "number" ? value : Number.NaN;
+      return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
     };
-    // `thread/read` replays turns oldest-first; `initialTurnsPage` is
-    // newest-first. Sort by timestamp when every turn has one, otherwise keep
-    // the caller's order rather than blindly reversing it.
-    const ordered = list.every((turn) => !Number.isNaN(startedAt(turn)))
-      ? [...list].sort((a, b) => startedAt(a) - startedAt(b))
-      : list;
-    for (const turn of ordered) {
+    let ordered: unknown[];
+    if (list.every((turn) => !Number.isNaN(startedAt(turn)))) {
+      ordered = [...list].sort((a, b) => startedAt(a) - startedAt(b));
+    } else {
+      const timestamps = list
+        .map((turn) => startedAt(turn))
+        .filter((value) => !Number.isNaN(value));
+      if (timestamps.length >= 2 && timestamps[0] > timestamps[timestamps.length - 1]) {
+        ordered = [...list].reverse();
+      } else if (
+        (timestamps.length < 2 || timestamps[0] === timestamps[timestamps.length - 1]) &&
+        list.length > 1 &&
+        (list[0] as { status?: unknown } | null)?.status === "inProgress" &&
+        (list[list.length - 1] as { status?: unknown } | null)?.status !== "inProgress"
+      ) {
+        ordered = [...list].reverse();
+      } else {
+        ordered = list;
+      }
+    }
+
+    const last = ordered[ordered.length - 1] as
+      | { id?: unknown; status?: unknown; startedAt?: unknown }
+      | undefined;
+    const lastIsInProgress = last?.status === "inProgress";
+
+    for (let i = 0; i < ordered.length; i++) {
+      const turn = ordered[i];
       const turnId = (turn as { id?: unknown } | null)?.id;
       const duration = (turn as { durationMs?: unknown } | null)?.durationMs;
       if (typeof turnId === "string" && typeof duration === "number" && duration >= 0) {
@@ -2023,6 +2130,7 @@ class AppStore {
       }
       const items = (turn as { items?: unknown } | null)?.items;
       if (!Array.isArray(items)) continue;
+      const isInActiveTurn = lastIsInProgress && i === ordered.length - 1;
       for (const item of items) {
         const typed = item as { id?: unknown; type?: unknown } | null;
         if (!typed || typeof typed.id !== "string") continue;
@@ -2030,7 +2138,7 @@ class AppStore {
           typed.id,
           typeof typed.type === "string" ? typed.type : "unknown",
           item,
-          true,
+          isHydratedItemCompleted(item, isInActiveTurn),
           typeof turnId === "string" && turnId.length > 0 ? turnId : undefined,
         );
       }
@@ -2038,15 +2146,15 @@ class AppStore {
 
     // A turn that was still running when the previous client went away stays
     // in progress: keep Stop working and the composer locked until it ends.
-    const last = ordered[ordered.length - 1] as
-      | { id?: unknown; status?: unknown; startedAt?: unknown }
-      | undefined;
-    if (last?.status === "inProgress") {
+    if (lastIsInProgress) {
       this.turnStatus = "inProgress";
-      this.activeTurnId = typeof last.id === "string" ? last.id : null;
+      this.activeTurnId = typeof last?.id === "string" ? last.id : null;
       // Turn timestamps are in seconds; fall back to "now" so the live timer
       // never starts from an unrelated epoch.
-      const started = typeof last.startedAt === "number" ? last.startedAt * 1000 : Date.now();
+      const started =
+        typeof last?.startedAt === "number" && Number.isFinite(last.startedAt)
+          ? last.startedAt * 1000
+          : Date.now();
       this.turnStartedAt = started > 0 ? started : Date.now();
     }
     if (this.threadId) {
@@ -2061,27 +2169,12 @@ class AppStore {
 
   private setUsageInternal(usage: ThreadTokenUsage | null): void {
     this.usage = usage;
-    const total = usage?.total?.totalTokens;
-    this.usageText = typeof total === "number" ? `${total.toLocaleString()} tokens` : "";
-  }
-
-  setUsage(usage: ThreadTokenUsage | null): void {
-    if (this.threadId) {
-      if (usage) {
-        this.threadUsageById.delete(this.threadId);
-        this.threadUsageById.set(this.threadId, usage);
-        pruneMapToMax(this.threadUsageById, 100);
-      } else {
-        this.threadUsageById.delete(this.threadId);
-      }
-    }
-    this.setUsageInternal(usage);
-    this.bump();
   }
 
   markDead(message: string): void {
     this.engineEpoch += 1;
     this.connection = "dead";
+    this.degradedReason = null;
     this.errorText = message;
     this.turnStatus = "idle";
     this.activeTurnId = null;
@@ -2098,6 +2191,7 @@ class AppStore {
     this.turnDispatchStartedAtByThread = {};
     this.rollbackInFlightByThread = {};
     this.lastCompletedSeqByThread = {};
+    this.lastCompletedStatusByThread = {};
     this.runningThreadIds.clear();
     this.rollbackTokenByThread.clear();
     this.goalSeqByThread.clear();
@@ -2124,6 +2218,7 @@ class AppStore {
   markStarting(): void {
     this.engineEpoch += 1;
     this.connection = "starting";
+    this.degradedReason = null;
     this.errorText = "";
     this.turnStatus = "idle";
     this.activeTurnId = null;
@@ -2134,6 +2229,7 @@ class AppStore {
     this.turnDispatchStartedAtByThread = {};
     this.rollbackInFlightByThread = {};
     this.lastCompletedSeqByThread = {};
+    this.lastCompletedStatusByThread = {};
     this.runningThreadIds.clear();
     this.rollbackTokenByThread.clear();
     this.goalSeqByThread.clear();
@@ -2175,11 +2271,6 @@ class AppStore {
     this.bump();
   }
 
-  bumpSkillsRevision(): void {
-    this.skillsRevision += 1;
-    this.bump();
-  }
-
   /** Text a non-chat surface (e.g. Plugins "Try now") wants placed in the composer. */
   composerSeed: { text: string; nonce: number } | null = null;
 
@@ -2216,7 +2307,7 @@ class AppStore {
   }
 
   handleMessage = (msg: JsonRpcMessage): void => {
-    if (msg.method === "__engine/exited" || msg.method === "__codex_rpc_eof__") {
+    if (msg.method === "__engine/exited") {
       const exitParams =
         msg.params && typeof msg.params === "object"
           ? (msg.params as { code?: unknown; stderrTail?: unknown })
@@ -2252,12 +2343,26 @@ class AppStore {
           : typeof degradedParams.reason === "string" && degradedParams.reason.trim()
             ? degradedParams.reason.trim()
             : "Engine connection degraded; continuing with reduced reliability.";
+      this.connection = "degraded";
+      this.degradedReason = detail;
       this.pushError(detail);
       return;
     }
 
     // Server-initiated request: must be answered by a person.
     if (msg.method && msg.id !== undefined) {
+      if (UNSUPPORTED_SERVER_REQUEST_METHODS.has(msg.method)) {
+        try {
+          void rpcRespondError(
+            msg.id,
+            -32601,
+            `Unsupported desktop client request: ${msg.method}`,
+          ).catch(() => undefined);
+        } catch {
+          // Guard against non-Tauri environments (e.g. Node unit tests).
+        }
+        return;
+      }
       const reqId = msg.id;
       const reqParams: any = msg.params ?? {};
       const rawThreadId =
@@ -2267,10 +2372,7 @@ class AppStore {
             ? reqParams.conversationId
             : null;
       const reqThreadId =
-        rawThreadId ??
-        (!GLOBAL_REQUEST_METHODS.has(msg.method) && this.turnStatus === "inProgress"
-          ? this.threadId
-          : null);
+        rawThreadId ?? (this.turnStatus === "inProgress" ? this.threadId : null);
       if (!this.serverRequests.some((req) => typeof req.id === typeof reqId && req.id === reqId)) {
         this.serverRequests = [
           ...this.serverRequests,
@@ -2373,6 +2475,21 @@ class AppStore {
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("codex:fs-changed", { detail: params }));
       }
+      return;
+    }
+
+    if (method === "mcpServer/oauthLogin/completed") {
+      if (typeof globalThis.window?.dispatchEvent === "function") {
+        globalThis.window.dispatchEvent(
+          new CustomEvent("codex:mcp-oauth-completed", { detail: params }),
+        );
+      }
+      this.bump("all");
+      return;
+    }
+
+    if (method === "app/list/updated") {
+      this.bump("all");
       return;
     }
 
@@ -2651,11 +2768,19 @@ class AppStore {
     if (method === "turn/plan/updated") {
       const plan = normalizeTurnPlanNotification(params, this.threadId);
       if (plan) {
-        this.turnPlanByThread = {
-          ...this.turnPlanByThread,
-          [plan.threadId]: plan,
-        };
-        this.bump();
+        if (plan.plan.length === 0) {
+          if (Object.hasOwn(this.turnPlanByThread, plan.threadId)) {
+            const { [plan.threadId]: _removedPlan, ...restPlans } = this.turnPlanByThread;
+            this.turnPlanByThread = restPlans;
+            this.bump();
+          }
+        } else {
+          this.turnPlanByThread = {
+            ...this.turnPlanByThread,
+            [plan.threadId]: plan,
+          };
+          this.bump();
+        }
       }
       return;
     }
@@ -2869,8 +2994,10 @@ class AppStore {
 
     if (method === "item/fileChange/patchUpdated") {
       const itemId = typeof params.itemId === "string" ? params.itemId : "";
+      const turnId =
+        typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
       const existing = !foreignThread && itemId ? this.byId.get(itemId) : undefined;
-      if (existing?.completed) return;
+      if (existing?.completed && !this.canReopenForLiveUpdate(existing, turnId)) return;
       const recorded =
         itemId && Array.isArray(params.changes)
           ? this.recordFileChanges(eventThreadId ?? this.threadId, itemId, params.changes)
@@ -2973,8 +3100,11 @@ class AppStore {
     // Hot in-place updates of an item that is already rendered only wake
     // full-revision subscribers; a newly created item still bumps the shell.
     let bumpScope: "all" | "items" = "all";
-    const hotItemExists = () =>
-      typeof params?.itemId === "string" && this.byId.has(params.itemId);
+    const hotItemExists = () => {
+      if (typeof params?.itemId !== "string") return false;
+      const existing = this.byId.get(params.itemId);
+      return Boolean(existing && !existing.completed);
+    };
     switch (method) {
       case "thread/started": {
         const thread = params.thread;
@@ -3109,7 +3239,7 @@ class AppStore {
         const turn = params.turn;
         const completedStatus =
           typeof turn?.status === "string" && turn.status ? turn.status : "completed";
-        const seq = this.recordThreadCompletion(targetThreadId);
+        const seq = this.recordThreadCompletion(targetThreadId, completedStatus);
         this.lastCompletedTurn = {
           seq,
           threadId: targetThreadId,
@@ -3171,22 +3301,26 @@ class AppStore {
       case "item/fileChange/patchUpdated": {
         const itemId = typeof params.itemId === "string" ? params.itemId : "";
         if (!itemId || !Array.isArray(params.changes)) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
         const existing = this.byId.get(itemId);
-        if (existing?.completed) return;
+        const shouldReopen = Boolean(
+          existing?.completed && this.canReopenForLiveUpdate(existing, turnId),
+        );
+        if (existing?.completed && !shouldReopen) return;
         const hasValidChanges = params.changes.some(
           (entry: unknown) => entry !== null && typeof entry === "object",
         );
         if (!hasValidChanges) return;
-        const turnId =
-          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
         const target = existing ?? this.upsert(itemId, "fileChange", undefined, undefined, turnId);
-        if (!target || target.completed) return;
+        if (!target || (target.completed && !shouldReopen)) return;
         const patch: Partial<UiItem> = {
           raw: {
             ...(target.raw ?? { id: target.id, type: "fileChange", status: "inProgress" }),
             changes: params.changes,
           },
         };
+        if (shouldReopen) patch.completed = false;
         if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
         if (existing && existing.type === "unknown") patch.type = "fileChange";
         this.updateItemRef(target, patch);
@@ -3219,6 +3353,36 @@ class AppStore {
         ) {
           return;
         }
+        break;
+      }
+      case "item/reasoning/summaryPartAdded": {
+        const itemId = typeof params.itemId === "string" ? params.itemId : "";
+        if (!itemId) return;
+        const turnId =
+          typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const existing = this.byId.get(itemId);
+        if (!existing || this.truncatedItems.has(itemId)) return;
+        if (this.turnStatus !== "inProgress" || !this.activeTurnId) return;
+        if (existing.turnId !== this.activeTurnId) return;
+        if (turnId && turnId !== this.activeTurnId) return;
+        if (!existing.reasoningText || existing.reasoningText.endsWith("\n\n")) return;
+        const shouldReopen = existing.completed && this.canReopenForLiveUpdate(existing, turnId);
+        const { text: nextText, truncated } = appendBounded(existing.reasoningText, "\n\n");
+        if (truncated) this.truncatedItems.add(existing.id);
+        if (nextText === existing.reasoningText && !shouldReopen) return;
+        const patch: Partial<UiItem> = {};
+        if (nextText !== existing.reasoningText) {
+          patch.reasoningText = nextText;
+          if (existing.raw) {
+            patch.raw = { ...existing.raw, summary: [nextText], content: [] };
+          }
+        }
+        if (shouldReopen) {
+          patch.completed = false;
+        } else {
+          bumpScope = "items";
+        }
+        this.updateItemRef(existing, patch);
         break;
       }
       case "item/plan/delta": {
@@ -3262,12 +3426,15 @@ class AppStore {
         const message =
           typeof params.message === "string" ? stripControlChars(params.message).trim() : "";
         if (!itemId || !message) return;
-        const existing = this.byId.get(itemId);
-        if (existing?.completed) return;
         const turnId =
           typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const existing = this.byId.get(itemId);
+        const shouldReopen = Boolean(
+          existing?.completed && this.canReopenForLiveUpdate(existing, turnId),
+        );
+        if (existing?.completed && !shouldReopen) return;
         const target = existing ?? this.upsert(itemId, "mcpToolCall", undefined, undefined, turnId);
-        if (!target || target.completed) return;
+        if (!target || (target.completed && !shouldReopen)) return;
         const prevMessages = Array.isArray(target.raw?.progressMessages)
           ? (target.raw.progressMessages as string[])
           : [];
@@ -3278,6 +3445,7 @@ class AppStore {
             progressMessages: nextMessages,
           },
         };
+        if (shouldReopen) patch.completed = false;
         if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
         if (existing && existing.type === "unknown") patch.type = "mcpToolCall";
         this.updateItemRef(target, patch);
@@ -3290,13 +3458,16 @@ class AppStore {
           typeof params.processId === "string" ? stripControlChars(params.processId) : "";
         const stdin = typeof params.stdin === "string" ? stripControlChars(params.stdin) : "";
         if (!itemId || (!processId && !stdin)) return;
-        const existing = this.byId.get(itemId);
-        if (existing?.completed) return;
         const turnId =
           typeof params.turnId === "string" && params.turnId.length > 0 ? params.turnId : undefined;
+        const existing = this.byId.get(itemId);
+        const shouldReopen = Boolean(
+          existing?.completed && this.canReopenForLiveUpdate(existing, turnId),
+        );
+        if (existing?.completed && !shouldReopen) return;
         const target =
           existing ?? this.upsert(itemId, "commandExecution", undefined, undefined, turnId);
-        if (!target || target.completed) return;
+        if (!target || (target.completed && !shouldReopen)) return;
         const prevInteractions = Array.isArray(target.raw?.terminalInteractions)
           ? (target.raw.terminalInteractions as TerminalInteractionEntry[])
           : [];
@@ -3310,6 +3481,7 @@ class AppStore {
             terminalInteractions: nextInteractions,
           },
         };
+        if (shouldReopen) patch.completed = false;
         if (existing && turnId && existing.turnId !== turnId) patch.turnId = turnId;
         if (existing && existing.type === "unknown") patch.type = "commandExecution";
         this.updateItemRef(target, patch);
@@ -3330,7 +3502,24 @@ class AppStore {
         if (threadId) this.removeThread(threadId);
         return;
       }
-      case "thread/reverted":
+      case "thread/reverted": {
+        const revertedThreadId =
+          typeof params.threadId === "string" && params.threadId ? params.threadId : null;
+        if (revertedThreadId) {
+          this.clearLastTurnDiff(revertedThreadId);
+          if (Object.hasOwn(this.turnPlanByThread, revertedThreadId)) {
+            const { [revertedThreadId]: _removedPlan, ...restPlans } = this.turnPlanByThread;
+            this.turnPlanByThread = restPlans;
+          }
+        }
+        if (typeof globalThis.window?.dispatchEvent === "function") {
+          globalThis.window.dispatchEvent(
+            new CustomEvent("codex:thread-reverted", { detail: params }),
+          );
+        }
+        this.markThreadsStale();
+        return;
+      }
       case "thread/unarchived": {
         // The sidebar filters archived threads out, so an unarchived thread
         // can only reappear through a fresh listing.

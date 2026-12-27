@@ -606,6 +606,28 @@
   outline-offset: 0;
 }
 
+.plugins-dialog__textarea,
+.settings-dialog .settings-panel .plugins-dialog textarea.plugins-dialog__textarea {
+  width: 100%;
+  min-height: 76px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.plugins-dialog__textarea:focus-visible,
+.settings-dialog .settings-panel .plugins-dialog textarea.plugins-dialog__textarea:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+
 .plugins-dialog__error {
   margin: 0;
   padding: 8px 10px;
@@ -1164,6 +1186,11 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
+}
+
+.settings-ext-row__hint {
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .settings-mcps__footer {

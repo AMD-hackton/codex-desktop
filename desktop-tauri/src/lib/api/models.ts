@@ -3,14 +3,47 @@ import type { Model } from "../protocol/v2/Model";
 import type { ModelListParams } from "../protocol/v2/ModelListParams";
 import type { ModelListResponse } from "../protocol/v2/ModelListResponse";
 
+const MAX_MODEL_LIST_PAGES = 10;
+
 /**
  * List the models available to the current account.
  *
  * Omit `params` (or pass an empty object) to let the engine apply its
- * own defaults for pagination and hidden models.
+ * own defaults for pagination and hidden models. When `params.cursor` is not
+ * explicitly provided, follows `nextCursor` across up to 10 pages with a
+ * cycle guard.
  */
-export function listModels(params?: ModelListParams): Promise<ModelListResponse> {
-  return rpcRequest<ModelListResponse>("model/list", params ?? {});
+export async function listModels(params?: ModelListParams): Promise<ModelListResponse> {
+  const baseParams: ModelListParams = params ?? {};
+  const hasExplicitCursor =
+    params !== undefined && params.cursor !== undefined && params.cursor !== null;
+  if (hasExplicitCursor) {
+    return rpcRequest<ModelListResponse>("model/list", baseParams);
+  }
+
+  const models: Model[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+
+  for (let page = 0; page < MAX_MODEL_LIST_PAGES; page += 1) {
+    const requestParams: ModelListParams =
+      cursor !== null ? { ...baseParams, cursor } : baseParams;
+    const response = await rpcRequest<ModelListResponse>("model/list", requestParams);
+    if (Array.isArray(response?.data)) {
+      models.push(...response.data);
+    }
+    const nextCursor = response?.nextCursor ?? null;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      return { data: models, nextCursor: null };
+    }
+    if (page === MAX_MODEL_LIST_PAGES - 1) {
+      return { data: models, nextCursor };
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return { data: models, nextCursor: cursor };
 }
 
 /**

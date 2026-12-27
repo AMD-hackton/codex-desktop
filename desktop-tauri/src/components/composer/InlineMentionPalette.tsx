@@ -35,6 +35,8 @@ export interface InlineMentionPaletteProps {
   onPickSkill(skill: InlineMentionSkill): void;
   onManageSkills?(): void;
   onClose(): void;
+  /** Called with the DOM id of the active option (or undefined when closed/empty). */
+  onActiveOptionChange?(id: string | undefined): void;
 }
 
 export function joinWorkspacePath(root: string, fileName: string): string {
@@ -78,6 +80,7 @@ export function InlineMentionPalette({
   onPickSkill,
   onManageSkills,
   onClose,
+  onActiveOptionChange,
 }: InlineMentionPaletteProps) {
   const idPrefix = useId();
   const cancellationToken = `inline-mention-${idPrefix}`;
@@ -244,6 +247,21 @@ export function InlineMentionPalette({
   useEffect(() => {
     setActive((previous) => (itemCount === 0 ? 0 : Math.min(previous, itemCount - 1)));
   }, [itemCount]);
+
+  const activeOptionId =
+    open && itemCount > 0 && active >= 0 && active < itemCount
+      ? `${idPrefix}-option-${active}`
+      : undefined;
+
+  useEffect(() => {
+    onActiveOptionChange?.(activeOptionId);
+  }, [activeOptionId, onActiveOptionChange]);
+
+  useEffect(() => {
+    return () => {
+      onActiveOptionChange?.(undefined);
+    };
+  }, [onActiveOptionChange]);
 
   useEffect(() => {
     if (!open || itemCount === 0) return;

@@ -12,8 +12,10 @@ import {
   getAppearanceSnapshot,
   subscribeAppearance,
 } from "../../lib/appearance";
+import { listThreads } from "../../lib/api/threads";
 import type { Thread } from "../../lib/protocol/v2/Thread";
 import type { ProjectRef } from "../../lib/projects";
+import { store } from "../../store/appStore";
 import {
   loadCollapsedProjects,
   loadSortOldestFirst,
@@ -75,6 +77,8 @@ const MENU_WIDTH = 172;
 const MENU_ITEM_HEIGHT = 30;
 const MENU_ITEM_GAP = 1;
 const MENU_PADDING = 8;
+const SEARCH_DEBOUNCE_MS = 180;
+const EMPTY_THREADS: Thread[] = [];
 
 function relativeTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
@@ -249,7 +253,107 @@ export function ThreadList({
   // Return focus to the interface mode header trigger when the popover closes.
   const modeReturnRef = useRef<HTMLElement | null>(null);
 
-  const needle = query.trim().toLowerCase();
+  const isConnected = useSyncExternalStore(
+    store.subscribeShell,
+    () => store.isConnected,
+    () => store.isConnected,
+  );
+  const [remoteSearchState, setRemoteSearchState] = useState<{
+    query: string;
+    threads: Thread[];
+  } | null>(null);
+  const [remoteSearching, setRemoteSearching] = useState(false);
+  const searchSeqRef = useRef(0);
+
+  const trimmedQuery = query.trim();
+  const needle = trimmedQuery.toLowerCase();
+
+  useEffect(
+    () =>
+      store.subscribeThreadRemoved((removedId) => {
+        setRemoteSearchState((prev) => {
+          if (!prev || !prev.threads.some((thread) => thread.id === removedId)) {
+            return prev;
+          }
+          return {
+            ...prev,
+            threads: prev.threads.filter((thread) => thread.id !== removedId),
+          };
+        });
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!trimmedQuery || !isConnected) {
+      searchSeqRef.current += 1;
+      setRemoteSearchState(null);
+      setRemoteSearching(false);
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    let cancelled = false;
+    setRemoteSearching(true);
+
+    const timer = window.setTimeout(() => {
+      if (cancelled || !store.isConnected) {
+        if (!cancelled && seq === searchSeqRef.current) {
+          setRemoteSearching(false);
+        }
+        return;
+      }
+
+      void listThreads({
+        searchTerm: trimmedQuery,
+        archived: false,
+        limit: 50,
+        modelProviders: [],
+        sourceKinds: ["cli", "vscode", "appServer"],
+      })
+        .then((res) => {
+          if (cancelled || seq !== searchSeqRef.current || !store.isConnected) {
+            return;
+          }
+          setRemoteSearchState({
+            query: trimmedQuery,
+            threads: Array.isArray(res?.data) ? res.data : [],
+          });
+        })
+        .catch(() => {
+          if (cancelled || seq !== searchSeqRef.current) return;
+          setRemoteSearchState(null);
+        })
+        .finally(() => {
+          if (!cancelled && seq === searchSeqRef.current) {
+            setRemoteSearching(false);
+          }
+        });
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [trimmedQuery, isConnected]);
+
+  const remoteSearchThreads =
+    trimmedQuery && remoteSearchState?.query === trimmedQuery
+      ? remoteSearchState.threads
+      : EMPTY_THREADS;
+
+  const remoteMatchIds = useMemo(
+    () => new Set(remoteSearchThreads.map((thread) => thread.id)),
+    [remoteSearchThreads],
+  );
+
+  const mergedThreads = useMemo(() => {
+    if (!needle || remoteSearchThreads.length === 0) return threads;
+    const seen = new Set(threads.map((thread) => thread.id));
+    const extra = remoteSearchThreads.filter((thread) => !seen.has(thread.id));
+    return extra.length > 0 ? [...threads, ...extra] : threads;
+  }, [threads, needle, remoteSearchThreads]);
+
   // The engine has no project entity: a thread only records its `cwd`. The
   // sidebar groups that folder under a project: a user-created project when one
   // claims the folder, otherwise the nearest repository root (Rust
@@ -306,7 +410,7 @@ export function ThreadList({
     for (const path of workspaces) {
       if (typeof path === "string" && path.trim()) workspaceFor(path);
     }
-    for (const thread of threads) {
+    for (const thread of mergedThreads) {
       const path = typeof thread.cwd === "string" ? thread.cwd : "";
       workspaceFor(path).threads.push(thread);
     }
@@ -349,7 +453,7 @@ export function ThreadList({
       return delta !== 0 ? delta : a.label.localeCompare(b.label);
     });
     return list;
-  }, [threads, workspaces, projectInfo, activeWorkspace, oldestFirst]);
+  }, [mergedThreads, workspaces, projectInfo, activeWorkspace, oldestFirst]);
 
   // A search matches a project (all of its workspaces are kept), a workspace
   // (all of its chats are kept) or a chat. Empty branches are not results.
@@ -364,8 +468,10 @@ export function ThreadList({
             if (matches(workspace.label) || matches(workspace.path)) return workspace;
             return {
               ...workspace,
-              threads: workspace.threads.filter((thread) =>
-                `${thread.name ?? ""}\n${thread.preview ?? ""}`.toLowerCase().includes(needle),
+              threads: workspace.threads.filter(
+                (thread) =>
+                  remoteMatchIds.has(thread.id) ||
+                  `${thread.name ?? ""}\n${thread.preview ?? ""}`.toLowerCase().includes(needle),
               ),
             };
           })
@@ -373,7 +479,7 @@ export function ThreadList({
         return { ...project, workspaces };
       })
       .filter((project) => project.workspaces.length > 0);
-  }, [projects, needle]);
+  }, [projects, needle, remoteMatchIds]);
 
   const visible = useMemo(
     () =>
@@ -431,13 +537,13 @@ export function ThreadList({
 
   const menuThread =
     menu?.kind === "thread"
-      ? (threads.find((thread) => thread.id === menu.threadId) ?? null)
+      ? (mergedThreads.find((thread) => thread.id === menu.threadId) ?? null)
       : null;
 
   useEffect(() => {
     if (!menu) return;
     if (menu.kind === "thread") {
-      if (!threads.some((thread) => thread.id === menu.threadId)) setMenu(null);
+      if (!mergedThreads.some((thread) => thread.id === menu.threadId)) setMenu(null);
       return;
     }
     if (menu.kind === "project") {
@@ -450,15 +556,15 @@ export function ThreadList({
     if (!project || !project.workspaces.some((w) => sameWorkspace(w.path, menu.path))) {
       setMenu(null);
     }
-  }, [menu, threads, projectsShown]);
+  }, [menu, mergedThreads, projectsShown]);
 
   useEffect(() => {
     if (!renamingId) return;
-    if (!threads.some((thread) => thread.id === renamingId)) {
+    if (!mergedThreads.some((thread) => thread.id === renamingId)) {
       setRenamingId(null);
       setDraftName("");
     }
-  }, [renamingId, threads]);
+  }, [renamingId, mergedThreads]);
 
   useEffect(() => {
     if (!renamingProject) return;
@@ -1068,7 +1174,9 @@ export function ThreadList({
 
         {!loading && needle && projectsShown.length === 0 && (
           <div className="thread-list-empty" role="status">
-            No chats match “{query.trim()}”.
+            {remoteSearching
+              ? `Searching chats for “${trimmedQuery}”…`
+              : `No chats match “${trimmedQuery}”.`}
           </div>
         )}
 

@@ -291,7 +291,7 @@ export function ManageExtensionDialog({
     badgeLabel = "Disabled";
   } else if (connectionResult?.connected) {
     statusTone = "connected";
-    badgeLabel = "Connected";
+    badgeLabel = "Bridge connected";
   } else if (connectionResult) {
     statusTone = "warning";
     badgeLabel = "Not connected";

@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from "react";
+import { isVisibleMcpServer } from "../../lib/api/advanced";
 import { listMcpServerStatus, mcpServerOauthLogin } from "../../lib/api/plugins";
 import {
   getAppearanceSnapshot,
@@ -23,7 +24,13 @@ import {
   type ComputerUseState,
   type ComputerUseToolKey,
 } from "../../lib/computerUse";
-import { errorMessage, safeExternalUrl } from "../../lib/plugins";
+import {
+  errorMessage,
+  MCP_OAUTH_COMPLETED_EVENT,
+  openExternalAuthUrl,
+  safeExternalUrl,
+  type McpOauthCompletedDetail,
+} from "../../lib/plugins";
 import type { McpAuthStatus } from "../../lib/protocol/v2/McpAuthStatus";
 import type { McpServerStatus } from "../../lib/protocol/v2/McpServerStatus";
 import {
@@ -33,6 +40,7 @@ import {
   type WebToolKind,
   type WebToolsState,
 } from "../../lib/webTools";
+import { store } from "../../store/appStore";
 import { ComputerUseIcon } from "../computer-use/ComputerUseIcons";
 import "../computer-use/computer-use.css";
 import { Icon, type IconName } from "../icons";
@@ -72,14 +80,6 @@ const CATEGORY_TABS: ReadonlyArray<CategoryTab> = [
 
 const MCP_POLL_MS = 2000;
 const MCP_POLL_MAX = 45;
-
-// ChatGPT-account-only cloud connectors (slack-connector, gmail-connector, etc.)
-// and the codex_apps connector gateway never apply to local/router desktop usage.
-const CLOUD_CONNECTOR_RE = /^(?:codex[_-]apps|.*[-_]connector)$/i;
-
-function isHiddenCloudConnector(name: string): boolean {
-  return CLOUD_CONNECTOR_RE.test(name.trim());
-}
 
 function mcpAuthMeta(status: McpAuthStatus): {
   label: string;
@@ -122,6 +122,9 @@ export function AppsPage({
     getAppearanceSnapshot,
     getAppearanceSnapshot,
   );
+  const rawThreadId = useSyncExternalStore(store.subscribeShell, () => store.threadId);
+  const activeThreadId =
+    typeof rawThreadId === "string" && rawThreadId.trim() ? rawThreadId.trim() : null;
   const isWorkMode = (interfaceMode ?? appearance.interfaceMode) === "work";
   const [category, setCategory] = useState<CategoryKey>("all");
   const [query, setQuery] = useState("");
@@ -145,6 +148,9 @@ export function AppsPage({
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const loginAttemptRef = useRef(0);
+  const loginPendingRef = useRef<string | null>(null);
+  const loginIdRef = useRef<string | null>(null);
+  const loginAwaitingStartRef = useRef(false);
   const pollSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const busyRef = useRef<Set<string>>(new Set());
@@ -170,6 +176,9 @@ export function AppsPage({
       mountedRef.current = false;
       loadSeqRef.current += 1;
       loginAttemptRef.current += 1;
+      loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
       pollSeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -207,6 +216,7 @@ export function AppsPage({
     const targetConnected = connectedRef.current;
     const targetHome = codexHomeRef.current.trim();
     const targetProvider = hasProviderRef.current;
+    const currentThreadId = store.threadId?.trim() || null;
 
     const seq = ++loadSeqRef.current;
     if (!targetConnected) {
@@ -216,6 +226,8 @@ export function AppsPage({
       setComputerUse(defaultComputerUseState(targetHome));
       setWebTools(defaultWebToolsState(targetHome));
       setMcpServers([]);
+      loginPendingRef.current = null;
+      loginIdRef.current = null;
       setLoginPending(null);
       setLoginUrl(null);
       return;
@@ -229,7 +241,10 @@ export function AppsPage({
       targetHome
         ? loadWebToolsState(targetHome, targetProvider)
         : Promise.resolve(defaultWebToolsState("")),
-      listMcpServerStatus({ detail: "toolsAndAuthOnly" }),
+      listMcpServerStatus({
+        detail: "toolsAndAuthOnly",
+        threadId: currentThreadId ?? undefined,
+      }),
     ]);
 
     if (
@@ -258,7 +273,7 @@ export function AppsPage({
 
     if (mcpResult.status === "fulfilled") {
       const visibleServers = (mcpResult.value.data ?? [])
-        .filter((server) => !isHiddenCloudConnector(server.name))
+        .filter(isVisibleMcpServer)
         .sort((a, b) => a.name.localeCompare(b.name));
       setMcpServers(visibleServers);
     } else {
@@ -271,7 +286,48 @@ export function AppsPage({
 
   useEffect(() => {
     void refresh();
-  }, [connected, codexHome, hasProvider, refresh]);
+  }, [connected, codexHome, hasProvider, activeThreadId, refresh]);
+
+  useEffect(() => {
+    const onOauthCompleted = (event: Event) => {
+      const detailPayload = (event as CustomEvent<McpOauthCompletedDetail | undefined>).detail;
+      if (!detailPayload || typeof detailPayload.name !== "string") return;
+      const pendingServer = loginPendingRef.current;
+      if (!pendingServer || detailPayload.name !== pendingServer) return;
+      if (loginAwaitingStartRef.current && detailPayload.loginId) {
+        return;
+      }
+      if (
+        loginIdRef.current &&
+        detailPayload.loginId &&
+        detailPayload.loginId !== loginIdRef.current
+      ) {
+        return;
+      }
+      pollSeqRef.current += 1;
+      loginAttemptRef.current += 1;
+      loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
+      if (mountedRef.current) {
+        setLoginPending(null);
+        setLoginUrl(null);
+      }
+      if (detailPayload.success === false || detailPayload.error) {
+        const msg =
+          typeof detailPayload.error === "string" && detailPayload.error.trim()
+            ? detailPayload.error.trim()
+            : `Sign-in failed for ${detailPayload.name}.`;
+        if (mountedRef.current) setActionError(msg);
+        store.pushError(msg);
+      }
+      if (mountedRef.current && connectedRef.current) {
+        void refresh();
+      }
+    };
+    window.addEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+    return () => window.removeEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+  }, [refresh]);
 
   const setKeyBusy = useCallback((key: string, active: boolean) => {
     if (active) busyRef.current.add(key);
@@ -391,18 +447,27 @@ export function AppsPage({
   );
 
   const handleMcpSignIn = async (serverName: string) => {
-    if (!connectedRef.current || loginPending !== null) return;
+    if (!connectedRef.current || loginPendingRef.current !== null) return;
     const attempt = ++loginAttemptRef.current;
+    loginPendingRef.current = serverName;
+    loginIdRef.current = null;
+    loginAwaitingStartRef.current = true;
     setLoginPending(serverName);
     setLoginUrl(null);
     setCopiedLoginUrl(false);
     setActionError(null);
 
     try {
-      const res = await mcpServerOauthLogin({ name: serverName });
+      const currentThreadId = store.threadId?.trim() || null;
+      const res = await mcpServerOauthLogin({
+        name: serverName,
+        threadId: currentThreadId ?? undefined,
+      });
       if (!mountedRef.current || attempt !== loginAttemptRef.current || !connectedRef.current) {
         return;
       }
+      loginIdRef.current = typeof res.loginId === "string" && res.loginId ? res.loginId : null;
+      loginAwaitingStartRef.current = false;
       const safeUrl = safeExternalUrl(res.authorizationUrl);
       if (!safeUrl) {
         setActionError(`Invalid sign-in URL returned for ${serverName}.`);
@@ -410,11 +475,7 @@ export function AppsPage({
       }
       setLoginUrl({ server: serverName, url: safeUrl });
       void navigator.clipboard?.writeText(safeUrl).catch(() => undefined);
-      try {
-        window.open(safeUrl, "_blank", "noopener,noreferrer");
-      } catch {
-        // Best-effort browser open; the link banner remains visible to open or copy.
-      }
+      void openExternalAuthUrl(safeUrl);
 
       const poll = ++pollSeqRef.current;
       for (let i = 0; i < MCP_POLL_MAX; i += 1) {
@@ -427,9 +488,11 @@ export function AppsPage({
         ) {
           return;
         }
-        const statusRes = await listMcpServerStatus({ detail: "toolsAndAuthOnly" }).catch(
-          () => null,
-        );
+        const pollThreadId = store.threadId?.trim() || null;
+        const statusRes = await listMcpServerStatus({
+          detail: "toolsAndAuthOnly",
+          threadId: pollThreadId ?? undefined,
+        }).catch(() => null);
         if (
           !mountedRef.current ||
           poll !== pollSeqRef.current ||
@@ -440,7 +503,7 @@ export function AppsPage({
           return;
         }
         const visible = (statusRes.data ?? [])
-          .filter((server) => !isHiddenCloudConnector(server.name))
+          .filter(isVisibleMcpServer)
           .sort((a, b) => a.name.localeCompare(b.name));
         setMcpServers(visible);
         const target = visible.find((entry) => entry.name === serverName);
@@ -455,6 +518,9 @@ export function AppsPage({
       }
     } finally {
       if (mountedRef.current && attempt === loginAttemptRef.current) {
+        loginPendingRef.current = null;
+        loginIdRef.current = null;
+        loginAwaitingStartRef.current = false;
         setLoginPending(null);
       }
     }
@@ -762,18 +828,16 @@ export function AppsPage({
     tabRefs.current[next]?.focus();
   };
 
-  const workspaceTotal =
-    2 +
-    (showTerminalCard ? 1 : 0) +
-    (onLaunchSideChat ? 1 : 0) +
-    (showGitDiffCard ? 1 : 0) +
-    (onOpenRemoteControl ? 1 : 0);
+  const desktopCount = desktopCards.length + (showDesktopAppControl ? 1 : 0);
+  const webCount = webCards.length;
+  const mcpCount = filteredMcpServers.length;
+  const workspaceCount = workspaceCards.length;
   const tabCounts: Record<CategoryKey, number> = {
-    all: 5 + 2 + mcpServers.length + workspaceTotal,
-    desktop: 5,
-    web: 2,
-    mcp: mcpServers.length,
-    workspace: workspaceTotal,
+    all: desktopCount + webCount + mcpCount + workspaceCount,
+    desktop: desktopCount,
+    web: webCount,
+    mcp: mcpCount,
+    workspace: workspaceCount,
   };
 
   return (
@@ -1126,15 +1190,24 @@ export function AppsPage({
                       MCP Servers
                     </h2>
                     <span className="rail-section__meta">
-                      {mcpServers.length}{" "}
-                      {mcpServers.length === 1 ? "connected server" : "connected servers"}
+                      {trimmedQuery && filteredMcpServers.length !== mcpServers.length
+                        ? `${filteredMcpServers.length} of ${mcpServers.length} connected servers`
+                        : `${mcpServers.length} ${mcpServers.length === 1 ? "connected server" : "connected servers"}`}
                     </span>
                   </div>
 
                   {loginUrl && (
                     <div className="rail-notice" role="status">
                       <span>Finish signing in to {loginUrl.server}: </span>
-                      <a href={loginUrl.url} target="_blank" rel="noopener noreferrer">
+                      <a
+                        href={loginUrl.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => {
+                          event.preventDefault();
+                          void openExternalAuthUrl(loginUrl.url);
+                        }}
+                      >
                         Open sign-in page
                       </a>{" "}
                       <button

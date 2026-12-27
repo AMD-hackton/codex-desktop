@@ -2,8 +2,6 @@ import { rpcRequest } from "../rpc";
 import { readFile } from "./files";
 import type { PluginListParams } from "../protocol/v2/PluginListParams";
 import type { PluginListResponse } from "../protocol/v2/PluginListResponse";
-import type { PluginInstalledParams } from "../protocol/v2/PluginInstalledParams";
-import type { PluginInstalledResponse } from "../protocol/v2/PluginInstalledResponse";
 import type { PluginReadParams } from "../protocol/v2/PluginReadParams";
 import type { PluginReadResponse } from "../protocol/v2/PluginReadResponse";
 import type { PluginInstallParams } from "../protocol/v2/PluginInstallParams";
@@ -26,15 +24,19 @@ import type { MarketplaceRemoveResponse } from "../protocol/v2/MarketplaceRemove
 import type { MarketplaceUpgradeParams } from "../protocol/v2/MarketplaceUpgradeParams";
 import type { MarketplaceUpgradeResponse } from "../protocol/v2/MarketplaceUpgradeResponse";
 
+/** Extended request shape matching `codex-rs` `McpServerOauthLoginParams`. */
+export type McpServerOauthLoginRequest = McpServerOauthLoginParams & {
+  threadId?: string | null;
+};
+
+/** Extended response shape matching `codex-rs` `McpServerOauthLoginResponse`. */
+export type McpServerOauthLoginResult = McpServerOauthLoginResponse & {
+  loginId?: string | null;
+};
+
 /** Marketplaces (and their plugins) the engine knows about. */
 export function listPlugins(params: PluginListParams = {}): Promise<PluginListResponse> {
   return rpcRequest<PluginListResponse>("plugin/list", params);
-}
-
-export function listInstalledPlugins(
-  params: PluginInstalledParams = {},
-): Promise<PluginInstalledResponse> {
-  return rpcRequest<PluginInstalledResponse>("plugin/installed", params);
 }
 
 /** Full detail (skills, MCP servers, apps) for one plugin. */
@@ -69,9 +71,9 @@ export function listMcpServerStatus(
 
 /** Starts browser OAuth; the caller must open `authorizationUrl`. */
 export function mcpServerOauthLogin(
-  params: McpServerOauthLoginParams,
-): Promise<McpServerOauthLoginResponse> {
-  return rpcRequest<McpServerOauthLoginResponse>("mcpServer/oauth/login", params);
+  params: McpServerOauthLoginRequest,
+): Promise<McpServerOauthLoginResult> {
+  return rpcRequest<McpServerOauthLoginResult>("mcpServer/oauth/login", params);
 }
 
 export function reloadMcpServers(): Promise<McpServerRefreshResponse> {

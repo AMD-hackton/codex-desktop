@@ -39,6 +39,24 @@ export function desktopPythonRuntimeReset(
   });
 }
 
+export async function listenPythonRuntimeStatus(
+  onStatus: (status: PythonRuntimeStatus) => void,
+): Promise<() => void> {
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<PythonRuntimeStatus>(
+      "desktop://python-runtime-status",
+      (event) => {
+        if (event.payload && typeof event.payload === "object") {
+          onStatus(event.payload);
+        }
+      },
+    );
+  } catch {
+    return () => {};
+  }
+}
+
 export function formatPythonRuntimeSummary(status: PythonRuntimeStatus | null): string {
   if (!status) {
     return "Checking runtime…";

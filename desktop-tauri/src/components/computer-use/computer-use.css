@@ -76,6 +76,13 @@
   line-height: 1.4;
 }
 
+.computer-use__section-desc {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
 .computer-use__add-app {
   height: 28px;
   padding: 0 11px;
@@ -204,6 +211,10 @@
 
 .computer-use__status-dot--installed {
   background: var(--success);
+}
+
+.computer-use__status-dot--unpacked {
+  background: var(--warning);
 }
 
 .computer-use__status-dot--missing {

@@ -134,7 +134,7 @@ function stripFencedCodeBlocks(markdown: string): string {
   return kept.join("\n");
 }
 
-function decodeFileUrl(rawUrl: string): string | null {
+export function decodeFileUrl(rawUrl: string): string | null {
   if (!FILE_SCHEME_RE.test(rawUrl)) {
     return null;
   }

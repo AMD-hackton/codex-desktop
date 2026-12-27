@@ -193,6 +193,15 @@ function writeStorageRecord(settings: AppearanceSettings): void {
   }
 }
 
+function clearStorageRecord(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Storage can be unavailable in privacy mode or restricted webviews.
+  }
+}
+
 function queryMediaMatch(query: string): {
   mql: MediaQueryList | null;
   matches: boolean;
@@ -356,7 +365,12 @@ function commitAppearance(next: AppearanceSettings): void {
   }
 }
 
-function persistRemoteAppearance(settings: AppearanceSettings): void {
+let remoteResetGen = 0;
+
+function persistRemoteAppearance(
+  settings: AppearanceSettings,
+  onCommitted?: () => void,
+): void {
   try {
     const value: JsonValue = {
       theme: settings.theme,
@@ -373,7 +387,13 @@ function persistRemoteAppearance(settings: AppearanceSettings): void {
       keyPath: "desktop.appearance",
       value,
       mergeStrategy: "replace",
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (onCommitted && res?.status === "ok") {
+          onCommitted();
+        }
+      })
+      .catch(() => {});
   } catch {
     // Disconnected / non-Tauri environments ignore remote config persistence.
   }
@@ -436,6 +456,7 @@ export function updateAppearance(
     currentSettings,
   );
   if (options?.localOverride !== false) {
+    remoteResetGen += 1;
     hasLocalOverride = true;
     writeStorageRecord(next);
   }
@@ -465,11 +486,17 @@ export function resetAppearance(options?: {
   const prevAutoCompactPercent = currentSettings.autoCompactPercent;
   const prevKeepInMenuBar = currentSettings.keepInMenuBar;
   const next = { ...DEFAULT_APPEARANCE };
-  hasLocalOverride = true;
-  writeStorageRecord(next);
+  const resetGen = ++remoteResetGen;
+  const shouldPersistRemote = options?.persistRemote !== false;
+  hasLocalOverride = shouldPersistRemote;
+  clearStorageRecord();
   commitAppearance(next);
-  if (options?.persistRemote !== false) {
-    persistRemoteAppearance(next);
+  if (shouldPersistRemote) {
+    persistRemoteAppearance(next, () => {
+      if (resetGen === remoteResetGen) {
+        hasLocalOverride = false;
+      }
+    });
     if (next.autoCompactPercent !== prevAutoCompactPercent) {
       syncProviderAutoCompact(next.autoCompactPercent);
     }

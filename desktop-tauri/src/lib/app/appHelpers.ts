@@ -1,6 +1,6 @@
 import type { PythonRuntimeStatus } from "../api/pythonRuntime";
 import { normalizePathForEquality } from "../api/worktrees";
-import { extractDocumentPathsFromMarkdown } from "../format/documentFiles";
+import { decodeFileUrl, extractDocumentPathsFromMarkdown } from "../format/documentFiles";
 import type { EngineInfo, ThreadMeta, UiItem } from "../../store/appStore";
 import type { PanelEntry } from "../../components/panels/RightPanel";
 
@@ -126,6 +126,163 @@ export function rebaseFilePath(
   return `${trimmedNew}${sep}${normalizedRel}`;
 }
 
+export type SourcePanelEntry = PanelEntry & {
+  /** Validated http(s) URL, when the search item references a web page. */
+  url?: string;
+};
+
+const IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".avif",
+  ".svg",
+  ".ico",
+]);
+
+const IMAGE_EXT_SOURCE = "png|jpe?g|gif|webp|bmp|avif|svg|ico";
+const NON_FILE_SCHEME_RE = /^(?!file:\/\/)[a-zA-Z][a-zA-Z0-9+.-]+:/;
+const NON_FILE_URL_RE = /\b(?!file:\/\/)[a-zA-Z][a-zA-Z0-9+.-]+:(?:\/\/)?(?:[^\s<>"'`()\[\]{}]+|\([^\s<>"'`()\[\]{}]*\))+/gi;
+const BARE_IMAGE_PATH_RE = new RegExp(
+  `(?:file:\\/\\/[^\\s<>"'()\\[\\]\`]+|[A-Za-z]:[\\\\/][^\\s<>"'()\\[\\]\`]+|\\.{0,2}\\/[^\\s<>"'()\\[\\]\`]+|[^\\s<>"'()\\[\\]\`:]+[\\\\/][^\\s<>"'()\\[\\]\`]+)\\.(?:${IMAGE_EXT_SOURCE})(?=$|[\\s,;:)\\]}>'"!?\`]|\\.(?:$|[\\s,;:)\\]}>'"!?\`]))`,
+  "gi",
+);
+
+function isImagePath(path: string): boolean {
+  const clean = path.split(/[?#]/, 1)[0].trim().toLowerCase();
+  const name = basename(clean);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return IMAGE_EXTENSIONS.has(name.slice(dot));
+}
+
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const kept: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      const open = line.match(/^\s*(`{3,})[^`\n]*$/) ?? line.match(/^\s*(~{3,})/);
+      if (open) {
+        fenceChar = open[1][0] as "`" | "~";
+        fenceLen = open[1].length;
+        continue;
+      }
+      kept.push(line);
+      continue;
+    }
+    const closePattern = fenceChar === "`" ? /^\s*(`{3,})\s*$/ : /^\s*(~{3,})\s*$/;
+    const close = line.match(closePattern);
+    if (close && close[1].length >= fenceLen) {
+      fenceChar = null;
+      fenceLen = 0;
+    }
+  }
+  return kept.join("\n");
+}
+
+function normalizeLocalImageCandidate(raw: string): string | null {
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("<") && candidate.endsWith(">")) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  if (/^file:\/\//i.test(candidate)) {
+    const decoded = decodeFileUrl(candidate);
+    if (!decoded) return null;
+    candidate = decoded;
+  } else {
+    if (NON_FILE_SCHEME_RE.test(candidate) && !/^[A-Za-z]:[\\/]/.test(candidate)) return null;
+    candidate = candidate.split(/[?#]/, 1)[0].trim();
+  }
+  if (!candidate || /[\u0000-\u001f\u007f-\u009f]/.test(candidate)) return null;
+  if (/^(?:\/\/|\\\\|\/\\)/.test(candidate)) return null;
+  if (!/[\\/]/.test(candidate)) return null;
+  if (!isImagePath(candidate)) return null;
+  return candidate;
+}
+
+function extractImagePathsFromMarkdown(markdown: string): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const path = normalizeLocalImageCandidate(raw);
+    if (!path || seen.has(path)) return;
+    seen.add(path);
+    results.push(path);
+  };
+
+  let text = stripFencedCodeBlocks(markdown);
+  text = text.replace(/\]\(((?:[^()\r\n]+|\([^()\r\n]*\))+)\)/g, (_match, rawTarget: string) => {
+    const target = rawTarget.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "");
+    add(target);
+    return " ";
+  });
+  text = text.replace(NON_FILE_URL_RE, " ");
+  text = text.replace(/`([^`\r\n]+)`/g, (_match, code: string) => {
+    add(code);
+    return " ";
+  });
+  for (const match of text.matchAll(BARE_IMAGE_PATH_RE)) {
+    add(match[0]);
+  }
+  return results;
+}
+
+function parseHttpUrl(value: unknown): { url: string; hostname: string } | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    const hostname = parsed.hostname.replace(/^www\./i, "");
+    return { url: trimmed, hostname: hostname || parsed.hostname };
+  } catch {
+    return null;
+  }
+}
+
+function sourceUrlOf(item: UiItem): { url: string; hostname: string } | null {
+  const raw = item.raw;
+  if (!raw || typeof raw !== "object") return null;
+  const direct = parseHttpUrl(raw.url);
+  if (direct) return direct;
+
+  const action = raw.action;
+  if (action && typeof action === "object") {
+    const record = action as Record<string, unknown>;
+    const actionUrl = parseHttpUrl(record.url) ?? parseHttpUrl(record.query);
+    if (actionUrl) return actionUrl;
+    if (Array.isArray(record.queries)) {
+      for (const entry of record.queries) {
+        const parsed = parseHttpUrl(entry);
+        if (parsed) return parsed;
+      }
+    }
+  }
+
+  const queryUrl = parseHttpUrl(raw.query);
+  if (queryUrl) return queryUrl;
+
+  if (Array.isArray(raw.results)) {
+    for (const entry of raw.results) {
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      const parsed =
+        parseHttpUrl(record.url) ?? parseHttpUrl(record.href) ?? parseHttpUrl(record.link);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
 /** Files the agent wrote, newest last, deduplicated by path. */
 export function outputsOf(items: UiItem[]): PanelEntry[] {
   const seen = new Map<string, PanelEntry>();
@@ -147,9 +304,21 @@ export function outputsOf(items: UiItem[]): PanelEntry[] {
           title: basename(path),
           detail: dirname(path),
           path,
-          kind: "file",
+          kind: isImagePath(path) ? "image" : "file",
         });
       }
+      continue;
+    }
+    if (item.type === "imageGeneration") {
+      const savedPath = typeof item.raw?.savedPath === "string" ? item.raw.savedPath.trim() : "";
+      if (!savedPath || seen.has(savedPath)) continue;
+      seen.set(savedPath, {
+        id: `out:${savedPath}`,
+        title: basename(savedPath),
+        detail: dirname(savedPath),
+        path: savedPath,
+        kind: "image",
+      });
       continue;
     }
     if (item.type === "agentMessage") {
@@ -167,7 +336,17 @@ export function outputsOf(items: UiItem[]): PanelEntry[] {
           title: doc.fileName || basename(doc.path),
           detail: doc.directory || dirname(doc.path),
           path: doc.path,
-          kind: "file",
+          kind: isImagePath(doc.path) ? "image" : "file",
+        });
+      }
+      for (const imagePath of extractImagePathsFromMarkdown(text)) {
+        if (seen.has(imagePath)) continue;
+        seen.set(imagePath, {
+          id: `out:${imagePath}`,
+          title: basename(imagePath),
+          detail: dirname(imagePath),
+          path: imagePath,
+          kind: "image",
         });
       }
     }
@@ -198,15 +377,32 @@ export function searchTextOf(item: UiItem): string {
 }
 
 /** Pages and searches the agent looked at, deduplicated by text. */
-export function sourcesOf(items: UiItem[]): PanelEntry[] {
-  const seen = new Map<string, PanelEntry>();
+export function sourcesOf(items: UiItem[]): SourcePanelEntry[] {
+  const seen = new Map<string, SourcePanelEntry>();
   for (const item of items) {
     if (item.type !== "webSearch") continue;
-    const query = searchTextOf(item);
+    const urlInfo = sourceUrlOf(item);
+    const query = searchTextOf(item) || urlInfo?.url || "";
     if (!query) continue;
     const key = query.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.set(key, { id: `src:${key}`, title: query, detail: "Web search", kind: "web" });
+    const existing = seen.get(key);
+    if (existing) {
+      if (!existing.url && urlInfo) {
+        seen.set(key, {
+          ...existing,
+          detail: urlInfo.hostname,
+          url: urlInfo.url,
+        });
+      }
+      continue;
+    }
+    seen.set(key, {
+      id: `src:${key}`,
+      title: query,
+      detail: urlInfo ? urlInfo.hostname : "Web search",
+      kind: "web",
+      ...(urlInfo ? { url: urlInfo.url } : {}),
+    });
   }
   return [...seen.values()].reverse();
 }

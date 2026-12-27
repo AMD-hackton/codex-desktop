@@ -27,6 +27,8 @@ export interface CuratedInstallResult {
   skillMdPath: string;
   skillName: string;
   fileCount?: number;
+  source?: "github" | "snapshot" | "snapshot-fallback";
+  fallbackReason?: string;
 }
 
 const BASE64_CHUNK_SIZE = 0x8000;
@@ -989,16 +991,26 @@ async function installCuratedSkillToFolder(params: {
     await removePath({ path: stagingDir, recursive: true, force: true }).catch(() => undefined);
   }
 
+  let skillConfigError: unknown = null;
   if (!params.skipSkillConfigWrite) {
-    await writeSkillConfig({
-      path: existing.skillMdPath,
-      enabled: params.enabled ?? true,
-    }).catch(() => undefined);
+    try {
+      await writeSkillConfig({
+        path: existing.skillMdPath,
+        enabled: params.enabled ?? true,
+      });
+    } catch (err) {
+      skillConfigError = err;
+    }
   }
   await listSkills({
     ...(params.cwd?.trim() ? { cwds: [params.cwd.trim()] } : {}),
     forceReload: true,
   }).catch(() => undefined);
+  if (skillConfigError !== null) {
+    throw new Error(
+      `Installed '${entry.displayName}', but failed to update skill enabled state: ${extractErrorMessage(skillConfigError)}`,
+    );
+  }
 
   return {
     status: "installed",
@@ -1006,6 +1018,7 @@ async function installCuratedSkillToFolder(params: {
     skillMdPath: existing.skillMdPath,
     skillName: entry.displayName,
     fileCount: filesToWrite.length,
+    source: "snapshot",
   };
 }
 
@@ -1054,9 +1067,13 @@ export async function uninstallUserSkill(params: {
     candidateMdPath = parsed.candidateSkillMdPath;
   }
 
-  await writeSkillConfig({ path: params.skillPath.trim(), enabled: true }).catch(() => undefined);
+  await writeSkillConfig({ path: params.skillPath.trim(), enabled: true }).catch((err) => {
+    console.warn("Failed to reset skill config before uninstall:", err);
+  });
   if (candidateMdPath !== params.skillPath.trim()) {
-    await writeSkillConfig({ path: candidateMdPath, enabled: true }).catch(() => undefined);
+    await writeSkillConfig({ path: candidateMdPath, enabled: true }).catch((err) => {
+      console.warn("Failed to reset canonical skill config before uninstall:", err);
+    });
   }
   await removePath({ path: targetSkillDir, recursive: true, force: true });
   await listSkills({
@@ -1697,6 +1714,11 @@ function parseInstallScriptOutput(
   }
 }
 
+function isDefaultOrMainRef(ref: string): boolean {
+  const trimmed = ref.trim();
+  return !trimmed || trimmed === "main" || trimmed === "HEAD";
+}
+
 export async function installSkillFromGitHub(params: {
   source: string;
   customName?: string;
@@ -1714,31 +1736,19 @@ export async function installSkillFromGitHub(params: {
     throw new Error(`Cannot install skill into reserved directory '${targetFolderName}'.`);
   }
 
-  if (parsed.kind === "curated" && parsed.curatedId) {
-    if (!params.customName?.trim() || targetFolderName === parsed.curatedId) {
-      return installCuratedSkill({
-        skillId: parsed.curatedId,
-        codexHome: home,
-        cwd: params.cwd,
-        overwrite: params.overwrite,
-      });
-    }
-    return installCuratedSkillToFolder({
-      skillId: parsed.curatedId,
-      targetFolderName,
-      codexHome: home,
-      cwd: params.cwd,
-      overwrite: params.overwrite,
-    });
-  }
-
   const existing = await checkUserSkillExists(targetFolderName, home);
   if (existing.exists && !params.overwrite) {
+    const curatedDisplayName =
+      parsed.kind === "curated" &&
+      parsed.curatedId &&
+      Object.prototype.hasOwnProperty.call(CURATED_SKILLS_BY_ID, parsed.curatedId)
+        ? CURATED_SKILLS_BY_ID[parsed.curatedId].displayName
+        : targetFolderName;
     return {
       status: "exists",
       skillDir: existing.skillDir,
       skillMdPath: existing.skillMdPath,
-      skillName: targetFolderName,
+      skillName: curatedDisplayName,
     };
   }
 
@@ -1784,49 +1794,82 @@ export async function installSkillFromGitHub(params: {
       ],
     });
 
-  let res: CommandExecResponse | null = null;
-  let lastMissingErr: unknown = null;
-  for (let i = 0; i < pythonCandidates.length; i += 1) {
-    const candidate = pythonCandidates[i];
-    const hasNext = i < pythonCandidates.length - 1;
-    try {
-      const attempt = await runWithInterpreter(candidate);
-      if (shouldFallbackToPython(attempt) && hasNext) {
-        continue;
+  let downloaded: { skillName: string; fileCount?: number };
+  try {
+    let res: CommandExecResponse | null = null;
+    let lastMissingErr: unknown = null;
+    for (let i = 0; i < pythonCandidates.length; i += 1) {
+      const candidate = pythonCandidates[i];
+      const hasNext = i < pythonCandidates.length - 1;
+      try {
+        const attempt = await runWithInterpreter(candidate);
+        if (shouldFallbackToPython(attempt) && hasNext) {
+          continue;
+        }
+        res = attempt;
+        break;
+      } catch (err) {
+        const detail = extractErrorMessage(err);
+        if (looksLikeMissingPython(detail) && hasNext) {
+          lastMissingErr = err;
+          continue;
+        }
+        throw err;
       }
-      res = attempt;
-      break;
-    } catch (err) {
-      const detail = extractErrorMessage(err);
-      if (looksLikeMissingPython(detail) && hasNext) {
-        lastMissingErr = err;
-        continue;
-      }
-      throw err;
     }
+
+    if (!res) {
+      throw lastMissingErr instanceof Error
+        ? lastMissingErr
+        : new Error("Python 3 was not found to install skill from GitHub.");
+    }
+
+    if (res.exitCode !== 0) {
+      const errText =
+        res.stderr.trim() ||
+        res.stdout.trim() ||
+        `GitHub skill installation failed with exit code ${res.exitCode}.`;
+      throw new Error(errText);
+    }
+
+    downloaded = parseInstallScriptOutput(res.stdout, targetFolderName);
+  } catch (liveErr) {
+    const canFallbackToSnapshot =
+      parsed.kind === "curated" && Boolean(parsed.curatedId) && isDefaultOrMainRef(parsed.ref);
+    if (!canFallbackToSnapshot || !parsed.curatedId) {
+      throw liveErr;
+    }
+    const fallbackResult = await installCuratedSkillToFolder({
+      skillId: parsed.curatedId,
+      targetFolderName,
+      codexHome: home,
+      cwd: params.cwd,
+      overwrite: params.overwrite,
+    });
+    return {
+      ...fallbackResult,
+      source: "snapshot-fallback",
+      fallbackReason: extractErrorMessage(liveErr),
+    };
   }
 
-  if (!res) {
-    throw lastMissingErr instanceof Error
-      ? lastMissingErr
-      : new Error("Python 3 was not found to install skill from GitHub.");
+  const { skillName, fileCount } = downloaded;
+
+  let skillConfigError: unknown = null;
+  try {
+    await writeSkillConfig({ path: existing.skillMdPath, enabled: true });
+  } catch (err) {
+    skillConfigError = err;
   }
-
-  if (res.exitCode !== 0) {
-    const errText =
-      res.stderr.trim() ||
-      res.stdout.trim() ||
-      `GitHub skill installation failed with exit code ${res.exitCode}.`;
-    throw new Error(errText);
-  }
-
-  const { skillName, fileCount } = parseInstallScriptOutput(res.stdout, targetFolderName);
-
-  await writeSkillConfig({ path: existing.skillMdPath, enabled: true }).catch(() => undefined);
   await listSkills({
     ...(params.cwd?.trim() ? { cwds: [params.cwd.trim()] } : {}),
     forceReload: true,
   }).catch(() => undefined);
+  if (skillConfigError !== null) {
+    throw new Error(
+      `Installed '${skillName}' from live GitHub, but failed to update skill enabled state: ${extractErrorMessage(skillConfigError)}`,
+    );
+  }
 
   return {
     status: "installed",
@@ -1834,6 +1877,7 @@ export async function installSkillFromGitHub(params: {
     skillMdPath: existing.skillMdPath,
     skillName,
     ...(fileCount !== undefined ? { fileCount } : {}),
+    source: "github",
   };
 }
 
@@ -1993,46 +2037,31 @@ export async function ensureBuiltInSkillsInstalled(
   }
 }
 
-function mergeAgentsSkillsBlock(existingText: string, block: string): string {
-  if (block.trim() === "") {
-    let current = existingText;
-    while (true) {
-      const startIdx = current.indexOf(AGENTS_SKILLS_START);
-      if (startIdx < 0) break;
-      const endIdx = current.indexOf(
-        AGENTS_SKILLS_END,
-        startIdx + AGENTS_SKILLS_START.length,
-      );
-      if (endIdx < 0) break;
-      const before = current.slice(0, startIdx);
-      const after = current.slice(endIdx + AGENTS_SKILLS_END.length);
-      const cleanBefore = before.replace(/\s+$/, "");
-      const cleanAfter = after.replace(/^\s+/, "");
-      if (cleanBefore && cleanAfter) {
-        current = `${cleanBefore}\n\n${cleanAfter}`;
-      } else if (cleanBefore) {
-        current = `${cleanBefore}\n`;
-      } else if (cleanAfter) {
-        current = `${cleanAfter.replace(/\s+$/, "")}\n`;
-      } else {
-        current = "";
-      }
+function stripAgentsSkillsBlock(existingText: string): string {
+  let current = existingText;
+  while (true) {
+    const startIdx = current.indexOf(AGENTS_SKILLS_START);
+    if (startIdx < 0) break;
+    const endIdx = current.indexOf(
+      AGENTS_SKILLS_END,
+      startIdx + AGENTS_SKILLS_START.length,
+    );
+    if (endIdx < 0) break;
+    const before = current.slice(0, startIdx);
+    const after = current.slice(endIdx + AGENTS_SKILLS_END.length);
+    const cleanBefore = before.replace(/\s+$/, "");
+    const cleanAfter = after.replace(/^\s+/, "");
+    if (cleanBefore && cleanAfter) {
+      current = `${cleanBefore}\n\n${cleanAfter}`;
+    } else if (cleanBefore) {
+      current = `${cleanBefore}\n`;
+    } else if (cleanAfter) {
+      current = `${cleanAfter.replace(/\s+$/, "")}\n`;
+    } else {
+      current = "";
     }
-    return current;
   }
-
-  const startIdx = existingText.indexOf(AGENTS_SKILLS_START);
-  const endIdx =
-    startIdx >= 0
-      ? existingText.indexOf(AGENTS_SKILLS_END, startIdx + AGENTS_SKILLS_START.length)
-      : -1;
-  if (startIdx >= 0 && endIdx >= 0) {
-    const before = existingText.slice(0, startIdx);
-    const after = existingText.slice(endIdx + AGENTS_SKILLS_END.length);
-    return `${before}${block}${after}`;
-  }
-  if (existingText.trim().length === 0) return `${block}\n`;
-  return `${existingText.replace(/\s+$/, "")}\n\n${block}\n`;
+  return current;
 }
 
 async function runSyncRouterSkillsAgentsIndex(
@@ -2053,7 +2082,7 @@ async function runSyncRouterSkillsAgentsIndex(
     return { updated: false };
   }
 
-  const nextText = mergeAgentsSkillsBlock(existingText, "");
+  const nextText = stripAgentsSkillsBlock(existingText);
   if (nextText === existingText) {
     return { updated: false };
   }

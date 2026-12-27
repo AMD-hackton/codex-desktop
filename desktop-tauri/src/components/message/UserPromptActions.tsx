@@ -13,6 +13,7 @@ export type UserPromptActionsProps = {
 };
 
 const COPY_FEEDBACK_MS = 1200;
+const ERROR_FEEDBACK_MS = 3000;
 
 /**
  * Compact action bar rendered beneath completed user messages.
@@ -27,9 +28,13 @@ export function UserPromptActions({
   onRollbackTurn,
 }: UserPromptActionsProps): ReactElement | null {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmingRollback, setConfirmingRollback] = useState(false);
 
+  const mountedRef = useRef(true);
+  const copySeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
+  const copyErrorTimerRef = useRef<number | null>(null);
   const rollbackTriggerRef = useRef<HTMLButtonElement | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const transitionRef = useRef<"to-confirm" | "to-normal" | null>(null);
@@ -40,14 +45,18 @@ export function UserPromptActions({
   const hasRollbackTarget = Boolean(turnId && turnsFromEnd && turnsFromEnd >= 1 && onRollbackTurn);
   const canRollback = Boolean(hasRollbackTarget && !busy);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
-    },
-    [],
-  );
+      if (copyErrorTimerRef.current !== null) {
+        window.clearTimeout(copyErrorTimerRef.current);
+      }
+    };
+  }, []);
 
   const prevTargetRef = useRef({ turnId, turnsFromEnd });
   useEffect(() => {
@@ -75,29 +84,58 @@ export function UserPromptActions({
     return null;
   }
 
+  function showBriefCopyError(message: string): void {
+    setCopied(false);
+    setCopyError(message);
+    if (copyErrorTimerRef.current !== null) {
+      window.clearTimeout(copyErrorTimerRef.current);
+    }
+    copyErrorTimerRef.current = window.setTimeout(() => {
+      copyErrorTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopyError(null);
+      }
+    }, ERROR_FEEDBACK_MS);
+  }
+
   function handleCopy(): void {
     if (!hasPromptText) return;
+    const seq = ++copySeqRef.current;
+    if (copyErrorTimerRef.current !== null) {
+      window.clearTimeout(copyErrorTimerRef.current);
+      copyErrorTimerRef.current = null;
+    }
+    setCopyError(null);
+
     try {
       const clipboard = navigator.clipboard;
-      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      if (!clipboard || typeof clipboard.writeText !== "function") {
+        showBriefCopyError("Clipboard unavailable.");
+        return;
+      }
 
       void clipboard.writeText(promptText).then(
         () => {
+          if (!mountedRef.current || copySeqRef.current !== seq) return;
+          setCopyError(null);
           setCopied(true);
           if (copyTimerRef.current !== null) {
             window.clearTimeout(copyTimerRef.current);
           }
           copyTimerRef.current = window.setTimeout(() => {
             copyTimerRef.current = null;
-            setCopied(false);
+            if (mountedRef.current) {
+              setCopied(false);
+            }
           }, COPY_FEEDBACK_MS);
         },
         () => {
-          // Clipboard permission can be denied; stay quiet.
+          if (!mountedRef.current || copySeqRef.current !== seq) return;
+          showBriefCopyError("Failed to copy to clipboard.");
         },
       );
     } catch {
-      // Accessing the clipboard can throw in restricted contexts.
+      showBriefCopyError("Failed to copy to clipboard.");
     }
   }
 
@@ -192,7 +230,13 @@ export function UserPromptActions({
         )
       ) : null}
 
-      <span className="visually-hidden" role="status">
+      {copyError ? (
+        <span className="message-actions__error" role="status" aria-live="polite">
+          {copyError}
+        </span>
+      ) : null}
+
+      <span className="visually-hidden" role="status" aria-live="polite">
         {copied ? "Copied" : ""}
       </span>
     </div>

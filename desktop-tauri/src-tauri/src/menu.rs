@@ -9,7 +9,7 @@
 //! state to hand the decision to.
 //!
 //! Item ids are stable and documented; submenu ids are `file`, `edit`, `view`
-//! and `help`.
+//! and `help` (with `app` prepended on macOS so macOS does not swallow `File`).
 //!
 //! | item id          | label          | accelerator         | effect                     |
 //! | ---------------- | -------------- | ------------------- | -------------------------- |
@@ -31,6 +31,19 @@ use tauri::menu::{
     Menu, MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
 };
 use tauri::{AppHandle, Emitter, Wry};
+
+/// Submenu ids in display order for the native application menu bar.
+///
+/// macOS promotes the first submenu to the Application menu, so `"app"`
+/// precedes `"file"` there.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn menu_submenu_ids(is_macos: bool) -> &'static [&'static str] {
+    if is_macos {
+        &["app", "file", "edit", "view", "help"]
+    } else {
+        &["file", "edit", "view", "help"]
+    }
+}
 
 /// Build a custom item that emits `event` to every webview when activated.
 ///
@@ -93,6 +106,11 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             .build(app)?
     };
 
+    #[cfg(target_os = "macos")]
+    let file = SubmenuBuilder::with_id(app, "file", "File")
+        .item(&new_chat)
+        .build()?;
+    #[cfg(not(target_os = "macos"))]
     let file = SubmenuBuilder::with_id(app, "file", "File")
         .item(&new_chat)
         .item(&settings)
@@ -148,16 +166,65 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     )?;
     let about = emitting_item(app, "about", "About Codex", None, "desktop://about")?;
 
+    #[cfg(target_os = "macos")]
+    let help = SubmenuBuilder::with_id(app, "help", "Help")
+        .item(&check_updates)
+        .build()?;
+    #[cfg(not(target_os = "macos"))]
     let help = SubmenuBuilder::with_id(app, "help", "Help")
         .item(&check_updates)
         .separator()
         .item(&about)
         .build()?;
 
-    MenuBuilder::new(app)
-        .item(&file)
-        .item(&edit)
-        .item(&view)
-        .item(&help)
-        .build()
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::with_id(app, "app", "Codex Desktop")
+            .item(&about)
+            .separator()
+            .item(&settings)
+            .separator()
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&quit)
+            .build()?;
+
+        MenuBuilder::new(app)
+            .item(&app_menu)
+            .item(&file)
+            .item(&edit)
+            .item(&view)
+            .item(&help)
+            .build()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        MenuBuilder::new(app)
+            .item(&file)
+            .item(&edit)
+            .item(&view)
+            .item(&help)
+            .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_submenu_ids;
+
+    #[test]
+    fn macos_menu_prepends_app_submenu_before_file() {
+        assert_eq!(
+            menu_submenu_ids(true),
+            &["app", "file", "edit", "view", "help"]
+        );
+    }
+
+    #[test]
+    fn non_macos_menu_starts_with_file_submenu() {
+        assert_eq!(menu_submenu_ids(false), &["file", "edit", "view", "help"]);
+    }
 }

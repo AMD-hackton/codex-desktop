@@ -903,12 +903,14 @@ jobs:
 
           pnpm tauri build --ci --target "$RUST_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.ci.conf.json
 
-      - name: Verify bundled Python & uv in built bundles
-        if: inputs.bundle_python != false
+      - name: Verify bundled sidecar, Python & uv in built bundles
+        if: inputs.bundle_python != false || inputs.bundle_sidecar != false
         shell: bash
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
           BUNDLES: ${{ matrix.bundles }}
+          BUNDLE_SIDECAR: ${{ inputs.bundle_sidecar != false }}
+          BUNDLE_PYTHON: ${{ inputs.bundle_python != false }}
         run: |
           set -euo pipefail
           bundle_root="desktop-tauri/src-tauri/target/${RUST_TARGET}/release/bundle"
@@ -919,25 +921,34 @@ jobs:
             for deb in "${bundle_root}/deb/"*.deb; do
               deb_count=$((deb_count + 1))
               deb_list="$(dpkg-deb -c "$deb")"
-              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/codex-uv$'; then
-                echo "Error: $deb is missing usr/bin/codex-uv" >&2
-                printf '%s\n' "$deb_list" >&2
-                exit 1
+              if [[ "$BUNDLE_SIDECAR" == "true" ]]; then
+                if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/codex$'; then
+                  echo "Error: $deb is missing usr/bin/codex" >&2
+                  printf '%s\n' "$deb_list" >&2
+                  exit 1
+                fi
               fi
-              if printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/uv$'; then
-                echo "Error: $deb must not install usr/bin/uv (use codex-uv to avoid distro conflicts)" >&2
-                printf '%s\n' "$deb_list" >&2
-                exit 1
-              fi
-              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
-                echo "Error: $deb is missing python-runtime.tar.gz under usr/lib or usr/share" >&2
-                printf '%s\n' "$deb_list" >&2
-                exit 1
-              fi
-              if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
-                echo "Error: $deb is missing python-wheels.tar.gz under usr/lib or usr/share" >&2
-                printf '%s\n' "$deb_list" >&2
-                exit 1
+              if [[ "$BUNDLE_PYTHON" == "true" ]]; then
+                if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/codex-uv$'; then
+                  echo "Error: $deb is missing usr/bin/codex-uv" >&2
+                  printf '%s\n' "$deb_list" >&2
+                  exit 1
+                fi
+                if printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/bin/uv$'; then
+                  echo "Error: $deb must not install usr/bin/uv (use codex-uv to avoid distro conflicts)" >&2
+                  printf '%s\n' "$deb_list" >&2
+                  exit 1
+                fi
+                if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                  echo "Error: $deb is missing python-runtime.tar.gz under usr/lib or usr/share" >&2
+                  printf '%s\n' "$deb_list" >&2
+                  exit 1
+                fi
+                if ! printf '%s\n' "$deb_list" | grep -qE '(^|[[:space:]])(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
+                  echo "Error: $deb is missing python-wheels.tar.gz under usr/lib or usr/share" >&2
+                  printf '%s\n' "$deb_list" >&2
+                  exit 1
+                fi
               fi
               echo "Verified .deb contents: $deb"
             done
@@ -951,25 +962,34 @@ jobs:
               for rpm_pkg in "${bundle_root}/rpm/"*.rpm; do
                 rpm_count=$((rpm_count + 1))
                 rpm_list="$(rpm -qlp "$rpm_pkg")"
-                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/codex-uv$'; then
-                  echo "Error: $rpm_pkg is missing /usr/bin/codex-uv" >&2
-                  printf '%s\n' "$rpm_list" >&2
-                  exit 1
+                if [[ "$BUNDLE_SIDECAR" == "true" ]]; then
+                  if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/codex$'; then
+                    echo "Error: $rpm_pkg is missing /usr/bin/codex" >&2
+                    printf '%s\n' "$rpm_list" >&2
+                    exit 1
+                  fi
                 fi
-                if printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/uv$'; then
-                  echo "Error: $rpm_pkg must not install /usr/bin/uv" >&2
-                  printf '%s\n' "$rpm_list" >&2
-                  exit 1
-                fi
-                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
-                  echo "Error: $rpm_pkg is missing python-runtime.tar.gz" >&2
-                  printf '%s\n' "$rpm_list" >&2
-                  exit 1
-                fi
-                if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
-                  echo "Error: $rpm_pkg is missing python-wheels.tar.gz" >&2
-                  printf '%s\n' "$rpm_list" >&2
-                  exit 1
+                if [[ "$BUNDLE_PYTHON" == "true" ]]; then
+                  if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/codex-uv$'; then
+                    echo "Error: $rpm_pkg is missing /usr/bin/codex-uv" >&2
+                    printf '%s\n' "$rpm_list" >&2
+                    exit 1
+                  fi
+                  if printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/bin/uv$'; then
+                    echo "Error: $rpm_pkg must not install /usr/bin/uv" >&2
+                    printf '%s\n' "$rpm_list" >&2
+                    exit 1
+                  fi
+                  if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-runtime\.tar\.gz$'; then
+                    echo "Error: $rpm_pkg is missing python-runtime.tar.gz" >&2
+                    printf '%s\n' "$rpm_list" >&2
+                    exit 1
+                  fi
+                  if ! printf '%s\n' "$rpm_list" | grep -qE '^(\.?/)?usr/(lib|share)/.*/python-wheels\.tar\.gz$'; then
+                    echo "Error: $rpm_pkg is missing python-wheels.tar.gz" >&2
+                    printf '%s\n' "$rpm_list" >&2
+                    exit 1
+                  fi
                 fi
                 echo "Verified .rpm contents: $rpm_pkg"
               done
@@ -979,29 +999,44 @@ jobs:
               fi
             fi
 
+            appdir_count=0
             for appdir_pkg in "${bundle_root}/appimage/"*.AppDir; do
-              if [[ ! -x "${appdir_pkg}/usr/bin/codex-uv" ]]; then
-                echo "Error: ${appdir_pkg} is missing executable usr/bin/codex-uv" >&2
-                ls -la "${appdir_pkg}/usr/bin" >&2 || true
-                exit 1
+              appdir_count=$((appdir_count + 1))
+              if [[ "$BUNDLE_SIDECAR" == "true" ]]; then
+                if [[ ! -x "${appdir_pkg}/usr/bin/codex" ]]; then
+                  echo "Error: ${appdir_pkg} is missing executable usr/bin/codex" >&2
+                  ls -la "${appdir_pkg}/usr/bin" >&2 || true
+                  exit 1
+                fi
               fi
-              if [[ -e "${appdir_pkg}/usr/bin/uv" ]]; then
-                echo "Error: ${appdir_pkg} must not contain usr/bin/uv" >&2
-                ls -la "${appdir_pkg}/usr/bin" >&2 || true
-                exit 1
-              fi
-              if ! find "${appdir_pkg}/usr" -type f -name 'python-runtime.tar.gz' | grep -q .; then
-                echo "Error: ${appdir_pkg} is missing python-runtime.tar.gz under usr/" >&2
-                find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
-                exit 1
-              fi
-              if ! find "${appdir_pkg}/usr" -type f -name 'python-wheels.tar.gz' | grep -q .; then
-                echo "Error: ${appdir_pkg} is missing python-wheels.tar.gz under usr/" >&2
-                find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
-                exit 1
+              if [[ "$BUNDLE_PYTHON" == "true" ]]; then
+                if [[ ! -x "${appdir_pkg}/usr/bin/codex-uv" ]]; then
+                  echo "Error: ${appdir_pkg} is missing executable usr/bin/codex-uv" >&2
+                  ls -la "${appdir_pkg}/usr/bin" >&2 || true
+                  exit 1
+                fi
+                if [[ -e "${appdir_pkg}/usr/bin/uv" ]]; then
+                  echo "Error: ${appdir_pkg} must not contain usr/bin/uv" >&2
+                  ls -la "${appdir_pkg}/usr/bin" >&2 || true
+                  exit 1
+                fi
+                if ! find "${appdir_pkg}/usr" -type f -name 'python-runtime.tar.gz' | grep -q .; then
+                  echo "Error: ${appdir_pkg} is missing python-runtime.tar.gz under usr/" >&2
+                  find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
+                  exit 1
+                fi
+                if ! find "${appdir_pkg}/usr" -type f -name 'python-wheels.tar.gz' | grep -q .; then
+                  echo "Error: ${appdir_pkg} is missing python-wheels.tar.gz under usr/" >&2
+                  find "${appdir_pkg}/usr" -maxdepth 4 >&2 || true
+                  exit 1
+                fi
               fi
               echo "Verified AppImage AppDir contents: ${appdir_pkg}"
             done
+            if [[ "$BUNDLES" == *"appimage"* ]] && (( appdir_count == 0 )); then
+              echo "Error: expected at least one built .AppDir in ${bundle_root}/appimage" >&2
+              exit 1
+            fi
           elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
             shopt -s nullglob
             mount_dir=""
@@ -1043,53 +1078,125 @@ jobs:
               fi
             fi
 
-            uv_bin="${app_bundle}/Contents/MacOS/codex-uv"
-            py_res="${app_bundle}/Contents/Resources/python-runtime.tar.gz"
-            wheels_res="${app_bundle}/Contents/Resources/python-wheels.tar.gz"
-            if [[ ! -x "$uv_bin" ]]; then
-              echo "Error: missing executable ${uv_bin}" >&2
-              ls -la "${app_bundle}/Contents/MacOS" >&2 || true
-              exit 1
-            fi
-            uv_file_info="$(file "$uv_bin")"
             expected_arch="arm64"
             if [[ "$RUST_TARGET" == "x86_64-apple-darwin" ]]; then
               expected_arch="x86_64"
             fi
-            if [[ "$uv_file_info" != *"$expected_arch"* ]]; then
-              echo "Error: expected ${expected_arch} binary at ${uv_bin}, got: ${uv_file_info}" >&2
-              exit 1
+            if [[ "$BUNDLE_SIDECAR" == "true" ]]; then
+              codex_bin="${app_bundle}/Contents/MacOS/codex"
+              if [[ ! -x "$codex_bin" ]]; then
+                echo "Error: missing executable ${codex_bin}" >&2
+                ls -la "${app_bundle}/Contents/MacOS" >&2 || true
+                exit 1
+              fi
+              codex_file_info="$(file "$codex_bin")"
+              if [[ "$codex_file_info" != *"$expected_arch"* ]]; then
+                echo "Error: expected ${expected_arch} binary at ${codex_bin}, got: ${codex_file_info}" >&2
+                exit 1
+              fi
             fi
-            if [[ ! -s "$py_res" ]]; then
-              echo "Error: missing or empty macOS resource ${py_res}" >&2
-              ls -la "${app_bundle}/Contents/Resources" >&2 || true
-              exit 1
-            fi
-            if [[ ! -s "$wheels_res" ]]; then
-              echo "Error: missing or empty macOS resource ${wheels_res}" >&2
-              ls -la "${app_bundle}/Contents/Resources" >&2 || true
-              exit 1
+            if [[ "$BUNDLE_PYTHON" == "true" ]]; then
+              uv_bin="${app_bundle}/Contents/MacOS/codex-uv"
+              py_res="${app_bundle}/Contents/Resources/python-runtime.tar.gz"
+              wheels_res="${app_bundle}/Contents/Resources/python-wheels.tar.gz"
+              if [[ ! -x "$uv_bin" ]]; then
+                echo "Error: missing executable ${uv_bin}" >&2
+                ls -la "${app_bundle}/Contents/MacOS" >&2 || true
+                exit 1
+              fi
+              uv_file_info="$(file "$uv_bin")"
+              if [[ "$uv_file_info" != *"$expected_arch"* ]]; then
+                echo "Error: expected ${expected_arch} binary at ${uv_bin}, got: ${uv_file_info}" >&2
+                exit 1
+              fi
+              if [[ ! -s "$py_res" ]]; then
+                echo "Error: missing or empty macOS resource ${py_res}" >&2
+                ls -la "${app_bundle}/Contents/Resources" >&2 || true
+                exit 1
+              fi
+              if [[ ! -s "$wheels_res" ]]; then
+                echo "Error: missing or empty macOS resource ${wheels_res}" >&2
+                ls -la "${app_bundle}/Contents/Resources" >&2 || true
+                exit 1
+              fi
             fi
             echo "Verified macOS bundle (${expected_arch}): ${app_bundle}"
             cleanup_macos_mount
             trap - EXIT
           elif [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-            uv_bin="desktop-tauri/src-tauri/binaries/codex-uv-x86_64-pc-windows-msvc.exe"
-            py_res="desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
-            wheels_res="desktop-tauri/src-tauri/resources/python-wheels.tar.gz"
-            if [[ ! -s "$uv_bin" ]]; then
-              echo "Error: missing or empty Windows uv sidecar ${uv_bin}" >&2
-              exit 1
+            release_dir="desktop-tauri/src-tauri/target/${RUST_TARGET}/release"
+            if [[ "$BUNDLE_SIDECAR" == "true" ]]; then
+              codex_staged="desktop-tauri/src-tauri/binaries/codex-x86_64-pc-windows-msvc.exe"
+              codex_built="${release_dir}/codex.exe"
+              if [[ ! -s "$codex_staged" ]]; then
+                echo "Error: missing or empty Windows codex sidecar ${codex_staged}" >&2
+                exit 1
+              fi
+              if [[ ! -s "$codex_built" ]]; then
+                echo "Error: missing or empty built Windows codex sidecar ${codex_built}" >&2
+                ls -la "$release_dir" >&2 || true
+                exit 1
+              fi
+              echo "Verified Windows codex sidecar: ${codex_staged}, ${codex_built}"
             fi
-            if [[ ! -s "$py_res" ]]; then
-              echo "Error: missing or empty Windows Python archive ${py_res}" >&2
-              exit 1
+            if [[ "$BUNDLE_PYTHON" == "true" ]]; then
+              uv_bin="desktop-tauri/src-tauri/binaries/codex-uv-x86_64-pc-windows-msvc.exe"
+              uv_built="${release_dir}/codex-uv.exe"
+              py_res="desktop-tauri/src-tauri/resources/python-runtime.tar.gz"
+              wheels_res="desktop-tauri/src-tauri/resources/python-wheels.tar.gz"
+              if [[ ! -s "$uv_bin" ]]; then
+                echo "Error: missing or empty Windows uv sidecar ${uv_bin}" >&2
+                exit 1
+              fi
+              if [[ ! -s "$uv_built" ]]; then
+                echo "Error: missing or empty built Windows uv sidecar ${uv_built}" >&2
+                ls -la "$release_dir" >&2 || true
+                exit 1
+              fi
+              if [[ ! -s "$py_res" ]]; then
+                echo "Error: missing or empty Windows Python archive ${py_res}" >&2
+                exit 1
+              fi
+              if [[ ! -s "$wheels_res" ]]; then
+                echo "Error: missing or empty Windows Python wheelhouse archive ${wheels_res}" >&2
+                exit 1
+              fi
+              echo "Verified Windows staged sidecar & archives: ${uv_bin}, ${uv_built}, ${py_res}, ${wheels_res}"
             fi
-            if [[ ! -s "$wheels_res" ]]; then
-              echo "Error: missing or empty Windows Python wheelhouse archive ${wheels_res}" >&2
-              exit 1
+
+            shopt -s nullglob
+            if [[ "$BUNDLES" == *"nsis"* ]]; then
+              nsis_count=0
+              for installer in "${bundle_root}/nsis/"*.exe; do
+                if [[ ! -s "$installer" ]]; then
+                  echo "Error: built NSIS installer is empty: ${installer}" >&2
+                  exit 1
+                fi
+                nsis_count=$((nsis_count + 1))
+                echo "Verified Windows NSIS installer: ${installer}"
+              done
+              if (( nsis_count == 0 )); then
+                echo "Error: expected at least one non-empty NSIS .exe installer in ${bundle_root}/nsis" >&2
+                ls -la "${bundle_root}/nsis" >&2 || true
+                exit 1
+              fi
             fi
-            echo "Verified Windows staged sidecar & archives: ${uv_bin}, ${py_res}, ${wheels_res}"
+            if [[ "$BUNDLES" == *"msi"* ]]; then
+              msi_count=0
+              for installer in "${bundle_root}/msi/"*.msi; do
+                if [[ ! -s "$installer" ]]; then
+                  echo "Error: built MSI installer is empty: ${installer}" >&2
+                  exit 1
+                fi
+                msi_count=$((msi_count + 1))
+                echo "Verified Windows MSI installer: ${installer}"
+              done
+              if (( msi_count == 0 )); then
+                echo "Error: expected at least one non-empty MSI .msi installer in ${bundle_root}/msi" >&2
+                ls -la "${bundle_root}/msi" >&2 || true
+                exit 1
+              fi
+            fi
           fi
 
       - name: Stage and normalize installer filenames

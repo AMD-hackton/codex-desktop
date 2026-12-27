@@ -46,6 +46,7 @@ export type RailMoreMenuProps = {
   initialFocus?: "first" | "last";
   id?: string;
   interfaceMode?: InterfaceMode;
+  isWorkMode?: boolean;
 };
 
 type MenuEntry =
@@ -76,13 +77,15 @@ export function RailMoreMenu({
   initialFocus = "first",
   id = "icon-rail-more-menu",
   interfaceMode,
+  isWorkMode: isWorkModeProp,
 }: RailMoreMenuProps): ReactElement {
   const appearance = useSyncExternalStore(
     subscribeAppearance,
     getAppearanceSnapshot,
     getAppearanceSnapshot,
   );
-  const isWorkMode = (interfaceMode ?? appearance.interfaceMode) === "work";
+  const isWorkMode =
+    isWorkModeProp ?? (interfaceMode ?? appearance.interfaceMode) === "work";
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState({
     top: anchor.top,
@@ -97,7 +100,7 @@ export function RailMoreMenu({
   const hasSideChat = typeof actions.onOpenSideChat === "function";
   const hasGitDiff = !isWorkMode && typeof actions.onOpenGitDiff === "function";
   const hasTerminal = !isWorkMode;
-  const hasRestart = typeof actions.onRestart === "function";
+  const hasRestart = !isWorkMode && typeof actions.onRestart === "function";
 
   useLayoutEffect(() => {
     const node = panelRef.current;
@@ -293,7 +296,7 @@ export function RailMoreMenu({
     },
   ];
 
-  if (actions.onRestart) {
+  if (!isWorkMode && actions.onRestart) {
     const restart = actions.onRestart;
     entries.push({
       kind: "item",

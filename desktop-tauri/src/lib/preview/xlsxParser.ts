@@ -27,10 +27,11 @@ const MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const MAX_ROWS = 500;
 const MAX_COLS = 50;
 
-const DATE_BUILTIN_IDS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
+const DATE_BUILTIN_IDS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 47]);
+const DURATION_BUILTIN_IDS = new Set([46]);
 const PERCENT_BUILTIN_IDS = new Set([9, 10]);
 
-type StyleKind = "date" | "percent" | "number";
+type StyleKind = "date" | "duration-h" | "duration-m" | "duration-s" | "percent" | "number";
 
 function normalizeZipPath(raw: string): string {
   let p = raw.replace(/\\/g, "/").trim();
@@ -207,6 +208,7 @@ function parseSharedStrings(files: Map<string, Uint8Array>): string[] {
 function classifyFormatCode(formatCode: string): StyleKind {
   // Strip quoted literals and escaped chars, plus locale/color brackets like [Red] or [$-409]
   let cleaned = "";
+  let durationUnit: "h" | "m" | "s" | null = null;
   let inQuotes = false;
   for (let i = 0; i < formatCode.length; i += 1) {
     const ch = formatCode[i];
@@ -223,8 +225,11 @@ function classifyFormatCode(formatCode: string): StyleKind {
       const close = formatCode.indexOf("]", i + 1);
       if (close !== -1) {
         const bracket = formatCode.slice(i + 1, close).toLowerCase();
-        if (bracket === "h" || bracket === "m" || bracket === "s") {
+        if (/^(h+|m+|s+)$/.test(bracket)) {
           cleaned += bracket;
+          if (!durationUnit) {
+            durationUnit = bracket[0] as "h" | "m" | "s";
+          }
         }
         i = close;
         continue;
@@ -239,6 +244,9 @@ function classifyFormatCode(formatCode: string): StyleKind {
   }
 
   const lower = cleaned.toLowerCase();
+  if (durationUnit && !/[yd]/.test(lower) && !/am\/pm|a\/p/.test(lower)) {
+    return `duration-${durationUnit}`;
+  }
   if (/[ydhs]/.test(lower) || /am\/pm|a\/p/.test(lower)) {
     return "date";
   }
@@ -275,6 +283,8 @@ function parseCellStyles(files: Map<string, Uint8Array>): StyleKind[] {
     const numFmtId = idRaw !== null ? Number.parseInt(idRaw, 10) : 0;
     if (customFormats.has(numFmtId)) {
       kinds.push(classifyFormatCode(customFormats.get(numFmtId)!));
+    } else if (DURATION_BUILTIN_IDS.has(numFmtId)) {
+      kinds.push("duration-h");
     } else if (DATE_BUILTIN_IDS.has(numFmtId)) {
       kinds.push("date");
     } else if (PERCENT_BUILTIN_IDS.has(numFmtId)) {
@@ -288,6 +298,26 @@ function parseCellStyles(files: Map<string, Uint8Array>): StyleKind[] {
 
 function pad2(value: number): string {
   return value < 10 ? `0${value}` : String(value);
+}
+
+function formatExcelDuration(serial: number, unit: "h" | "m" | "s" = "h"): string {
+  if (!Number.isFinite(serial)) {
+    return String(serial);
+  }
+  const totalSeconds = Math.round(Math.abs(serial) * 86_400);
+  const sign = serial < 0 && totalSeconds > 0 ? "-" : "";
+  if (unit === "s") {
+    return `${sign}${totalSeconds}`;
+  }
+  if (unit === "m") {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${sign}${pad2(minutes)}:${pad2(seconds)}`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${sign}${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
 }
 
 function formatExcelDate(serial: number, date1904: boolean): string {
@@ -541,6 +571,17 @@ function parseWorksheet(
                 value: formatExcelDate(num, date1904),
                 rawValue: num,
                 type: "date",
+              };
+            } else if (
+              styleKind === "duration-h" ||
+              styleKind === "duration-m" ||
+              styleKind === "duration-s"
+            ) {
+              const unit = styleKind.slice("duration-".length) as "h" | "m" | "s";
+              cell = {
+                value: formatExcelDuration(num, unit),
+                rawValue: num,
+                type: "number",
               };
             } else if (styleKind === "percent") {
               cell = {

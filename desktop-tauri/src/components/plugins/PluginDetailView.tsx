@@ -1,12 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactElement,
+} from "react";
 import { listMcpServerStatus, mcpServerOauthLogin } from "../../lib/api/plugins";
 import {
   errorMessage,
+  MCP_OAUTH_COMPLETED_EVENT,
+  openExternalAuthUrl,
   pluginBlurb,
   pluginCategory,
   pluginTitle,
   safeBrandColor,
   safeExternalUrl,
+  type McpOauthCompletedDetail,
   type PluginEntry,
 } from "../../lib/plugins";
 import type { McpAuthStatus } from "../../lib/protocol/v2/McpAuthStatus";
@@ -53,6 +64,9 @@ export function PluginDetailView({
   onTryPrompt,
   onUninstalled,
 }: PluginDetailViewProps): ReactElement {
+  const rawThreadId = useSyncExternalStore(store.subscribeShell, () => store.threadId);
+  const activeThreadId =
+    typeof rawThreadId === "string" && rawThreadId.trim() ? rawThreadId.trim() : null;
   const { summary } = entry;
   const title = pluginTitle(summary);
   const ui = summary.interface;
@@ -71,6 +85,8 @@ export function PluginDetailView({
   entryKeyRef.current = entry.key;
   const loginAttemptRef = useRef(0);
   const loginPendingRef = useRef<string | null>(null);
+  const loginIdRef = useRef<string | null>(null);
+  const loginAwaitingStartRef = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -79,6 +95,8 @@ export function PluginDetailView({
       pollRef.current += 1;
       loginAttemptRef.current += 1;
       loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
     };
   }, []);
 
@@ -91,12 +109,14 @@ export function PluginDetailView({
     pollRef.current += 1;
     loginAttemptRef.current += 1;
     loginPendingRef.current = null;
+    loginIdRef.current = null;
+    loginAwaitingStartRef.current = false;
     setLoginPending(null);
     setLoginUrl(null);
     if (!active) return undefined;
     let cancelled = false;
     void data.ensureDetail(entry).then((next) => {
-      if (!cancelled) setDetail(next);
+      if (!cancelled && mounted.current) setDetail(next);
     });
     return () => {
       cancelled = true;
@@ -109,7 +129,11 @@ export function PluginDetailView({
 
   const refreshStatuses = useCallback(async (): Promise<Record<string, McpServerStatus>> => {
     if (!activeRef.current) return {};
-    const res = await listMcpServerStatus({ detail: "toolsAndAuthOnly" });
+    const currentThreadId = store.threadId?.trim() || null;
+    const res = await listMcpServerStatus({
+      detail: "toolsAndAuthOnly",
+      threadId: currentThreadId ?? undefined,
+    });
     if (!mounted.current || !activeRef.current) return {};
     const map: Record<string, McpServerStatus> = {};
     for (const server of res.data) map[server.name] = server;
@@ -124,17 +148,63 @@ export function PluginDetailView({
     }
     if (!active) return;
     void refreshStatuses().catch(() => undefined);
-  }, [active, installed, mcpServers.length, refreshStatuses]);
+  }, [active, activeThreadId, installed, mcpServers.length, refreshStatuses]);
+
+  useEffect(() => {
+    const onOauthCompleted = (event: Event) => {
+      const detailPayload = (event as CustomEvent<McpOauthCompletedDetail | undefined>).detail;
+      if (!detailPayload || typeof detailPayload.name !== "string") return;
+      const pendingServer = loginPendingRef.current;
+      if (!pendingServer || detailPayload.name !== pendingServer) return;
+      if (loginAwaitingStartRef.current && detailPayload.loginId) {
+        return;
+      }
+      if (
+        loginIdRef.current &&
+        detailPayload.loginId &&
+        detailPayload.loginId !== loginIdRef.current
+      ) {
+        return;
+      }
+      pollRef.current += 1;
+      loginAttemptRef.current += 1;
+      loginPendingRef.current = null;
+      loginIdRef.current = null;
+      loginAwaitingStartRef.current = false;
+      if (mounted.current) {
+        setLoginPending(null);
+        setLoginUrl(null);
+      }
+      if (detailPayload.success === false || detailPayload.error) {
+        const msg =
+          typeof detailPayload.error === "string" && detailPayload.error.trim()
+            ? detailPayload.error.trim()
+            : `Sign-in failed for ${detailPayload.name}.`;
+        store.pushError(msg);
+      }
+      if (mounted.current && activeRef.current) {
+        void refreshStatuses().catch(() => undefined);
+      }
+    };
+    window.addEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+    return () => window.removeEventListener(MCP_OAUTH_COMPLETED_EVENT, onOauthCompleted);
+  }, [refreshStatuses]);
 
   const signIn = async (server: string) => {
     if (loginPendingRef.current !== null || !activeRef.current) return;
     const capturedKey = entryKeyRef.current;
     const loginAttempt = ++loginAttemptRef.current;
     loginPendingRef.current = server;
+    loginIdRef.current = null;
+    loginAwaitingStartRef.current = true;
     setLoginPending(server);
     setLoginUrl(null);
     try {
-      const res = await mcpServerOauthLogin({ name: server });
+      const currentThreadId = store.threadId?.trim() || null;
+      const res = await mcpServerOauthLogin({
+        name: server,
+        threadId: currentThreadId ?? undefined,
+      });
       if (
         !mounted.current ||
         !activeRef.current ||
@@ -143,6 +213,8 @@ export function PluginDetailView({
       ) {
         return;
       }
+      loginIdRef.current = typeof res.loginId === "string" && res.loginId ? res.loginId : null;
+      loginAwaitingStartRef.current = false;
       const safeAuthUrl = safeExternalUrl(res.authorizationUrl);
       if (!safeAuthUrl) {
         setLoginUrl(null);
@@ -150,13 +222,7 @@ export function PluginDetailView({
         return;
       }
       setLoginUrl({ server, url: safeAuthUrl });
-      // Best effort: the desktop shell has no opener command, so the link is
-      // also rendered for the user to open or copy.
-      try {
-        window.open(safeAuthUrl, "_blank", "noopener,noreferrer");
-      } catch {
-        // ignore
-      }
+      void openExternalAuthUrl(safeAuthUrl);
       const poll = ++pollRef.current;
       for (let attempt = 0; attempt < MCP_POLL_MAX; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, MCP_POLL_MS));
@@ -196,6 +262,8 @@ export function PluginDetailView({
     } finally {
       if (loginAttempt === loginAttemptRef.current) {
         loginPendingRef.current = null;
+        loginIdRef.current = null;
+        loginAwaitingStartRef.current = false;
         if (mounted.current) setLoginPending(null);
       }
     }
@@ -320,6 +388,27 @@ export function PluginDetailView({
 
       {detail === null && <p className="plugins-muted">Loading details…</p>}
 
+      {detail === "failed" && (
+        <div className="plugins-state plugins-state--error" role="alert">
+          <p>Failed to load plugin details. MCP servers and skills could not be read.</p>
+          <button
+            type="button"
+            className="plugins-button"
+            onClick={() => {
+              const targetKey = entry.key;
+              setDetail(null);
+              void data.ensureDetail(entry, { force: true }).then((next) => {
+                if (mounted.current && entryKeyRef.current === targetKey) {
+                  setDetail(next);
+                }
+              });
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {mcpServers.length > 0 && (
         <section className="plugin-detail__section" aria-labelledby="plugin-mcp-heading">
           <h3 id="plugin-mcp-heading" className="plugin-detail__section-title">
@@ -362,7 +451,15 @@ export function PluginDetailView({
             <p className="plugin-detail__login" role="status">
               Finish signing in to {loginUrl.server} in your browser:{" "}
               {safeLoginHref && (
-                <a href={safeLoginHref} target="_blank" rel="noopener noreferrer">
+                <a
+                  href={safeLoginHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void openExternalAuthUrl(safeLoginHref);
+                  }}
+                >
                   Open sign-in page
                 </a>
               )}

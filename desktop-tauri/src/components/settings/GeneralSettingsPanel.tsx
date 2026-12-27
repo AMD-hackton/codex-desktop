@@ -96,12 +96,30 @@ function itemKey(item: ExternalAgentConfigMigrationItem, index: number): string 
   return `${item.itemType}::${item.cwd ?? ""}::${index}`;
 }
 
+type ExtendedMigrationDetails = NonNullable<ExternalAgentConfigMigrationItem["details"]> & {
+  skills?: unknown[];
+  memory?: unknown[];
+};
+
+type ExtendedDetectResponse = {
+  items?: ExternalAgentConfigMigrationItem[];
+  connectors?: unknown[];
+};
+
 function summarizeDetails(item: ExternalAgentConfigMigrationItem): string | null {
-  const details = item.details;
+  const details = item.details as ExtendedMigrationDetails | null;
   if (!details) return null;
   const parts: string[] = [];
   if (Array.isArray(details.plugins) && details.plugins.length > 0) {
-    parts.push(`${details.plugins.length} plugins`);
+    const pluginCount = details.plugins.reduce(
+      (sum, entry) =>
+        sum + (entry && Array.isArray(entry.pluginNames) ? entry.pluginNames.length : 0),
+      0,
+    );
+    parts.push(`${pluginCount} plugin${pluginCount === 1 ? "" : "s"}`);
+  }
+  if (Array.isArray(details.skills) && details.skills.length > 0) {
+    parts.push(`${details.skills.length} skills`);
   }
   if (Array.isArray(details.mcpServers) && details.mcpServers.length > 0) {
     parts.push(`${details.mcpServers.length} MCP servers`);
@@ -117,6 +135,9 @@ function summarizeDetails(item: ExternalAgentConfigMigrationItem): string | null
   }
   if (Array.isArray(details.sessions) && details.sessions.length > 0) {
     parts.push(`${details.sessions.length} sessions`);
+  }
+  if (Array.isArray(details.memory) && details.memory.length > 0) {
+    parts.push(`${details.memory.length} memory`);
   }
   return parts.length > 0 ? parts.join(" · ") : null;
 }
@@ -134,6 +155,7 @@ export function GeneralSettingsPanel({
   const [scanning, setScanning] = useState(false);
   const [scannedOnce, setScannedOnce] = useState(false);
   const [detectedItems, setDetectedItems] = useState<ExternalAgentConfigMigrationItem[]>([]);
+  const [detectedConnectorCount, setDetectedConnectorCount] = useState(0);
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
   const [importing, setImporting] = useState(false);
   const [migrationError, setMigrationError] = useState<string | null>(null);
@@ -159,6 +181,7 @@ export function GeneralSettingsPanel({
       importGenRef.current += 1;
       prevCwdRef.current = cwd;
       setDetectedItems([]);
+      setDetectedConnectorCount(0);
       setSelectedKeys(new Set());
       setScannedOnce(false);
       setMigrationError(null);
@@ -173,6 +196,7 @@ export function GeneralSettingsPanel({
       scanGenRef.current += 1;
       importGenRef.current += 1;
       setDetectedItems([]);
+      setDetectedConnectorCount(0);
       setSelectedKeys(new Set());
       setScannedOnce(false);
       setMigrationError(null);
@@ -193,8 +217,13 @@ export function GeneralSettingsPanel({
         cwds: cwd ? [cwd] : null,
       });
       if (!mountedRef.current || gen !== scanGenRef.current) return;
-      const items = Array.isArray(response?.items) ? response.items : [];
+      const typedResponse = response as ExtendedDetectResponse | undefined;
+      const items = Array.isArray(typedResponse?.items) ? typedResponse.items : [];
+      const connectorCount = Array.isArray(typedResponse?.connectors)
+        ? typedResponse.connectors.length
+        : 0;
       setDetectedItems(items);
+      setDetectedConnectorCount(connectorCount);
       setSelectedKeys(new Set(items.map((item, idx) => itemKey(item, idx))));
       setScannedOnce(true);
     } catch (err) {
@@ -475,7 +504,8 @@ export function GeneralSettingsPanel({
               <span className="settings-control-row__title">Auto-compact threshold</span>
               <span className="settings-control-row__hint">
                 Automatically summarize conversation history when context usage reaches this
-                percentage ({100 - appearance.autoCompactPercent}% context left).
+                percentage ({100 - appearance.autoCompactPercent}% context left). Applies to
+                mutable router providers and takes effect on new threads.
               </span>
             </div>
             <div className="settings-control-row__select">
@@ -596,7 +626,11 @@ export function GeneralSettingsPanel({
         )}
 
         {scannedOnce && detectedItems.length === 0 && !migrationError && (
-          <p className="muted">No external agent configurations were found.</p>
+          <p className="muted">
+            {detectedConnectorCount > 0
+              ? `No importable configuration files were found (${detectedConnectorCount} connector${detectedConnectorCount === 1 ? "" : "s"} detected separately).`
+              : "No external agent configurations were found."}
+          </p>
         )}
 
         {detectedItems.length > 0 && (
@@ -604,6 +638,9 @@ export function GeneralSettingsPanel({
             <div className="settings-migration__toolbar">
               <span className="muted">
                 {selectedItems.length} of {detectedItems.length} selected
+                {detectedConnectorCount > 0
+                  ? ` · ${detectedConnectorCount} connector${detectedConnectorCount === 1 ? "" : "s"} detected`
+                  : ""}
               </span>
               <div className="settings-actions">
                 <button
@@ -692,9 +729,29 @@ export function GeneralSettingsPanel({
                 Import <code>{lastImportId}</code>:{" "}
                 {trackedImport?.status === "completed" ? "Completed" : "In progress…"}
               </span>
-              {trackedImport && Array.isArray(trackedImport.results)
-                ? ` (${trackedImport.results.length} item${trackedImport.results.length === 1 ? "" : "s"})`
-                : ""}
+              {(() => {
+                if (!trackedImport || !Array.isArray(trackedImport.results)) return "";
+                let succeeded = 0;
+                let failed = 0;
+                let hasNestedCounts = false;
+                for (const entry of trackedImport.results) {
+                  if (!entry || typeof entry !== "object") continue;
+                  const rec = entry as { successes?: unknown; failures?: unknown };
+                  if (Array.isArray(rec.successes)) {
+                    succeeded += rec.successes.length;
+                    hasNestedCounts = true;
+                  }
+                  if (Array.isArray(rec.failures)) {
+                    failed += rec.failures.length;
+                    hasNestedCounts = true;
+                  }
+                }
+                const total = hasNestedCounts ? succeeded + failed : trackedImport.results.length;
+                if (hasNestedCounts && failed > 0) {
+                  return ` (${succeeded} succeeded, ${failed} failed)`;
+                }
+                return ` (${total} item${total === 1 ? "" : "s"})`;
+              })()}
             </p>
             {trackedImport?.status === "completed" && failures.length > 0 && (
               <div role="alert" className="settings-error">

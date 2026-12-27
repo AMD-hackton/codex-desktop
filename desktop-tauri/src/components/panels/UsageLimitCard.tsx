@@ -33,13 +33,13 @@ function formatResetAt(resetsAt?: number | null): string | null {
 function resetCopy(resetsAt?: number | null): string {
   const formatted = formatResetAt(resetsAt);
   if (formatted) {
-    return `Your plan's usage limit is expected to reset around ${formatted}.`;
+    return `Your account or provider usage limit is expected to reset around ${formatted}.`;
   }
   return "You've reached your current usage limit. Check your account or provider settings to continue working.";
 }
 
 /**
- * Shown by the integrator when the plan's quota is exhausted. Renders dynamic
+ * Shown when an account or provider usage limit is reached. Renders dynamic
  * reset guidance and only shows action buttons when handlers are provided.
  */
 export function UsageLimitCard({
@@ -67,7 +67,7 @@ export function UsageLimitCard({
         </span>
         <div className="usage-limit__copy">
           <h2 id={titleId} className="usage-limit__title">
-            You're out of Codex and Work usage
+            You've reached your usage limit
           </h2>
           <p id={bodyId} role="status" className="usage-limit__body">
             {resetCopy(resetsAt)}
