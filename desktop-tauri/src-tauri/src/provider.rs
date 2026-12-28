@@ -458,6 +458,17 @@ pub fn save_login(
     .map(|_| ())
 }
 
+/// Resolves `base_url` (falling back to [`default_base_url`] when `None` or
+/// blank) and validates it against the router base-URL policy.
+pub fn validate_login_base_url(base_url: Option<&str>) -> Result<String, RouterError> {
+    let raw_base = base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(default_base_url);
+    validate_base_url(&raw_base)
+}
+
 /// Validates `base_url` (falling back to `default_base_url()`), persists the
 /// login credentials and default model from `models`, syncs the router catalog,
 /// and returns the updated `ProviderStatus`.
@@ -477,12 +488,7 @@ pub fn save_login_with_base_url(
             },
         ));
     }
-    let raw_base = base_url
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(default_base_url);
-    let validated_base = validate_base_url(&raw_base)?;
+    let validated_base = validate_login_base_url(base_url)?;
     let (default_model, default_context_length) = models
         .first()
         .map(|first| (first.id.trim(), first.context_length))
@@ -4140,6 +4146,16 @@ mod tests {
                 .unwrap_err()
                 .code,
             "bad_response"
+        );
+        assert_eq!(
+            validate_login_base_url(Some(" https://router.example/v1/ ")).unwrap(),
+            "https://router.example/v1"
+        );
+        assert_eq!(
+            validate_login_base_url(Some("http://router.example/v1"))
+                .unwrap_err()
+                .code,
+            "invalid_input"
         );
     }
 

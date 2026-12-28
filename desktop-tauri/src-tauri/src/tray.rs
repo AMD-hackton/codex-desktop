@@ -398,10 +398,8 @@ pub fn save_keep_in_menu_bar_to_dirs(dirs: &[PathBuf], enabled: bool) -> Result<
     }
     for dir in dirs {
         let existing = dir.join(SHELL_SETTINGS_FILENAME);
-        if existing.is_file() {
-            if write_shell_settings_at(&existing, enabled).is_ok() {
-                return Ok(());
-            }
+        if existing.is_file() && write_shell_settings_at(&existing, enabled).is_ok() {
+            return Ok(());
         }
     }
     let mut last_err: Option<String> = None;
@@ -717,7 +715,7 @@ mod tests {
 
         // Saving updates primary when existing file sits there.
         save_keep_in_menu_bar_to_dirs(&[primary.clone(), secondary.clone()], false).unwrap();
-        assert!(!load_keep_in_menu_bar_from_dirs(&[primary.clone()]));
+        assert!(!load_keep_in_menu_bar_from_dirs(std::slice::from_ref(&primary)));
 
         // Empty dirs is a benign no-op.
         save_keep_in_menu_bar_to_dirs(&[], true).unwrap();

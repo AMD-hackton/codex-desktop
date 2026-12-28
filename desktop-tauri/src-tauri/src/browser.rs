@@ -474,7 +474,7 @@ pub async fn browser_webview_sync(
     .focused(false)
     .enable_clipboard_access()
     .disable_drag_drop_handler()
-    .on_navigation(|target_url| is_valid_parsed_external_url(target_url))
+    .on_navigation(is_valid_parsed_external_url)
     .on_new_window(move |target_url, _features| {
         if let Ok(validated) = validate_external_http_url(target_url.as_str()) {
             if let Ok(parsed) = tauri::Url::parse(&validated) {

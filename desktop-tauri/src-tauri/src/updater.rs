@@ -151,9 +151,9 @@ impl Sha256Hasher {
 
     fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
+        for (i, word) in w.iter_mut().enumerate().take(16) {
             let j = i * 4;
-            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+            *word = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -849,9 +849,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), UpdaterError> {
 #[cfg_attr(updater_standalone, allow(dead_code))]
 pub fn manifest_base_dir_url(manifest_url: &str) -> Option<String> {
     let trimmed = manifest_url.trim().split(['?', '#']).next()?;
-    let Some(scheme_sep) = trimmed.find("://") else {
-        return None;
-    };
+    let scheme_sep = trimmed.find("://")?;
     let after_scheme = scheme_sep + 3;
     let slash_idx = trimmed.rfind('/')?;
     if slash_idx <= after_scheme {
@@ -1094,7 +1092,6 @@ fn parse_release_manifest_json(
         .map(|s| s.to_string());
 
     let explicit_base = explicit_manifest_url
-        .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty() && validate_update_url(u).is_ok())
         .and_then(manifest_base_dir_url);
@@ -1625,7 +1622,7 @@ pub async fn desktop_updater_install(
             })
             .is_ok();
         let _ = &app;
-        return Ok(InstallUpdateResult {
+        Ok(InstallUpdateResult {
             action: "opened_package".to_string(),
             launched,
             file_path: display_path,
@@ -1637,7 +1634,7 @@ pub async fn desktop_updater_install(
                     .to_string()
             },
             command_hint,
-        });
+        })
     }
 }
 

@@ -1108,13 +1108,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build Codex Desktop")
         .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { api, code, .. } => {
+            tauri::RunEvent::ExitRequested { api, code, .. }
                 if app
                     .state::<Arc<tray::TrayRuntimeFlags>>()
-                    .should_prevent_implicit_exit(code)
-                {
-                    api.prevent_exit();
-                }
+                    .should_prevent_implicit_exit(code) =>
+            {
+                api.prevent_exit();
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {

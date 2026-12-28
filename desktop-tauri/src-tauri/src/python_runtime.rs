@@ -361,6 +361,7 @@ pub fn resolve_bundled_python_archive_with_appdir(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_bundled_python_archive_with(
     env_archive: Option<&str>,
     resource_dir: Option<&Path>,
@@ -399,6 +400,7 @@ pub fn resolve_bundled_python_wheels_with_appdir(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_bundled_python_wheels_with(
     env_archive: Option<&str>,
     resource_dir: Option<&Path>,
@@ -2192,8 +2194,7 @@ fn summarize_stderr(stderr: &[u8]) -> String {
     let last_non_empty = text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .next_back()
+        .rfind(|line| !line.is_empty())
         .unwrap_or("");
     let truncated: String = last_non_empty.chars().take(240).collect();
     truncated
@@ -2668,6 +2669,7 @@ impl PythonRuntimeManager {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_background_setup_with_guard(
         status_arc: Arc<Mutex<PythonRuntimeStatus>>,
         emit_lock: Arc<Mutex<()>>,
@@ -2716,7 +2718,7 @@ impl PythonRuntimeManager {
 
             if let Err(err) = ensure_runtime_base_dirs(&paths) {
                 let venv_ready = paths.venv_python.is_file();
-                let snapshot = {
+                {
                     let mut guard = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                     guard.ready = venv_ready;
                     guard.state = if venv_ready {
@@ -2725,8 +2727,7 @@ impl PythonRuntimeManager {
                         "error".to_string()
                     };
                     guard.message = Some(err);
-                    guard.clone()
-                };
+                }
                 emit_latest_status_with_handle(app_handle.as_ref(), &status_arc, &emit_lock);
                 return;
             }

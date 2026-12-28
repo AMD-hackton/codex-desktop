@@ -276,7 +276,7 @@ pub fn dispatch_os_notification(title: &str, body: &str) -> DesktopNotificationR
     {
         let mut command = std::process::Command::new("notify-send");
         command.args(linux_notify_send_args(title, body));
-        return match spawn_and_reap(&mut command) {
+        match spawn_and_reap(&mut command) {
             Ok(()) => DesktopNotificationResult {
                 delivered: true,
                 skipped_reason: None,
@@ -292,7 +292,7 @@ pub fn dispatch_os_notification(title: &str, body: &str) -> DesktopNotificationR
                 skipped_reason: Some("spawn_failed".to_string()),
                 backend: "notify-send".to_string(),
             },
-        };
+        }
     }
 
     #[cfg(target_os = "windows")]
